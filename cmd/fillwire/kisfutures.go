@@ -184,6 +184,10 @@ func startKisFutures(cfg runtimeConfig, logger *slog.Logger, dependencies runDep
 		Now:      dependencies.futuresNow,
 		Interval: dependencies.futuresInterval,
 		Logger:   logger,
+		// A shared session budget owns the futures reservations for the
+		// session's lifetime; releasing them here would let promoted entries
+		// take the capacity and force a demotion on the next lane restart.
+		KeepReservations: dependencies.sessionSlots != nil,
 	})
 	if err != nil {
 		_ = sink.Close()

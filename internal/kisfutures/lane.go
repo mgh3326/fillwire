@@ -68,6 +68,11 @@ type Config struct {
 	Now      func() time.Time
 	Interval time.Duration // pacing of both loops, default 1 s
 	Logger   *slog.Logger
+	// KeepReservations leaves the lane's reserved slots charged on Close. Set
+	// when Slots is a session-shared budget that holds the reservations for
+	// the session's lifetime: a lane restart must be able to re-Reserve them
+	// instead of fighting promoted entries that took the freed capacity.
+	KeepReservations bool
 }
 
 // Stats is the process-local counter set logged at shutdown.
@@ -458,8 +463,10 @@ func (l *Lane) Close() {
 		}
 	}
 	clear(l.registered)
-	for _, id := range l.slots {
-		l.cfg.Slots.Release(id)
+	if !l.cfg.KeepReservations {
+		for _, id := range l.slots {
+			l.cfg.Slots.Release(id)
+		}
 	}
 }
 

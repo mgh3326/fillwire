@@ -65,3 +65,17 @@ func TestSharedSessionBudgetPreReservesLiveFutures(t *testing.T) {
 		t.Fatalf("futures reservations held = %d, want 8", futures)
 	}
 }
+
+func TestTapeMirrorDisabledReturnsNilInterface(t *testing.T) {
+	mirror, closeMirror, err := tapeMirror(false, "redis://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeMirror()
+	if mirror != nil {
+		t.Fatalf("disabled mirror = %#v (a typed nil would still be non-nil)", mirror)
+	}
+	if _, _, err := tapeMirror(true, "not-a-redis-url"); err == nil {
+		t.Fatal("invalid Redis URL must reject")
+	}
+}

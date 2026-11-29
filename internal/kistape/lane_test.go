@@ -487,6 +487,33 @@ func TestLaneSubscribeRollbackFailureRetainsSlot(t *testing.T) {
 	lane.Close()
 }
 
+func TestLaneCloseRetainsSlotOnUnsubscribeFailure(t *testing.T) {
+	slots := sharedBudget(t, 5, "fills")
+	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
+	lane, _, _ := newLane(t, targets, slots, func() time.Time { return day1 })
+	session := &fakeSession{unsubscribeErr: errors.New("session gone")}
+	lane.Attach(context.Background(), session)
+	lane.Close()
+	// Both wire unsubscribes failed: the registrations may still be live on
+	// the broker, so the slots stay charged instead of freeing capacity the
+	// broker could be holding.
+	var held []string
+	for _, h := range slots.Held() {
+		held = append(held, h.ID)
+	}
+	for _, id := range []string{slotID(TRKRBook, "005930"), slotID(TRKRTrade, "005930")} {
+		found := false
+		for _, h := range held {
+			if h == id {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("slot %s released though Close's unsubscribe failed: %v", id, held)
+		}
+	}
+}
+
 func TestLaneAttachReportsRefusals(t *testing.T) {
 	slots := sharedBudget(t, 3, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}

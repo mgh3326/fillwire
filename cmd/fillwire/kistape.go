@@ -232,6 +232,29 @@ func (b *sessionBudget) slotsOrNil() *ratebudget.Slots {
 	return b.slots
 }
 
+// tapeMirror builds the optional Redis mirror client. Disabled means a nil
+// interface — never a typed nil *redis.Client, which a redis.Cmdable would
+// report as non-nil and dereference.
+func tapeMirror(enabled bool, rawURL string) (redis.Cmdable, func(), error) {
+	nop := func() {}
+	if !enabled {
+		return nil, nop, nil
+	}
+	if err := validateRedisURL(rawURL); err != nil {
+		return nil, nop, err
+	}
+	options, err := redis.ParseURL(rawURL)
+	if err != nil {
+		return nil, nop, errors.New("kis_book_tape: invalid Redis URL")
+	}
+	options.PoolSize = kisQuoteRedisPoolSize
+	options.ReadTimeout = kisQuoteRedisTimeout
+	options.WriteTimeout = kisQuoteRedisTimeout
+	options.DialTimeout = kisQuoteRedisTimeout
+	client := redis.NewClient(options)
+	return client, func() { client.Close() }, nil
+}
+
 // runKISTape runs the book-and-trade recorder module. It shares the session
 // the KIS modules already own and subscribes only inside the budget; the
 // approval key comes only from the session's existing gatewayd/cache path —
@@ -301,23 +324,12 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	defer sink.Close()
-	var mirror redis.Cmdable
-	if settings.redisMirror {
-		if err := validateRedisURL(input.Redis.URL); err != nil {
-			return errors.Join(reader.ErrApprovalConfig, err)
-		}
-		options, err := redis.ParseURL(input.Redis.URL)
-		if err != nil {
-			return errors.Join(reader.ErrApprovalConfig, errors.New("kis_book_tape: invalid Redis URL"))
-		}
-		options.PoolSize = kisQuoteRedisPoolSize
-		options.ReadTimeout = kisQuoteRedisTimeout
-		options.WriteTimeout = kisQuoteRedisTimeout
-		options.DialTimeout = kisQuoteRedisTimeout
-		client := redis.NewClient(options)
-		mirror = client
-		defer client.Close()
+	mirror, closeMirror, err := tapeMirror(settings.redisMirror, input.Redis.URL)
+	if err != nil {
+		budget.fail(err)
+		return errors.Join(reader.ErrApprovalConfig, err)
 	}
+	defer closeMirror()
 	lane, err := kistape.New(kistape.Config{
 		Targets: targets,
 		Slots:   budget.slots,
