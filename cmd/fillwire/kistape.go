@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/kisquote"
@@ -156,6 +157,7 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 type sessionBudget struct {
 	slots *ratebudget.Slots
 	limit int
+	mu    sync.Mutex
 	err   error
 }
 
@@ -173,6 +175,14 @@ func sharedSessionBudget(contents []byte, tape, books, futures bool, endpoint st
 	settings := resolveKisTapeSettings(contents)
 	if !settings.enabled || settings.err != nil {
 		return nil
+	}
+	if settings.targetsFile != "" {
+		// A target source the recorder can never read must not shrink the
+		// other lanes' registrations: without the budget they budget alone,
+		// exactly as when the recorder is disabled.
+		if _, err := kistape.LoadTargetsFile(settings.targetsFile); err != nil {
+			return &sessionBudget{err: err}
+		}
 	}
 	slots, err := ratebudget.NewSlots(settings.limit)
 	if err != nil {
@@ -199,8 +209,24 @@ func sharedSessionBudget(contents []byte, tape, books, futures bool, endpoint st
 	return &sessionBudget{slots: slots, limit: settings.limit}
 }
 
+// fail marks the shared budget dead: the recorder can no longer run, so the
+// cap stops applying to the other lanes and they budget alone as before.
+func (b *sessionBudget) fail(err error) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.err = err
+	b.mu.Unlock()
+}
+
 func (b *sessionBudget) slotsOrNil() *ratebudget.Slots {
-	if b == nil || b.err != nil {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err != nil {
 		return nil
 	}
 	return b.slots
@@ -223,15 +249,21 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.New("KIS 기록 모듈이 비활성화된 채 호출되었습니다")
 	}
 	if settings.err != nil {
+		budget.fail(settings.err)
 		return errors.Join(reader.ErrApprovalConfig, settings.err)
 	}
 	// The recorder runs only inside the shared budget: without it its
 	// subscriptions would escape the one accounting the other lanes use.
-	if budget == nil || budget.slots == nil {
+	if budget == nil || budget.slotsOrNil() == nil {
 		err := errors.New("kis_book_tape: shared subscription budget unavailable")
-		if budget != nil && budget.err != nil {
-			err = budget.err
+		if budget != nil {
+			budget.mu.Lock()
+			if budget.err != nil {
+				err = budget.err
+			}
+			budget.mu.Unlock()
 		}
+		budget.fail(err)
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	var targets []kistape.Target
@@ -239,6 +271,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	if settings.targetsFile != "" {
 		targets, err = kistape.LoadTargetsFile(settings.targetsFile)
 		if err != nil {
+			budget.fail(err)
 			return errors.Join(reader.ErrApprovalConfig, err)
 		}
 	} else {
@@ -246,6 +279,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		if settings.usVenuesFile != "" {
 			usVenues, err = kistape.LoadUSVenues(settings.usVenuesFile)
 			if err != nil {
+				budget.fail(err)
 				return errors.Join(reader.ErrApprovalConfig, err)
 			}
 		}
@@ -255,6 +289,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 			// A malformed response is a configuration failure; a transport or
 			// upstream failure stays retriable so the supervisor retries.
 			if errors.Is(err, kistape.ErrTargetsInvalid) {
+				budget.fail(err)
 				return errors.Join(reader.ErrApprovalConfig, err)
 			}
 			return err
@@ -262,6 +297,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	}
 	sink, err := recording.NewSink(settings.directory, kistape.StreamBook, kistape.StreamTrade)
 	if err != nil {
+		budget.fail(err)
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	defer sink.Close()
@@ -311,8 +347,10 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	attached := lane.Attach(ctx, session)
 	if attached.Admitted == 0 {
 		if attached.Refused > 0 && attached.Failed == 0 {
-			return errors.Join(reader.ErrApprovalConfig, fmt.Errorf(
-				"kis_book_tape: every registration was refused; registration_limit %d leaves no room for the targets", settings.limit))
+			err := fmt.Errorf(
+				"kis_book_tape: every registration was refused; registration_limit %d leaves no room for the targets", settings.limit)
+			budget.fail(err)
+			return errors.Join(reader.ErrApprovalConfig, err)
 		}
 		return fmt.Errorf("kis_book_tape: no subscription succeeded (%d refused, %d failed)", attached.Refused, attached.Failed)
 	}
