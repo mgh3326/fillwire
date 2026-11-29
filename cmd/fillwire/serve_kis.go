@@ -43,6 +43,8 @@ type kisSession struct {
 	quotes           func(ws.Event)
 	futures          func(ws.Event)
 	futuresReconnect func()
+	tape             func(ws.Event)
+	tapeReconnect    func()
 }
 
 type kisFillSubscription struct {
@@ -126,6 +128,17 @@ func (s *kisSession) onQuote(event ws.Event) {
 	if s.quotes != nil {
 		s.quotes(event)
 	}
+	if s.tape != nil {
+		s.tape(event)
+	}
+}
+
+func (s *kisSession) onTape(event ws.Event) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.tape != nil {
+		s.tape(event)
+	}
 }
 
 func (s *kisSession) onFutures(event ws.Event) {
@@ -144,6 +157,9 @@ func (s *kisSession) onReconnect() {
 	}
 	if s.futuresReconnect != nil {
 		s.futuresReconnect()
+	}
+	if s.tapeReconnect != nil {
+		s.tapeReconnect()
 	}
 }
 
@@ -178,7 +194,7 @@ func (h *kisHub) run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger
 					h.publish(session)
 					ready()
 				},
-				OnFill: session.onFill, OnQuote: session.onQuote, OnFutures: session.onFutures,
+				OnFill: session.onFill, OnQuote: session.onQuote, OnFutures: session.onFutures, OnTape: session.onTape,
 				OnReconnected: session.onReconnect, Approval: approvalSource,
 				Dialer: ws.NewDialer(), Endpoint: cfg.KIS.Endpoint, EventBuffer: cfg.KIS.EventBuffer, Logger: logger,
 			}).Run(ctx, nil)
@@ -342,7 +358,7 @@ func runKISFills(ctx context.Context, contents []byte, h *kisHub, logger *slog.L
 	return runWithDependencies(ctx, cfg, logger, runDependencies{sharedFills: h.fills(cfg, ready)})
 }
 
-func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, reserveFutures bool, ready func()) error {
+func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, reserveFutures bool, budget *sessionBudget, ready func()) error {
 	var input struct {
 		KIS   kisSettings   `toml:"kis"`
 		Redis redisSettings `toml:"redis"`
@@ -363,7 +379,13 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	if cfg.recording, err = resolveRecordingSettings(contents); err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
-	if reserveFutures && cfg.KIS.Endpoint == "live" && cfg.kisQuotes.enabled {
+	if budget != nil {
+		// The recorder's shared session budget already holds the fixed
+		// consumers (and the futures reservations once that lane runs), so
+		// the lane's own accounting must use the same capacity.
+		cfg.kisQuotes.limit = budget.limit
+	}
+	if reserveFutures && budget == nil && cfg.KIS.Endpoint == "live" && cfg.kisQuotes.enabled {
 		// Keep futures capacity aside from the start, even if that worker
 		// restarts after quotes are attached. If futures cannot fit, it
 		// fails independently and quotes retain their configured limit.
@@ -386,7 +408,7 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	if cfg.Books.Enabled {
 		symbols = []string{cfg.Books.Symbol}
 	}
-	lane, stopQuotes := startKisQuotes(ctx, cfg, logger, symbols, nil)
+	lane, stopQuotes := startKisQuotes(ctx, cfg, logger, symbols, budget.slotsOrNil())
 	defer stopQuotes()
 	if quoteErr == nil && cfg.kisQuotes.enabled && lane == nil {
 		quoteErr = errors.New("KIS 승격 호가 모듈을 초기화하지 못했습니다")
@@ -428,7 +450,7 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	return session.wait(ctx)
 }
 
-func runKISFutures(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, books bool, ready func()) error {
+func runKISFutures(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, books bool, budget *sessionBudget, ready func()) error {
 	var input struct {
 		KIS   kisSettings   `toml:"kis"`
 		Redis redisSettings `toml:"redis"`
@@ -452,7 +474,7 @@ func runKISFutures(ctx context.Context, contents []byte, h *kisHub, logger *slog
 	if err != nil {
 		return err
 	}
-	lane, _, stop := startKisFutures(cfg, logger, runDependencies{})
+	lane, _, stop := startKisFutures(cfg, logger, runDependencies{sessionSlots: budget.slotsOrNil()})
 	defer stop()
 	if lane == nil {
 		return errors.New("KIS 선물 모듈을 초기화하지 못했습니다")

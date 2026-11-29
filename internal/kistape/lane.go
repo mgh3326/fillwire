@@ -1,0 +1,677 @@
+// Package kistape records KIS order-book and trade websocket frames for a
+// configured target list into UTC-day JSONL evidence files.
+//
+// The lane never dials a websocket and never places an order. It adds
+// subscriptions on the KIS session fillwire already owns: domestic
+// H0STASP0/H0STCNT0 (KRX) and, for US targets, overseas HDFSASP0/HDFSCNT0.
+// Registration capacity is the shared session subscription budget in
+// internal/ratebudget: the fixed consumers (fill notices, the [books] lane,
+// the safety margin) reserve their slots first, and the recorder admits at
+// the lowest priority so it can never evict or starve an existing
+// subscription. A registration that does not fit is refused (budget_cut) and
+// logged; the recorder then skips it.
+//
+// Output is one JSONL file per market per day,
+// <dir>/kis-book/<UTC date>/kr.jsonl (or us.jsonl) and kis-trade the same.
+// Every line carries the receive time from the local clock, the provider time
+// fields exactly as given, session/venue, the symbol in DB dot format for US,
+// and the raw frame. Closed days are gzip-compressed on roll like the Upbit
+// recorder. A reconnect writes a resync line; gaps are never back-filled.
+package kistape
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/book"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/recording"
+	"github.com/mgh3326/go-kis/kis/ws"
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	// DefaultBuffer bounds the write queue between Handle and the sink.
+	DefaultBuffer = 1024
+	maxBuffer     = 65536
+	// DefaultMaxLen bounds the optional Redis mirror streams.
+	DefaultMaxLen = 100000
+
+	// subscribeTimeout bounds one Subscribe or Unsubscribe round trip.
+	subscribeTimeout = 2 * time.Second
+	// drainTimeout bounds the shutdown flush of the write queue.
+	drainTimeout = 2 * time.Second
+	// statsInterval is the periodic health log cadence.
+	statsInterval = time.Minute
+	// staleAfter is how long a subscribed stream may stay silent before the
+	// health log marks it stale.
+	staleAfter = 5 * time.Minute
+)
+
+// RedisStreamPrefix prefixes the optional mirror streams: one stream per
+// output file, e.g. kistape:kis-book:kr.
+const RedisStreamPrefix = "kistape:"
+
+var (
+	// ErrClosed is returned once the lane has been closed.
+	ErrClosed = errors.New("kistape: lane closed")
+	// ErrNotAttached is returned by exports before Attach bound a session.
+	ErrNotAttached = errors.New("kistape: lane not attached")
+)
+
+// Session is one KIS websocket connection. The lane only subscribes and
+// unsubscribes on it; the fills reader owns dialing and the event channel.
+type Session interface {
+	Subscribe(ctx context.Context, tr, key string) error
+	Unsubscribe(ctx context.Context, tr, key string) error
+}
+
+// Config is the whole lane configuration. Targets are the configured list in
+// order: the first entries are registered first. Slots is the session
+// subscription budget shared with the other lanes; the fixed consumers must
+// have reserved their slots before this lane is built.
+type Config struct {
+	Targets []Target
+	// Slots is required and shared: its capacity is the session registration
+	// limit the operator configured. The recorder admits at priority 0, so it
+	// can never evict another lane's entry.
+	Slots *ratebudget.Slots
+	// Session is recorded on every line: "live" or "mock".
+	Session string
+	// Sink writes the JSONL partitions; it must be built with the kis-book
+	// and kis-trade stream names.
+	Sink *recording.Sink
+	// Redis, when non-nil, mirrors each written line to
+	// kistape:<stream>:<market> with MAXLEN ~ MaxLen. Nil disables the
+	// mirror.
+	Redis  redis.Cmdable
+	MaxLen int64
+	Buffer int
+	Now    func() time.Time
+	Logger *slog.Logger
+}
+
+// SymbolStats is the per-symbol health view.
+type SymbolStats struct {
+	// FramesMinute is the frame count in the current receive minute.
+	FramesMinute uint64 `json:"frames_minute"`
+	// LastReceive is the most recent frame's receive time; zero when the
+	// stream has produced nothing this attempt.
+	LastReceive time.Time `json:"last_receive"`
+	// Stale reports that a live subscription has been silent past staleAfter.
+	Stale bool `json:"stale"`
+}
+
+// Stats is the process-local counter set.
+type Stats struct {
+	Written    uint64                  `json:"written"`
+	Dropped    uint64                  `json:"dropped"`
+	Refused    uint64                  `json:"refused"`
+	Reconnects uint64                  `json:"reconnects"`
+	Symbols    map[string]*SymbolStats `json:"symbols"`
+}
+
+type regKey struct {
+	tr, id string
+}
+
+// registration is one live session registration this lane added. id is the
+// frame-match key: the issue code for domestic streams, the RSYM realtime
+// symbol (D+venue+symbol) for overseas.
+type registration struct {
+	tr     string
+	id     string
+	key    string
+	stream string
+	market string
+	venue  string
+	symbol string // output symbol: KR code or DB dot form
+}
+
+// writeItem is one outbound JSONL line plus its destination.
+type writeItem struct {
+	stream string
+	market string
+	line   recordLine
+}
+
+// recordLine is one JSONL record. ProviderTime carries the provider time
+// fields verbatim as the frame delivers them; Raw is the whole frame.
+type recordLine struct {
+	Kind         string            `json:"kind"`
+	ReceivedAt   time.Time         `json:"received_at"`
+	Session      string            `json:"session"`
+	Market       string            `json:"market"`
+	Venue        string            `json:"venue"`
+	TR           string            `json:"tr"`
+	Symbol       string            `json:"symbol,omitempty"`
+	ProviderTime map[string]string `json:"provider_time,omitempty"`
+	Raw          string            `json:"raw,omitempty"`
+	Reason       string            `json:"reason,omitempty"`
+}
+
+type symbolStat struct {
+	minute     time.Time
+	frames     uint64
+	lastRecv   time.Time
+	subscribed bool
+}
+
+// Lane is a started book-and-trade recorder. The zero value is not usable.
+type Lane struct {
+	cfg Config
+	now func() time.Time
+
+	mu      sync.Mutex
+	session Session
+	regs    map[regKey]*registration
+	stats   map[string]*symbolStat // key: "<tr>:<id>"
+	stale   map[string]bool        // slot ids held as stale after a failed rollback
+	closed  bool
+	queue   chan writeItem
+
+	cancel  context.CancelFunc
+	workers sync.WaitGroup
+	written atomic.Uint64
+	dropped atomic.Uint64
+	refused atomic.Uint64
+	reconn  atomic.Uint64
+}
+
+// New validates the configuration. It dials nothing: Attach binds the lane to
+// the session the fills reader already has.
+func New(cfg Config) (*Lane, error) {
+	if cfg.Slots == nil {
+		return nil, errors.New("kistape: shared subscription budget is required")
+	}
+	if cfg.Session != "live" && cfg.Session != "mock" {
+		return nil, errors.New("kistape: session must be live or mock")
+	}
+	if cfg.Sink == nil {
+		return nil, errors.New("kistape: recording sink is required")
+	}
+	if len(cfg.Targets) == 0 {
+		return nil, errors.New("kistape: targets are required")
+	}
+	seen := make(map[[2]string]bool, len(cfg.Targets)*2)
+	for _, t := range cfg.Targets {
+		if err := ValidateTarget(t); err != nil {
+			return nil, err
+		}
+		for _, reg := range t.registrations() {
+			if seen[reg] {
+				return nil, fmt.Errorf("kistape: duplicate subscription %s %s", reg[0], reg[1])
+			}
+			seen[reg] = true
+		}
+	}
+	if cfg.MaxLen <= 0 {
+		cfg.MaxLen = DefaultMaxLen
+	}
+	if cfg.Buffer <= 0 {
+		cfg.Buffer = DefaultBuffer
+	}
+	if cfg.Buffer > maxBuffer {
+		return nil, errors.New("kistape: buffer out of range")
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Lane{
+		cfg:   cfg,
+		now:   now,
+		regs:  make(map[regKey]*registration),
+		stats: make(map[string]*symbolStat),
+		stale: make(map[string]bool),
+		queue: make(chan writeItem, cfg.Buffer),
+	}, nil
+}
+
+// Attach binds the lane to the live session and registers the configured
+// targets in order. Each registration first takes a budget slot at the lowest
+// priority, so the recorder can never evict another lane's entry; a refused
+// slot is logged and skipped. It runs off the fills reader goroutine and
+// returns after the pass.
+func (l *Lane) Attach(ctx context.Context, session Session) {
+	if session == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.session != nil || l.closed {
+		l.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	l.session, l.cancel = session, cancel
+	l.mu.Unlock()
+
+	l.workers.Add(2)
+	go func() { defer l.workers.Done(); l.writeLoop(runCtx) }()
+	go func() { defer l.workers.Done(); l.statsLoop(runCtx) }()
+
+	for _, t := range l.cfg.Targets {
+		if runCtx.Err() != nil {
+			return
+		}
+		for _, reg := range t.registrations() {
+			tr, key := reg[0], reg[1]
+			if err := l.subscribe(runCtx, session, t, tr, key); err != nil {
+				if errors.Is(err, ErrClosed) || runCtx.Err() != nil {
+					return
+				}
+				var refusal *ratebudget.Refusal
+				if errors.As(err, &refusal) {
+					l.refused.Add(1)
+					l.log().Warn("KIS 기록 구독 예산 거부", "tr", tr, "key", key, "code", string(refusal.Code))
+					continue
+				}
+				l.log().Warn("KIS 기록 구독 실패", "tr", tr, "key", key, "reason", err.Error())
+			}
+		}
+	}
+}
+
+func (l *Lane) log() *slog.Logger {
+	if l.cfg.Logger != nil {
+		return l.cfg.Logger
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
+// subscribe takes a slot at the lowest priority, then registers on the
+// session. The slot is released when the subscribe fails, and a failed
+// rollback unsubscribe leaves the slot counted stale for the rest of the
+// session so the budget never treats a live registration as free.
+func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key string) error {
+	id := slotID(tr, key)
+	if _, err := l.cfg.Slots.Admit(id, 0); err != nil {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
+	err := session.Subscribe(callCtx, tr, key)
+	cancel()
+	if err != nil {
+		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+		uerr := session.Unsubscribe(cleanCtx, tr, key)
+		clean()
+		l.cfg.Slots.Release(id)
+		if uerr != nil {
+			l.mu.Lock()
+			l.stale[id] = true
+			l.mu.Unlock()
+			l.log().Warn("KIS 기록 구독 롤백 실패, 슬롯을 계속 점유합니다", "tr", tr, "key", key)
+		}
+		return err
+	}
+	stream, market, _ := streamOf(tr)
+	venue := t.Venue
+	l.mu.Lock()
+	l.regs[regKey{tr, frameID(tr, key, t)}] = &registration{
+		tr: tr, id: frameID(tr, key, t), key: key,
+		stream: stream, market: market, venue: venue, symbol: t.Symbol,
+	}
+	stat := l.stats[statKey(tr, key)]
+	if stat == nil {
+		stat = &symbolStat{}
+		l.stats[statKey(tr, key)] = stat
+	}
+	stat.subscribed = true
+	l.mu.Unlock()
+	return nil
+}
+
+func slotID(tr, key string) string  { return "tape-" + tr + "-" + key }
+func statKey(tr, key string) string { return tr + ":" + key }
+
+// frameID is the per-record match key inside a frame: the issue code for
+// domestic streams, the RSYM realtime symbol for overseas (which is also the
+// subscription key).
+func frameID(tr, key string, t Target) string {
+	if tr == TRUSBook || tr == TRUSTrade {
+		return key
+	}
+	return t.Symbol
+}
+
+// Handle routes one realtime frame. It is called on the fills reader's
+// goroutine, so it never blocks: lines go to a bounded queue and are dropped
+// (counted) under backpressure. No network call runs under the mutex.
+func (l *Lane) Handle(ev ws.Event) {
+	received := ev.ReceivedAt
+	if received.IsZero() {
+		received = l.now().UTC()
+	}
+	switch ev.TR {
+	case TRKRBook, TRKRTrade:
+		l.handleDomestic(ev, received)
+	case TRUSBook, TRUSTrade:
+		l.handleOverseas(ev, received)
+	}
+}
+
+func (l *Lane) handleDomestic(ev ws.Event, received time.Time) {
+	frame, err := book.ParseFrame(ev.Raw)
+	if err != nil {
+		if !errors.Is(err, book.ErrNotRealtime) && !errors.Is(err, book.ErrUnsupportedTR) {
+			l.writeFrameError(ev.TR, received, err)
+		}
+		return
+	}
+	kind := "book"
+	if ev.TR == TRKRTrade {
+		kind = "trade"
+	}
+	for _, record := range frame.Books {
+		l.mu.Lock()
+		reg := l.regs[regKey{ev.TR, record.Symbol}]
+		l.mu.Unlock()
+		if reg == nil {
+			continue
+		}
+		l.enqueue(reg, received, recordLine{
+			Kind: kind, ReceivedAt: received, Session: l.cfg.Session,
+			Market: reg.market, Venue: reg.venue, TR: ev.TR, Symbol: reg.symbol,
+			ProviderTime: map[string]string{"hour": record.Hour},
+			Raw:          string(ev.Raw),
+		})
+	}
+	for _, record := range frame.Trades {
+		l.mu.Lock()
+		reg := l.regs[regKey{ev.TR, record.Symbol}]
+		l.mu.Unlock()
+		if reg == nil {
+			continue
+		}
+		l.enqueue(reg, received, recordLine{
+			Kind: kind, ReceivedAt: received, Session: l.cfg.Session,
+			Market: reg.market, Venue: reg.venue, TR: ev.TR, Symbol: reg.symbol,
+			ProviderTime: map[string]string{"hour": record.Hour},
+			Raw:          string(ev.Raw),
+		})
+	}
+}
+
+func (l *Lane) handleOverseas(ev ws.Event, received time.Time) {
+	tr, records, err := parseOverseasFrame(ev.Raw)
+	if err != nil {
+		if !errors.Is(err, ErrNotRealtime) && !errors.Is(err, ErrUnsupportedTR) {
+			l.writeFrameError(tr, received, err)
+		}
+		return
+	}
+	kind := "trade"
+	if tr == TRUSBook {
+		kind = "book"
+	}
+	for _, record := range records {
+		l.mu.Lock()
+		reg := l.regs[regKey{tr, record.RSYM}]
+		l.mu.Unlock()
+		if reg == nil {
+			continue
+		}
+		l.enqueue(reg, received, recordLine{
+			Kind: kind, ReceivedAt: received, Session: l.cfg.Session,
+			Market: reg.market, Venue: reg.venue, TR: tr,
+			Symbol:       DBSymbol(record.SYMB),
+			ProviderTime: record.providerTime(),
+			Raw:          string(ev.Raw),
+		})
+	}
+}
+
+// writeFrameError records a malformed frame for a recorded stream as
+// evidence. The line goes to the stream's market file; the malformed frame's
+// own records change no state.
+func (l *Lane) writeFrameError(tr string, received time.Time, err error) {
+	stream, market, serr := streamOf(tr)
+	if serr != nil {
+		return
+	}
+	reg := &registration{tr: tr, stream: stream, market: market, venue: "", id: ""}
+	l.enqueue(reg, received, recordLine{
+		Kind: "frame_error", ReceivedAt: received, Session: l.cfg.Session,
+		Market: market, TR: tr, Reason: err.Error(), Raw: "",
+	})
+}
+
+// enqueue updates health counters and queues the line; the queue drop is
+// counted, never retried. Control lines (resync, frame_error) carry no
+// subscription and skip the per-symbol counters.
+func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	if reg.id != "" {
+		stat := l.stats[statKey(reg.tr, reg.id)]
+		if stat == nil {
+			stat = &symbolStat{subscribed: true}
+			l.stats[statKey(reg.tr, reg.id)] = stat
+		}
+		minute := received.Truncate(time.Minute)
+		if !stat.minute.Equal(minute) {
+			stat.minute, stat.frames = minute, 0
+		}
+		stat.frames++
+		stat.lastRecv = received
+	}
+	l.mu.Unlock()
+	select {
+	case l.queue <- writeItem{reg.stream, reg.market, line}:
+	default:
+		if l.dropped.Add(1) == 1 && l.cfg.Logger != nil {
+			l.cfg.Logger.Warn("KIS 기록 큐 초과, 라인을 버립니다")
+		}
+	}
+}
+
+// Reconnected records a resync line on every stream file the lane holds a
+// registration for. The fills reader calls it after each successful session
+// reconnect; go-kis already restored the registrations on the new socket.
+func (l *Lane) Reconnected() {
+	l.reconn.Add(1)
+	l.mu.Lock()
+	type dest struct{ stream, market, venue, symbol string }
+	dests := make(map[dest]bool)
+	var order []dest
+	for _, reg := range l.regs {
+		d := dest{reg.stream, reg.market, reg.venue, reg.symbol}
+		if !dests[d] {
+			dests[d] = true
+			order = append(order, d)
+		}
+	}
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
+		return
+	}
+	at := l.now().UTC()
+	for _, d := range order {
+		l.enqueue(&registration{tr: "", stream: d.stream, market: d.market, venue: d.venue, id: ""},
+			at, recordLine{
+				Kind: "resync", ReceivedAt: at, Session: l.cfg.Session,
+				Market: d.market, Venue: d.venue, Symbol: d.symbol, Reason: "reconnect",
+			})
+	}
+}
+
+// Stats returns the process-local counters and per-symbol health.
+func (l *Lane) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := Stats{
+		Written:    l.written.Load(),
+		Dropped:    l.dropped.Load(),
+		Refused:    l.refused.Load(),
+		Reconnects: l.reconn.Load(),
+		Symbols:    make(map[string]*SymbolStats, len(l.stats)),
+	}
+	now := l.now()
+	minute := now.Truncate(time.Minute)
+	for key, s := range l.stats {
+		frames := s.frames
+		if !s.minute.Equal(minute) {
+			frames = 0
+		}
+		out.Symbols[key] = &SymbolStats{
+			FramesMinute: frames,
+			LastReceive:  s.lastRecv,
+			Stale:        s.subscribed && (s.lastRecv.IsZero() || now.Sub(s.lastRecv) > staleAfter),
+		}
+	}
+	return out
+}
+
+// statsLoop logs the health view every minute; a stale stream is named.
+func (l *Lane) statsLoop(ctx context.Context) {
+	ticker := time.NewTicker(statsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			stats := l.Stats()
+			var staleNames []string
+			for key, s := range stats.Symbols {
+				if s.Stale {
+					staleNames = append(staleNames, key)
+				}
+			}
+			l.log().Info("KIS 기록 상태", "written", stats.Written, "dropped", stats.Dropped,
+				"refused", stats.Refused, "reconnects", stats.Reconnects, "symbols", len(stats.Symbols))
+			for _, name := range staleNames {
+				l.log().Warn("KIS 기록 스트림 정체", "stream", name)
+			}
+		}
+	}
+}
+
+func (l *Lane) writeLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			l.drain()
+			return
+		case item := <-l.queue:
+			l.writeOne(item)
+		}
+	}
+}
+
+// drain flushes the queue for at most drainTimeout, then drops and counts
+// the remainder.
+func (l *Lane) drain() {
+	deadline := time.Now().Add(drainTimeout)
+	for {
+		select {
+		case item := <-l.queue:
+			if !time.Now().Before(deadline) {
+				l.dropRemaining()
+				return
+			}
+			l.writeOne(item)
+		default:
+			return
+		}
+	}
+}
+
+func (l *Lane) dropRemaining() {
+	var remaining uint64
+	for {
+		select {
+		case <-l.queue:
+			remaining++
+		default:
+			if remaining > 0 {
+				l.dropped.Add(remaining)
+				l.log().Warn("KIS 기록 종료 드레인 초과, 남은 라인을 버립니다", "dropped", remaining)
+			}
+			return
+		}
+	}
+}
+
+func (l *Lane) writeOne(item writeItem) {
+	if err := l.cfg.Sink.Append(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
+		l.dropped.Add(1)
+		l.log().Warn("KIS 기록 쓰기 실패", "stream", item.stream, "market", item.market, "reason", err.Error())
+		return
+	}
+	l.written.Add(1)
+	if l.cfg.Redis == nil {
+		return
+	}
+	payload, err := json.Marshal(item.line)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := l.cfg.Redis.XAdd(ctx, &redis.XAddArgs{
+		Stream: RedisStreamPrefix + item.stream + ":" + item.market,
+		MaxLen: l.cfg.MaxLen,
+		Approx: true,
+		Values: map[string]any{"record": string(payload)},
+	}).Err(); err != nil {
+		l.log().Warn("KIS 기록 Redis 미러 쓰기 실패", "stream", item.stream, "reason", err.Error())
+	}
+}
+
+// Close stops the loops, flushes the queue for at most drainTimeout, and
+// removes every subscription this lane added. The fills subscription and the
+// other lanes' registrations are not touched.
+func (l *Lane) Close() {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	cancel := l.cancel
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	l.workers.Wait()
+	l.log().Info("KIS 기록 종료", "written", l.written.Load(), "dropped", l.dropped.Load(),
+		"refused", l.refused.Load(), "reconnects", l.reconn.Load())
+
+	l.mu.Lock()
+	type removal struct{ tr, key, id string }
+	removals := make([]removal, 0, len(l.regs))
+	seen := make(map[[2]string]bool)
+	for _, reg := range l.regs {
+		if seen[[2]string{reg.tr, reg.key}] {
+			continue
+		}
+		seen[[2]string{reg.tr, reg.key}] = true
+		removals = append(removals, removal{reg.tr, reg.key, slotID(reg.tr, reg.key)})
+	}
+	l.regs = make(map[regKey]*registration)
+	session := l.session
+	l.mu.Unlock()
+
+	if session == nil {
+		return
+	}
+	ctx, stop := context.WithTimeout(context.Background(), subscribeTimeout)
+	defer stop()
+	for _, r := range removals {
+		if err := session.Unsubscribe(ctx, r.tr, r.key); err != nil {
+			l.log().Warn("KIS 기록 구독 해제 실패", "tr", r.tr, "key", r.key, "reason", err.Error())
+		}
+		l.cfg.Slots.Release(r.id)
+	}
+}

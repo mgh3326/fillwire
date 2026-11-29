@@ -127,6 +127,12 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 	hub := newKISHub()
 	books, booksErr := enabled("books")
 	futures, _ := enabled("kis_futures")
+	tape, _ := enabled("kis_book_tape")
+	// When the recorder is enabled its registration_limit sizes one session
+	// budget every KIS lane shares: the fixed consumers reserve first, then
+	// promoted symbols and the recorder's lowest-priority registrations take
+	// what is left.
+	budget := sharedSessionBudget(contents, tape, books)
 	// One quote health outlives every toss_ws attempt the supervisor starts.
 	tossQuote := tossws.NewQuoteHealth()
 	registry := map[string]func(context.Context, func()) error{
@@ -158,10 +164,13 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			if booksErr != nil {
 				return errors.Join(reader.ErrApprovalConfig, booksErr)
 			}
-			return runKISQuotes(ctx, contents, hub, logger, futures, ready)
+			return runKISQuotes(ctx, contents, hub, logger, futures, budget, ready)
 		},
 		"kis_futures": func(ctx context.Context, ready func()) error {
-			return runKISFutures(ctx, contents, hub, logger, books, ready)
+			return runKISFutures(ctx, contents, hub, logger, books, budget, ready)
+		},
+		"kis_book_tape": func(ctx context.Context, ready func()) error {
+			return runKISTape(ctx, contents, hub, logger, budget, ready)
 		},
 		"upbit": func(ctx context.Context, ready func()) error {
 			settings, err := resolveUpbitSettings(contents)
@@ -243,23 +252,23 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 		slot := &moduleSlot{name: name}
 		switch {
 		case err != nil:
-			if name == "kis_quotes" || name == "kis_futures" {
+			if name == "kis_quotes" || name == "kis_futures" || name == "kis_book_tape" {
 				err = errors.Join(reader.ErrApprovalConfig, err)
 			}
 			slot.Module = &serviceModule{name: name, start: func(context.Context, func()) error { return err }}
 		case on:
 			slot.Module = modules[name]
-			needsKIS = needsKIS || name == "kis_fills" || name == "kis_quotes" || name == "kis_futures"
+			needsKIS = needsKIS || name == "kis_fills" || name == "kis_quotes" || name == "kis_futures" || name == "kis_book_tape"
 		}
 		slots = append(slots, slot)
-		hasKISAuxiliary = hasKISAuxiliary || (slot.Module != nil && (name == "kis_quotes" || name == "kis_futures"))
+		hasKISAuxiliary = hasKISAuxiliary || (slot.Module != nil && (name == "kis_quotes" || name == "kis_futures" || name == "kis_book_tape"))
 	}
 	if needsKIS || hasKISAuxiliary {
 		interval, configErr := serveAlertInterval(contents)
 		alerter := alert.FromEnv(logger, interval)
 		for _, slot := range slots {
 			switch slot.name {
-			case "kis_fills", "kis_quotes", "kis_futures":
+			case "kis_fills", "kis_quotes", "kis_futures", "kis_book_tape":
 				if module, ok := slot.Module.(*serviceModule); ok {
 					module.start = alertKISFailures(slot.name, module.start, alerter)
 				}
@@ -317,7 +326,7 @@ func alertKISFailures(name string, start func(context.Context, func()) error, al
 			}
 			if errors.Is(err, ws.ErrSessionOccupied) {
 				alerter.Alert(ctx, "session-occupied", "fillwire KIS session occupied; operator action required")
-			} else if name == "kis_quotes" || name == "kis_futures" {
+			} else if name == "kis_quotes" || name == "kis_futures" || name == "kis_book_tape" {
 				switch reader.ProcessExitCode(err) {
 				case reader.ExitCodeConfiguration:
 					alerter.Alert(ctx, name+"-configuration", "fillwire "+name+" configuration failure; operator action required")

@@ -72,11 +72,11 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 			t.Errorf("%s enabled by default", slot.name)
 		}
 	}
-	want := []string{"alpaca", "binance_demo", "gatewayd", "kis_fills", "kis_futures", "kis_quotes", "quotes", "toss_ws", "upbit", "upbit_fills"}
+	want := []string{"alpaca", "binance_demo", "gatewayd", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "quotes", "toss_ws", "upbit", "upbit_fills"}
 	if !reflect.DeepEqual(sections, want) {
 		t.Fatalf("serve registered %v, want %v", sections, want)
 	}
-	for _, section := range []string{"alpaca", "binance_demo", "upbit_fills", "gatewayd", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
+	for _, section := range []string{"alpaca", "binance_demo", "upbit_fills", "gatewayd", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
 		t.Run(section, func(t *testing.T) {
 			slots, _, err := serveModules([]byte("["+section+"]\nenabled = true"), logger)
 			if err != nil {
@@ -90,7 +90,7 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 			}
 			var expected []string
 			switch section {
-			case "kis_fills", "kis_futures", "kis_quotes":
+			case "kis_fills", "kis_futures", "kis_quotes", "kis_book_tape":
 				expected = []string{section, "kis_session"}
 			case "books":
 				expected = []string{"kis_quotes", "kis_session"}
@@ -360,7 +360,7 @@ access_token_env = "SERVE_TEST_BOOK_TOKEN"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	done := make(chan error, 1)
 	var ready atomic.Bool
-	go func() { done <- runKISQuotes(ctx, contents, h, logger, false, func() { ready.Store(true) }) }()
+	go func() { done <- runKISQuotes(ctx, contents, h, logger, false, nil, func() { ready.Store(true) }) }()
 	select {
 	case got := <-wire.subscribed:
 		if got != ws.TRQuoteBook+":005930" {
@@ -411,10 +411,10 @@ func TestKISAuxiliaryInvalidSettingsArePermanent(t *testing.T) {
 		run  func() error
 	}{
 		{"quotes", func() error {
-			return runKISQuotes(ctx, []byte("[kis_quotes]\nenabled = true\n"), hub, logger, false, func() {})
+			return runKISQuotes(ctx, []byte("[kis_quotes]\nenabled = true\n"), hub, logger, false, nil, func() {})
 		}},
 		{"futures", func() error {
-			return runKISFutures(ctx, []byte("[kis_futures]\nenabled = true\n"), hub, logger, false, func() {})
+			return runKISFutures(ctx, []byte("[kis_futures]\nenabled = true\n"), hub, logger, false, nil, func() {})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

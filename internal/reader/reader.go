@@ -32,6 +32,15 @@ const (
 	trFuturesNightTrade = "H0MFCNT0"
 )
 
+// The overseas book and trade transactions the reader routes to OnTape. The
+// book and trade recorder subscribes them for US targets; without the route
+// they would fall into the fills channel. The transaction IDs match the
+// official KIS overseas websocket sample internal/kistape cites.
+const (
+	trTapeOverseasBook  = "HDFSASP0"
+	trTapeOverseasTrade = "HDFSCNT0"
+)
+
 // ErrEventsClosed reports that KIS stopped the event stream without a caller
 // initiated shutdown. Treating this as success would leave the process alive
 // after the feed has died.
@@ -59,6 +68,10 @@ type Config struct {
 	// day, H0MFCNT0 night); they never reach the fills channel. It must not
 	// block the fills reader.
 	OnFutures func(ws.Event)
+	// OnTape, if set, receives the overseas book and trade frames
+	// (HDFSASP0, HDFSCNT0) the book and trade recorder subscribes; they never
+	// reach the fills channel. It must not block the fills reader.
+	OnTape func(ws.Event)
 	// OnSubscribed runs once after the initial fills subscription is active.
 	// OnReconnected runs after each successful reconnect. Both run on the
 	// reader's own goroutines and must not block.
@@ -297,6 +310,11 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 			case trFuturesDayTrade, trFuturesNightTrade:
 				if r.cfg.OnFutures != nil {
 					r.cfg.OnFutures(event)
+					continue
+				}
+			case trTapeOverseasBook, trTapeOverseasTrade:
+				if r.cfg.OnTape != nil {
+					r.cfg.OnTape(event)
 					continue
 				}
 			}
