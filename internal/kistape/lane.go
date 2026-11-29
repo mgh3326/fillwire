@@ -71,6 +71,10 @@ var (
 type Session interface {
 	Subscribe(ctx context.Context, tr, key string) error
 	Unsubscribe(ctx context.Context, tr, key string) error
+	// UnsubscribeUnheld cleans up after a failed Subscribe: it reaches the
+	// wire only while no lane holds the pair, so a rollback cannot remove
+	// another lane's live feed.
+	UnsubscribeUnheld(ctx context.Context, tr, key string) error
 }
 
 // Config is the whole lane configuration. Targets are the configured list in
@@ -342,7 +346,7 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	cancel()
 	if err != nil {
 		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
-		uerr := session.Unsubscribe(cleanCtx, tr, key)
+		uerr := session.UnsubscribeUnheld(cleanCtx, tr, key)
 		clean()
 		if uerr != nil {
 			// The wire registration may still be live: keep the slot charged

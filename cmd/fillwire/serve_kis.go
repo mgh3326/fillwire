@@ -371,8 +371,28 @@ func (s *kisSession) Unsubscribe(ctx context.Context, tr, key string) error {
 		s.cancel()
 		return err
 	}
-	if err == nil {
-		delete(s.refs, id)
+	// go-kis drops the pair's restore entry even when the wire unsubscribe
+	// fails or times out, so the reference must go with it: keeping it would
+	// make the next Subscribe skip the wire and silently lose the feed.
+	delete(s.refs, id)
+	return err
+}
+
+// UnsubscribeUnheld cleans up a (tr, key) pair whose Subscribe failed and
+// therefore took no reference. The wire unsubscribe goes out only while no
+// consumer holds the pair, so a rollback can never remove another lane's
+// live feed.
+func (s *kisSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.refs[regID{tr, key}] > 0 {
+		return nil
+	}
+	err := s.Session.Unsubscribe(ctx, tr, key)
+	if errors.Is(err, ws.ErrSessionOccupied) {
+		s.occupied.Store(true)
+		s.cancel()
+		return err
 	}
 	return err
 }
@@ -384,9 +404,19 @@ func (s *kisSession) add(ctx context.Context, tr, key string) error {
 	var rejected *ws.SubscribeError
 	if err != nil && !errors.As(err, &rejected) {
 		// The client may remember a failed or unacknowledged subscription.
-		s.remove(tr, key)
+		// The rollback took no reference, so it must not consume another
+		// lane's.
+		s.removeUnheld(tr, key)
 	}
 	return err
+}
+
+func (s *kisSession) removeUnheld(tr, key string) {
+	if s.ctx.Err() == nil {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		_ = s.UnsubscribeUnheld(ctx, tr, key)
+	}
 }
 
 func (s *kisSession) remove(tr, key string) {
@@ -433,13 +463,14 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	if cfg.recording, err = resolveRecordingSettings(contents); err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
-	if budget != nil {
+	shared := budget.slotsOrNil()
+	if shared != nil {
 		// The recorder's shared session budget already holds the fixed
 		// consumers (and the futures reservations once that lane runs), so
 		// the lane's own accounting must use the same capacity.
 		cfg.kisQuotes.limit = budget.limit
 	}
-	if reserveFutures && budget == nil && cfg.KIS.Endpoint == "live" && cfg.kisQuotes.enabled {
+	if reserveFutures && shared == nil && cfg.KIS.Endpoint == "live" && cfg.kisQuotes.enabled {
 		// Keep futures capacity aside from the start, even if that worker
 		// restarts after quotes are attached. If futures cannot fit, it
 		// fails independently and quotes retain their configured limit.
@@ -462,7 +493,7 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	if cfg.Books.Enabled {
 		symbols = []string{cfg.Books.Symbol}
 	}
-	lane, stopQuotes := startKisQuotes(ctx, cfg, logger, symbols, budget.slotsOrNil())
+	lane, stopQuotes := startKisQuotes(ctx, cfg, logger, symbols, shared)
 	defer stopQuotes()
 	if quoteErr == nil && cfg.kisQuotes.enabled && lane == nil {
 		quoteErr = errors.New("KIS 승격 호가 모듈을 초기화하지 못했습니다")

@@ -349,6 +349,100 @@ func TestKISSessionSharesOneWireRegistrationAcrossLanes(t *testing.T) {
 	}
 }
 
+func TestKISSessionFailedUnsubscribeReleasesRef(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 4), unsubscribed: make(chan string, 4),
+		unsubscribeErr: errors.New("unsubscribe refused")}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel}
+	tr, key := "H0STASP0", "005930"
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err == nil {
+		t.Fatal("expected the wire failure to surface")
+	}
+	// go-kis already dropped the restore entry, so the reference went with
+	// it: the next Subscribe must reach the wire instead of trusting the
+	// stale count.
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.subscribed); n != 2 {
+		t.Fatalf("wire subscribes = %d, want 2", n)
+	}
+}
+
+func TestKISSessionUnsubscribeUnheldLeavesHeldFeed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 4), unsubscribed: make(chan string, 4)}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel}
+	tr, key := "H0STASP0", "005930"
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	// A rollback for a pair another lane holds must not reach the wire.
+	if err := s.UnsubscribeUnheld(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.unsubscribed); n != 0 {
+		t.Fatalf("rollback removed a held feed: %d wire unsubscribes", n)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing holds the pair now: a rollback reaches the wire.
+	if err := s.UnsubscribeUnheld(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.unsubscribed); n != 2 {
+		t.Fatalf("wire unsubscribes = %d, want 2", n)
+	}
+}
+
+func TestKISQuotesRunBesideADeadRecorderBudget(t *testing.T) {
+	t.Setenv("SERVE_TEST_APP_KEY", "fixture-key")
+	t.Setenv("SERVE_TEST_APP_SECRET", "fixture-secret")
+	t.Setenv("SERVE_TEST_QUOTE_TOKEN", "fixture-token")
+	contents := []byte(`
+[kis]
+endpoint = "live"
+app_key_env = "SERVE_TEST_APP_KEY"
+app_secret_env = "SERVE_TEST_APP_SECRET"
+[redis]
+url = "redis://127.0.0.1:1"
+[kis_quotes]
+enabled = true
+symbols = ["005930"]
+access_token_env = "SERVE_TEST_QUOTE_TOKEN"
+[kis_book_tape]
+enabled = true
+registration_limit = 40
+targets_file = "/nonexistent/kis-tape-targets.json"
+directory = "/tmp"
+`)
+	budget := sharedSessionBudget(contents, true, false, false, "live")
+	if budget == nil || budget.slotsOrNil() != nil {
+		t.Fatal("fixture should build a dead recorder budget")
+	}
+	h := newKISHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 1), unsubscribed: make(chan string, 1)}
+	h.publish(&kisSession{Session: wire, ctx: ctx, cancel: cancel})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	done := make(chan error, 1)
+	go func() { done <- runKISQuotes(ctx, contents, h, logger, false, budget, func() {}) }()
+	select {
+	case err := <-done:
+		if errors.Is(err, reader.ErrApprovalConfig) {
+			t.Fatalf("a dead recorder budget must not kill the quote lane: %v", err)
+		}
+	case <-ctx.Done():
+	}
+}
+
 func TestKISOccupiedSubscribeCancelsGenerationAndKeepsReason(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

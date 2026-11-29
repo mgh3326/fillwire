@@ -117,6 +117,10 @@ func (f *fakeSession) Unsubscribe(ctx context.Context, tr, key string) error {
 	return nil
 }
 
+func (f *fakeSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	return f.Unsubscribe(ctx, tr, key)
+}
+
 func (f *fakeSession) unsubs() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
