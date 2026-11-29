@@ -1,0 +1,107 @@
+# kis_book_tape — KIS 호가·체결 기록기 (opt-in)
+
+`[kis_book_tape]`는 KIS 웹소켓의 국내 호가(`H0STASP0`)·체결(`H0STCNT0`)과
+해외(미국) 호가(`HDFSASP0`)·체결(`HDFSCNT0`) 프레임을 UTC 일별 JSONL
+증거 파일로 기록하는 serve 모듈입니다. 기본값은 꺼짐이며 주문 경로가
+없습니다.
+
+## 출력
+
+- `<directory>/kis-book/<UTC 날짜>/<kr|us>.jsonl`
+- `<directory>/kis-trade/<UTC 날짜>/<kr|us>.jsonl`
+- UTC 날짜가 바뀌면 이전 파일을 fsync하고 gzip으로 닫습니다(Upbit 기록기와
+  동일).
+- 각 줄은 수신 시각(로컬 시계), 제공자 시각 필드 원문(`hour`,
+  `xymd`/`xhms`/`kymd`/`khms`/`tymd`), `session`(`live`/`mock`),
+  `venue`, 심볼(US는 DB 기준 점 표기, 예: `BRK.B`), `tr`, `raw` 프레임을
+  담습니다.
+- 재연결 시 각 열린 스트림 파일에 `resync` 줄을 남깁니다. 공백은
+  back-fill하지 않습니다.
+- `redis_mirror = true`면 각 줄을 `kistape:kis-book:kr` 같은 스트림에도
+  `XADD`합니다(`max_len` 상한 적용).
+
+## 세션 공유와 구독 예산
+
+이 레인은 두 번째 웹소켓을 열지 않습니다. `[kis]` 세션의 `kis_session`이
+이미 소유한 연결 위에 구독만 추가합니다. `registration_limit`은 **필수**이며
+1..40으로 제한됩니다(KIS 세션당 실시간 등록의 공식 상한은 미확인 —
+`[unverified]`).
+
+이 모듈이 켜지면 `registration_limit`이 세션 전체의 공유 구독 예산이 됩니다:
+
+1. 고정 소비자가 먼저 예약합니다 — 체결통보 `fills`, `[books]`가 켜져 있으면
+   `books`, 그리고 안전 여유 2건.
+2. `[kis_quotes]` 승격 종목과 `[kis_futures]`는 같은 예산에서 슬롯을
+   받습니다(기존 동작).
+3. 기록기는 우선순위 0으로만 등록을 얻으므로 기존 구독을 밀어낼 수 없습니다.
+   슬롯이 부족한 등록은 `budget_cut`으로 거절되고 건너뜁니다(로그와
+   `refused` 카운터에 남음). 예를 들어 한 종목은 호가·체결 두 등록이
+   필요한데 슬롯이 하나면 호가만 등록됩니다.
+
+따라서 상한 설정은 `fills + books + 안전 + 승격 종목 수×2 + 선물옵션
+고정 등록 수 + 기록 종목 수×2` 이상이어야 모든 등록이 들어갑니다.
+serve 시작 시 이 예산을 한 번에 확보해 두므로(futures 활성·실서버일 때
+선물옵션 등록분도 예약) 나중에 뜨는 레인이 이미 기록 중인 구독을 강등해
+밀어내지 않습니다.
+
+## 대상 목록
+
+`targets_file` 또는 `targets_url` 중 정확히 하나를 설정합니다.
+
+- `targets_file`: 로컬 JSON 파일
+  `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},
+  {"market":"us","symbol":"BRK.B","venue":"NYSE"}]}`. KR 심볼은 6자리,
+  `venue`는 `KRX`만 허용(NXT 제외). US 심볼은 DB 점 표기를 쓰며 실시간
+  키(`DNYSBRK/B`처럼 `D`+venue+KIS 표기)로 변환됩니다.
+- `targets_url`: auto_trader의 research-minutes 대상 엔드포인트
+  `/trading/api/research-minutes/targets?market=kr`와 `?market=us`를 각각
+  조회합니다. `https`이거나 loopback `http`만 허용하고 리다이렉트는
+  따르지 않습니다(토큰 헤더가 타 호스트로 새지 않게).
+  - `token_env`(필수): `RESEARCH_MINUTES_INGEST_TOKEN`이 담긴 환경변수
+    이름. 이 환경변수가 비어 있으면 모듈이 시작을 거부합니다.
+  - `token_header`(선택, 기본 `X-Research-Minutes-Ingest-Token`): 인증
+    헤더 이름. 서버의 `RESEARCH_MINUTES_INGEST_HEADER` 설정과 맞춥니다.
+  - `us_venues_file`(선택): 엔드포인트는 심볼 목록만 주고 venue를 주지
+    않으므로, US 종목의 거래소를 심볼→venue JSON 맵으로 받습니다
+    (`{"NVDA":"NASD","BRK.B":"NYSE"}`, venue는 `NASD|NYSE|AMEX`). 맵에
+    없는 US 심볼은 경고를 남기고 건너뜁니다. KR 종목은 `KRX`로 고정됩니다.
+  - 응답은 실제 `targets_report` 스키마(`targeted_symbols` 배열)와 정적
+    파일과 같은 `targets` 배열 둘 다 받습니다. 잘못된 스키마는 설정 오류로
+    간주해 영구 실패하고, 전송/5xx 오류만 재시도합니다.
+
+## 설정
+
+```toml
+[kis_book_tape]
+enabled = true
+registration_limit = 40           # [unverified], 필수, 1..40
+targets_file = "/etc/fillwire/kis-book-tape-targets.json"
+# targets_url = "https://auto-trader.example/trading/api/research-minutes/targets"
+# token_env = "RESEARCH_MINUTES_INGEST_TOKEN"   # targets_url 사용 시 필수
+# token_header = "X-Research-Minutes-Ingest-Token"  # 기본값과 다를 때만
+# us_venues_file = "/etc/fillwire/us-symbol-venues.json"  # US 종목 venue 맵
+directory = "/var/lib/fillwire/recordings"
+redis_mirror = false              # 선택. [redis].url 필요
+max_len = 100000                  # mirror 스트림 상한
+buffer = 1024                     # 기록 큐 상한
+```
+
+알 수 없는 키(예: 자격증명)가 있으면 설정이 거부됩니다. 이 모듈은 승인 키를
+발급하지 않으며 세션의 기존 gatewayd/cache 경로를 그대로 씁니다.
+
+## 켜기·끄기
+
+- 이 모듈은 `fillwire serve` 안에서만 돕니다. systemd 예시는 기존
+  `deploy/systemd/fillwire-serve.service.example`과 설정 예시는
+  `deploy/systemd/serve.toml.example`의 `[kis_book_tape]` 절을
+  보세요(별도 유닛을 두면 세션이 두 개 열려 예산 공유가 깨집니다).
+- 켜기: 위 표를 채우고 `enabled = true`로 두고 serve를 재시작합니다. 대상
+  목록이 비었거나 거부되면 이 모듈만 시작에 실패하고 다른 레인은 그대로
+  뜹니다.
+- 끄기: `enabled = false`(또는 표 삭제) 후 재시작. 등록 해제는 종료 시
+  수행되며 다른 구독을 방해하지 않습니다.
+
+## 상태
+
+1분마다 `written`/`dropped`/`refused`/`reconnects`와 종목 수를 로그에 남기고,
+등록된 스트림이 5분 이상 조용하면 `stale` 경고를 냅니다.

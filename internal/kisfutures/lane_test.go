@@ -529,3 +529,33 @@ func waitFor(t *testing.T, what string, ready func() bool) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+func TestCloseKeepsSessionReservations(t *testing.T) {
+	// A session-shared budget holds the futures reservations for the
+	// session's lifetime: Close must leave them charged so a lane restart
+	// re-reserves them instead of demoting a live promoted entry.
+	for _, keep := range []bool{true, false} {
+		slots := sessionSlots(t, 41)
+		lane, err := New(Config{
+			Slots: slots, Calendar: goldenCalendar(t), Master: &fakeMaster{},
+			Sink: &memSink{}, KeepReservations: keep,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lane.Close()
+		var held int
+		for _, h := range slots.Held() {
+			if strings.HasPrefix(h.ID, "futures-") {
+				held++
+			}
+		}
+		want := 0
+		if keep {
+			want = Registrations
+		}
+		if held != want {
+			t.Fatalf("keep=%v: futures reservations held = %d, want %d", keep, held, want)
+		}
+	}
+}

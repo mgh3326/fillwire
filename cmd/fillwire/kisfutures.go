@@ -138,16 +138,21 @@ func startKisFutures(cfg runtimeConfig, logger *slog.Logger, dependencies runDep
 	if err != nil {
 		return off("KIS 선물 분봉 레인의 달력을 읽지 못해 끕니다", "reason", err.Error())
 	}
-	// The same ceiling as the quote lane: it is one session's limit.
-	limit := kisQuoteDefaultLimit
-	if cfg.kisQuotes.enabled && cfg.kisQuotes.err == nil {
-		limit = cfg.kisQuotes.limit
+	slots := dependencies.sessionSlots
+	if slots == nil {
+		// The same ceiling as the quote lane: it is one session's limit.
+		limit := kisQuoteDefaultLimit
+		if cfg.kisQuotes.enabled && cfg.kisQuotes.err == nil {
+			limit = cfg.kisQuotes.limit
+		}
+		var err error
+		if slots, err = ratebudget.NewSlots(limit); err != nil {
+			return off("KIS 선물 분봉 레인의 구독 예산을 만들지 못해 끕니다", "reason", err.Error())
+		}
 	}
-	slots, err := ratebudget.NewSlots(limit)
-	if err == nil {
-		err = kisquote.ReserveSession(slots, fixedSessionSlots(cfg))
-	}
-	if err != nil {
+	// Reserving the fixed slots on a shared budget is idempotent: the
+	// recorder already reserved them when it built it.
+	if err := kisquote.ReserveSession(slots, fixedSessionSlots(cfg)); err != nil {
 		return off("KIS 선물 분봉 레인의 구독 예산을 만들지 못해 끕니다", "reason", err.Error())
 	}
 	var sink kisfutures.Sink
@@ -179,6 +184,10 @@ func startKisFutures(cfg runtimeConfig, logger *slog.Logger, dependencies runDep
 		Now:      dependencies.futuresNow,
 		Interval: dependencies.futuresInterval,
 		Logger:   logger,
+		// A shared session budget owns the futures reservations for the
+		// session's lifetime; releasing them here would let promoted entries
+		// take the capacity and force a demotion on the next lane restart.
+		KeepReservations: dependencies.sessionSlots != nil,
 	})
 	if err != nil {
 		_ = sink.Close()

@@ -1,0 +1,375 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/mgh3326/fillwire/internal/kisfutures"
+	"github.com/mgh3326/fillwire/internal/kisquote"
+	"github.com/mgh3326/fillwire/internal/kistape"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/reader"
+	"github.com/mgh3326/fillwire/internal/recording"
+	"github.com/pelletier/go-toml/v2"
+	"github.com/redis/go-redis/v9"
+)
+
+// kisTapeLimitMax bounds registration_limit. KIS's numeric per-key realtime
+// registration cap is [unverified]; the operator must set the value, and the
+// table refuses anything above the conservative bound.
+const kisTapeLimitMax = 40
+
+// kisTapeFileConfig is the [kis_book_tape] table, decoded strictly: an
+// unknown key (for example a credential) rejects the lane.
+type kisTapeFileConfig struct {
+	Enabled           bool   `toml:"enabled"`
+	RegistrationLimit int    `toml:"registration_limit"`
+	TargetsFile       string `toml:"targets_file"`
+	TargetsURL        string `toml:"targets_url"`
+	TokenEnv          string `toml:"token_env"`
+	TokenHeader       string `toml:"token_header"`
+	USVenuesFile      string `toml:"us_venues_file"`
+	Directory         string `toml:"directory"`
+	RedisMirror       bool   `toml:"redis_mirror"`
+	MaxLen            int64  `toml:"max_len"`
+	Buffer            int    `toml:"buffer"`
+}
+
+// kisTapeSettings is the resolved book-and-trade recorder. When err is set
+// the operator enabled it but the settings were rejected; the module fails
+// with a configuration error and the other lanes run unchanged.
+type kisTapeSettings struct {
+	enabled      bool
+	err          error
+	limit        int
+	targetsFile  string
+	targetsURL   string
+	tokenEnv     string
+	tokenHeader  string
+	usVenuesFile string
+	directory    string
+	redisMirror  bool
+	maxLen       int64
+	buffer       int
+}
+
+// resolveKisTapeSettings never fails the other lanes' configuration.
+func resolveKisTapeSettings(contents []byte) kisTapeSettings {
+	reject := func(reason string) kisTapeSettings {
+		return kisTapeSettings{enabled: true, err: errors.New("kis_book_tape: " + reason)}
+	}
+	var document map[string]any
+	if err := toml.Unmarshal(contents, &document); err != nil {
+		return kisTapeSettings{}
+	}
+	rawTable, present := document["kis_book_tape"]
+	if !present {
+		return kisTapeSettings{}
+	}
+	table, ok := rawTable.(map[string]any)
+	if !ok {
+		return reject("[kis_book_tape] is not a table")
+	}
+	switch enabled := table["enabled"].(type) {
+	case nil:
+		return kisTapeSettings{}
+	case bool:
+		if !enabled {
+			return kisTapeSettings{}
+		}
+	default:
+		return reject("enabled must be true or false")
+	}
+	encoded, err := toml.Marshal(table)
+	if err != nil {
+		return reject("invalid [kis_book_tape] table")
+	}
+	var f kisTapeFileConfig
+	decoder := toml.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&f); err != nil {
+		return reject("invalid or unknown [kis_book_tape] key")
+	}
+	settings := kisTapeSettings{enabled: true}
+	if f.RegistrationLimit < 1 || f.RegistrationLimit > kisTapeLimitMax {
+		return reject("registration_limit is required and must be 1..40 (the KIS per-key cap is unverified)")
+	}
+	settings.limit = f.RegistrationLimit
+	settings.targetsFile = strings.TrimSpace(f.TargetsFile)
+	settings.targetsURL = strings.TrimSpace(f.TargetsURL)
+	if (settings.targetsFile == "") == (settings.targetsURL == "") {
+		return reject("exactly one of targets_file or targets_url is required")
+	}
+	settings.directory = strings.TrimSpace(f.Directory)
+	if settings.directory == "" {
+		return reject("directory is required")
+	}
+	if settings.targetsURL != "" {
+		settings.tokenEnv = strings.TrimSpace(f.TokenEnv)
+		if settings.tokenEnv == "" {
+			return reject("token_env is required with targets_url (the research-minutes ingest token's environment variable name)")
+		}
+		if os.Getenv(settings.tokenEnv) == "" {
+			return reject("required environment variable " + settings.tokenEnv + " is unset")
+		}
+		settings.tokenHeader = strings.TrimSpace(f.TokenHeader)
+		if settings.tokenHeader == "" {
+			settings.tokenHeader = kistape.DefaultTargetsTokenHeader
+		}
+		settings.usVenuesFile = strings.TrimSpace(f.USVenuesFile)
+	} else if f.TokenEnv != "" || f.TokenHeader != "" || f.USVenuesFile != "" {
+		return reject("token_env, token_header and us_venues_file apply only with targets_url")
+	}
+	settings.redisMirror = f.RedisMirror
+	settings.maxLen = f.MaxLen
+	if settings.maxLen == 0 {
+		settings.maxLen = kistape.DefaultMaxLen
+	}
+	if settings.maxLen <= 0 {
+		return reject("max_len must be positive")
+	}
+	settings.buffer = f.Buffer
+	if settings.buffer == 0 {
+		settings.buffer = kistape.DefaultBuffer
+	}
+	if settings.buffer <= 0 {
+		return reject("buffer must be positive")
+	}
+	return settings
+}
+
+// sessionBudget is the shared KIS session subscription budget. It exists only
+// when the book-and-trade recorder is enabled: the recorder's
+// registration_limit sizes it, the fixed consumers reserve first (the fills
+// and books registrations, the safety margin, and the futures lane's eight
+// fixed slots when that lane will run on a live endpoint), and the quote,
+// futures and tape lanes then share one accounting so the recorder can never
+// evict or starve an existing subscription. err records why the budget could
+// not be built; the tape module then fails while the other lanes budget alone
+// as before.
+type sessionBudget struct {
+	slots *ratebudget.Slots
+	limit int
+	mu    sync.Mutex
+	err   error
+}
+
+// sharedSessionBudget builds the budget the tape module and the other KIS
+// lanes share. Every registration the existing lanes need is reserved here,
+// before the supervisor starts any lane concurrently: a later Reserve by the
+// futures lane hits the already-held ids instead of demoting a live tape or
+// promoted entry mid-startup, and a tape configuration that cannot start
+// never starves the other lanes. It returns nil when the recorder is disabled
+// or its settings are rejected; the other lanes then budget alone as before.
+func sharedSessionBudget(contents []byte, tape, books, futures bool, endpoint string) *sessionBudget {
+	if !tape {
+		return nil
+	}
+	settings := resolveKisTapeSettings(contents)
+	if !settings.enabled || settings.err != nil {
+		return nil
+	}
+	if settings.targetsFile != "" {
+		// A target source the recorder can never read must not shrink the
+		// other lanes' registrations: without the budget they budget alone,
+		// exactly as when the recorder is disabled.
+		if _, err := kistape.LoadTargetsFile(settings.targetsFile); err != nil {
+			return &sessionBudget{err: err}
+		}
+	}
+	slots, err := ratebudget.NewSlots(settings.limit)
+	if err != nil {
+		return &sessionBudget{err: err}
+	}
+	fixed := []string{"fills"}
+	if books {
+		fixed = append(fixed, "books")
+	}
+	if err := kisquote.ReserveSession(slots, fixed); err != nil {
+		return &sessionBudget{err: fmt.Errorf("kis_book_tape: registration_limit %d leaves no room for the fixed session reservations: %w", settings.limit, err)}
+	}
+	// The futures lane runs on the live endpoint only; its eight fixed
+	// reservations are held here so its own Reserve pass is a no-op rather
+	// than a demotion of entries the tape already admitted.
+	if futures && endpoint == "live" {
+		for i := 1; i <= kisfutures.Registrations; i++ {
+			id := "futures-" + strconv.Itoa(i)
+			if demoted, err := slots.Reserve(id, 0); err != nil || demoted != "" {
+				return &sessionBudget{err: fmt.Errorf("kis_book_tape: registration_limit %d leaves no room for the %d futures reservations", settings.limit, kisfutures.Registrations)}
+			}
+		}
+	}
+	return &sessionBudget{slots: slots, limit: settings.limit}
+}
+
+// fail marks the shared budget dead: the recorder can no longer run, so the
+// cap stops applying to the other lanes and they budget alone as before.
+func (b *sessionBudget) fail(err error) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.err = err
+	b.mu.Unlock()
+}
+
+func (b *sessionBudget) slotsOrNil() *ratebudget.Slots {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err != nil {
+		return nil
+	}
+	return b.slots
+}
+
+// tapeMirror builds the optional Redis mirror client. Disabled means a nil
+// interface — never a typed nil *redis.Client, which a redis.Cmdable would
+// report as non-nil and dereference.
+func tapeMirror(enabled bool, rawURL string) (redis.Cmdable, func(), error) {
+	nop := func() {}
+	if !enabled {
+		return nil, nop, nil
+	}
+	if err := validateRedisURL(rawURL); err != nil {
+		return nil, nop, err
+	}
+	options, err := redis.ParseURL(rawURL)
+	if err != nil {
+		return nil, nop, errors.New("kis_book_tape: invalid Redis URL")
+	}
+	options.PoolSize = kisQuoteRedisPoolSize
+	options.ReadTimeout = kisQuoteRedisTimeout
+	options.WriteTimeout = kisQuoteRedisTimeout
+	options.DialTimeout = kisQuoteRedisTimeout
+	client := redis.NewClient(options)
+	return client, func() { client.Close() }, nil
+}
+
+// runKISTape runs the book-and-trade recorder module. It shares the session
+// the KIS modules already own and subscribes only inside the budget; the
+// approval key comes only from the session's existing gatewayd/cache path —
+// this module never issues a token.
+func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, budget *sessionBudget, ready func()) error {
+	var input struct {
+		KIS   kisSettings   `toml:"kis"`
+		Redis redisSettings `toml:"redis"`
+	}
+	if err := toml.Unmarshal(contents, &input); err != nil {
+		return errors.Join(reader.ErrApprovalConfig, errors.New("invalid KIS tape settings"))
+	}
+	settings := resolveKisTapeSettings(contents)
+	if !settings.enabled {
+		return errors.New("KIS 기록 모듈이 비활성화된 채 호출되었습니다")
+	}
+	if settings.err != nil {
+		budget.fail(settings.err)
+		return errors.Join(reader.ErrApprovalConfig, settings.err)
+	}
+	// The recorder runs only inside the shared budget: without it its
+	// subscriptions would escape the one accounting the other lanes use.
+	if budget == nil || budget.slotsOrNil() == nil {
+		err := errors.New("kis_book_tape: shared subscription budget unavailable")
+		if budget != nil {
+			budget.mu.Lock()
+			if budget.err != nil {
+				err = budget.err
+			}
+			budget.mu.Unlock()
+		}
+		budget.fail(err)
+		return errors.Join(reader.ErrApprovalConfig, err)
+	}
+	var targets []kistape.Target
+	var err error
+	if settings.targetsFile != "" {
+		targets, err = kistape.LoadTargetsFile(settings.targetsFile)
+		if err != nil {
+			budget.fail(err)
+			return errors.Join(reader.ErrApprovalConfig, err)
+		}
+	} else {
+		var usVenues map[string]string
+		if settings.usVenuesFile != "" {
+			usVenues, err = kistape.LoadUSVenues(settings.usVenuesFile)
+			if err != nil {
+				budget.fail(err)
+				return errors.Join(reader.ErrApprovalConfig, err)
+			}
+		}
+		targets, err = kistape.FetchTargets(ctx, nil, settings.targetsURL, settings.tokenHeader, os.Getenv(settings.tokenEnv), usVenues,
+			func(msg string, kv ...any) { logger.Warn(msg, kv...) })
+		if err != nil {
+			// A malformed response is a configuration failure; a transport or
+			// upstream failure stays retriable so the supervisor retries.
+			if errors.Is(err, kistape.ErrTargetsInvalid) {
+				budget.fail(err)
+				return errors.Join(reader.ErrApprovalConfig, err)
+			}
+			return err
+		}
+	}
+	sink, err := recording.NewSink(settings.directory, kistape.StreamBook, kistape.StreamTrade)
+	if err != nil {
+		budget.fail(err)
+		return errors.Join(reader.ErrApprovalConfig, err)
+	}
+	defer sink.Close()
+	mirror, closeMirror, err := tapeMirror(settings.redisMirror, input.Redis.URL)
+	if err != nil {
+		budget.fail(err)
+		return errors.Join(reader.ErrApprovalConfig, err)
+	}
+	defer closeMirror()
+	lane, err := kistape.New(kistape.Config{
+		Targets: targets,
+		Slots:   budget.slots,
+		Session: input.KIS.Endpoint,
+		Sink:    sink,
+		Redis:   mirror,
+		MaxLen:  settings.maxLen,
+		Buffer:  settings.buffer,
+		Logger:  logger,
+	})
+	if err != nil {
+		return errors.Join(reader.ErrApprovalConfig, err)
+	}
+	defer lane.Close()
+	session, err := h.wait(ctx)
+	if err != nil {
+		return err
+	}
+	session.mu.Lock()
+	session.tape, session.tapeReconnect = lane.Handle, lane.Reconnected
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		session.tape, session.tapeReconnect = nil, nil
+		session.mu.Unlock()
+	}()
+	attached := lane.Attach(ctx, session)
+	if attached.Admitted == 0 {
+		if attached.Refused > 0 && attached.Failed == 0 {
+			err := fmt.Errorf(
+				"kis_book_tape: every registration was refused; registration_limit %d leaves no room for the targets", settings.limit)
+			budget.fail(err)
+			return errors.Join(reader.ErrApprovalConfig, err)
+		}
+		return fmt.Errorf("kis_book_tape: no subscription succeeded (%d refused, %d failed)", attached.Refused, attached.Failed)
+	}
+	if attached.Failed > 0 || attached.Refused > 0 {
+		logger.Warn("KIS 기록 일부 구독이 시작되지 않았습니다", "admitted", attached.Admitted,
+			"refused", attached.Refused, "failed", attached.Failed)
+	}
+	ready()
+	return session.wait(ctx)
+}

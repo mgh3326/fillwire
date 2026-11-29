@@ -43,7 +43,21 @@ type kisSession struct {
 	quotes           func(ws.Event)
 	futures          func(ws.Event)
 	futuresReconnect func()
+	tape             func(ws.Event)
+	tapeReconnect    func()
+
+	// subMu serializes Subscribe/Unsubscribe. refs counts the consumers of
+	// each (tr, key) registration: two lanes that ask for the same pair share
+	// the one wire subscription the provider holds, and the wire unsubscribe
+	// goes out only when the last consumer leaves. go-kis already stores one
+	// restore entry per pair, so a second Subscribe would duplicate the wire
+	// request and an unconditional Unsubscribe could remove a feed another
+	// lane still uses.
+	subMu sync.Mutex
+	refs  map[regID]int
 }
+
+type regID struct{ tr, key string }
 
 type kisFillSubscription struct {
 	mu          sync.Mutex
@@ -126,6 +140,17 @@ func (s *kisSession) onQuote(event ws.Event) {
 	if s.quotes != nil {
 		s.quotes(event)
 	}
+	if s.tape != nil {
+		s.tape(event)
+	}
+}
+
+func (s *kisSession) onTape(event ws.Event) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.tape != nil {
+		s.tape(event)
+	}
 }
 
 func (s *kisSession) onFutures(event ws.Event) {
@@ -144,6 +169,9 @@ func (s *kisSession) onReconnect() {
 	}
 	if s.futuresReconnect != nil {
 		s.futuresReconnect()
+	}
+	if s.tapeReconnect != nil {
+		s.tapeReconnect()
 	}
 }
 
@@ -167,7 +195,7 @@ func (h *kisHub) run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	session = &kisSession{ctx: ctx, cancel: cancel, finished: make(chan struct{})}
+	session = &kisSession{ctx: ctx, cancel: cancel, finished: make(chan struct{}), refs: make(map[regID]int)}
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -178,7 +206,7 @@ func (h *kisHub) run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger
 					h.publish(session)
 					ready()
 				},
-				OnFill: session.onFill, OnQuote: session.onQuote, OnFutures: session.onFutures,
+				OnFill: session.onFill, OnQuote: session.onQuote, OnFutures: session.onFutures, OnTape: session.onTape,
 				OnReconnected: session.onReconnect, Approval: approvalSource,
 				Dialer: ws.NewDialer(), Endpoint: cfg.KIS.Endpoint, EventBuffer: cfg.KIS.EventBuffer, Logger: logger,
 			}).Run(ctx, nil)
@@ -299,10 +327,72 @@ func (s *kisSession) wait(ctx context.Context) error {
 }
 
 func (s *kisSession) Subscribe(ctx context.Context, tr, key string) error {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.refs == nil {
+		s.refs = map[regID]int{}
+	}
+	id := regID{tr, key}
+	if n := s.refs[id]; n > 0 {
+		// Another lane already holds this registration: share it instead of
+		// sending a duplicate wire subscribe.
+		s.refs[id] = n + 1
+		return nil
+	}
 	err := s.Session.Subscribe(ctx, tr, key)
 	if errors.Is(err, ws.ErrSessionOccupied) {
 		s.occupied.Store(true)
 		s.cancel()
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	s.refs[id] = 1
+	return nil
+}
+
+// Unsubscribe releases one consumer of a (tr, key) registration. The wire
+// unsubscribe goes out only when the last consumer leaves, so a lane cleanup
+// can never remove a feed another lane still uses. An unsubscribe for a pair
+// no consumer holds still goes to the wire: a failed earlier subscribe may
+// have left a broker-side registration to clean up.
+func (s *kisSession) Unsubscribe(ctx context.Context, tr, key string) error {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	id := regID{tr, key}
+	if n := s.refs[id]; n > 1 {
+		s.refs[id] = n - 1
+		return nil
+	}
+	err := s.Session.Unsubscribe(ctx, tr, key)
+	if errors.Is(err, ws.ErrSessionOccupied) {
+		s.occupied.Store(true)
+		s.cancel()
+		return err
+	}
+	// go-kis drops the pair's restore entry even when the wire unsubscribe
+	// fails or times out, so the reference must go with it: keeping it would
+	// make the next Subscribe skip the wire and silently lose the feed.
+	delete(s.refs, id)
+	return err
+}
+
+// UnsubscribeUnheld cleans up a (tr, key) pair whose Subscribe failed and
+// therefore took no reference. The wire unsubscribe goes out only while no
+// consumer holds the pair, so a rollback can never remove another lane's
+// live feed.
+func (s *kisSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.refs[regID{tr, key}] > 0 {
+		return nil
+	}
+	err := s.Session.Unsubscribe(ctx, tr, key)
+	if errors.Is(err, ws.ErrSessionOccupied) {
+		s.occupied.Store(true)
+		s.cancel()
+		return err
 	}
 	return err
 }
@@ -314,9 +404,19 @@ func (s *kisSession) add(ctx context.Context, tr, key string) error {
 	var rejected *ws.SubscribeError
 	if err != nil && !errors.As(err, &rejected) {
 		// The client may remember a failed or unacknowledged subscription.
-		s.remove(tr, key)
+		// The rollback took no reference, so it must not consume another
+		// lane's.
+		s.removeUnheld(tr, key)
 	}
 	return err
+}
+
+func (s *kisSession) removeUnheld(tr, key string) {
+	if s.ctx.Err() == nil {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		_ = s.UnsubscribeUnheld(ctx, tr, key)
+	}
 }
 
 func (s *kisSession) remove(tr, key string) {
@@ -342,7 +442,7 @@ func runKISFills(ctx context.Context, contents []byte, h *kisHub, logger *slog.L
 	return runWithDependencies(ctx, cfg, logger, runDependencies{sharedFills: h.fills(cfg, ready)})
 }
 
-func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, reserveFutures bool, ready func()) error {
+func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, reserveFutures bool, budget *sessionBudget, ready func()) error {
 	var input struct {
 		KIS   kisSettings   `toml:"kis"`
 		Redis redisSettings `toml:"redis"`
@@ -363,7 +463,14 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	if cfg.recording, err = resolveRecordingSettings(contents); err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
-	if reserveFutures && cfg.KIS.Endpoint == "live" && cfg.kisQuotes.enabled {
+	shared := budget.slotsOrNil()
+	if shared != nil {
+		// The recorder's shared session budget already holds the fixed
+		// consumers (and the futures reservations once that lane runs), so
+		// the lane's own accounting must use the same capacity.
+		cfg.kisQuotes.limit = budget.limit
+	}
+	if reserveFutures && shared == nil && cfg.KIS.Endpoint == "live" && cfg.kisQuotes.enabled {
 		// Keep futures capacity aside from the start, even if that worker
 		// restarts after quotes are attached. If futures cannot fit, it
 		// fails independently and quotes retain their configured limit.
@@ -386,7 +493,7 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	if cfg.Books.Enabled {
 		symbols = []string{cfg.Books.Symbol}
 	}
-	lane, stopQuotes := startKisQuotes(ctx, cfg, logger, symbols, nil)
+	lane, stopQuotes := startKisQuotes(ctx, cfg, logger, symbols, shared)
 	defer stopQuotes()
 	if quoteErr == nil && cfg.kisQuotes.enabled && lane == nil {
 		quoteErr = errors.New("KIS 승격 호가 모듈을 초기화하지 못했습니다")
@@ -428,7 +535,7 @@ func runKISQuotes(ctx context.Context, contents []byte, h *kisHub, logger *slog.
 	return session.wait(ctx)
 }
 
-func runKISFutures(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, books bool, ready func()) error {
+func runKISFutures(ctx context.Context, contents []byte, h *kisHub, logger *slog.Logger, books bool, budget *sessionBudget, ready func()) error {
 	var input struct {
 		KIS   kisSettings   `toml:"kis"`
 		Redis redisSettings `toml:"redis"`
@@ -452,7 +559,7 @@ func runKISFutures(ctx context.Context, contents []byte, h *kisHub, logger *slog
 	if err != nil {
 		return err
 	}
-	lane, _, stop := startKisFutures(cfg, logger, runDependencies{})
+	lane, _, stop := startKisFutures(cfg, logger, runDependencies{sessionSlots: budget.slotsOrNil()})
 	defer stop()
 	if lane == nil {
 		return errors.New("KIS 선물 모듈을 초기화하지 못했습니다")

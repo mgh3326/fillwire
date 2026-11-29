@@ -16,6 +16,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/decode"
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/quote"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/sink"
 	"github.com/mgh3326/fillwire/internal/stream"
@@ -118,6 +119,11 @@ type runDependencies struct {
 	futuresMaster   kisfutures.MasterSource
 	futuresNow      func() time.Time
 	futuresInterval time.Duration
+
+	// sessionSlots, when set, is the shared KIS session subscription budget
+	// the book-and-trade recorder built; the futures lane reserves its
+	// registrations on it instead of building its own.
+	sessionSlots *ratebudget.Slots
 }
 
 type kisApprovalIssuer struct{ client *kis.Client }

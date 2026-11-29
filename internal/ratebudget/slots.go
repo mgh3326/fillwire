@@ -13,6 +13,14 @@ type Slots struct {
 	mu       sync.Mutex
 	capacity int
 	entries  map[string]slotEntry
+
+	// OnDemote, when set, is called synchronously with the id of every entry
+	// a Reserve or Admit removed to make room. The demoted entry's owner may
+	// still hold the physical resource the slot accounted for (for example a
+	// websocket registration), so the owner of the demoted id uses this hook
+	// to release it; it runs under the budget lock and must not block or take
+	// other locks that call back into Slots.
+	OnDemote func(id string)
 }
 
 type slotEntry struct {
@@ -60,6 +68,9 @@ func (s *Slots) Reserve(id string, priority int) (string, error) {
 	}
 	delete(s.entries, victim)
 	s.entries[id] = slotEntry{priority: priority, reserved: true}
+	if s.OnDemote != nil {
+		s.OnDemote(victim)
+	}
 	return victim, nil
 }
 
@@ -88,6 +99,9 @@ func (s *Slots) Admit(id string, priority int) (string, error) {
 	}
 	delete(s.entries, victim)
 	s.entries[id] = slotEntry{priority: priority}
+	if s.OnDemote != nil {
+		s.OnDemote(victim)
+	}
 	return victim, nil
 }
 

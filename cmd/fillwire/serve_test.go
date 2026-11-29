@@ -72,11 +72,11 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 			t.Errorf("%s enabled by default", slot.name)
 		}
 	}
-	want := []string{"alpaca", "binance_demo", "gatewayd", "kis_fills", "kis_futures", "kis_quotes", "quotes", "toss_ws", "upbit", "upbit_fills"}
+	want := []string{"alpaca", "binance_demo", "gatewayd", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "quotes", "toss_ws", "upbit", "upbit_fills"}
 	if !reflect.DeepEqual(sections, want) {
 		t.Fatalf("serve registered %v, want %v", sections, want)
 	}
-	for _, section := range []string{"alpaca", "binance_demo", "upbit_fills", "gatewayd", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
+	for _, section := range []string{"alpaca", "binance_demo", "upbit_fills", "gatewayd", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
 		t.Run(section, func(t *testing.T) {
 			slots, _, err := serveModules([]byte("["+section+"]\nenabled = true"), logger)
 			if err != nil {
@@ -90,7 +90,7 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 			}
 			var expected []string
 			switch section {
-			case "kis_fills", "kis_futures", "kis_quotes":
+			case "kis_fills", "kis_futures", "kis_quotes", "kis_book_tape":
 				expected = []string{section, "kis_session"}
 			case "books":
 				expected = []string{"kis_quotes", "kis_session"}
@@ -321,6 +321,128 @@ func TestKISRemovalKeepsSharedSocketForAbsentOrBookRegistration(t *testing.T) {
 	}
 }
 
+func TestKISSessionSharesOneWireRegistrationAcrossLanes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 4), unsubscribed: make(chan string, 4)}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel}
+	tr, key := "H0STASP0", "005930"
+
+	// Two lanes hold the same registration: one wire subscribe only.
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.subscribed) + len(wire.unsubscribed); n != 1 {
+		t.Fatalf("shared unsubscribe reached the wire: %d calls", n)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.subscribed) != 1 || len(wire.unsubscribed) != 1 {
+		t.Fatalf("wire calls = %d sub %d unsub, want 1/1", len(wire.subscribed), len(wire.unsubscribed))
+	}
+}
+
+func TestKISSessionFailedUnsubscribeReleasesRef(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 4), unsubscribed: make(chan string, 4),
+		unsubscribeErr: errors.New("unsubscribe refused")}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel}
+	tr, key := "H0STASP0", "005930"
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err == nil {
+		t.Fatal("expected the wire failure to surface")
+	}
+	// go-kis already dropped the restore entry, so the reference went with
+	// it: the next Subscribe must reach the wire instead of trusting the
+	// stale count.
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.subscribed); n != 2 {
+		t.Fatalf("wire subscribes = %d, want 2", n)
+	}
+}
+
+func TestKISSessionUnsubscribeUnheldLeavesHeldFeed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 4), unsubscribed: make(chan string, 4)}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel}
+	tr, key := "H0STASP0", "005930"
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	// A rollback for a pair another lane holds must not reach the wire.
+	if err := s.UnsubscribeUnheld(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.unsubscribed); n != 0 {
+		t.Fatalf("rollback removed a held feed: %d wire unsubscribes", n)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing holds the pair now: a rollback reaches the wire.
+	if err := s.UnsubscribeUnheld(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.unsubscribed); n != 2 {
+		t.Fatalf("wire unsubscribes = %d, want 2", n)
+	}
+}
+
+func TestKISQuotesRunBesideADeadRecorderBudget(t *testing.T) {
+	t.Setenv("SERVE_TEST_APP_KEY", "fixture-key")
+	t.Setenv("SERVE_TEST_APP_SECRET", "fixture-secret")
+	t.Setenv("SERVE_TEST_QUOTE_TOKEN", "fixture-token")
+	contents := []byte(`
+[kis]
+endpoint = "live"
+app_key_env = "SERVE_TEST_APP_KEY"
+app_secret_env = "SERVE_TEST_APP_SECRET"
+[redis]
+url = "redis://127.0.0.1:1"
+[kis_quotes]
+enabled = true
+symbols = ["005930"]
+access_token_env = "SERVE_TEST_QUOTE_TOKEN"
+[kis_book_tape]
+enabled = true
+registration_limit = 40
+targets_file = "/nonexistent/kis-tape-targets.json"
+directory = "/tmp"
+`)
+	budget := sharedSessionBudget(contents, true, false, false, "live")
+	if budget == nil || budget.slotsOrNil() != nil {
+		t.Fatal("fixture should build a dead recorder budget")
+	}
+	h := newKISHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 1), unsubscribed: make(chan string, 1)}
+	h.publish(&kisSession{Session: wire, ctx: ctx, cancel: cancel})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	done := make(chan error, 1)
+	go func() { done <- runKISQuotes(ctx, contents, h, logger, false, budget, func() {}) }()
+	select {
+	case err := <-done:
+		if errors.Is(err, reader.ErrApprovalConfig) {
+			t.Fatalf("a dead recorder budget must not kill the quote lane: %v", err)
+		}
+	case <-ctx.Done():
+	}
+}
+
 func TestKISOccupiedSubscribeCancelsGenerationAndKeepsReason(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -360,7 +482,7 @@ access_token_env = "SERVE_TEST_BOOK_TOKEN"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	done := make(chan error, 1)
 	var ready atomic.Bool
-	go func() { done <- runKISQuotes(ctx, contents, h, logger, false, func() { ready.Store(true) }) }()
+	go func() { done <- runKISQuotes(ctx, contents, h, logger, false, nil, func() { ready.Store(true) }) }()
 	select {
 	case got := <-wire.subscribed:
 		if got != ws.TRQuoteBook+":005930" {
@@ -411,10 +533,10 @@ func TestKISAuxiliaryInvalidSettingsArePermanent(t *testing.T) {
 		run  func() error
 	}{
 		{"quotes", func() error {
-			return runKISQuotes(ctx, []byte("[kis_quotes]\nenabled = true\n"), hub, logger, false, func() {})
+			return runKISQuotes(ctx, []byte("[kis_quotes]\nenabled = true\n"), hub, logger, false, nil, func() {})
 		}},
 		{"futures", func() error {
-			return runKISFutures(ctx, []byte("[kis_futures]\nenabled = true\n"), hub, logger, false, func() {})
+			return runKISFutures(ctx, []byte("[kis_futures]\nenabled = true\n"), hub, logger, false, nil, func() {})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
