@@ -132,7 +132,15 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 	// budget every KIS lane shares: the fixed consumers reserve first, then
 	// promoted symbols and the recorder's lowest-priority registrations take
 	// what is left.
-	budget := sharedSessionBudget(contents, tape, books)
+	var kisDoc struct {
+		Endpoint string `toml:"endpoint"`
+	}
+	kisTable, _ := doc["kis"].(map[string]any)
+	if kisTable != nil {
+		encoded, _ := toml.Marshal(kisTable)
+		_ = toml.Unmarshal(encoded, &kisDoc)
+	}
+	budget := sharedSessionBudget(contents, tape, books, futures, kisDoc.Endpoint)
 	// One quote health outlives every toss_ws attempt the supervisor starts.
 	tossQuote := tossws.NewQuoteHealth()
 	registry := map[string]func(context.Context, func()) error{

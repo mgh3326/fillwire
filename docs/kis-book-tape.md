@@ -38,8 +38,11 @@
    `refused` 카운터에 남음). 예를 들어 한 종목은 호가·체결 두 등록이
    필요한데 슬롯이 하나면 호가만 등록됩니다.
 
-따라서 상한 설정은 `fills + books + 안전 2 + 승격 종목 수×2 + 기록
-종목 수×2` 이상이어야 모든 등록이 들어갑니다.
+따라서 상한 설정은 `fills + books + 안전 + 승격 종목 수×2 + 선물옵션
+고정 등록 수 + 기록 종목 수×2` 이상이어야 모든 등록이 들어갑니다.
+serve 시작 시 이 예산을 한 번에 확보해 두므로(futures 활성·실서버일 때
+선물옵션 등록분도 예약) 나중에 뜨는 레인이 이미 기록 중인 구독을 강등해
+밀어내지 않습니다.
 
 ## 대상 목록
 
@@ -52,8 +55,19 @@
   키(`DNYSBRK/B`처럼 `D`+venue+KIS 표기)로 변환됩니다.
 - `targets_url`: auto_trader의 research-minutes 대상 엔드포인트
   `/trading/api/research-minutes/targets?market=kr`와 `?market=us`를 각각
-  조회해 같은 스키마를 기대합니다. `https`이거나 loopback `http`만 허용하고
-  리다이렉트는 따르지 않습니다.
+  조회합니다. `https`이거나 loopback `http`만 허용하고 리다이렉트는
+  따르지 않습니다(토큰 헤더가 타 호스트로 새지 않게).
+  - `token_env`(필수): `RESEARCH_MINUTES_INGEST_TOKEN`이 담긴 환경변수
+    이름. 이 환경변수가 비어 있으면 모듈이 시작을 거부합니다.
+  - `token_header`(선택, 기본 `X-Research-Minutes-Ingest-Token`): 인증
+    헤더 이름. 서버의 `RESEARCH_MINUTES_INGEST_HEADER` 설정과 맞춥니다.
+  - `us_venues_file`(선택): 엔드포인트는 심볼 목록만 주고 venue를 주지
+    않으므로, US 종목의 거래소를 심볼→venue JSON 맵으로 받습니다
+    (`{"NVDA":"NASD","BRK.B":"NYSE"}`, venue는 `NASD|NYSE|AMEX`). 맵에
+    없는 US 심볼은 경고를 남기고 건너뜁니다. KR 종목은 `KRX`로 고정됩니다.
+  - 응답은 실제 `targets_report` 스키마(`targeted_symbols` 배열)와 정적
+    파일과 같은 `targets` 배열 둘 다 받습니다. 잘못된 스키마는 설정 오류로
+    간주해 영구 실패하고, 전송/5xx 오류만 재시도합니다.
 
 ## 설정
 
@@ -63,6 +77,9 @@ enabled = true
 registration_limit = 40           # [unverified], 필수, 1..40
 targets_file = "/etc/fillwire/kis-book-tape-targets.json"
 # targets_url = "https://auto-trader.example/trading/api/research-minutes/targets"
+# token_env = "RESEARCH_MINUTES_INGEST_TOKEN"   # targets_url 사용 시 필수
+# token_header = "X-Research-Minutes-Ingest-Token"  # 기본값과 다를 때만
+# us_venues_file = "/etc/fillwire/us-symbol-venues.json"  # US 종목 venue 맵
 directory = "/var/lib/fillwire/recordings"
 redis_mirror = false              # 선택. [redis].url 필요
 max_len = 100000                  # mirror 스트림 상한

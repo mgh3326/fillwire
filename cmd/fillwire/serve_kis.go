@@ -45,7 +45,19 @@ type kisSession struct {
 	futuresReconnect func()
 	tape             func(ws.Event)
 	tapeReconnect    func()
+
+	// subMu serializes Subscribe/Unsubscribe. refs counts the consumers of
+	// each (tr, key) registration: two lanes that ask for the same pair share
+	// the one wire subscription the provider holds, and the wire unsubscribe
+	// goes out only when the last consumer leaves. go-kis already stores one
+	// restore entry per pair, so a second Subscribe would duplicate the wire
+	// request and an unconditional Unsubscribe could remove a feed another
+	// lane still uses.
+	subMu sync.Mutex
+	refs  map[regID]int
 }
+
+type regID struct{ tr, key string }
 
 type kisFillSubscription struct {
 	mu          sync.Mutex
@@ -183,7 +195,7 @@ func (h *kisHub) run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	session = &kisSession{ctx: ctx, cancel: cancel, finished: make(chan struct{})}
+	session = &kisSession{ctx: ctx, cancel: cancel, finished: make(chan struct{}), refs: make(map[regID]int)}
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -315,10 +327,52 @@ func (s *kisSession) wait(ctx context.Context) error {
 }
 
 func (s *kisSession) Subscribe(ctx context.Context, tr, key string) error {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.refs == nil {
+		s.refs = map[regID]int{}
+	}
+	id := regID{tr, key}
+	if n := s.refs[id]; n > 0 {
+		// Another lane already holds this registration: share it instead of
+		// sending a duplicate wire subscribe.
+		s.refs[id] = n + 1
+		return nil
+	}
 	err := s.Session.Subscribe(ctx, tr, key)
 	if errors.Is(err, ws.ErrSessionOccupied) {
 		s.occupied.Store(true)
 		s.cancel()
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	s.refs[id] = 1
+	return nil
+}
+
+// Unsubscribe releases one consumer of a (tr, key) registration. The wire
+// unsubscribe goes out only when the last consumer leaves, so a lane cleanup
+// can never remove a feed another lane still uses. An unsubscribe for a pair
+// no consumer holds still goes to the wire: a failed earlier subscribe may
+// have left a broker-side registration to clean up.
+func (s *kisSession) Unsubscribe(ctx context.Context, tr, key string) error {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	id := regID{tr, key}
+	if n := s.refs[id]; n > 1 {
+		s.refs[id] = n - 1
+		return nil
+	}
+	err := s.Session.Unsubscribe(ctx, tr, key)
+	if errors.Is(err, ws.ErrSessionOccupied) {
+		s.occupied.Store(true)
+		s.cancel()
+		return err
+	}
+	if err == nil {
+		delete(s.refs, id)
 	}
 	return err
 }

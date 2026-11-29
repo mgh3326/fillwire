@@ -107,14 +107,24 @@ func parseOverseasFrame(raw []byte) (tr string, records []overseasRecord, err er
 		if record[ovBookSYMB] == "" {
 			return tr, nil, fmt.Errorf("%w: record %d: empty symbol", ErrMalformed, i)
 		}
-		r := overseasRecord{
-			RSYM: record[ovBookRSYM], SYMB: record[ovBookSYMB],
-			XYMD: record[ovBookXYMD], XHMS: record[ovBookXHMS],
-			KYMD: record[ovBookKYMD], KHMS: record[ovBookKHMS],
-			books: tr == TRUSBook,
-		}
-		if tr == TRUSTrade {
-			r.TYMD = record[ovTradeTYMD]
+		var r overseasRecord
+		if tr == TRUSBook {
+			// HDFSASP0: RSYM, SYMB, ZDIV, XYMD, XHMS, KYMD, KHMS, ...
+			r = overseasRecord{
+				RSYM: record[ovBookRSYM], SYMB: record[ovBookSYMB],
+				XYMD: record[ovBookXYMD], XHMS: record[ovBookXHMS],
+				KYMD: record[ovBookKYMD], KHMS: record[ovBookKHMS],
+				books: true,
+			}
+		} else {
+			// HDFSCNT0 carries TYMD first, shifting the time fields one
+			// index right of the book layout.
+			r = overseasRecord{
+				RSYM: record[ovTradeRSYM], SYMB: record[ovTradeSYMB],
+				TYMD: record[ovTradeTYMD],
+				XYMD: record[ovTradeXYMD], XHMS: record[ovTradeXHMS],
+				KYMD: record[ovTradeKYMD], KHMS: record[ovTradeKHMS],
+			}
 		}
 		records = append(records, r)
 	}

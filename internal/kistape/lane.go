@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,11 +111,27 @@ type SymbolStats struct {
 
 // Stats is the process-local counter set.
 type Stats struct {
-	Written    uint64                  `json:"written"`
-	Dropped    uint64                  `json:"dropped"`
-	Refused    uint64                  `json:"refused"`
-	Reconnects uint64                  `json:"reconnects"`
-	Symbols    map[string]*SymbolStats `json:"symbols"`
+	Written uint64 `json:"written"`
+	Dropped uint64 `json:"dropped"`
+	Refused uint64 `json:"refused"`
+	// Evicted counts registrations a shared-budget demotion removed from
+	// accounting; the lane then unsubscribed the wire registration.
+	Evicted    uint64 `json:"evicted"`
+	Reconnects uint64 `json:"reconnects"`
+	// MirrorDropped counts lines the Redis mirror queue could not accept.
+	// Mirror loss never affects the JSONL record.
+	MirrorDropped uint64                  `json:"mirror_dropped"`
+	Symbols       map[string]*SymbolStats `json:"symbols"`
+}
+
+// AttachResult is the outcome of one attach pass over the configured
+// targets: how many registrations were acknowledged, how many the shared
+// budget refused, and how many the session failed. The module uses it to
+// tell a fully refused configuration from a transient subscribe failure.
+type AttachResult struct {
+	Admitted int
+	Refused  int
+	Failed   int
 }
 
 type regKey struct {
@@ -172,16 +189,21 @@ type Lane struct {
 	session Session
 	regs    map[regKey]*registration
 	stats   map[string]*symbolStat // key: "<tr>:<id>"
-	stale   map[string]bool        // slot ids held as stale after a failed rollback
+	stale   map[string]bool        // slot ids retained after a failed unsubscribe
+	evicted map[string]bool        // slot ids demoted before their subscribe landed
 	closed  bool
 	queue   chan writeItem
+	mirror  chan writeItem
+	demote  chan string
 
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
-	written atomic.Uint64
-	dropped atomic.Uint64
-	refused atomic.Uint64
-	reconn  atomic.Uint64
+	cancel   context.CancelFunc
+	workers  sync.WaitGroup
+	written  atomic.Uint64
+	dropped  atomic.Uint64
+	refused  atomic.Uint64
+	evictedN atomic.Uint64
+	mirrDrop atomic.Uint64
+	reconn   atomic.Uint64
 }
 
 // New validates the configuration. It dials nothing: Attach binds the lane to
@@ -224,14 +246,27 @@ func New(cfg Config) (*Lane, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Lane{
-		cfg:   cfg,
-		now:   now,
-		regs:  make(map[regKey]*registration),
-		stats: make(map[string]*symbolStat),
-		stale: make(map[string]bool),
-		queue: make(chan writeItem, cfg.Buffer),
-	}, nil
+	l := &Lane{
+		cfg:     cfg,
+		now:     now,
+		regs:    make(map[regKey]*registration),
+		stats:   make(map[string]*symbolStat),
+		stale:   make(map[string]bool),
+		evicted: make(map[string]bool),
+		queue:   make(chan writeItem, cfg.Buffer),
+		mirror:  make(chan writeItem, cfg.Buffer),
+		demote:  make(chan string, cfg.Buffer),
+	}
+	// A shared-budget demotion frees the slot without telling this lane; the
+	// hook hands the id to demoteLoop, which removes the wire registration.
+	// The callback runs under the budget lock: only a non-blocking send.
+	cfg.Slots.OnDemote = func(id string) {
+		select {
+		case l.demote <- id:
+		default:
+		}
+	}
+	return l, nil
 }
 
 // Attach binds the lane to the live session and registers the configured
@@ -239,43 +274,51 @@ func New(cfg Config) (*Lane, error) {
 // priority, so the recorder can never evict another lane's entry; a refused
 // slot is logged and skipped. It runs off the fills reader goroutine and
 // returns after the pass.
-func (l *Lane) Attach(ctx context.Context, session Session) {
+func (l *Lane) Attach(ctx context.Context, session Session) AttachResult {
+	var result AttachResult
 	if session == nil {
-		return
+		return result
 	}
 	l.mu.Lock()
 	if l.session != nil || l.closed {
 		l.mu.Unlock()
-		return
+		return result
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	l.session, l.cancel = session, cancel
 	l.mu.Unlock()
 
-	l.workers.Add(2)
+	l.workers.Add(4)
 	go func() { defer l.workers.Done(); l.writeLoop(runCtx) }()
 	go func() { defer l.workers.Done(); l.statsLoop(runCtx) }()
+	go func() { defer l.workers.Done(); l.demoteLoop(runCtx) }()
+	go func() { defer l.workers.Done(); l.mirrorLoop(runCtx) }()
 
 	for _, t := range l.cfg.Targets {
 		if runCtx.Err() != nil {
-			return
+			return result
 		}
 		for _, reg := range t.registrations() {
 			tr, key := reg[0], reg[1]
 			if err := l.subscribe(runCtx, session, t, tr, key); err != nil {
 				if errors.Is(err, ErrClosed) || runCtx.Err() != nil {
-					return
+					return result
 				}
 				var refusal *ratebudget.Refusal
 				if errors.As(err, &refusal) {
+					result.Refused++
 					l.refused.Add(1)
 					l.log().Warn("KIS 기록 구독 예산 거부", "tr", tr, "key", key, "code", string(refusal.Code))
 					continue
 				}
+				result.Failed++
 				l.log().Warn("KIS 기록 구독 실패", "tr", tr, "key", key, "reason", err.Error())
+				continue
 			}
+			result.Admitted++
 		}
 	}
+	return result
 }
 
 func (l *Lane) log() *slog.Logger {
@@ -301,18 +344,38 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
 		uerr := session.Unsubscribe(cleanCtx, tr, key)
 		clean()
-		l.cfg.Slots.Release(id)
 		if uerr != nil {
+			// The wire registration may still be live: keep the slot charged
+			// for the rest of the session so the budget never hands out
+			// capacity the broker could still be holding.
 			l.mu.Lock()
 			l.stale[id] = true
 			l.mu.Unlock()
 			l.log().Warn("KIS 기록 구독 롤백 실패, 슬롯을 계속 점유합니다", "tr", tr, "key", key)
+		} else {
+			l.cfg.Slots.Release(id)
 		}
 		return err
 	}
 	stream, market, _ := streamOf(tr)
 	venue := t.Venue
 	l.mu.Lock()
+	if l.evicted[id] {
+		// The shared budget demoted this slot while the wire subscribe was
+		// in flight: unwind the registration instead of recording it.
+		delete(l.evicted, id)
+		l.mu.Unlock()
+		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+		if uerr := session.Unsubscribe(cleanCtx, tr, key); uerr != nil {
+			l.log().Warn("KIS 기록 강등된 구독 해제 실패", "tr", tr, "key", key)
+			l.mu.Lock()
+			l.stale[id] = true
+			l.mu.Unlock()
+		}
+		clean()
+		l.evictedN.Add(1)
+		return errors.New("kistape: registration demoted while subscribing")
+	}
 	l.regs[regKey{tr, frameID(tr, key, t)}] = &registration{
 		tr: tr, id: frameID(tr, key, t), key: key,
 		stream: stream, market: market, venue: venue, symbol: t.Symbol,
@@ -360,7 +423,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time) {
 	frame, err := book.ParseFrame(ev.Raw)
 	if err != nil {
 		if !errors.Is(err, book.ErrNotRealtime) && !errors.Is(err, book.ErrUnsupportedTR) {
-			l.writeFrameError(ev.TR, received, err)
+			l.writeFrameError(ev.TR, received, err, ev.Raw)
 		}
 		return
 	}
@@ -402,7 +465,7 @@ func (l *Lane) handleOverseas(ev ws.Event, received time.Time) {
 	tr, records, err := parseOverseasFrame(ev.Raw)
 	if err != nil {
 		if !errors.Is(err, ErrNotRealtime) && !errors.Is(err, ErrUnsupportedTR) {
-			l.writeFrameError(tr, received, err)
+			l.writeFrameError(tr, received, err, ev.Raw)
 		}
 		return
 	}
@@ -430,7 +493,7 @@ func (l *Lane) handleOverseas(ev ws.Event, received time.Time) {
 // writeFrameError records a malformed frame for a recorded stream as
 // evidence. The line goes to the stream's market file; the malformed frame's
 // own records change no state.
-func (l *Lane) writeFrameError(tr string, received time.Time, err error) {
+func (l *Lane) writeFrameError(tr string, received time.Time, err error, raw []byte) {
 	stream, market, serr := streamOf(tr)
 	if serr != nil {
 		return
@@ -438,7 +501,7 @@ func (l *Lane) writeFrameError(tr string, received time.Time, err error) {
 	reg := &registration{tr: tr, stream: stream, market: market, venue: "", id: ""}
 	l.enqueue(reg, received, recordLine{
 		Kind: "frame_error", ReceivedAt: received, Session: l.cfg.Session,
-		Market: market, TR: tr, Reason: err.Error(), Raw: "",
+		Market: market, TR: tr, Reason: err.Error(), Raw: string(raw),
 	})
 }
 
@@ -510,11 +573,13 @@ func (l *Lane) Stats() Stats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := Stats{
-		Written:    l.written.Load(),
-		Dropped:    l.dropped.Load(),
-		Refused:    l.refused.Load(),
-		Reconnects: l.reconn.Load(),
-		Symbols:    make(map[string]*SymbolStats, len(l.stats)),
+		Written:       l.written.Load(),
+		Dropped:       l.dropped.Load(),
+		Refused:       l.refused.Load(),
+		Evicted:       l.evictedN.Load(),
+		Reconnects:    l.reconn.Load(),
+		MirrorDropped: l.mirrDrop.Load(),
+		Symbols:       make(map[string]*SymbolStats, len(l.stats)),
 	}
 	now := l.now()
 	minute := now.Truncate(time.Minute)
@@ -541,6 +606,7 @@ func (l *Lane) statsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			l.reconcile(ctx)
 			stats := l.Stats()
 			var staleNames []string
 			for key, s := range stats.Symbols {
@@ -566,6 +632,118 @@ func (l *Lane) writeLoop(ctx context.Context) {
 		case item := <-l.queue:
 			l.writeOne(item)
 		}
+	}
+}
+
+// demoteLoop removes wire registrations the shared budget demoted. The
+// OnDemote hook only queues the id; the unsubscribe runs here, off the budget
+// lock.
+func (l *Lane) demoteLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-l.demote:
+			l.evictDemoted(ctx, id)
+		}
+	}
+}
+
+// reconcile is the backstop for a demotion signal the bounded demote channel
+// could not accept: any registration whose slot the budget no longer holds is
+// removed the same way.
+func (l *Lane) reconcile(ctx context.Context) {
+	held := make(map[string]bool)
+	for _, h := range l.cfg.Slots.Held() {
+		held[h.ID] = true
+	}
+	l.mu.Lock()
+	var lost []string
+	for _, r := range l.regs {
+		if id := slotID(r.tr, r.key); !held[id] && !l.stale[id] {
+			lost = append(lost, id)
+		}
+	}
+	l.mu.Unlock()
+	for _, id := range lost {
+		l.evictDemoted(ctx, id)
+	}
+}
+
+// evictDemoted unsubscribes the wire registration whose slot a demotion
+// freed. A demotion that lands before subscribe records the registration is
+// remembered so subscribe unwinds when it lands.
+func (l *Lane) evictDemoted(ctx context.Context, id string) {
+	l.mu.Lock()
+	var reg *registration
+	for k, r := range l.regs {
+		if slotID(r.tr, r.key) == id {
+			reg = r
+			delete(l.regs, k)
+			break
+		}
+	}
+	if reg == nil {
+		if strings.HasPrefix(id, "tape-") {
+			l.evicted[id] = true
+		}
+		l.mu.Unlock()
+		return
+	}
+	if stat := l.stats[statKey(reg.tr, reg.id)]; stat != nil {
+		stat.subscribed = false
+	}
+	session := l.session
+	l.evictedN.Add(1)
+	l.mu.Unlock()
+
+	l.log().Warn("KIS 기록 구독이 예산 강등으로 해제됩니다", "tr", reg.tr, "key", reg.key)
+	if session == nil {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+	err := session.Unsubscribe(cleanCtx, reg.tr, reg.key)
+	cancel()
+	if err != nil {
+		// The slot is already freed; the wire registration may persist
+		// unaccounted. Record it so a later reconcile does not loop on it.
+		l.mu.Lock()
+		l.stale[id] = true
+		l.mu.Unlock()
+		l.log().Warn("KIS 기록 강등 구독 해제 실패", "tr", reg.tr, "key", reg.key)
+	}
+}
+
+// mirrorLoop delivers written lines to the optional Redis mirror on its own
+// worker, so a slow or unavailable Redis never blocks the file writer.
+func (l *Lane) mirrorLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case item := <-l.mirror:
+			l.mirrorOne(item)
+		}
+	}
+}
+
+func (l *Lane) mirrorOne(item writeItem) {
+	if l.cfg.Redis == nil {
+		return
+	}
+	payload, err := json.Marshal(item.line)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := l.cfg.Redis.XAdd(ctx, &redis.XAddArgs{
+		Stream: RedisStreamPrefix + item.stream + ":" + item.market,
+		MaxLen: l.cfg.MaxLen,
+		Approx: true,
+		Values: map[string]any{"record": string(payload)},
+	}).Err(); err != nil {
+		l.log().Warn("KIS 기록 Redis 미러 쓰기 실패", "stream", item.stream, "reason", err.Error())
 	}
 }
 
@@ -613,19 +791,12 @@ func (l *Lane) writeOne(item writeItem) {
 	if l.cfg.Redis == nil {
 		return
 	}
-	payload, err := json.Marshal(item.line)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := l.cfg.Redis.XAdd(ctx, &redis.XAddArgs{
-		Stream: RedisStreamPrefix + item.stream + ":" + item.market,
-		MaxLen: l.cfg.MaxLen,
-		Approx: true,
-		Values: map[string]any{"record": string(payload)},
-	}).Err(); err != nil {
-		l.log().Warn("KIS 기록 Redis 미러 쓰기 실패", "stream", item.stream, "reason", err.Error())
+	select {
+	case l.mirror <- item:
+	default:
+		if l.mirrDrop.Add(1) == 1 && l.cfg.Logger != nil {
+			l.cfg.Logger.Warn("KIS 기록 Redis 미러 큐 초과, 미러 라인을 버립니다")
+		}
 	}
 }
 
@@ -671,6 +842,12 @@ func (l *Lane) Close() {
 	for _, r := range removals {
 		if err := session.Unsubscribe(ctx, r.tr, r.key); err != nil {
 			l.log().Warn("KIS 기록 구독 해제 실패", "tr", r.tr, "key", r.key, "reason", err.Error())
+			// The wire registration may persist: keep the slot charged so the
+			// budget never hands out capacity the broker could still hold.
+			l.mu.Lock()
+			l.stale[r.id] = true
+			l.mu.Unlock()
+			continue
 		}
 		l.cfg.Slots.Release(r.id)
 	}

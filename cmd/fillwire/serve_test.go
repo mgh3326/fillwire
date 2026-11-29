@@ -321,6 +321,34 @@ func TestKISRemovalKeepsSharedSocketForAbsentOrBookRegistration(t *testing.T) {
 	}
 }
 
+func TestKISSessionSharesOneWireRegistrationAcrossLanes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 4), unsubscribed: make(chan string, 4)}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel}
+	tr, key := "H0STASP0", "005930"
+
+	// Two lanes hold the same registration: one wire subscribe only.
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Subscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(wire.subscribed) + len(wire.unsubscribed); n != 1 {
+		t.Fatalf("shared unsubscribe reached the wire: %d calls", n)
+	}
+	if err := s.Unsubscribe(ctx, tr, key); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.subscribed) != 1 || len(wire.unsubscribed) != 1 {
+		t.Fatalf("wire calls = %d sub %d unsub, want 1/1", len(wire.subscribed), len(wire.unsubscribed))
+	}
+}
+
 func TestKISOccupiedSubscribeCancelsGenerationAndKeepsReason(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

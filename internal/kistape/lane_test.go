@@ -16,6 +16,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/recording"
+	"github.com/mgh3326/fillwire/internal/testutil"
 	"github.com/mgh3326/go-kis/kis/ws"
 )
 
@@ -77,9 +78,10 @@ func usTradeFrame(t *testing.T, rsym, symb string) []byte {
 	t.Helper()
 	// HDFSCNT0 record: RSYM, SYMB, ZDIV, TYMD, XYMD, XHMS, KYMD, KHMS, OPEN,
 	// HIGH, LOW, LAST, SIGN, DIFF, RATE, PBID, PASK, VBID, VASK, EVOL, TVOL,
-	// TAMT, BIVL, ASVL, STRN, MTYP (26 fields), matching delayed_ccnl.
+	// TAMT, BIVL, ASVL, STRN, MTYP (26 fields), matching delayed_ccnl. The
+	// four date/time fields all differ so a field-offset mixup fails.
 	fields := []string{
-		rsym, symb, "4", "20261128", "20261128", "160020", "20261129", "060020",
+		rsym, symb, "4", "20261127", "20261128", "160020", "20261129", "060020",
 		"187.00", "187.50", "186.90", "187.15", "2", "0.15", "0.08",
 		"187.10", "187.20", "50", "60",
 		"100", "123456", "23000000", "70000", "53456", "120.5", "1",
@@ -88,10 +90,11 @@ func usTradeFrame(t *testing.T, rsym, symb string) []byte {
 }
 
 type fakeSession struct {
-	mu           sync.Mutex
-	subscribed   []string
-	unsubscribed []string
-	subscribeErr error
+	mu             sync.Mutex
+	subscribed     []string
+	unsubscribed   []string
+	subscribeErr   error
+	unsubscribeErr error
 }
 
 func (f *fakeSession) Subscribe(ctx context.Context, tr, key string) error {
@@ -107,8 +110,17 @@ func (f *fakeSession) Subscribe(ctx context.Context, tr, key string) error {
 func (f *fakeSession) Unsubscribe(ctx context.Context, tr, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.unsubscribeErr != nil {
+		return f.unsubscribeErr
+	}
 	f.unsubscribed = append(f.unsubscribed, tr+":"+key)
 	return nil
+}
+
+func (f *fakeSession) unsubs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.unsubscribed...)
 }
 
 func (f *fakeSession) calls() []string {
@@ -196,11 +208,17 @@ func TestDecodeOverseasFrames(t *testing.T) {
 		t.Fatalf("tr=%s records=%d", tr, len(records))
 	}
 	r = records[0]
-	if r.TYMD != "20261128" || r.books {
+	if r.TYMD != "20261127" || r.books {
 		t.Fatalf("record = %+v", r)
 	}
-	if pt := r.providerTime(); pt["tymd"] != "20261128" {
-		t.Fatalf("provider time = %v", pt)
+	pt = r.providerTime()
+	for key, want := range map[string]string{
+		"tymd": "20261127", "xymd": "20261128", "xhms": "160020",
+		"kymd": "20261129", "khms": "060020",
+	} {
+		if pt[key] != want {
+			t.Fatalf("provider time %s = %q, want %q (%v)", key, pt[key], want, pt)
+		}
 	}
 
 	if _, _, err := parseOverseasFrame([]byte("0|H0STASP0|1|x")); !errors.Is(err, ErrUnsupportedTR) {
@@ -267,7 +285,8 @@ func TestUSSymbolDBDotFormat(t *testing.T) {
 		t.Fatalf("book lines = %+v", books)
 	}
 	trades := readDayFile(t, dir, StreamTrade, "2026-11-28", MarketUS)
-	if len(trades) != 1 || trades[0].Symbol != "BRK.B" || trades[0].ProviderTime["tymd"] != "20261128" {
+	if len(trades) != 1 || trades[0].Symbol != "BRK.B" || trades[0].ProviderTime["tymd"] != "20261127" ||
+		trades[0].ProviderTime["xhms"] != "160020" {
 		t.Fatalf("trade lines = %+v", trades)
 	}
 }
@@ -398,4 +417,112 @@ func TestMalformedFrameRecordedAsEvidence(t *testing.T) {
 	if len(lines) != 1 || lines[0].Kind != "frame_error" {
 		t.Fatalf("lines = %+v", lines)
 	}
+	if lines[0].Raw == "" {
+		t.Fatal("frame_error line must carry the raw frame for triage")
+	}
+}
+
+func TestLaneDemotionEvictsWireRegistration(t *testing.T) {
+	slots := sharedBudget(t, 5, "fills")
+	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
+	lane, _, _ := newLane(t, targets, slots, func() time.Time { return day1 })
+	session := &fakeSession{}
+	result := lane.Attach(context.Background(), session)
+	if result.Admitted != 2 {
+		t.Fatalf("attach result = %+v", result)
+	}
+	// A higher-priority lane joins: the budget demotes one tape slot, and the
+	// lane must remove that wire registration instead of ghost-listening.
+	if _, err := slots.Admit("higher-priority", 1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if unsubs := session.unsubs(); len(unsubs) == 1 &&
+			(unsubs[0] == TRKRBook+":005930" || unsubs[0] == TRKRTrade+":005930") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("demoted registration never left the wire: %v", session.unsubs())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if evicted := lane.Stats().Evicted; evicted != 1 {
+		t.Fatalf("evicted = %d", evicted)
+	}
+	lane.Close()
+}
+
+func TestLaneSubscribeRollbackFailureRetainsSlot(t *testing.T) {
+	slots := sharedBudget(t, 4, "fills")
+	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
+	lane, _, _ := newLane(t, targets, slots, func() time.Time { return day1 })
+	session := &fakeSession{
+		subscribeErr:   errors.New("subscribe refused"),
+		unsubscribeErr: errors.New("unsubscribe refused"),
+	}
+	result := lane.Attach(context.Background(), session)
+	if result.Admitted != 0 || result.Failed == 0 {
+		t.Fatalf("attach result = %+v", result)
+	}
+	// The failed rollback unsubscribe leaves the slot charged, so the shared
+	// budget cannot hand out capacity the broker may still hold.
+	var held []string
+	for _, h := range slots.Held() {
+		held = append(held, h.ID)
+	}
+	found := false
+	for _, h := range held {
+		if h == slotID(TRKRBook, "005930") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("slot released though rollback unsubscribe failed: %v", held)
+	}
+	lane.Close()
+}
+
+func TestLaneAttachReportsRefusals(t *testing.T) {
+	slots := sharedBudget(t, 3, "fills")
+	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
+	lane, _, _ := newLane(t, targets, slots, func() time.Time { return day1 })
+	result := lane.Attach(context.Background(), &fakeSession{})
+	if result.Admitted != 0 || result.Refused != 2 || result.Failed != 0 {
+		t.Fatalf("attach result = %+v", result)
+	}
+	lane.Close()
+}
+
+func TestLaneMirrorNilRedisIsSafe(t *testing.T) {
+	lane, _, _ := newLane(t, []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}},
+		sharedBudget(t, 40, "fills"), func() time.Time { return day1 })
+	lane.mirrorOne(writeItem{StreamBook, MarketKR, recordLine{Kind: "book", ReceivedAt: day1}})
+}
+
+func TestLaneMirrorQueueFullDrops(t *testing.T) {
+	dir := t.TempDir()
+	sink, err := recording.NewSink(dir, StreamBook, StreamTrade)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sink.Close() })
+	mr, r := testutil.Redis(t)
+	t.Cleanup(func() { r.Close(); mr.Close() })
+	lane, err := New(Config{
+		Targets: []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}},
+		Slots:   sharedBudget(t, 40, "fills"),
+		Session: "live", Sink: sink, Buffer: 1, Redis: r,
+		Now: func() time.Time { return day1 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := writeItem{StreamBook, MarketKR, recordLine{Kind: "book", ReceivedAt: day1}}
+	lane.writeOne(item)
+	lane.writeOne(item)
+	if got := lane.Stats().MirrorDropped; got != 1 {
+		t.Fatalf("mirror dropped = %d", got)
+	}
+	lane.mirrorOne(item)
 }
