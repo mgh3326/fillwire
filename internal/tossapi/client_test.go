@@ -28,12 +28,13 @@ func (function tokenProviderFunc) AccessToken(ctx context.Context) (string, erro
 
 func TestPricesSendsPinnedRequestAndUnwrapsResult(t *testing.T) {
 	t.Parallel()
-	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "token", nil }), WithHTTPClient(&http.Client{
+	const fixtureToken = "fixture-access-value"
+	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return fixtureToken, nil }), WithHTTPClient(&http.Client{
 		Transport: testutil.RoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 			if got, want := request.URL.String(), HostOpenAPI+"/api/v1/prices?symbols=005930%2CAAPL"; got != want {
 				t.Errorf("URL = %q, want %q", got, want)
 			}
-			if got := request.Header.Get("Authorization"); got != "Bearer token" {
+			if got, want := request.Header.Get("Authorization"), "Bearer "+fixtureToken; got != want {
 				t.Errorf("Authorization = %q", got)
 			}
 			return testutil.Response(request, http.StatusOK, `{"result":[{"symbol":"005930","timestamp":"2026-06-12T00:00:00Z","lastPrice":"70000","currency":"KRW"}]}`, nil), nil
@@ -281,6 +282,7 @@ func TestTransportFailureCategories(t *testing.T) {
 
 func TestTokenProviderOwnsExpiryAndRefresh(t *testing.T) {
 	t.Parallel()
+	const authorizationPrefix = "Bearer "
 	tokens := []string{"expired-caller-token", "refreshed-caller-token"}
 	seen := []string{}
 	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) {
@@ -296,7 +298,8 @@ func TestTokenProviderOwnsExpiryAndRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, want := strings.Join(seen, ","), "Bearer expired-caller-token,Bearer refreshed-caller-token"; got != want {
+	want := authorizationPrefix + "expired-caller-token," + authorizationPrefix + "refreshed-caller-token"
+	if got := strings.Join(seen, ","); got != want {
 		t.Fatalf("authorization=%q, TokenProvider refresh ownership was not preserved", got)
 	}
 }
