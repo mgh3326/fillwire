@@ -170,6 +170,19 @@ func (c *Calendar) usRegularBounds(day time.Time) (time.Time, time.Time, bool) {
 	return open, closeAt, true
 }
 
+// USRegularClose returns the XNYS regular close of date (YYYY-MM-DD): 16:00
+// ET, or the us_early_close time. ok is false on a weekend, a us_closed day
+// or an unreadable date.
+func (c *Calendar) USRegularClose(date string) (time.Time, bool) {
+	day, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		return time.Time{}, false
+	}
+	noon := time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, Eastern)
+	_, closeAt, ok := c.usRegularBounds(noon)
+	return closeAt, ok
+}
+
 func within(clock, start, end int) bool { return start <= clock && clock < end }
 
 // Segment is session_segment_of(market, venue, at): the session label of the

@@ -13,6 +13,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/bookreccmd"
 	"github.com/mgh3326/fillwire/internal/canary"
 	"github.com/mgh3326/fillwire/internal/chartapicmd"
+	"github.com/mgh3326/fillwire/internal/dailycandlecmd"
 	"github.com/mgh3326/fillwire/internal/execmockcmd"
 	"github.com/mgh3326/fillwire/internal/execsimcmd"
 	"github.com/mgh3326/fillwire/internal/execupbitcmd"
@@ -26,7 +27,7 @@ import (
 
 const usage = `사용법: fillwire <명령> [옵션]
 명령: run (별칭 fillwire), serve, binance-demo, upbit, upbit-fills, alpaca, nhplug-ws, kis-mock-ws, coverage, bookrec, edge-canary,
-      execmock, execsim, execupbit, gatewayd, kis-mock-edge, kis-mock-read, market-tap, chart-api,
+      execmock, execsim, execupbit, gatewayd, kis-mock-edge, kis-mock-read, market-tap, chart-api, daily-candles,
       binance-bars,
       kiwoom-kr, kiwoom-us, upbit-minute
 `
@@ -134,6 +135,8 @@ func dispatch(args []string) int {
 		return binancebarscmd.Run(options, os.Stdout, os.Stderr)
 	case "chart-api":
 		return chartapicmd.Run(options, os.Stdout, os.Stderr)
+	case "daily-candles":
+		return dailycandlecmd.Run(options, os.Stdout, os.Stderr)
 	default:
 		if strings.HasPrefix(command, "-") {
 			return runCLI(args)
