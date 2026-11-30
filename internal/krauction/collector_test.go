@@ -39,6 +39,8 @@ type fakeSession struct {
 	refuse map[string]int
 	// block makes every unsubscribe wait for its context.
 	block bool
+	// onSubscribe runs inside Subscribe, while the call is in flight.
+	onSubscribe func()
 }
 
 func (s *fakeSession) record(call string) {
@@ -49,6 +51,12 @@ func (s *fakeSession) record(call string) {
 
 func (s *fakeSession) Subscribe(_ context.Context, tr, key string) error {
 	s.record("sub " + tr + ":" + key)
+	s.mu.Lock()
+	hook := s.onSubscribe
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if s.failOn[tr+":"+key] {
 		return errors.New("subscribe refused")
 	}
@@ -475,11 +483,13 @@ func TestCollectorReconnectReleasesUnconfirmedSlots(t *testing.T) {
 // Review r4737043217: a refused unsubscribe is not proof the pair is gone
 // (go-kis reports every nonzero rt_cd as a SubscribeError). The slot stays
 // charged through the retries, which only unsubscribe, until the reconnect.
+// Two refusals, then timeouts: fewer than maxRefusals in a row.
 func TestCollectorRefusedRemovalHoldsSlotUntilReconnect(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
 	h := newHarness(t, 10, 10, uni)
 	h.clock.stop = kstAt(9, 10, 0, 0)
-	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 1000} })
+	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": maxRefusals - 1} })
+	h.at(kstAt(9, 1, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubErr = errSilent }) })
 	h.at(kstAt(9, 5, 0, 0), func() {
 		if got := heldIDs(h.slots); !slices.Contains(got, "auction-H0STANC0-005930") {
 			t.Errorf("a refused removal released the slot of a live pair: slots %v", got)
@@ -502,6 +512,44 @@ func TestCollectorRefusedRemovalHoldsSlotUntilReconnect(t *testing.T) {
 	// No retry after the reconnect settled the pair.
 	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
 		t.Fatalf("slots %v", got)
+	}
+}
+
+// fillwire#83 r4738958088: a removal the server keeps refusing on a stable
+// connection does not hold its slot for the life of the process. After
+// maxRefusals refusals in a row the slot is released and retries stop.
+func TestCollectorRepeatedRefusalsReleaseTheSlot(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
+	h := newHarness(t, 10, 10, uni)
+	h.clock.stop = kstAt(9, 20, 0, 0)
+	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 1000} })
+	h.at(kstAt(9, 15, 0, 0), func() {
+		if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+			t.Errorf("a removal refused %d times still holds its slot: %v", maxRefusals, got)
+		}
+	})
+	h.run(t)
+	if n := strings.Count(strings.Join(h.session.Calls(), ","), "unsub H0STANC0:005930"); n != maxRefusals {
+		t.Fatalf("unsubscribes = %d, want %d (the close and the retries until release): %v", n, maxRefusals, h.session.Calls())
+	}
+}
+
+// fillwire#83 r4738958076 and r4738958210: a reconnect notice that arrives
+// while a new window's Subscribe of an unconfirmed pair is in flight does not
+// release the slot that pair is about to be routed on.
+func TestCollectorReconnectDuringResubscribeKeepsTheSlot(t *testing.T) {
+	h := newHarness(t, 10, 10, nil)
+	reg := Registration{TR: TRKRX, Symbol: "005930"}
+	if _, err := h.slots.Admit(slotID(reg), 0); err != nil {
+		t.Fatal(err)
+	}
+	h.collector.unconfirmed[reg] = removal{charged: true}
+	h.session.set(func(s *fakeSession) { s.onSubscribe = h.collector.Reconnected })
+	if err := h.collector.subscribe(context.Background(), h.session, reg); err != nil {
+		t.Fatal(err)
+	}
+	if !h.collector.active[reg] || !slices.Contains(heldIDs(h.slots), slotID(reg)) {
+		t.Fatalf("active %v slots %v: a live pair lost its slot", h.collector.active[reg], heldIDs(h.slots))
 	}
 }
 
@@ -567,7 +615,7 @@ func TestCollectorRetryIsCancellationAware(t *testing.T) {
 	h.session.set(func(s *fakeSession) { s.block = true })
 	h.collector.mu.Lock()
 	for i := 0; i < 10; i++ {
-		h.collector.unconfirmed[Registration{TR: TRKRX, Symbol: fmt.Sprintf("00593%d", i)}] = true
+		h.collector.unconfirmed[Registration{TR: TRKRX, Symbol: fmt.Sprintf("00593%d", i)}] = removal{charged: true}
 	}
 	h.collector.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())

@@ -36,6 +36,13 @@ const (
 	// closeBudget bounds one window close, and the final removal pass when
 	// Run returns, so a shutdown never waits on a silent socket for long.
 	closeBudget = 20 * time.Second
+	// maxRefusals is how many consecutive refusals of one pair's Unsubscribe
+	// release its slot without a reconnect. go-kis matches each verdict to
+	// its (tr, key), so a repeated explicit refusal is the server's own
+	// answer for that pair, and the pair is already out of go-kis's restore
+	// list; holding the slot for the life of a stable connection would shrink
+	// the shared budget for days.
+	maxRefusals = 3
 	// windowRetry is how long Run waits before asking the calendar again
 	// when it cannot name the next window (for example a calendar that ends).
 	windowRetry = time.Hour
@@ -93,6 +100,13 @@ type Stats struct {
 	Result
 }
 
+// removal is one unconfirmed removal: whether its slot is still charged, and
+// how many consecutive explicit refusals its Unsubscribe has had.
+type removal struct {
+	charged  bool
+	refusals int
+}
+
 // Collector records expected-execution frames during the auction windows.
 type Collector struct {
 	cfg   Config
@@ -113,7 +127,7 @@ type Collector struct {
 	// took (it is never charged again). go-kis has already dropped these
 	// pairs from its restore list, and since go-kis#5 (hk 7577) a restore never
 	// brings a removed pair back, so the next reconnect proves them gone.
-	unconfirmed map[Registration]bool
+	unconfirmed map[Registration]removal
 	batchID     string
 	closed      bool
 	stats       Stats
@@ -160,7 +174,7 @@ func New(cfg Config) (*Collector, error) {
 	return &Collector{
 		cfg: cfg, now: now, sleep: sleep,
 		active:      make(map[Registration]bool),
-		unconfirmed: make(map[Registration]bool),
+		unconfirmed: make(map[Registration]removal),
 		queue:       make(chan Observation, cfg.Buffer),
 	}, nil
 }
@@ -321,13 +335,13 @@ func (c *Collector) finish(ctx context.Context, session Session) {
 	c.retry(budget, session)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for reg, charged := range c.unconfirmed {
+	for reg, pending := range c.unconfirmed {
 		c.log().Warn("KIS 예상체결 구독 해제를 확인하지 못한 채 슬롯을 반납합니다", "tr", reg.TR, "symbol", reg.Symbol)
-		if charged {
+		if pending.charged {
 			c.cfg.Slots.Release(slotID(reg))
 		}
 	}
-	c.unconfirmed = make(map[Registration]bool)
+	c.unconfirmed = make(map[Registration]removal)
 }
 
 // Reconnected tells the collector that the session reconnected and go-kis
@@ -339,12 +353,12 @@ func (c *Collector) finish(ctx context.Context, session Session) {
 func (c *Collector) Reconnected() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for reg, charged := range c.unconfirmed {
-		if charged {
+	for reg, pending := range c.unconfirmed {
+		if pending.charged {
 			c.cfg.Slots.Release(slotID(reg))
 		}
 	}
-	c.unconfirmed = make(map[Registration]bool)
+	c.unconfirmed = make(map[Registration]removal)
 }
 
 func (c *Collector) hasUnconfirmed() bool {
@@ -359,6 +373,31 @@ func (c *Collector) hasUnconfirmed() bool {
 // proves nothing: go-kis reports every nonzero rt_cd as a SubscribeError.
 func removed(err error) bool {
 	return err == nil || errors.Is(err, ws.ErrNotConnected)
+}
+
+func isRejection(err error) bool {
+	var rejected *ws.SubscribeError
+	return errors.As(err, &rejected)
+}
+
+// unconfirm records an Unsubscribe of reg that did not prove the pair gone.
+// It runs under c.mu. A run of maxRefusals explicit refusals releases the
+// slot and ends the retries; a timeout restarts the count.
+func (c *Collector) unconfirm(reg Registration, pending removal, err error) {
+	if isRejection(err) {
+		pending.refusals++
+	} else {
+		pending.refusals = 0
+	}
+	if pending.refusals >= maxRefusals {
+		c.log().Warn("KIS 예상체결 구독 해제가 거듭 거절되어 슬롯을 반납합니다", "tr", reg.TR, "symbol", reg.Symbol, "refusals", pending.refusals)
+		delete(c.unconfirmed, reg)
+		if pending.charged {
+			c.cfg.Slots.Release(slotID(reg))
+		}
+		return
+	}
+	c.unconfirmed[reg] = pending
 }
 
 // call runs one session request with its own timeout under parent.
@@ -392,23 +431,26 @@ func (c *Collector) retryOne(ctx context.Context, session Session, reg Registrat
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.mu.Lock()
-	_, pending := c.unconfirmed[reg]
+	_, queued := c.unconfirmed[reg]
 	c.mu.Unlock()
-	if !pending {
+	if !queued {
 		return
 	}
 	err := call(ctx, session.Unsubscribe, reg)
-	if !removed(err) {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// A reconnect notice may have settled the pair while the call ran.
-	if charged, ok := c.unconfirmed[reg]; ok {
-		delete(c.unconfirmed, reg)
-		if charged {
-			c.cfg.Slots.Release(slotID(reg))
-		}
+	pending, ok := c.unconfirmed[reg]
+	if !ok {
+		return
+	}
+	if !removed(err) {
+		c.unconfirm(reg, pending, err)
+		return
+	}
+	delete(c.unconfirmed, reg)
+	if pending.charged {
+		c.cfg.Slots.Release(slotID(reg))
 	}
 }
 
@@ -507,7 +549,21 @@ func isRefusal(err error) bool {
 // registration gone (then the pair waits, charged, as unconfirmed).
 func (c *Collector) subscribe(ctx context.Context, session Session, reg Registration) error {
 	id := slotID(reg)
+	// Claim an unconfirmed removal of the same pair before the wire
+	// Subscribe: from here this call owns the pair's slot, so a reconnect
+	// notice during the call cannot release the slot of a pair that is about
+	// to be live.
+	c.mu.Lock()
+	prior, wasUnconfirmed := c.unconfirmed[reg]
+	delete(c.unconfirmed, reg)
+	c.mu.Unlock()
 	if _, err := c.cfg.Slots.Admit(id, 0); err != nil {
+		if wasUnconfirmed {
+			// Not admitted, so not charged: keep removing it, never charge it.
+			c.mu.Lock()
+			c.unconfirmed[reg] = removal{refusals: prior.refusals}
+			c.mu.Unlock()
+		}
 		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
@@ -519,17 +575,15 @@ func (c *Collector) subscribe(ctx context.Context, session Session, reg Registra
 		clean()
 		c.mu.Lock()
 		if removed(uerr) {
-			delete(c.unconfirmed, reg)
 			c.cfg.Slots.Release(id)
 		} else {
-			c.unconfirmed[reg] = true
+			c.unconfirm(reg, removal{charged: true}, uerr)
 		}
 		c.mu.Unlock()
 		return err
 	}
 	c.mu.Lock()
 	c.active[reg] = true
-	delete(c.unconfirmed, reg)
 	c.mu.Unlock()
 	return nil
 }
@@ -589,7 +643,7 @@ func (c *Collector) unsubscribe(parent context.Context, session Session, reg Reg
 	defer c.mu.Unlock()
 	if !removed(err) {
 		c.log().Warn("KIS 예상체결 구독 해제 미확인, 확인될 때까지 슬롯을 점유합니다", "tr", reg.TR, "symbol", reg.Symbol)
-		c.unconfirmed[reg] = charged
+		c.unconfirm(reg, removal{charged: charged}, err)
 		return
 	}
 	if charged {
