@@ -1,0 +1,224 @@
+# Minute-bar source pool (`internal/sourcepool`)
+
+hk 7499. Decision: auto_trader `decision/2026-11-30/at-market-data-to-fillwire`
+§1–10 (market data collection moves to fillwire; sockets write, REST fills;
+every bar records its source; venues and sessions never mix). Operator
+2026-11-30: use KIS, Kiwoom, NH and KB together as primary sources, sharded by
+symbol or date with goroutines.
+
+§9–10 set the cutover bar as per-market quality (coverage against expected
+bars, post-close latency, accuracy against the exchange's REST confirmed
+values, gap recovery), not sameness with the Python collectors. This gate
+fits that: it never compares with a Python collector. It compares each
+broker with KIS's REST confirmed bars (accuracy) and reports how many of those
+bars the broker reproduced (`coverage`). Its job is narrower than the
+cutover comparison: to decide whether a second broker's bars may stand in for
+KIS's in a pool.
+
+This is a library. Nothing in `fillwire serve` starts it. The KR and US minute
+writers (hk 7492/7493) and the chart API (hk 7490) wire it in, behind a
+`[source_pool]` table that is off by default (`sourcepool.Config`).
+
+## Pools
+
+A pool is one (market, venue, session). A source never serves bars of two
+pools in one item, and every item names its pool and venue.
+
+| Pool | Market | Venues (marketminute codes) |
+|---|---|---|
+| `krx_regular` | kr | `KRX` |
+| `nxt` | kr | `NTX` |
+| `us_regular` | us | `NASD`, `NYSE`, `AMEX` |
+| `us_day` | us | `BAQ`, `BAY`, `BAA` (KIS day-market codes) |
+
+## Sources
+
+Each source declares the pools it can serve, whether it reads a live or a
+mock host, and the `ratebudget.Provider` it spends. `sourcepool.NewLimiter`
+builds one limiter from those budgets. Every adapter pins its host and paths
+with `sourcepool/guard`: the built request is checked again right before it
+is sent, a 3xx answer is refused and never followed, and a refused request
+never reaches the transport.
+
+| Source | Package | Host | Pools | Read | Label | Default budget |
+|---|---|---|---|---|---|---|
+| KIS (reference) | `kissource` | live only | all four | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
+| Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular` | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
+| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560), token `POST /oauth2/token` | taken as start, **unverified** | 1/s (no published rate) |
+| NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (**mock**) | `krx_regular`, `nxt` | `POST /krstock/quote/v1/period`, `gubun=5` | taken as start, **unverified** | 1/s |
+| Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
+
+All non-KIS adapters are off until their `Enabled` field is set, and that
+gate is checked when a request is dispatched, not when the source is built.
+
+### Kiwoom: the live read-only contract, mirrored
+
+auto_trader's "Kiwoom Live Read-Only Market Data (Stage 1)" contract
+(`docs/agent-contracts/broker-and-ledger-contracts.md`,
+`app/services/brokers/kiwoom/live_market_data.py`) is the only permission to
+touch `api.kiwoom.com`, which also serves orders. The Go port keeps every
+guard and narrows one:
+
+- dispatch-time enable gate, default off;
+- api-id allowlist `ka10080`/`ka10081` (the Python client also allows
+  `ka10082`/`ka10083`), checked before a token is read;
+- host and path pinned and re-checked on the built request;
+- redirects off for the token request and the chart request;
+- no account number anywhere: `Credentials` is the app key and secret only,
+  and `TestPackageNamesNoAccountOrOrder` fails the build if an account or
+  order TR, path or setting name appears in the package.
+
+Prices are requested unadjusted (`upd_stkpc_tp=0`) and the direction sign
+Kiwoom puts in front of prices (`"-78800"`) is dropped.
+
+### KB: endpoints and their sources
+
+Read 2026-11-30 from KB증권's Open API portal:
+
+- [Developer guide](https://openapi.kbsec.com/guide_b2c): service URL
+  `https://developer.kbsec.com:32484`; JSON over HTTPS; token by
+  `POST /oauth2/token` with `appKey`, `appSecret`,
+  `grantType=client_credentials` (answer `access_token`, `token_type`,
+  `expires_in`); calls are `POST /api/v1/<tr>` with a Bearer token and a
+  `{"dataHeader", "dataBody"}` body.
+- [API catalog](https://openapi.kbsec.com/apidoc_b2c), 국내주식 > 기본시세 >
+  통합차트, TR `IVS11560`, catalog access URL `/api/v1/ivs11560`. Request
+  `info_ccd` (1 원주가 / 2 수정주가), `mkt_clsf` (0 KOSPI / 1 KOSDAQ),
+  `chrt_clsf` (D/W/M/Y, **B 분봉**, T 틱), `minute_tck_indx`, `is_cd`,
+  `inq_clsf` (1 by date / 2 by count), `strt_dy`, `inq_cnt`. Answer
+  `dataHeader.resultCode` 200 and `processFlag` A on success; rows in
+  `dataBody.out2`: `dt`, `tm`, `opn_prc_p2`, `hgh_prc_p2`, `lw_prc_p2`,
+  `cls_prc_p2` (space padded), `vlm`, `dl_tw_amt`.
+
+The catalog page does not print the HTTP method; POST comes from the guide's
+call convention. The chart has no NXT market code, so KB declares
+`krx_regular` only. `mkt_clsf` is per symbol, so a KB item must carry
+`Class: "kospi"` or `"kosdaq"`; the adapter refuses an item without one rather
+than guessing. Credentials come only from `KB_APP_KEY` and `KB_APP_SECRET`
+(`kbchart.CredentialsFromEnv`). No account, balance or order TR is named in
+the package, and a test enforces it.
+
+### NH: mock host only, unverified
+
+The only NH host this repository may read is the mock data host, and mock
+data is not real data. `nhchart` pins `moapi.nhplug.com:8443`, reports
+`HostMock`, and has no live host constant. auto_trader's capability matrix
+(`docs/research/7260-broker-data-capability-matrix.md`) lists the minute form
+of the period route (`gubun=5`) as documented for the live host only, so
+whether the mock host serves minutes at all is part of what a gate run has to
+show. The minute row's time field is not documented anywhere this work read:
+the adapter refuses every minute read until `MinuteTimeField` names the field
+an operator saw in a mock answer. Until a gate run passes and the operator
+records it, NH serves no pool.
+
+### Toss: US regular only
+
+`tosschart.New` refuses every pool but `us_regular`, and `Fetch` refuses a KR
+item. Toss's 1m `timestamp` is the bar end (auto_trader
+`dto.TossMinuteCandle`), so the bar start is one minute earlier. The US day
+pool is not declared: whether Toss candles separate the day-market venue is
+not established. Prices are read with `adjusted=false`.
+
+## Equivalence gate
+
+A non-KIS source serves a pool only when **both** hold:
+
+1. the gate configuration has a `passed` entry for that source and pool;
+2. the entry's `report` file is a passing equivalence report of that exact
+   source, host (`live`/`mock`) and pool against KIS on its live host. A
+   paper-host KIS reader is neither admitted nor accepted as a reference.
+
+`sourcepool.NewGate` refuses the configuration otherwise. The gate never
+promotes a source by itself.
+
+```toml
+[[source_pool.gate]]
+source = "KIWOOM"
+pool = "krx_regular"
+state = "passed"            # or "unverified" (the default)
+report = "/var/lib/fillwire/sourcepool/KIWOOM-krx_regular.json"
+```
+
+**Tolerance** (stated in every report as `tolerance`): closed one-minute
+bars, unadjusted prices; volume exact; open, high, low and close the same
+tick, compared as decimals (`"70100"` equals `"70100.0"`); every KIS bar in the
+window present at the candidate. A run passes only with at least 60
+overlapping minutes (`DefaultMinOverlap`), no differing minute, no KIS minute
+missing at the candidate, and no read error. An empty or small overlap never
+passes. When the candidate matches only after moving its bars by one minute,
+the report says so in `offset_hint`: that is how the unverified label
+conventions (Kiwoom, KB, NH) get proven or refuted. Adjusted prices are
+excluded because auto_trader measured that adjusted Kiwoom prices differ from
+KIS by rounding (2026-08-03).
+
+Every report also carries `coverage` (matched KIS minutes / KIS minutes).
+
+A gate run has to happen while the session is live, because KIS's domestic
+minute TR reads today only and answers 30 rows a page: about 30 closed
+minutes per KR symbol per read. Reaching 60 overlapping minutes needs several
+symbols (or repeated runs merged into one report).
+
+`sourcepool.Equivalence` runs the overlap through the shared limiter and
+returns the report; `WriteReport`/`ReadReport` store it as JSON. The report
+file is the evidence an operator reviews before writing `passed`.
+
+## Sharding
+
+`Runner.Run(ctx, pool, items)`:
+
+- takes the admitted sources (KIS first);
+- weighs each by `ratebudget.Limiter.Remaining`: tokens left plus refill over
+  30 s; a closed or circuit-open key weighs zero;
+- splits the items into contiguous shares by largest remainder
+  (deterministic) and runs one goroutine per source;
+- bounds each read by `SlowAfter` (20 s) and ratebudget waits by `MaxWait`
+  (30 s). On an error, a slow read, an open circuit, an exhausted budget,
+  bars outside the item, or a read that could not reach back to the window
+  start (`Incomplete`: KIS domestic before today, a full page that starts
+  later, a page limit hit with more to read), the source is out of the pass
+  and its unfinished items go to the sources still healthy in the next wave;
+- a source whose circuit is open but whose half-open probe is due keeps a
+  weight, so it gets work and the probe can close the circuit;
+- drops a slow source's late answer, so a minute is written once, from the
+  source that served it, and stamps every bar's `source` with that source;
+- writes bars to the sink in item order after each wave, and reports items
+  no source could serve.
+
+Backfills shard by date the same way: `SplitDays` turns a window into one
+item per local day.
+
+## Continuous cross-check
+
+`CrossChecker.Check(ctx, pool, items)` reads `SampleSize` items (default 2)
+from KIS and from one other admitted source, rotating through the item list
+and the candidates on successive calls. Each sample is counted in
+`sourcepool_crosscheck_samples_total{source,pool,result}` (`match`,
+`mismatch`, `error`) and mismatches are logged with the first differing
+minute and fields. `DemoteAfter` (default 3) mismatching samples in a row
+demote the source from the pool for the rest of the process
+(`sourcepool_demotions_total`). A KIS minute missing at the candidate counts
+as a mismatch. A read error, or a window where neither source has a bar
+(`no_overlap`), is counted but neither demotes nor resets the streak. Demotion is one way; only a new gate configuration
+re-admits a source.
+
+## Fixtures
+
+No fixture was recorded from a broker host: this work read no credential and
+called no broker API. Each `testdata/PROVENANCE.md` says where its fixtures
+come from: KB's published IVS11560 response sample, the Toss openapi
+`minuteCandles` example as auto_trader pins it, and Kiwoom row shapes from
+auto_trader's tests, with synthetic values. `adapters_test.go` runs the real
+equivalence path over the KIS reader and the Kiwoom and KB fixtures and
+requires them to agree to the tick.
+
+## Open items for the wiring tickets
+
+- Run a gate overlap per source and pool on real data and store the reports;
+  until then only KIS serves.
+- NH: confirm the mock host answers `gubun=5` and set `MinuteTimeField`.
+- KB: confirm the rate limit, the `tm` edge and the row count of one minute
+  request; supply `Class` per symbol.
+- Kiwoom NXT is not declared: how ka10080 addresses an NXT symbol is not
+  established, and serving it needs a contract change and a gate run.
+- Turning Kiwoom on in a writer is bulk collection, which the auto_trader
+  contract calls Stage 2 and keeps behind a separate approval.

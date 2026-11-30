@@ -1156,6 +1156,10 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 
 `market-tap` 은 KIS 국내(KRX `J`·NTX `NX`)·해외 1분봉 GET 만 호출하는 shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream(`minute:kis:<venue>:<symbol>`)에만 쓰고 research 표에는 ingest 하지 않습니다. 주문·원장 경로와 KIS 토큰 발급 경로를 링크하지 않으며, 토큰은 Redis 또는 gatewayd `/fetch` 에서 읽기만 합니다. `-enabled` 없이는 아무 요청도 보내지 않습니다. 미국 주간거래 분봉(`US_DAY`)은 `-us-day-market` 을 따로 켜야 읽습니다(기본 off). 실행 플래그, 대상 목록·달력 파일 형식, 행 규칙과 검증 방법은 [`docs/market-tap.md`](docs/market-tap.md)를 보세요.
 
+## 분봉 출처 풀 `internal/sourcepool` (기본 비활성화)
+
+KIS·키움·KB·NH·Toss를 함께 1분봉 출처로 쓰는 라이브러리 계층입니다. 풀은 (시장, 거래소, 세션) 단위(KRX 정규장, NXT, 미국 정규장, 미국 주간거래)이고, KIS가 기준 출처입니다. 다른 출처는 KIS와의 겹침 실행 결과(보고서 파일)가 통과하고 운영자가 설정에 `passed`로 적은 풀에서만 쓰입니다. 작업은 남은 ratebudget에 비례해 출처별 고루틴으로 나누고, 실패·지연한 출처의 몫은 다른 출처로 넘깁니다. 모든 봉에는 실제 출처가 기록됩니다. 작은 표본을 KIS와 계속 대조해 불일치가 이어지는 출처는 내립니다. `fillwire serve`는 아직 이 계층을 켜지 않습니다(분봉 writer hk 7492/7493, 차트 API hk 7490에서 연결). 설계와 허용 오차, 출처별 근거는 [`docs/source-pool.md`](docs/source-pool.md)를 보세요.
+
 ## broker-edge 통합
 
 `broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
