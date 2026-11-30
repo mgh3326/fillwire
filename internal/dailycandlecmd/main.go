@@ -28,6 +28,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,8 +48,8 @@ import (
 )
 
 const (
-	usage = `usage: fillwire daily-candles sync -market kr|us|crypto -mode off|dry|shadow|write [options]
-       fillwire daily-candles compare -market kr|us|crypto -shadow FILE [options]
+	usage = `usage: fillwire daily-candles sync -market kr|us|crypto|binance-usdm -mode off|dry|shadow|write [options]
+       fillwire daily-candles compare -market kr|us|crypto|binance-usdm -shadow FILE [options]
 `
 	// ExitConfiguration matches fillwire's configuration refusal.
 	ExitConfiguration = 78
@@ -111,19 +112,21 @@ type syncOptions struct {
 	gatewaydToken string
 	upbitHost     string
 	yahooHost     string
+	usdmHost      string
+	maxSymbols    int
 }
 
 func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 	opts := &syncOptions{}
 	flags := flag.NewFlagSet("daily-candles sync", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	flags.StringVar(&opts.market, "market", "", "kr, us or crypto (one market per run)")
+	flags.StringVar(&opts.market, "market", "", "kr, us, crypto or binance-usdm (one market per run)")
 	flags.StringVar(&opts.mode, "mode", string(dailycandle.ModeOff), "off (default), dry, shadow (JSONL) or write (database insert)")
 	flags.StringVar(&opts.out, "out", "", "existing directory for this run's JSONL file <market>-<run_id>.jsonl (required for shadow; optional for write)")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", DefaultDSNEnv, "environment variable holding the at_marketdata_writer DSN")
-	flags.StringVar(&opts.universe, "universe", "db", "db (active rows of the market's universe table) or none")
+	flags.StringVar(&opts.universe, "universe", "", "db (active rows of the market's universe table; default for kr, us, crypto), exchange (binance-usdm default: the -max-symbols largest trading USDT perpetuals by 24h quote volume) or none")
 	flags.StringVar(&opts.targets, "targets", "", "JSON {\"targets\":[{market,symbol,partition}]} unioned with the universe (held symbols)")
-	flags.IntVar(&opts.horizon, "horizon", dailycandle.DefaultHorizon, "bars per symbol (DAILY_CANDLE_SYNC_BARS_*)")
+	flags.IntVar(&opts.horizon, "horizon", 0, "bars per symbol (DAILY_CANDLE_SYNC_BARS_*; default 10, 1..400). binance-usdm: the klines limit, in-progress day included (default 100, 1..100)")
 	flags.StringVar(&opts.kisHost, "kis-host", dailycandle.KISLiveHost, "KIS REST host")
 	flags.Float64Var(&opts.kisRate, "kis-rate", 10, "KIS requests per second for this process")
 	flags.StringVar(&opts.appKey, "app-key-env", "KIS_APP_KEY", "environment variable holding the KIS app key")
@@ -137,6 +140,8 @@ func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 	flags.StringVar(&opts.gatewaydToken, "gatewayd-token-env", "", "environment variable holding the gatewayd credential")
 	flags.StringVar(&opts.upbitHost, "upbit-host", dailycandle.UpbitHost, "Upbit REST host")
 	flags.StringVar(&opts.yahooHost, "yahoo-host", dailycandle.YahooHost, "Yahoo chart API host")
+	flags.StringVar(&opts.usdmHost, "usdm-host", dailycandle.USDMHost, "binance-usdm public data host; only "+dailycandle.USDMHost+" (or loopback http)")
+	flags.IntVar(&opts.maxSymbols, "max-symbols", dailycandle.USDMDefaultMaxSymbols, "binance-usdm -universe exchange: how many of the largest USDT perpetuals")
 	if err := flags.Parse(args); err != nil {
 		return nil, err
 	}
@@ -169,11 +174,36 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 	if mode == dailycandle.ModeShadow && opts.out == "" {
 		return refuse("shadow mode needs -out")
 	}
+	usdm := market == dailycandle.MarketBinanceUSDM
+	if opts.horizon == 0 {
+		opts.horizon = dailycandle.DefaultHorizon
+		if usdm {
+			opts.horizon = dailycandle.USDMDefaultLimit
+		}
+	}
+	if usdm && (opts.horizon < 1 || opts.horizon > dailycandle.USDMMaxLimit) {
+		return refuse("binance-usdm horizon must be 1..%d", dailycandle.USDMMaxLimit)
+	}
 	if opts.horizon < 1 || opts.horizon > 400 {
 		return refuse("horizon must be 1..400")
 	}
-	if opts.universe != "db" && opts.universe != "none" {
+	if opts.universe == "" {
+		opts.universe = "db"
+		if usdm {
+			opts.universe = "exchange"
+		}
+	}
+	switch {
+	case usdm && opts.universe != "exchange" && opts.universe != "none":
+		return refuse("binance-usdm universe must be exchange or none")
+	case !usdm && opts.universe != "db" && opts.universe != "none":
 		return refuse("universe must be db or none")
+	}
+	if usdm && opts.maxSymbols <= 0 {
+		return refuse("max-symbols must be positive")
+	}
+	if err := dailycandle.ValidateUSDMHost(opts.usdmHost); err != nil {
+		return refuse("%v", err)
 	}
 	extra, err := loadTargets(opts.targets, market)
 	if err != nil {
@@ -211,7 +241,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 			cfg.Toss = toss
 		}
 		cfg.Yahoo = &dailycandle.YahooClient{Host: opts.yahooHost}
-	} else {
+	} else if !usdm {
 		cfg.Upbit = &dailycandle.UpbitClient{Host: opts.upbitHost, Limiter: dailycandle.NewLimiter(8)}
 	}
 
@@ -221,6 +251,14 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 	// interrupted occurrence is never mistaken for the previous good run.
 	runID := uuid.NewString()
 	startedAt := time.Now().UTC()
+	var usdmClient *dailycandle.USDMClient
+	if usdm {
+		// The closed-bar cutoff is the run's start, as the collector's now.
+		usdmClient = &dailycandle.USDMClient{Host: opts.usdmHost, Cutoff: startedAt,
+			Limiter: dailycandle.NewLimiter(dailycandle.USDMRate)}
+		cfg.USDM = usdmClient
+		cfg.USDMTradable = map[string]string{}
+	}
 	// -out names a directory. Each run writes its own file with O_EXCL,
 	// <market>-<run_id>.jsonl.partial, and publishes it by fsync and rename
 	// to .jsonl when the run record is written. No two runs share a file or
@@ -318,6 +356,19 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 	}
 
 	targets := extra
+	if usdm {
+		// exchangeInfo (and for -universe exchange the 24h ticker) decides
+		// the universe and which requested symbols are tradable; a failed
+		// read fails the job, as it does the collector.
+		tradable, selected, err := dailycandle.ResolveUSDM(ctx, usdmClient, opts.universe == "exchange", opts.maxSymbols)
+		if err != nil {
+			fmt.Fprintf(stderr, "daily-candles: binance-usdm universe read failed: %s\n", dailycandle.ErrorClass(err))
+			return failed(err)
+		}
+		// The runner holds this map from NewRunner on; fill it in place.
+		maps.Copy(cfg.USDMTradable, tradable)
+		targets = Union(selected, extra)
+	}
 	if opts.universe == "db" {
 		universe, err := store.Universe(ctx, market)
 		if err != nil {

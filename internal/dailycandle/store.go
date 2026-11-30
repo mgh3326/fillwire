@@ -58,6 +58,8 @@ func (s StoredBar) IsClosed() bool { return s.Closed == nil || *s.Closed }
 type Store interface {
 	Universe(ctx context.Context, market Market) ([]Target, error)
 	CryptoInstruments(ctx context.Context, symbols []string) (map[string]int64, error)
+	// USDMInstrument seeds and resolves a Binance USD-M instrument.
+	USDMInstrument(ctx context.Context, symbol, baseAsset string) (int64, error)
 	Insert(ctx context.Context, market Market, bars []Bar, instruments map[string]int64) (WriteResult, error)
 	Rows(ctx context.Context, market Market, symbols []string, from, to string) ([]StoredBar, error)
 	Close()
@@ -113,6 +115,24 @@ const (
 	instrumentsSQL    = `SELECT venue_symbol, id FROM public.crypto_instruments WHERE venue = 'upbit' AND product = 'spot' AND venue_symbol = ANY($1::text[])`
 )
 
+// The hk 7584 collector's _ensure_instrument, statement for statement
+// (auto_trader app/services/candidate_scoring/usdm_daily.py): seed the
+// identity with ON CONFLICT DO NOTHING (an existing row keeps its metadata),
+// then read its id by the same key. $1 venue, $2 product, $3 venue_symbol,
+// $4 base_asset. at_marketdata_writer holds SELECT and INSERT on
+// crypto_instruments and USAGE on its id sequence (auto_trader hk 7488).
+const (
+	USDMVenue   = "binance"
+	USDMProduct = "usdm_futures"
+
+	usdmSeedSQL = `INSERT INTO public.crypto_instruments
+    (venue, product, venue_symbol, base_asset, quote_asset, status)
+VALUES ($1, $2, $3, $4, 'USDT', 'active')
+ON CONFLICT (venue, product, venue_symbol) DO NOTHING`
+	usdmInstrumentSQL = `SELECT id FROM public.crypto_instruments
+WHERE venue = $1 AND product = $2 AND venue_symbol = $3`
+)
+
 // Universe returns the active targets of market.
 func (s *PGStore) Universe(ctx context.Context, market Market) ([]Target, error) {
 	var targets []Target
@@ -145,6 +165,8 @@ func (s *PGStore) Universe(ctx context.Context, market Market) ([]Target, error)
 		for _, p := range pairs {
 			targets = append(targets, Target{Market: MarketUS, Symbol: p.Symbol, Partition: p.Exchange})
 		}
+	case MarketBinanceUSDM:
+		return nil, errors.New("dailycandle: binance-usdm has no database universe; it reads exchangeInfo")
 	case MarketCrypto:
 		rows, err := s.pool.Query(ctx, universeCryptoSQL)
 		if err != nil {
@@ -185,6 +207,20 @@ func (s *PGStore) CryptoInstruments(ctx context.Context, symbols []string) (map[
 		out[symbol] = id
 	}
 	return out, rows.Err()
+}
+
+// USDMInstrument seeds the Binance USD-M instrument if it is missing and
+// returns its id. A row that cannot be read back is a symbol failure.
+func (s *PGStore) USDMInstrument(ctx context.Context, symbol, baseAsset string) (int64, error) {
+	if _, err := s.pool.Exec(ctx, usdmSeedSQL, USDMVenue, USDMProduct, symbol, baseAsset); err != nil {
+		return 0, err
+	}
+	var id int64
+	err := s.pool.QueryRow(ctx, usdmInstrumentSQL, USDMVenue, USDMProduct, symbol).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotSeeded
+	}
+	return id, err
 }
 
 // Insert writes bars with INSERT ... ON CONFLICT DO NOTHING and classifies
@@ -356,6 +392,19 @@ var writePlans = map[Market]writePlan{
 		readWhere:  "ci.venue_symbol = ANY($1::text[])",
 		readClosed: "t.is_closed",
 		readIdent:  "ci.venue_symbol, 'upbit_' || lower(ci.quote_asset)",
+		readValues: "t.open::text, t.high::text, t.low::text, t.close::text, NULL::text, t.base_volume::text, COALESCE(t.quote_volume::text, '')",
+	},
+	// The same table, columns and conflict rule as Upbit; only the
+	// instrument identity differs (venue binance, product usdm_futures).
+	MarketBinanceUSDM: {
+		table:      "crypto_candles_1d",
+		keys:       []column{{"instrument_id", "bigint"}, {"time", "timestamptz"}},
+		values:     []column{{"open", "numeric"}, {"high", "numeric"}, {"low", "numeric"}, {"close", "numeric"}, {"base_volume", "numeric"}, {"quote_volume", "numeric"}, {"is_closed", "boolean"}, {"source", "text"}},
+		precedence: cryptoPrecedence,
+		readFrom:   "public.crypto_candles_1d AS t JOIN public.crypto_instruments AS ci ON ci.id = t.instrument_id AND ci.venue = 'binance' AND ci.product = 'usdm_futures'",
+		readWhere:  "ci.venue_symbol = ANY($1::text[])",
+		readClosed: "t.is_closed",
+		readIdent:  "ci.venue_symbol, 'binance'",
 		readValues: "t.open::text, t.high::text, t.low::text, t.close::text, NULL::text, t.base_volume::text, COALESCE(t.quote_volume::text, '')",
 	},
 }

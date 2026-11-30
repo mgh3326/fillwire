@@ -78,6 +78,11 @@ type Config struct {
 	Toss  TossReader // the US Toss lane (toss_fallback); nil disables it. KR never uses Toss.
 	Yahoo DailyReader
 	Upbit DailyReader
+	// USDM reads Binance USD-M klines; USDMTradable is exchangeInfo's
+	// trading USDT perpetuals (symbol -> baseAsset) for the same run. A
+	// target outside it fails as not_tradable_usdt_perpetual.
+	USDM         DailyReader
+	USDMTradable map[string]string
 
 	// USLanes overrides the default [kis, toss] lanes (tests).
 	USLanes []*Lane
@@ -181,6 +186,13 @@ func NewRunner(cfg Config) (*Runner, error) {
 		if cfg.Upbit == nil {
 			return nil, errors.New("dailycandle: crypto needs the Upbit reader")
 		}
+	case MarketBinanceUSDM:
+		if cfg.USDM == nil || cfg.USDMTradable == nil {
+			return nil, errors.New("dailycandle: binance-usdm needs the klines reader and exchangeInfo")
+		}
+		if cfg.Horizon > USDMMaxLimit {
+			return nil, fmt.Errorf("dailycandle: binance-usdm horizon must be 1..%d", USDMMaxLimit)
+		}
 	default:
 		return nil, errors.New("dailycandle: unknown market")
 	}
@@ -241,6 +253,8 @@ func (r *Runner) run(ctx context.Context, targets []Target) (Summary, error) {
 		})
 	case MarketUS:
 		err = r.runUS(ctx, targets)
+	case MarketBinanceUSDM:
+		err = r.runSequential(ctx, targets, r.syncUSDM)
 	}
 	return r.finish(len(targets)), err
 }
@@ -339,6 +353,37 @@ func (r *Runner) syncCrypto(ctx context.Context, target Target, instruments map[
 		if _, ok := instruments[target.Symbol]; !ok {
 			return ErrNotSeeded
 		}
+	}
+	return r.persist(ctx, target, bars, instruments)
+}
+
+// syncUSDM is the hk 7584 collector's per-symbol step: a symbol exchangeInfo
+// does not list as a trading USDT perpetual fails; a symbol with no closed
+// bar writes nothing and does not fail; in write mode the instrument is
+// seeded (venue binance, product usdm_futures) before its bars, as
+// store_usdm_daily does.
+func (r *Runner) syncUSDM(ctx context.Context, target Target) error {
+	base, ok := r.cfg.USDMTradable[target.Symbol]
+	if !ok {
+		return ErrNotTradable
+	}
+	bars, err := r.cfg.USDM.Daily(ctx, target, r.cfg.Horizon)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.summary.RowsFetched += len(bars)
+	r.mu.Unlock()
+	var instruments map[string]int64
+	if r.cfg.Mode == ModeWrite && len(bars) > 0 {
+		id, err := r.cfg.Store.USDMInstrument(ctx, target.Symbol, base)
+		if err != nil {
+			if IsJobWideDBFailure(err) {
+				return fmt.Errorf("%w: %w", errJobWide, err)
+			}
+			return err
+		}
+		instruments = map[string]int64{target.Symbol: id}
 	}
 	return r.persist(ctx, target, bars, instruments)
 }
