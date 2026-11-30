@@ -1,0 +1,25 @@
+{
+  "result": {
+    "candles": [
+      {
+        "timestamp": "2026-03-25T09:32:00+09:00",
+        "openPrice": "72000",
+        "highPrice": "72100",
+        "lowPrice": "71950",
+        "closePrice": "72050",
+        "volume": "15200",
+        "currency": "KRW"
+      },
+      {
+        "timestamp": "2026-03-25T09:31:00+09:00",
+        "openPrice": "71950",
+        "highPrice": "72050",
+        "lowPrice": "71900",
+        "closePrice": "72000",
+        "volume": "18400",
+        "currency": "KRW"
+      }
+    ],
+    "nextBefore": "2026-03-25T09:31:00+09:00"
+  }
+}

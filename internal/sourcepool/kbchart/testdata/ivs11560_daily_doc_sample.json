@@ -1,0 +1,56 @@
+{
+    "dataHeader": {
+        "resultCode": "200",
+        "resultMessage": "성공",
+        "processFlag": "A",
+        "processMessage": "정상적으로 조회가 완료되었습니다.",
+        "processCode": "0024",
+        "processTime": "20261102125738743"
+    },
+    "dataBody": {
+        "msg": "정상적으로 조회가 완료되었습니다.",
+        "out2_RecordSize": "00003360",
+        "chrt_clsf": "D",
+        "nttm_end_tm": " ",
+        "inq_clsf": "1",
+        "is_cd": "005930",
+        "RecordSize": "00000068",
+        "wkly_end_tm": "153000",
+        "out2": [
+            {
+                "cls_prc_p2": "     229250",
+                "bdy_cls_prc_p2": "     225000",
+                "hgh_prc_p2": "     230000",
+                "nstmt_agr_q": "",
+                "dt": "20261102",
+                "bdy_cmpr": "4250",
+                "mdfy_stk_prc_clsf": "  ",
+                "mdfy_stk_prc_rt_p2": "       ",
+                "dl_tw_amt": "180316065000",
+                "vlm": "8090086",
+                "tm": "",
+                "bdy_cmpr_ccd": "2",
+                "lw_prc_p2": "     217000",
+                "up_dwn_r_p2": "   1.89",
+                "opn_prc_p2": "     219000"
+            },
+            {
+                "cls_prc_p2": "     225000",
+                "bdy_cls_prc_p2": "     232000",
+                "hgh_prc_p2": "     229500",
+                "nstmt_agr_q": "",
+                "dt": "20261030",
+                "bdy_cmpr": "7000",
+                "mdfy_stk_prc_clsf": "  ",
+                "mdfy_stk_prc_rt_p2": "       ",
+                "dl_tw_amt": "437789431475",
+                "vlm": "19668075",
+                "tm": "",
+                "bdy_cmpr_ccd": "5",
+                "lw_prc_p2": "     216500",
+                "up_dwn_r_p2": "  -3.02",
+                "opn_prc_p2": "     223500"
+            }
+        ]
+    }
+}
