@@ -148,6 +148,12 @@ func (c *Calendar) krTradingDay(day time.Time) bool {
 	return weekday(day) && !c.krClosed[day.Format("2006-01-02")]
 }
 
+// KRTradingDay reports whether the KST date of at is a KRX trading day: a
+// weekday not listed in kr_closed (the same test Segment uses).
+func (c *Calendar) KRTradingDay(at time.Time) bool {
+	return c.krTradingDay(at.In(kst.Zone))
+}
+
 // usRegularBounds returns the XNYS regular-session bounds for the ET date of
 // day. The close is 16:00 ET except on an early-close day.
 func (c *Calendar) usRegularBounds(day time.Time) (time.Time, time.Time, bool) {

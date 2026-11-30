@@ -1,0 +1,14 @@
+{
+  "targeted_symbols": ["069500", "229200", "005930", "000660"],
+  "targets_by_origin": {"kis_holdings": 1, "manual_holdings": 0, "fixed_list": 2, "intraday_movers": 1, "screener_snapshot": 0, "screener_pick_log": 0},
+  "targets_truncated": {},
+  "targets_truncated_total": 0,
+  "targets_tiers": [
+    {"tier": "fixed", "budget": 50, "allowance": 50, "candidates": 3, "selected": 3, "cut": 0},
+    {"tier": "intraday_movers", "budget": 40, "allowance": 87, "candidates": 1, "selected": 1, "cut": 0}
+  ],
+  "targets_cuts": [],
+  "market": "kr",
+  "generated_at": "2026-11-30T01:00:00.000000+00:00",
+  "errors": []
+}
