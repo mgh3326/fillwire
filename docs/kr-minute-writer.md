@@ -21,6 +21,8 @@ auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Pytho
 - `value` 는 누적 거래대금(`acml_tr_pbmn`)에서 증명될 때만 기록하고, 아니면 `NULL` 입니다.
 - `session_segment` 는 `session_segment_of` 와 같은 규칙(`internal/marketminute` 골든 테스트로 고정)이고,
   모르면 `UNKNOWN` 입니다.
+  KIS `NX` 로 조회한 NTX 봉은 KST 15:40–19:59 에 `NXT_POST` 로 기록합니다(hk 7625).
+  15:20–15:39 NTX 봉은 `UNKNOWN` 이고, KRX(`J`) 시간외 표지는 16:00 부터입니다.
 - `source` 는 `KIS`. `batch_id` 는 REST `fillwire-minutes-kr-<UTC>-<8hex>`, 웹소켓
   `fillwire-ws-kr-<UTC>-<8hex>` 입니다. Python 의 `session-minutes-kr-` 와 겹치지 않고, 경매 정정 규칙이
   건너뛰는 `backfill`·`promote-` 를 포함하지 않습니다.

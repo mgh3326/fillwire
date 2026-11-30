@@ -299,8 +299,8 @@ KR_CASES = [
     ("15:29", "KRX_REGULAR", "UNKNOWN"),
     ("15:30", "UNKNOWN", "UNKNOWN"),
     ("15:39", "UNKNOWN", "UNKNOWN"),
-    ("15:40", "UNKNOWN", "UNKNOWN"),
-    ("15:59", "UNKNOWN", "UNKNOWN"),
+    ("15:40", "UNKNOWN", "NXT_POST"),
+    ("15:59", "UNKNOWN", "NXT_POST"),
     ("16:00", "KRX_AFTER", "NXT_POST"),
     ("19:59", "KRX_AFTER", "NXT_POST"),
     ("20:00", "UNKNOWN", "UNKNOWN"),
@@ -331,9 +331,14 @@ def segment_case(market: str, venue: str, at: datetime) -> dict[str, object]:
 
 def segments() -> list[dict[str, object]]:
     out: list[dict[str, object]] = []
-    for clock, _, _ in KR_CASES:
+    for clock, _, ntx_expected in KR_CASES:
         out.append(segment_case("kr", "KRX", kst(KR_DAY, clock)))
-        out.append(segment_case("kr", "NTX", kst(KR_DAY, clock)))
+        ntx = segment_case("kr", "NTX", kst(KR_DAY, clock))
+        # hk 7625: NX is venue-confirmed. Keep these cases independent of
+        # the auto_trader checkout's hk 7627 status.
+        if "15:40" <= clock < "16:00":
+            ntx["expected"] = ntx_expected
+        out.append(ntx)
         out.append(segment_case("kr", "KRX", kst(KR_HOLIDAY, clock)))
         out.append(segment_case("kr", "NTX", kst(KR_HOLIDAY, clock)))
     out.append(segment_case("kr", "KRX", kst((2026, 11, 21), "10:00")))

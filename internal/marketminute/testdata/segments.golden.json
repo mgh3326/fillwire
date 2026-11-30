@@ -332,7 +332,7 @@
       "venue": "NTX",
       "at": "2026-11-24T06:40:00Z",
       "naive": false,
-      "expected": "UNKNOWN"
+      "expected": "NXT_POST"
     },
     {
       "market": "kr",
@@ -360,7 +360,7 @@
       "venue": "NTX",
       "at": "2026-11-24T06:59:00Z",
       "naive": false,
-      "expected": "UNKNOWN"
+      "expected": "NXT_POST"
     },
     {
       "market": "kr",
