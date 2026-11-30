@@ -168,7 +168,7 @@ func OpenPool(ctx context.Context, dsn, role string) (*Pool, error) {
 	if err != nil {
 		return nil, errors.New("krcandles: database DSN is invalid")
 	}
-	config.MaxConns = 2
+	config.MaxConns = 4 // one per default poller worker: reads are written as they return
 	config.ConnConfig.ConnectTimeout = 10 * time.Second
 	config.ConnConfig.RuntimeParams["application_name"] = "fillwire-kr-minutes"
 	config.ConnConfig.RuntimeParams["statement_timeout"] = "8000"

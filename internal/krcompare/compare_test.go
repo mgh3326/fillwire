@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func load(t *testing.T, path string) []Row {
@@ -59,7 +60,7 @@ func TestPassAndInconclusive(t *testing.T) {
 	if got := Compare(fw, nil); got.Verdict != Inconclusive || got.Reasons[0] != "python_rows_empty" {
 		t.Fatalf("empty python %+v", got)
 	}
-	other := Filter(load(t, "testdata/python.jsonl"), "2026-11-28", "2026-11-28", nil)
+	other := Filter(load(t, "testdata/python.jsonl"), "2026-11-28", "2026-11-28", nil, nil)
 	if got := Compare(fw, other); got.Verdict != Inconclusive {
 		t.Fatalf("no overlap %+v", got)
 	}
@@ -67,7 +68,7 @@ func TestPassAndInconclusive(t *testing.T) {
 
 func TestOneSidedSessionBlocks(t *testing.T) {
 	fw := load(t, "testdata/fillwire.jsonl")
-	py := Filter(fw, "2026-11-27", "2026-11-27", map[string]bool{"005930": true})
+	py := Filter(fw, "2026-11-27", "2026-11-27", map[string]bool{"005930": true}, nil)
 	var krxOnly []Row
 	for _, r := range py {
 		if r.Venue == "KRX" {
@@ -100,5 +101,35 @@ func TestLabelDifferenceBlocks(t *testing.T) {
 	got := Compare(fw, relabelled)
 	if got.Verdict != Block || got.OHLCVMismatch != 1 || got.Sessions[0].Mismatches[0].Fields[0] != "session_segment" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// A shadow file repeats a minute on every poll; only the earliest receipt
+// counts for rows, latency and matching.
+func TestRepeatedShadowLinesCountOnce(t *testing.T) {
+	fw := load(t, "testdata/fillwire.jsonl")
+	var repeated []Row
+	for poll := range 30 {
+		for _, r := range fw {
+			r.RetrievedAt = r.RetrievedAt.Add(time.Duration(poll) * time.Minute)
+			repeated = append(repeated, r)
+		}
+	}
+	got := Compare(repeated, fw)
+	if got.Verdict != Pass || got.FillwireDuplicates != 29*len(fw) || got.FillwireLatency.Count != len(fw) || got.FillwireLatency.Max != 11 || got.Sessions[0].FillwireRows != 6 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestVenueFilter(t *testing.T) {
+	py := load(t, "testdata/python.jsonl")
+	krx := Filter(py, "2026-11-27", "2026-11-27", nil, map[string]bool{"KRX": true})
+	for _, r := range krx {
+		if r.Venue != "KRX" {
+			t.Fatalf("row %+v", r)
+		}
+	}
+	if len(krx) != 6 {
+		t.Fatalf("%d rows", len(krx))
 	}
 }

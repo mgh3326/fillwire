@@ -162,7 +162,12 @@ func (w *krWriter) flush() error {
 	return nil
 }
 
+// close flushes the shadow buffer first, so an error exit does not drop
+// lines the run already produced.
 func (w *krWriter) close() {
+	if w.shadow != nil {
+		w.shadow.Flush()
+	}
 	if w.file != nil {
 		w.file.Close()
 	}

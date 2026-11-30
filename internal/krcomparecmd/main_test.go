@@ -3,6 +3,9 @@ package krcomparecmd
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mgh3326/fillwire/internal/krcompare"
@@ -44,6 +47,7 @@ func TestUsage(t *testing.T) {
 	for _, args := range [][]string{
 		nil,
 		{"-from", "2026-11-27"},
+		{"-from", "2026-11-27", "-venues", "NASD", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile},
 		{"-from", "2026-11-27", "-to", "2026-11-26", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile},
 		{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-fillwire-db", "-python-jsonl", pyFile},
 		{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-db"},
@@ -52,6 +56,36 @@ func TestUsage(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		if code := Run(args, &stdout, &stderr); code != ExitUsage {
 			t.Fatalf("%v: exit %d", args, code)
+		}
+	}
+}
+
+// A fillwire run without an nxt_eligible source reads KRX only: against a
+// Python side with NTX sessions it BLOCKs on one-sided sessions, and
+// -venues KRX compares what both sides read.
+func TestVenuesKRXForAKRXOnlyRun(t *testing.T) {
+	data, err := os.ReadFile(fwFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var krx []string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.Contains(line, `"venue":"KRX"`) {
+			krx = append(krx, line)
+		}
+	}
+	krxOnly := filepath.Join(t.TempDir(), "krx.jsonl")
+	if err := os.WriteFile(krxOnly, []byte(strings.Join(krx, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for args, want := range map[string]int{"": ExitBlock, "KRX": ExitPass} {
+		var stdout, stderr bytes.Buffer
+		argv := []string{"-from", "2026-11-27", "-fillwire-jsonl", krxOnly, "-python-jsonl", fwFile}
+		if args != "" {
+			argv = append(argv, "-venues", args)
+		}
+		if code := Run(argv, &stdout, &stderr); code != want {
+			t.Fatalf("-venues %q: exit %d, want %d", args, code, want)
 		}
 	}
 }

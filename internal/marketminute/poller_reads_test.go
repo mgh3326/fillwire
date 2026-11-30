@@ -144,3 +144,51 @@ func TestPollerNeedsSinkOrReads(t *testing.T) {
 		t.Fatalf("want ErrNoSink, got %v", err)
 	}
 }
+
+type slowReader struct {
+	clock *testClock
+	rows  []FrameRow
+}
+
+func (r *slowReader) Fetch(context.Context, Target) FetchResult {
+	r.clock.advance(10 * time.Second)
+	return FetchResult{Rows: r.rows}
+}
+
+type stampReads struct {
+	clock *testClock
+	mu    sync.Mutex
+	at    []time.Duration
+}
+
+func (s *stampReads) WriteRead(_ context.Context, _ Target, observedBefore time.Time, _ []Bar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.at = append(s.at, s.clock.Now().Sub(observedBefore))
+	return nil
+}
+
+// Each read is written as soon as it returns, so the writer's retrieved_at is
+// that read's receipt (auto_trader stamps right after each read), not the end
+// of the pass.
+func TestReadSinkWritesEachReadWhenItReturns(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	reads := &stampReads{clock: clock}
+	targets := []Target{
+		{Market: "kr", Symbol: "005930", Venue: "KRX"},
+		{Market: "kr", Symbol: "000660", Venue: "KRX"},
+		{Market: "kr", Symbol: "035420", Venue: "KRX"},
+	}
+	poller := newReadsPoller(t, &slowReader{clock: clock, rows: oneBar("x")}, nil, reads, clock, targets)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads.at) != 3 {
+		t.Fatalf("calls %v", reads.at)
+	}
+	for i, lag := range reads.at {
+		if lag != 10*time.Second {
+			t.Fatalf("read %d written %v after its observation, want 10s (one fetch)", i, lag)
+		}
+	}
+}

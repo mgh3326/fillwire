@@ -36,6 +36,10 @@ func TestDecodeOptionalKeys(t *testing.T) {
 	if !reflect.DeepEqual(set.Symbols, []string{"005930", "000660"}) || set.NXTEligible == nil || len(set.NXTEligible) != 0 || !reflect.DeepEqual(set.Backfill, []string{"000660"}) {
 		t.Fatalf("set %+v", set)
 	}
+	padded, err := DecodeTargets([]byte(`{"targeted_symbols":["005930","5930"]}`))
+	if err != nil || !reflect.DeepEqual(padded.Symbols, []string{"005930"}) {
+		t.Fatalf("a padded duplicate must collapse: %+v %v", padded, err)
+	}
 	for _, bad := range []string{`{"market":"us","targeted_symbols":[]}`, `{"market":"kr"}`, `{"targeted_symbols":["AAPL.X"]}`, `[`} {
 		if _, err := DecodeTargets([]byte(bad)); err == nil {
 			t.Fatalf("accepted %s", bad)

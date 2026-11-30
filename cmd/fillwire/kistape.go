@@ -15,6 +15,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/kistape"
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/krminutews"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/recording"
@@ -360,16 +361,23 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	}
 	defer lane.Close()
 	handle, reconnected := lane.Handle, lane.Reconnected
+	var bars *krminutews.Aggregator
 	if settings.minuteBars.mode != krcandles.ModeOff {
-		bars, closeBars, err := newMinuteBars(ctx, settings.minuteBars, targets, logger)
+		built, closeBars, err := newMinuteBars(ctx, settings.minuteBars, targets, logger)
 		if err != nil {
+			// The minute bars are an add-on: their failure (a wrong role, an
+			// unreadable calendar, an unreachable database) must not stop the
+			// book and trade recording or change the shared budget. They stay
+			// off until the module restarts; REST covers the minutes.
 			var config minuteBarsConfigError
-			if errors.As(err, &config) {
-				return errors.Join(reader.ErrApprovalConfig, err)
-			}
-			return err
+			logger.Error("KR 웹소켓 분봉을 시작하지 못해 끈 채로 기록기를 계속합니다",
+				"configuration", errors.As(err, &config), "error", err.Error())
+		} else {
+			bars = built
+			defer closeBars()
 		}
-		defer closeBars()
+	}
+	if bars != nil {
 		barsCtx, stopBars := context.WithCancel(ctx)
 		barsDone := make(chan struct{})
 		go func() {

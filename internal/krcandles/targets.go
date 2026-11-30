@@ -137,11 +137,14 @@ func symbolList(raw []string) ([]string, error) {
 	seen := make(map[string]bool, len(raw))
 	for _, symbol := range raw {
 		symbol = strings.ToUpper(strings.TrimSpace(symbol))
-		if symbol == "" || seen[symbol] {
+		if symbol == "" {
 			continue
 		}
 		if len(symbol) < 6 {
 			symbol = strings.Repeat("0", 6-len(symbol)) + symbol
+		}
+		if seen[symbol] {
+			continue
 		}
 		if !validSymbol(symbol) {
 			return nil, fmt.Errorf("krcandles: targets answer has an invalid KR symbol")

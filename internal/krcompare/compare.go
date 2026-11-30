@@ -103,11 +103,38 @@ type Report struct {
 	PythonLatency   Latency `json:"python_latency"`
 	MatchedDelta    Latency `json:"matched_receipt_delta"`
 	Matched         int     `json:"matched"`
-	OHLCVMismatch   int     `json:"ohlcv_mismatch"`
-	ValueMismatch   int     `json:"value_mismatch"`
+	// FillwireDuplicates and PythonDuplicates count repeated lines of an
+	// already seen minute that were dropped before comparing.
+	FillwireDuplicates int `json:"fillwire_duplicates"`
+	PythonDuplicates   int `json:"python_duplicates"`
+	OHLCVMismatch      int `json:"ohlcv_mismatch"`
+	ValueMismatch      int `json:"value_mismatch"`
 }
 
 type sessionKey struct{ symbol, venue, date string }
+
+// firstReceipts keeps, per (time_utc, symbol, venue), the row with the
+// earliest retrieved_at (the first line on a tie), in input order.
+func firstReceipts(rows []Row) ([]Row, int) {
+	type key struct {
+		at            int64
+		symbol, venue string
+	}
+	best := make(map[key]int, len(rows))
+	for i, r := range rows {
+		k := key{r.TimeUTC.Unix(), r.Symbol, r.Venue}
+		if j, seen := best[k]; !seen || r.RetrievedAt.Before(rows[j].RetrievedAt) {
+			best[k] = i
+		}
+	}
+	out := make([]Row, 0, len(best))
+	for i, r := range rows {
+		if best[key{r.TimeUTC.Unix(), r.Symbol, r.Venue}] == i {
+			out = append(out, r)
+		}
+	}
+	return out, len(rows) - len(out)
+}
 
 func keyOf(r Row) sessionKey { return sessionKey{r.Symbol, r.Venue, r.SessionDateKST} }
 
@@ -116,8 +143,16 @@ func keyOf(r Row) sessionKey { return sessionKey{r.Symbol, r.Venue, r.SessionDat
 // exists on one side only. INCONCLUSIVE: a side is empty or nothing matched.
 // Otherwise PASS; gaps and one-sided minutes are listed, not blocking (the
 // two writers poll on their own clocks).
+//
+// Each side is first reduced to one row per (time_utc, symbol, venue): the
+// earliest retrieved_at. A REST shadow file repeats a minute on every poll
+// that re-reads it; only the first line is the receipt the table would keep,
+// so rows, latency and matches all use it. Report.*Duplicates count the
+// dropped repeats.
 func Compare(fillwire, python []Row) Report {
 	report := Report{}
+	fillwire, report.FillwireDuplicates = firstReceipts(fillwire)
+	python, report.PythonDuplicates = firstReceipts(python)
 	sides := map[sessionKey][2][]Row{}
 	for _, r := range fillwire {
 		s := sides[keyOf(r)]
@@ -360,14 +395,17 @@ func DecodeJSONL(data []byte) ([]Row, error) {
 }
 
 // Filter keeps rows of the given KST dates (inclusive range) and, when
-// symbols is non-empty, of those symbols.
-func Filter(rows []Row, from, to string, symbols map[string]bool) []Row {
+// symbols or venues is non-empty, of those symbols and venues.
+func Filter(rows []Row, from, to string, symbols, venues map[string]bool) []Row {
 	out := rows[:0:0]
 	for _, r := range rows {
 		if r.SessionDateKST < from || r.SessionDateKST > to {
 			continue
 		}
 		if len(symbols) > 0 && !symbols[r.Symbol] {
+			continue
+		}
+		if len(venues) > 0 && !venues[r.Venue] {
 			continue
 		}
 		out = append(out, r)

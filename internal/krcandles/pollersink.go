@@ -72,11 +72,12 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 		return classify(ErrRefused)
 	}
 	s.mu.Lock()
+	if s.batch == "" {
+		// No StartBatch yet: open one without clearing counters.
+		s.batch = NewBatchID(BatchPrefixREST, time.Now())
+	}
 	batch := s.batch
 	s.mu.Unlock()
-	if batch == "" {
-		batch = s.StartBatch(time.Now())
-	}
 	result, err := s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: bars, Revise: target.Venue == VenueKRX}, batch)
 	if err != nil {
 		return classify(err)

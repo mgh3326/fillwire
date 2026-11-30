@@ -57,3 +57,18 @@ func TestPollerSinkBatchesAndRevisesKRXOnly(t *testing.T) {
 		t.Fatalf("class %v", err)
 	}
 }
+
+func TestPollerSinkWithoutStartBatchKeepsCounters(t *testing.T) {
+	w := &captureWriter{}
+	sink := NewPollerSink(w)
+	krx := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
+	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
+	for range 2 {
+		if err := sink.WriteRead(context.Background(), target, krx.TimeUTC, []marketminute.Bar{krx}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sink.Result().Inserted != 2 || w.batches[0] == "" || w.batches[0] != w.batches[1] {
+		t.Fatalf("result %+v batches %v", sink.Result(), w.batches)
+	}
+}

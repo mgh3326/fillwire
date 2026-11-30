@@ -79,7 +79,9 @@ type FetchResult struct {
 
 // ReadSink receives every closed bar of one target read, before the
 // watermark dedup that keeps the JSONL and Redis sinks from repeating rows,
-// together with the instant observed BEFORE the request went out. A database
+// together with the instant observed BEFORE the request went out. It is
+// called from the worker that made the read, as soon as the read returns
+// (concurrently across targets), so it must be safe for concurrent use. A database
 // writer needs both: re-read bars are what ON CONFLICT DO NOTHING and the KRX
 // auction revision rule are about. An error is recorded for that target only
 // (class from an error that has a Class() string method, else write_failed),
@@ -260,6 +262,17 @@ func (p *Poller) SetTargets(targets []Target) error {
 			endpoints[target.Venue] = name
 		}
 	}
+	listed := make(map[string]bool, len(targets)+len(dayTargets))
+	for _, list := range [][]Target{targets, dayTargets} {
+		for _, target := range list {
+			listed[targetKey(target)] = true
+		}
+	}
+	for key := range p.written {
+		if !listed[key] {
+			delete(p.written, key)
+		}
+	}
 	p.config.Targets = targets
 	p.endpoint = endpoints
 	p.dayTargets = dayTargets
@@ -275,8 +288,11 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 }
 
 type jobResult struct {
-	bars           []Bar
-	observedBefore time.Time
+	bars []Bar
+	// readErr is the ReadSink's failure for this read. The sink is called
+	// by the worker right after the read, so retrieved_at is that read's
+	// receipt, not the end of the pass.
+	readErr        error
 	skippedForming int
 	skippedInvalid int
 	nullValue      int
@@ -357,14 +373,12 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
-		if p.config.Reads != nil && len(result.bars) > 0 {
-			if err := p.config.Reads.WriteRead(ctx, target, result.observedBefore, result.bars); err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(err)})
-				continue
+		if result.readErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
+			continue
 		}
 		fresh := p.freshBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)
@@ -548,7 +562,9 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 	}
 	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
 	result.bars = frame.Bars
-	result.observedBefore = observedBefore
+	if p.config.Reads != nil && len(frame.Bars) > 0 {
+		result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars)
+	}
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid
 	result.nullValue = frame.NullValue

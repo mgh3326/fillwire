@@ -69,6 +69,7 @@ market-tap -enabled -kr-writer write \
   읽지 않고 `nxt_source: unavailable` 로 보고합니다.
 - 응답의 `backfill`(장중 신규 종목의 이전 페이지) 은 아직 읽지 않고 `backfill_skipped` 로 셉니다.
 - KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-us-day-market` 을 함께 주면 기동을 거부합니다.
+- 각 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음).
 - 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
   `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
 - 대상 GET 이 실패하면 그 폴을 건너뜁니다(`-once` 면 exit 1). 쓰기 실패는 해당 종목×venue 의 오류로만
@@ -100,6 +101,8 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 - 웹소켓 수신 경로는 막히지 않습니다. 완성된 봉은 크기 4096 의 큐로 가고 가득 차면 버리고 셉니다. 쓰기는
   봉 시작 + 1분 + 10초 이후에 따로 돕니다.
 - 같은 분을 REST 와 웹소켓이 모두 쓰면 먼저 쓴 쪽이 남습니다(`ON CONFLICT DO NOTHING`).
+- 분봉을 시작하지 못하면(역할 불일치, 달력 읽기 실패, DB 접속 실패) 오류 로그를 남기고 분봉만 끈 채
+  기록기는 그대로 돕니다. 모듈이 다시 시작될 때 다시 시도합니다.
 
 ## 비교: `kr-minute-compare`
 
@@ -111,8 +114,12 @@ kr-minute-compare -from 2026-12-01 -fillwire-jsonl /var/lib/fillwire/kr-shadow.j
 같은 날짜(KST `session_date_kst`)·종목·venue 의 분을 `(time_utc, symbol, venue)` 로 맞춰 봅니다.
 
 - OHLCV·`session_segment` 불일치, `value` 불일치(NULL 대 숫자 포함)를 분 단위로 셉니다(숫자 비교).
+- 각 쪽은 먼저 분마다 `retrieved_at` 이 가장 이른 한 행으로 줄입니다. REST shadow 파일은 다시 읽은 분을
+  폴마다 다시 적으므로, 첫 줄만 표에 남을 행입니다. 버린 줄 수는 `*_duplicates` 입니다.
 - 수신 지연: 양쪽의 `retrieved_at - (time_utc + 1분)` p50/p95/max 와, 맞춘 분의 fillwire − Python 차이.
 - 공백: 한쪽에만 있는 분, 각자 행 사이의 빠진 분(라벨 있는 세션 안에서).
+- `-venues KRX` 로 venue 를 좁힐 수 있습니다. `nxt_eligible` 원천 없이 돈 fillwire 실행은 NTX 를 읽지
+  않으므로(`nxt_source: unavailable`), 그 날은 `-venues KRX` 로 비교합니다.
 - 종료 코드: 0 PASS, 3 BLOCK(맞춘 분의 불일치 또는 한쪽에만 있는 세션), 4 INCONCLUSIVE(한쪽이 비었거나
   맞춘 분이 없음), 1 읽기 실패, 2 사용법.
 - DB 읽기는 READ ONLY 트랜잭션입니다. 두 기록기가 같은 표에 쓰는 동안에는 분마다 한 행만 남으므로,
@@ -123,7 +130,8 @@ kr-minute-compare -from 2026-12-01 -fillwire-jsonl /var/lib/fillwire/kr-shadow.j
 
 1. **shadow.** `market-tap -kr-writer shadow -kr-writer-out …` 와 (선택) `minute_bars = "shadow"` 로
    하루 이상 돌리고, Python 수집기는 그대로 둡니다.
-2. **비교.** 거래일마다 `kr-minute-compare -fillwire-jsonl <shadow> -python-db` 를 돌립니다. BLOCK 이면
+2. **비교.** 거래일마다 `kr-minute-compare -fillwire-jsonl <shadow> -python-db` 를 돌립니다. shadow 를
+   DSN 없이 돌렸고 대상 응답에 `nxt_eligible` 이 없으면 `-venues KRX` 를 붙입니다. BLOCK 이면
    전환하지 않고 원인을 기록합니다. 지연과 공백은 판정이 아니라 참고 수치입니다.
 3. **write.** hk 7488 역할이 생긴 뒤 `-kr-writer write -kr-writer-dsn-env …` 로 켭니다. Python 과 같은
    표에 함께 쓰는 동안은 먼저 쓴 쪽이 남습니다. 첫 거래일에 `market-tap kr writer` 로그의 `inserted`

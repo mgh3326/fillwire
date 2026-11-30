@@ -47,7 +47,7 @@ const (
 	FillwireBatchPrefix = "fillwire-"
 )
 
-const usage = "usage: kr-minute-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-symbols A,B] (-fillwire-jsonl FILE | -fillwire-db) (-python-jsonl FILE | -python-db) [-dsn-env NAME]\n"
+const usage = "usage: kr-minute-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-symbols A,B] [-venues KRX,NTX] (-fillwire-jsonl FILE | -fillwire-db) (-python-jsonl FILE | -python-db) [-dsn-env NAME]\n"
 
 const selectSQL = `SELECT time_utc, session_date_kst::text, symbol, venue, session_segment, source,
        open::text, high::text, low::text, close::text, volume::text, value::text, retrieved_at, batch_id
@@ -60,6 +60,7 @@ ORDER BY symbol, venue, time_utc`
 type options struct {
 	from, to      string
 	symbols       string
+	venues        string
 	fillwireJSONL string
 	fillwireDB    bool
 	pythonJSONL   string
@@ -75,6 +76,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&opts.from, "from", "", "first KST session date (YYYY-MM-DD)")
 	flags.StringVar(&opts.to, "to", "", "last KST session date (default -from)")
 	flags.StringVar(&opts.symbols, "symbols", "", "comma-separated KR symbols (default all)")
+	flags.StringVar(&opts.venues, "venues", "", "comma-separated venues, KRX and/or NTX (default both); use KRX when the fillwire run had no nxt_eligible source")
 	flags.StringVar(&opts.fillwireJSONL, "fillwire-jsonl", "", "fillwire rows: the -kr-writer shadow JSONL")
 	flags.BoolVar(&opts.fillwireDB, "fillwire-db", false, "fillwire rows: research.kr_candles_1m rows with a fillwire- batch")
 	flags.StringVar(&opts.pythonJSONL, "python-jsonl", "", "Python rows exported as JSONL in the same shape")
@@ -105,6 +107,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	venues := map[string]bool{}
+	for _, venue := range strings.Split(opts.venues, ",") {
+		switch venue = strings.TrimSpace(venue); venue {
+		case "":
+		case "KRX", "NTX":
+			venues[venue] = true
+		default:
+			fmt.Fprint(stderr, usage)
+			return ExitUsage
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	var conn *pgx.Conn
@@ -119,7 +133,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	load := func(path string, fromDB bool, prefix string) ([]krcompare.Row, error) {
 		if fromDB {
-			return readDB(ctx, conn, opts.from, opts.to, prefix, symbolList)
+			rows, err := readDB(ctx, conn, opts.from, opts.to, prefix, symbolList)
+			if err != nil {
+				return nil, err
+			}
+			return krcompare.Filter(rows, opts.from, opts.to, symbols, venues), nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -129,7 +147,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return nil, err
 		}
-		return krcompare.Filter(rows, opts.from, opts.to, symbols), nil
+		return krcompare.Filter(rows, opts.from, opts.to, symbols, venues), nil
 	}
 	fillwire, err := load(opts.fillwireJSONL, opts.fillwireDB, FillwireBatchPrefix)
 	if err != nil {
