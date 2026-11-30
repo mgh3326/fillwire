@@ -1,0 +1,361 @@
+package krcandles
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+)
+
+func calendar(t *testing.T) *marketminute.Calendar {
+	t.Helper()
+	c, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func kstAt(t *testing.T, raw string) time.Time {
+	t.Helper()
+	at, err := time.ParseInLocation("2006-01-02 15:04:05", raw, kst.Zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at.UTC()
+}
+
+func strp(s string) *string { return &s }
+
+func bar(t *testing.T, venue, start, segment, volume string) marketminute.Bar {
+	t.Helper()
+	at := kstAt(t, start)
+	local := at.In(kst.Zone)
+	return marketminute.Bar{
+		TimeUTC:        at,
+		SessionDate:    time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC),
+		Symbol:         "005930",
+		Venue:          venue,
+		SessionSegment: segment,
+		Source:         SourceKIS,
+		Open:           "100", High: "101", Low: "99", Close: "100.5",
+		Volume: volume,
+		Value:  strp("1000"),
+	}
+}
+
+// fakeTable models the two tables' INSERT semantics: the UNIQUE key with ON
+// CONFLICT DO NOTHING, and the revision INSERT ... SELECT filter.
+type fakeTable struct {
+	rows      map[string]storedRow
+	revisions map[string][]any
+	failOn    string
+	began     int
+	commits   int
+	rollbacks int
+}
+
+type storedRow struct {
+	retrieved time.Time
+	batch     string
+	args      []any
+}
+
+func newFakeTable() *fakeTable {
+	return &fakeTable{rows: map[string]storedRow{}, revisions: map[string][]any{}}
+}
+
+func key(at time.Time, symbol, venue string) string {
+	return at.UTC().Format(time.RFC3339) + "|" + symbol + "|" + venue
+}
+
+func (f *fakeTable) Begin(context.Context) (Tx, error) {
+	f.began++
+	return &fakeTx{table: f, pendingRows: map[string]storedRow{}, pendingRevs: map[string][]any{}}, nil
+}
+
+type fakeTx struct {
+	table       *fakeTable
+	pendingRows map[string]storedRow
+	pendingRevs map[string][]any
+}
+
+func (tx *fakeTx) Exec(_ context.Context, sql string, args ...any) (int64, error) {
+	if tx.table.failOn != "" && strings.Contains(sql, tx.table.failOn) {
+		return 0, errors.New("boom")
+	}
+	switch sql {
+	case insertSQL:
+		k := key(args[0].(time.Time), args[2].(string), args[3].(string))
+		if _, ok := tx.table.rows[k]; ok {
+			return 0, nil
+		}
+		if _, ok := tx.pendingRows[k]; ok {
+			return 0, nil
+		}
+		tx.pendingRows[k] = storedRow{retrieved: args[12].(time.Time), batch: args[13].(string), args: args}
+		return 1, nil
+	case revisionSQL:
+		k := key(args[0].(time.Time), args[1].(string), args[2].(string))
+		stored, ok := tx.table.rows[k]
+		if !ok {
+			return 0, nil
+		}
+		batch := strings.ToLower(stored.batch)
+		if !stored.retrieved.Before(args[10].(time.Time)) || strings.Contains(batch, "backfill") || strings.HasPrefix(batch, "promote-") {
+			return 0, nil
+		}
+		if _, done := tx.table.revisions[k]; done {
+			return 0, nil
+		}
+		tx.pendingRevs[k] = args
+		return 1, nil
+	}
+	return 0, errors.New("unexpected statement")
+}
+
+func (tx *fakeTx) Commit(context.Context) error {
+	for k, v := range tx.pendingRows {
+		tx.table.rows[k] = v
+	}
+	for k, v := range tx.pendingRevs {
+		tx.table.revisions[k] = v
+	}
+	tx.table.commits++
+	return nil
+}
+
+func (tx *fakeTx) Rollback(context.Context) error {
+	tx.table.rollbacks++
+	return nil
+}
+
+func clockAt(at time.Time) func() time.Time { return func() time.Time { return at } }
+
+func TestInsertIsFirstReceiptOnly(t *testing.T) {
+	table := newFakeTable()
+	first := kstAt(t, "2026-11-30 10:06:00")
+	w, err := NewPGWriter(table, calendar(t), clockAt(first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := Read{ObservedBefore: first, Bars: []marketminute.Bar{
+		bar(t, VenueKRX, "2026-11-30 10:03:00", marketminute.SegmentKRXRegular, "10"),
+		bar(t, VenueKRX, "2026-11-30 10:04:00", marketminute.SegmentKRXRegular, "10"),
+	}, Revise: true}
+	got, err := w.WriteRead(context.Background(), read, "fillwire-minutes-kr-a")
+	if err != nil || got.Inserted != 2 || got.AlreadyPresent != 0 {
+		t.Fatalf("first write = %+v, %v", got, err)
+	}
+	// A re-read later with different numbers never changes the stored row.
+	w.clock = clockAt(first.Add(5 * time.Minute))
+	read.Bars[0].Close = "999"
+	got, err = w.WriteRead(context.Background(), read, "fillwire-minutes-kr-b")
+	if err != nil || got.Inserted != 0 || got.AlreadyPresent != 2 || got.RevisionsOffered != 0 {
+		t.Fatalf("second write = %+v, %v", got, err)
+	}
+	stored := table.rows[key(read.Bars[0].TimeUTC, "005930", "KRX")]
+	if !stored.retrieved.Equal(first) || stored.batch != "fillwire-minutes-kr-a" || stored.args[9] != "100.5" {
+		t.Fatalf("stored row changed: %+v", stored)
+	}
+	if table.commits != 2 || table.rollbacks != 0 {
+		t.Fatalf("commits %d rollbacks %d", table.commits, table.rollbacks)
+	}
+}
+
+func TestAuctionRevision(t *testing.T) {
+	cases := []struct {
+		name      string
+		stored    string // bar start of the stored first receipt
+		observed  string // observation of the re-read
+		venue     string
+		volume    string
+		batch     string
+		day       string
+		wantRev   int
+		wantOffer int
+	}{
+		{name: "opening auction re-read in window", stored: "08:59:00", observed: "09:06:00", venue: VenueKRX, volume: "5", batch: "fillwire-minutes-kr-x", wantRev: 1, wantOffer: 1},
+		{name: "09:00 bar is inclusive", stored: "09:00:00", observed: "09:29:59", venue: VenueKRX, volume: "5", batch: "session-minutes-kr-x", wantRev: 1, wantOffer: 1},
+		{name: "09:01 bar is outside", stored: "09:01:00", observed: "09:06:00", venue: VenueKRX, volume: "5", batch: "x"},
+		{name: "observed before 09:05", stored: "08:59:00", observed: "09:04:59", venue: VenueKRX, volume: "5", batch: "x"},
+		{name: "observed at 09:30", stored: "08:59:00", observed: "09:30:00", venue: VenueKRX, volume: "5", batch: "x"},
+		{name: "closing auction 15:30 inclusive", stored: "15:30:00", observed: "15:35:00", venue: VenueKRX, volume: "5", batch: "x", wantRev: 1, wantOffer: 1},
+		{name: "closing auction 15:19", stored: "15:19:00", observed: "15:59:00", venue: VenueKRX, volume: "5", batch: "x", wantRev: 1, wantOffer: 1},
+		{name: "15:18 outside", stored: "15:18:00", observed: "15:40:00", venue: VenueKRX, volume: "5", batch: "x"},
+		{name: "zero volume", stored: "15:30:00", observed: "15:40:00", venue: VenueKRX, volume: "0", batch: "x"},
+		{name: "NTX never revised", stored: "15:19:00", observed: "15:40:00", venue: VenueNTX, volume: "5", batch: "x"},
+		{name: "backfill receipt kept", stored: "15:30:00", observed: "15:40:00", venue: VenueKRX, volume: "5", batch: "toss-BACKFILL-1", wantOffer: 1},
+		{name: "promotion receipt kept", stored: "15:30:00", observed: "15:40:00", venue: VenueKRX, volume: "5", batch: "Promote-2026", wantOffer: 1},
+		{name: "holiday", stored: "15:30:00", observed: "15:40:00", venue: VenueKRX, volume: "5", batch: "x", day: "2026-12-25"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			day := tc.day
+			if day == "" {
+				day = "2026-11-30"
+			}
+			table := newFakeTable()
+			segment := marketminute.SegmentKRXRegular
+			if tc.venue == VenueNTX {
+				segment = marketminute.SegmentNXTOverlap
+			}
+			if day == "2026-12-25" {
+				segment = marketminute.SegmentUnknown
+			}
+			b := bar(t, tc.venue, day+" "+tc.stored, segment, tc.volume)
+			storedAt := b.TimeUTC.Add(70 * time.Second)
+			table.rows[key(b.TimeUTC, b.Symbol, b.Venue)] = storedRow{retrieved: storedAt, batch: tc.batch}
+			observed := kstAt(t, day+" "+tc.observed)
+			w, _ := NewPGWriter(table, calendar(t), clockAt(observed.Add(time.Second)))
+			got, err := w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{b}, Revise: true}, "fillwire-minutes-kr-r")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.RevisionsInserted != tc.wantRev || got.RevisionsOffered != tc.wantOffer || got.AlreadyPresent != 1 {
+				t.Fatalf("result %+v, want revisions %d offered %d", got, tc.wantRev, tc.wantOffer)
+			}
+			if tc.wantRev == 1 {
+				rev := table.revisions[key(b.TimeUTC, b.Symbol, b.Venue)]
+				if rev[6] != "100.5" || !rev[9].(time.Time).Equal(observed.Add(time.Second)) || !rev[10].(time.Time).Equal(observed) {
+					t.Fatalf("revision args %v", rev)
+				}
+			}
+		})
+	}
+}
+
+func TestRevisionNeedsReviseFlagAndOlderReceipt(t *testing.T) {
+	table := newFakeTable()
+	b := bar(t, VenueKRX, "2026-11-30 08:59:00", marketminute.SegmentUnknown, "5")
+	observed := kstAt(t, "2026-11-30 09:10:00")
+	table.rows[key(b.TimeUTC, b.Symbol, b.Venue)] = storedRow{retrieved: observed.Add(time.Second), batch: "x"}
+	w, _ := NewPGWriter(table, calendar(t), clockAt(observed))
+	got, _ := w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{b}, Revise: true}, "b")
+	if got.RevisionsInserted != 0 || got.RevisionsOffered != 1 {
+		t.Fatalf("receipt after the observation must not be revised: %+v", got)
+	}
+	table.rows[key(b.TimeUTC, b.Symbol, b.Venue)] = storedRow{retrieved: observed.Add(-time.Minute), batch: "x"}
+	got, _ = w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{b}}, "b")
+	if got.RevisionsOffered != 0 {
+		t.Fatalf("a read without Revise (websocket) offered a revision: %+v", got)
+	}
+	got, _ = w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{b}, Revise: true}, "b")
+	if got.RevisionsInserted != 1 {
+		t.Fatalf("first revision: %+v", got)
+	}
+	got, _ = w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{b}, Revise: true}, "b")
+	if got.RevisionsInserted != 0 || got.RevisionsOffered != 1 {
+		t.Fatalf("second revision must hit ON CONFLICT: %+v", got)
+	}
+}
+
+func TestFailureRollsBackTheWholeRead(t *testing.T) {
+	table := newFakeTable()
+	table.failOn = "kr_auction_minute_revisions"
+	b := bar(t, VenueKRX, "2026-11-30 15:30:00", marketminute.SegmentUnknown, "5")
+	fresh := bar(t, VenueKRX, "2026-11-30 15:31:00", marketminute.SegmentUnknown, "5")
+	observed := kstAt(t, "2026-11-30 15:40:00")
+	table.rows[key(b.TimeUTC, b.Symbol, b.Venue)] = storedRow{retrieved: observed.Add(-time.Hour), batch: "x"}
+	w, _ := NewPGWriter(table, calendar(t), clockAt(observed))
+	if _, err := w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{fresh, b}, Revise: true}, "b"); err == nil {
+		t.Fatal("want error")
+	}
+	if table.rollbacks != 1 || table.commits != 0 {
+		t.Fatalf("rollbacks %d commits %d", table.rollbacks, table.commits)
+	}
+	if _, ok := table.rows[key(fresh.TimeUTC, fresh.Symbol, fresh.Venue)]; ok {
+		t.Fatal("a bar of the failed read was committed")
+	}
+}
+
+func TestValidateReadRefusesVenueAndSessionMixing(t *testing.T) {
+	good := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
+	mutate := map[string]func(*marketminute.Bar){
+		"NXT label on KRX":      func(b *marketminute.Bar) { b.SessionSegment = marketminute.SegmentNXTOverlap },
+		"KRX label on NTX":      func(b *marketminute.Bar) { b.Venue = VenueNTX },
+		"US venue":              func(b *marketminute.Bar) { b.Venue = "NASD"; b.SessionSegment = marketminute.SegmentUnknown },
+		"source":                func(b *marketminute.Bar) { b.Source = "TOSS" },
+		"not a minute":          func(b *marketminute.Bar) { b.TimeUTC = b.TimeUTC.Add(time.Second) },
+		"session date not KST":  func(b *marketminute.Bar) { b.SessionDate = b.SessionDate.AddDate(0, 0, -1) },
+		"zero price":            func(b *marketminute.Bar) { b.Low = "0" },
+		"negative value":        func(b *marketminute.Bar) { b.Value = strp("-1") },
+		"bad symbol":            func(b *marketminute.Bar) { b.Symbol = "5930" },
+		"unparseable volume":    func(b *marketminute.Bar) { b.Volume = "x" },
+		"US label on KRX venue": func(b *marketminute.Bar) { b.SessionSegment = marketminute.SegmentUSRegular },
+	}
+	for name, change := range mutate {
+		t.Run(name, func(t *testing.T) {
+			b := good
+			change(&b)
+			if err := ValidateRead([]marketminute.Bar{b}); !errors.Is(err, ErrRefused) {
+				t.Fatalf("want refusal, got %v", err)
+			}
+		})
+	}
+	other := good
+	other.Venue, other.SessionSegment = VenueNTX, marketminute.SegmentNXTOverlap
+	if err := ValidateRead([]marketminute.Bar{good, other}); !errors.Is(err, ErrRefused) {
+		t.Fatalf("a read mixing KRX and NTX must be refused, got %v", err)
+	}
+	if err := ValidateRead([]marketminute.Bar{good}); err != nil {
+		t.Fatal(err)
+	}
+	table := newFakeTable()
+	w, _ := NewPGWriter(table, calendar(t), nil)
+	if _, err := w.WriteRead(context.Background(), Read{Bars: []marketminute.Bar{good, other}}, "b"); !errors.Is(err, ErrRefused) || table.began != 0 {
+		t.Fatalf("refused read reached the database: %v began=%d", err, table.began)
+	}
+}
+
+func TestShadowLineIsTheInsertRow(t *testing.T) {
+	var out bytes.Buffer
+	retrieved := time.Date(2026, 11, 30, 1, 2, 3, 400000000, time.UTC)
+	s := NewShadowWriter(&out, clockAt(retrieved))
+	b := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
+	nullValue := b
+	nullValue.TimeUTC = nullValue.TimeUTC.Add(time.Minute)
+	nullValue.Value = nil
+	got, err := s.WriteRead(context.Background(), Read{Bars: []marketminute.Bar{b, nullValue}}, "fillwire-minutes-kr-z")
+	if err != nil || got.WouldWrite != 2 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"time_utc":"2026-11-30T01:00:00Z","session_date_kst":"2026-11-30","symbol":"005930","venue":"KRX","session_segment":"KRX_REGULAR","source":"KIS","open":"100","high":"101","low":"99","close":"100.5","volume":"1","value":"1000","retrieved_at":"2026-11-30T01:02:03.4Z","batch_id":"fillwire-minutes-kr-z"}
+{"time_utc":"2026-11-30T01:01:00Z","session_date_kst":"2026-11-30","symbol":"005930","venue":"KRX","session_segment":"KRX_REGULAR","source":"KIS","open":"100","high":"101","low":"99","close":"100.5","volume":"1","value":null,"retrieved_at":"2026-11-30T01:02:03.4Z","batch_id":"fillwire-minutes-kr-z"}
+`
+	if out.String() != want {
+		t.Fatalf("shadow lines\n got %s\nwant %s", out.String(), want)
+	}
+}
+
+func TestBatchIDShape(t *testing.T) {
+	id := NewBatchID(BatchPrefixREST, time.Date(2026, 11, 30, 4, 15, 0, 0, time.UTC))
+	if !strings.HasPrefix(id, "fillwire-minutes-kr-20261130T041500Z-") || len(id) != len("fillwire-minutes-kr-20261130T041500Z-")+8 {
+		t.Fatalf("batch id %q", id)
+	}
+	for _, prefix := range []string{BatchPrefixREST, BatchPrefixWS} {
+		lower := strings.ToLower(NewBatchID(prefix, time.Now()))
+		if strings.Contains(lower, "backfill") || strings.HasPrefix(lower, "promote-") || strings.HasPrefix(lower, "session-minutes") {
+			t.Fatalf("batch prefix %q collides with an excluded or Python prefix", prefix)
+		}
+	}
+}
+
+func TestParseModeDefaultsOff(t *testing.T) {
+	for raw, want := range map[string]Mode{"": ModeOff, "off": ModeOff, "dry": ModeDry, "shadow": ModeShadow, "write": ModeWrite} {
+		if got, err := ParseMode(raw); err != nil || got != want {
+			t.Fatalf("ParseMode(%q) = %v, %v", raw, got, err)
+		}
+	}
+	if _, err := ParseMode("WRITE"); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+}
