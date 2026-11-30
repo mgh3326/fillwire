@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 func load(t *testing.T, path string) []Row {
@@ -28,8 +30,8 @@ func load(t *testing.T, path string) []Row {
 func TestRecordedSessions(t *testing.T) {
 	fw := load(t, "testdata/fillwire.jsonl")
 	py := load(t, "testdata/python.jsonl")
-	report := Compare(fw, py)
-	if report.Verdict != Block {
+	report := Compare(fw, py, Options{})
+	if report.Verdict != Reported {
 		t.Fatalf("verdict %s %v", report.Verdict, report.Reasons)
 	}
 	if report.OHLCVMismatch != 1 || report.ValueMismatch != 1 || report.Matched != 7 {
@@ -54,19 +56,19 @@ func TestRecordedSessions(t *testing.T) {
 
 func TestPassAndInconclusive(t *testing.T) {
 	fw := load(t, "testdata/fillwire.jsonl")
-	if got := Compare(fw, fw); got.Verdict != Pass || got.Matched != 9 {
+	if got := Compare(fw, fw, Options{}); got.Verdict != Reported || got.Matched != 9 {
 		t.Fatalf("self compare %+v", got)
 	}
-	if got := Compare(fw, nil); got.Verdict != Inconclusive || got.Reasons[0] != "python_rows_empty" {
+	if got := Compare(fw, nil, Options{}); got.Verdict != Inconclusive || got.Reasons[0] != "python_rows_empty" {
 		t.Fatalf("empty python %+v", got)
 	}
 	other := Filter(load(t, "testdata/python.jsonl"), "2026-11-28", "2026-11-28", nil, nil)
-	if got := Compare(fw, other); got.Verdict != Inconclusive {
+	if got := Compare(fw, other, Options{}); got.Verdict != Inconclusive {
 		t.Fatalf("no overlap %+v", got)
 	}
 }
 
-func TestOneSidedSessionBlocks(t *testing.T) {
+func TestOneSidedSessionIsReported(t *testing.T) {
 	fw := load(t, "testdata/fillwire.jsonl")
 	py := Filter(fw, "2026-11-27", "2026-11-27", map[string]bool{"005930": true}, nil)
 	var krxOnly []Row
@@ -75,8 +77,8 @@ func TestOneSidedSessionBlocks(t *testing.T) {
 			krxOnly = append(krxOnly, r)
 		}
 	}
-	got := Compare(fw, krxOnly)
-	if got.Verdict != Block || !strings.Contains(strings.Join(got.Reasons, ","), "one_sided_sessions=1") {
+	got := Compare(fw, krxOnly, Options{})
+	if got.Verdict != Reported || !strings.Contains(strings.Join(got.Reasons, ","), "one_sided_sessions=1") {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -93,13 +95,13 @@ func TestDecodeRefusesIncompleteRows(t *testing.T) {
 	}
 }
 
-func TestLabelDifferenceBlocks(t *testing.T) {
+func TestLabelDifferenceIsReported(t *testing.T) {
 	fw := load(t, "testdata/fillwire.jsonl")
 	relabelled := make([]Row, len(fw))
 	copy(relabelled, fw)
 	relabelled[0].SessionSegment = "UNKNOWN"
-	got := Compare(fw, relabelled)
-	if got.Verdict != Block || got.OHLCVMismatch != 1 || got.Sessions[0].Mismatches[0].Fields[0] != "session_segment" {
+	got := Compare(fw, relabelled, Options{})
+	if got.Verdict != Reported || got.OHLCVMismatch != 1 || got.Sessions[0].Mismatches[0].Fields[0] != "session_segment" {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -115,8 +117,8 @@ func TestRepeatedShadowLinesCountOnce(t *testing.T) {
 			repeated = append(repeated, r)
 		}
 	}
-	got := Compare(repeated, fw)
-	if got.Verdict != Pass || got.FillwireDuplicates != 29*len(fw) || got.FillwireLatency.Count != len(fw) || got.FillwireLatency.Max != 11 || got.Sessions[0].FillwireRows != 6 {
+	got := Compare(repeated, fw, Options{})
+	if got.Verdict != Reported || got.FillwireDuplicates != 29*len(fw) || got.FillwireLatency.Count != len(fw) || got.FillwireLatency.Max != 11 || got.Sessions[0].FillwireRows != 6 {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -140,8 +142,65 @@ func TestVolumeAndValueDifferenceCountsInBoth(t *testing.T) {
 	copy(other, fw)
 	other[0].Volume = "999"
 	other[0].Value = nil
-	got := Compare(fw, other)
+	got := Compare(fw, other, Options{})
 	if got.OHLCVMismatch != 1 || got.ValueMismatch != 1 || len(got.Sessions[0].Mismatches[0].Fields) != 2 {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// With a calendar each session gets its expected labelled minutes: coverage
+// and the gaps no poll recovered. 2026-11-27 is a Friday trading day: KRX has
+// 390 KRX_REGULAR + 240 KRX_AFTER minutes, NTX 50 + 380 + 240.
+func TestCoverageAgainstExpectedMinutes(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := Filter(load(t, "testdata/fillwire.jsonl"), "2026-11-27", "2026-11-27", nil, nil)
+	py := Filter(load(t, "testdata/python.jsonl"), "2026-11-27", "2026-11-27", nil, nil)
+	got := Compare(fw, py, Options{Calendar: calendar})
+	if got.Verdict != Reported {
+		t.Fatalf("%+v", got)
+	}
+	want := map[string][3]int{ // expected, fillwire, python
+		"KRX/KRX_AFTER":   {240, 0, 0},
+		"KRX/KRX_REGULAR": {390, 6, 6},
+		"NTX/NXT_OVERLAP": {380, 3, 2},
+		"NTX/NXT_POST":    {240, 0, 0},
+		"NTX/NXT_PRE":     {50, 0, 0},
+	}
+	if len(got.Coverage) != len(want) {
+		t.Fatalf("coverage %+v", got.Coverage)
+	}
+	for _, c := range got.Coverage {
+		w := want[c.Venue+"/"+c.Segment]
+		if c.Expected != w[0] || c.Fillwire != w[1] || c.Python != w[2] {
+			t.Fatalf("coverage %+v, want %v", c, w)
+		}
+	}
+	krx := got.Sessions[0]
+	if krx.Expected != 630 || krx.FillwireMissingExpected != 624 || krx.PythonMissingExpected != 624 {
+		t.Fatalf("krx session %+v", krx)
+	}
+	// A calendar makes a coverage report possible without any reference.
+	if alone := Compare(fw, nil, Options{Calendar: calendar}); alone.Verdict != Reported {
+		t.Fatalf("subject-only coverage report: %+v", alone)
+	}
+	closed, _ := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-11-27"]}`))
+	if got := Compare(fw, py, Options{Calendar: closed}); got.Sessions[0].Expected != 0 || len(got.Coverage) != 0 {
+		t.Fatalf("a closed day expects nothing: %+v", got.Sessions[0])
+	}
+}
+
+// A first receipt later than LateAfter is a gap a later poll recovered.
+func TestLateReceiptsCountRecoveredGaps(t *testing.T) {
+	fw := load(t, "testdata/fillwire.jsonl")
+	fw[0].RetrievedAt = fw[0].TimeUTC.Add(20 * time.Minute)
+	got := Compare(fw, load(t, "testdata/python.jsonl"), Options{LateAfter: 10 * time.Minute})
+	if got.FillwireLateReceipts != 1 || got.PythonLateReceipts != 0 || got.Sessions[0].FillwireLateReceipts != 1 {
+		t.Fatalf("%+v", got)
+	}
+	if got := Compare(fw, load(t, "testdata/python.jsonl"), Options{LateAfter: 30 * time.Minute}); got.FillwireLateReceipts != 0 {
+		t.Fatalf("threshold ignored: %+v", got)
 	}
 }

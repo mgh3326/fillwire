@@ -1,6 +1,12 @@
-// Package krcomparecmd is kr-minute-compare (hk 7492): fillwire's KR minute
-// rows against the rows auto_trader's Python session-minutes collector wrote
-// for the same days.
+// Package krcomparecmd is kr-minute-compare (hk 7492): a quality report of
+// fillwire's KR minute rows (decision/2026-11-30/at-market-data-to-fillwire
+// §9): coverage of the expected labelled minutes (-calendar), receipt latency
+// after close, accuracy against a KIS REST-confirmed reference, and gap
+// recovery. The reference ("python" side) is auto_trader's collector rows by
+// default, or fillwire's own REST rows (-python-batch-prefix
+// fillwire-minutes-kr-) when the subject is the websocket writer
+// (-fillwire-batch-prefix fillwire-ws-kr-). A difference from the reference
+// is reported, not a failure.
 //
 //	kr-minute-compare -from 2026-11-30 [-to 2026-11-30] [-symbols 005930,000660] \
 //	    (-fillwire-jsonl SHADOW.jsonl | -fillwire-db) (-python-jsonl FILE | -python-db) \
@@ -12,9 +18,8 @@
 // The Python side is normally the table, rows whose batch_id starts with
 // session-minutes-kr-. Database reads run in one READ ONLY transaction.
 //
-// Exit 0 PASS, 3 BLOCK (a matched minute differs, or a session is one-sided),
-// 4 INCONCLUSIVE (a side is empty or nothing matched), 1 read failure,
-// 2 usage.
+// Exit 0 REPORTED, 4 INCONCLUSIVE (no subject rows, or neither an overlap
+// with the reference nor a calendar), 1 read failure, 2 usage.
 package krcomparecmd
 
 import (
@@ -30,24 +35,25 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/mgh3326/fillwire/internal/krcompare"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 // Exit codes.
 const (
-	ExitPass         = 0
+	ExitReported     = 0
 	ExitReadFailed   = 1
 	ExitUsage        = 2
-	ExitBlock        = 3
 	ExitInconclusive = 4
 )
 
-// Batch prefixes of the two writers.
+// Default batch prefixes: the Python collector as reference, every fillwire
+// writer as subject.
 const (
 	PythonBatchPrefix   = "session-minutes-kr-"
 	FillwireBatchPrefix = "fillwire-"
 )
 
-const usage = "usage: kr-minute-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-symbols A,B] [-venues KRX,NTX] (-fillwire-jsonl FILE | -fillwire-db) (-python-jsonl FILE | -python-db) [-dsn-env NAME]\n"
+const usage = "usage: kr-minute-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-symbols A,B] [-venues KRX,NTX] [-calendar FILE] [-late-after DURATION] [-fillwire-batch-prefix P] [-python-batch-prefix P] (-fillwire-jsonl FILE | -fillwire-db) (-python-jsonl FILE | -python-db) [-dsn-env NAME]\n"
 
 const selectSQL = `SELECT time_utc, session_date_kst::text, symbol, venue, session_segment, source,
        open::text, high::text, low::text, close::text, volume::text, value::text, retrieved_at, batch_id
@@ -61,6 +67,10 @@ type options struct {
 	from, to      string
 	symbols       string
 	venues        string
+	calendar      string
+	lateAfter     time.Duration
+	fwPrefix      string
+	pyPrefix      string
 	fillwireJSONL string
 	fillwireDB    bool
 	pythonJSONL   string
@@ -82,6 +92,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&opts.pythonJSONL, "python-jsonl", "", "Python rows exported as JSONL in the same shape")
 	flags.BoolVar(&opts.pythonDB, "python-db", false, "Python rows: research.kr_candles_1m rows with a session-minutes-kr- batch")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", "", "environment variable holding the Postgres DSN for -*-db")
+	flags.StringVar(&opts.calendar, "calendar", "", "market-tap calendar JSON: report coverage of the expected labelled minutes")
+	flags.DurationVar(&opts.lateAfter, "late-after", krcompare.DefaultLateAfter, "post-close latency past which a first receipt counts as a recovered gap")
+	flags.StringVar(&opts.fwPrefix, "fillwire-batch-prefix", FillwireBatchPrefix, "subject rows: batch_id prefix (DB and JSONL), e.g. fillwire-ws-kr- for websocket bars")
+	flags.StringVar(&opts.pyPrefix, "python-batch-prefix", PythonBatchPrefix, "reference rows: batch_id prefix (DB and JSONL), e.g. fillwire-minutes-kr- for fillwire REST rows")
 	if err := flags.Parse(args); err != nil {
 		fmt.Fprint(stderr, usage)
 		return ExitUsage
@@ -97,6 +111,24 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if (opts.fillwireDB || opts.pythonDB) && (opts.dsnEnv == "" || os.Getenv(opts.dsnEnv) == "") {
 		fmt.Fprintln(stderr, "kr-minute-compare: a -*-db side needs -dsn-env naming a set variable")
 		return ExitUsage
+	}
+	if opts.lateAfter <= 0 || opts.fwPrefix == "" || opts.pyPrefix == "" {
+		fmt.Fprint(stderr, usage)
+		return ExitUsage
+	}
+	compareOptions := krcompare.Options{LateAfter: opts.lateAfter}
+	if opts.calendar != "" {
+		data, err := os.ReadFile(opts.calendar)
+		if err != nil {
+			fmt.Fprintln(stderr, "kr-minute-compare: calendar unreadable")
+			return ExitUsage
+		}
+		calendar, err := marketminute.LoadCalendar(data)
+		if err != nil {
+			fmt.Fprintf(stderr, "kr-minute-compare: %v\n", err)
+			return ExitUsage
+		}
+		compareOptions.Calendar = calendar
 	}
 	symbols := map[string]bool{}
 	var symbolList []string
@@ -147,32 +179,28 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return nil, err
 		}
-		return krcompare.Filter(rows, opts.from, opts.to, symbols, venues), nil
+		return krcompare.FilterBatch(krcompare.Filter(rows, opts.from, opts.to, symbols, venues), prefix), nil
 	}
-	fillwire, err := load(opts.fillwireJSONL, opts.fillwireDB, FillwireBatchPrefix)
+	fillwire, err := load(opts.fillwireJSONL, opts.fillwireDB, opts.fwPrefix)
 	if err != nil {
 		fmt.Fprintf(stderr, "kr-minute-compare: fillwire side: %v\n", err)
 		return ExitReadFailed
 	}
-	python, err := load(opts.pythonJSONL, opts.pythonDB, PythonBatchPrefix)
+	python, err := load(opts.pythonJSONL, opts.pythonDB, opts.pyPrefix)
 	if err != nil {
 		fmt.Fprintf(stderr, "kr-minute-compare: python side: %v\n", err)
 		return ExitReadFailed
 	}
-	report := krcompare.Compare(fillwire, python)
+	report := krcompare.Compare(fillwire, python, compareOptions)
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
 		return ExitReadFailed
 	}
-	switch report.Verdict {
-	case krcompare.Pass:
-		return ExitPass
-	case krcompare.Block:
-		return ExitBlock
-	default:
-		return ExitInconclusive
+	if report.Verdict == krcompare.Reported {
+		return ExitReported
 	}
+	return ExitInconclusive
 }
 
 func validDate(raw string) bool {

@@ -1,9 +1,10 @@
 # KIS KR 분봉 DB 기록기 (hk 7492)
 
-결정 hk:doc `decision/2026-11-30/at-market-data-to-fillwire` §1·§3·§4 에 따라 KIS 국내 분봉을
-fillwire 가 `research.kr_candles_1m` 에 직접 씁니다. 기존 auto_trader Python 수집기
-(`app/services/research_candles/session_minutes_collector.py`, auto_trader@e6f8cd27b)와 저장 규칙이
-같고, 두 기록기를 나란히 돌려 비교한 뒤 Python 수집기를 끕니다. 모든 기록 경로는 **기본 꺼짐**입니다.
+결정 hk:doc `decision/2026-11-30/at-market-data-to-fillwire` §1·§3·§4·§9·§10 에 따라 KIS 국내 분봉을
+fillwire 가 `research.kr_candles_1m` 에 직접 씁니다. 저장 규칙(마감 봉, `ON CONFLICT DO NOTHING`, 최초 수신,
+세션 라벨, 출처)은 기존 auto_trader Python 수집기(`app/services/research_candles/session_minutes_collector.py`,
+auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Python 과 같을 필요는 없습니다(§9: 웹소켓으로
+더 빠른 확정, 누락 복구). 품질을 확인한 뒤 Python 수집기를 정리합니다(§10). 모든 기록 경로는 **기본 꺼짐**입니다.
 
 두 원천이 있습니다.
 
@@ -109,39 +110,49 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 - 분봉 설정이 잘못되었거나 분봉을 시작하지 못하면(키 누락, 역할 불일치, 달력 읽기 실패, DB 접속 실패) 오류
   로그를 남기고 분봉만 끈 채 기록기와 공유 구독 예산은 그대로 돕니다. 모듈이 다시 시작될 때 다시 시도합니다.
 
-## 비교: `kr-minute-compare`
+## 품질 보고: `kr-minute-compare`
+
+결정 §9: fillwire 는 Python 수집기와 같을 필요가 없습니다. 이 도구는 fillwire 행의 **품질**을 보고하며,
+기준(reference)과 다른 점은 그 자체로 실패가 아닙니다.
 
 ```sh
-kr-minute-compare -from 2026-12-01 -fillwire-jsonl /var/lib/fillwire/kr-shadow.jsonl \
+kr-minute-compare -from 2026-12-01 -calendar /etc/fillwire/market-tap-calendar.json \
+  -fillwire-jsonl /var/lib/fillwire/kr-shadow.jsonl \
   -python-db -dsn-env AT_MARKETDATA_WRITER_DSN
 ```
 
-같은 날짜(KST `session_date_kst`)·종목·venue 의 분을 `(time_utc, symbol, venue)` 로 맞춰 봅니다.
-
-- OHLCV·`session_segment` 불일치, `value` 불일치(NULL 대 숫자 포함)를 분 단위로 셉니다(숫자 비교).
-- 각 쪽은 먼저 분마다 `retrieved_at` 이 가장 이른 한 행으로 줄입니다. REST shadow 파일은 다시 읽은 분을
-  폴마다 다시 적으므로, 첫 줄만 표에 남을 행입니다. 버린 줄 수는 `*_duplicates` 입니다.
-- 수신 지연: 양쪽의 `retrieved_at - (time_utc + 1분)` p50/p95/max 와, 맞춘 분의 fillwire − Python 차이.
-- 공백: 한쪽에만 있는 분, 각자 행 사이의 빠진 분(라벨 있는 세션 안에서).
-- `-venues KRX` 로 venue 를 좁힐 수 있습니다. `nxt_eligible` 원천 없이 돈 fillwire 실행은 NTX 를 읽지
-  않으므로(`nxt_source: unavailable`), 그 날은 `-venues KRX` 로 비교합니다.
-- 종료 코드: 0 PASS, 3 BLOCK(맞춘 분의 불일치 또는 한쪽에만 있는 세션), 4 INCONCLUSIVE(한쪽이 비었거나
-  맞춘 분이 없음), 1 읽기 실패, 2 사용법.
+- **커버리지**(`-calendar`): venue·세션 라벨별로 그날 라벨이 붙는 분(기대 봉) 대비 행 수와 비율, 세션마다 끝내
+  채워지지 않은 기대 분(`*_missing_expected`). 체결이 없는 분은 어느 원천에도 없을 수 있으므로 비율은 참고값입니다.
+- **마감 후 지연**: 분마다 가장 이른 `retrieved_at` 기준 `retrieved_at - (time_utc + 1분)` 의 p50/p95/max 와,
+  맞춘 분의 fillwire − 기준 차이. REST shadow 파일은 다시 읽은 분을 폴마다 다시 적으므로 첫 줄만 셉니다
+  (`*_duplicates`).
+- **정확성**: KIS REST 로 확정된 기준 행과 `(time_utc, symbol, venue)` 로 맞춰 OHLCV·`session_segment`·`value`
+  차이를 셉니다(숫자 비교, NULL 대 숫자 포함, 한 분이 두 합계에 모두 들어갈 수 있음). 기준은 기본으로 Python
+  수집기 행(`batch_id` `session-minutes-kr-`)이고, `-python-batch-prefix fillwire-minutes-kr-` 로 fillwire 자신의
+  REST 행을 기준으로 삼을 수 있습니다. 웹소켓 봉은 `-fillwire-batch-prefix fillwire-ws-kr-` 와 함께 REST 행에 대어
+  봅니다.
+- **누락 복구**: 첫 수신이 마감 후 `-late-after`(기본 10분)보다 늦은 분(다음 폴이 아니라 뒤의 폴이 채운 분,
+  `*_late_receipts`), 그리고 커버리지의 끝내 빠진 분.
+- 한쪽에만 있는 분·세션, 각자 행 사이의 빠진 분도 목록으로 남깁니다. `-venues KRX` 로 venue 를 좁힐 수
+  있습니다(`nxt_eligible` 원천 없이 돈 실행은 NTX 를 읽지 않음).
+- 종료 코드: 0 REPORTED, 4 INCONCLUSIVE(fillwire 행이 없거나, 기준과 겹치는 분도 달력도 없음), 1 읽기 실패,
+  2 사용법. `reasons` 는 볼 거리 목록이며 실패가 아닙니다.
 - DB 읽기는 READ ONLY 트랜잭션입니다. 두 기록기가 같은 표에 쓰는 동안에는 분마다 한 행만 남으므로,
-  fillwire 쪽은 shadow JSONL 로 비교합니다. Python 쪽은 표에서 `batch_id` 가 `session-minutes-kr-` 로
-  시작하는 행입니다(`-python-jsonl` 로 내보낸 파일도 됨).
+  fillwire 쪽은 shadow JSONL 로 봅니다.
 
 ## 전환 런북
 
 1. **shadow.** `market-tap -kr-writer shadow -kr-writer-out …` 와 (선택) `minute_bars = "shadow"` 로
    하루 이상 돌리고, Python 수집기는 그대로 둡니다.
-2. **비교.** 거래일마다 `kr-minute-compare -fillwire-jsonl <shadow> -python-db` 를 돌립니다. shadow 를
-   DSN 없이 돌렸고 대상 응답에 `nxt_eligible` 이 없으면 `-venues KRX` 를 붙입니다. BLOCK 이면
-   전환하지 않고 원인을 기록합니다. 지연과 공백은 판정이 아니라 참고 수치입니다.
+2. **품질 확인.** 거래일마다 `kr-minute-compare -calendar … -fillwire-jsonl <shadow> -python-db` 로
+   커버리지·마감 후 지연·REST 확정값 대비 정확성·누락 복구를 봅니다. shadow 를 DSN 없이 돌렸고 대상 응답에
+   `nxt_eligible` 이 없으면 `-venues KRX` 를 붙입니다. 전환 기준은 Python 과 같은지가 아니라 이 품질
+   수치입니다(결정 §9). 정확성 차이는 원인을 기록합니다.
 3. **write.** hk 7488 역할이 생긴 뒤 `-kr-writer write -kr-writer-dsn-env …` 로 켭니다. Python 과 같은
    표에 함께 쓰는 동안은 먼저 쓴 쪽이 남습니다. 첫 거래일에 `market-tap kr writer` 로그의 `inserted`
    가 0보다 큰지, `research.kr_candles_1m` 에 `batch_id LIKE 'fillwire-minutes-kr-%'` 행이 있는지 확인합니다.
-4. **Python 끄기.** auto_trader 쪽에서 Python 수집기를 끄는 것은 auto_trader 저장소의 작업입니다.
+4. **Python 정리.** 품질이 확인되면 auto_trader 저장소에서 KR Python 수집기·Dagu 잡·코드를 정리합니다(결정
+   §10). 테이블·읽기 경로·계약은 AT 에 남습니다.
 5. **되돌리기.** `-kr-writer off`(또는 플래그 제거)와 `minute_bars = "off"` 로 끄고 Python 수집기를 다시
    켭니다. 이미 쓴 행은 지우지 않습니다(역할에 DELETE 가 없음). `batch_id` 접두어로 구분됩니다.
 
