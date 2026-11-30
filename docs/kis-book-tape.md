@@ -1,7 +1,7 @@
 # kis_book_tape — KIS 호가·체결 기록기 (opt-in)
 
 `[kis_book_tape]`는 KIS 웹소켓의 국내 호가(`H0STASP0`)·체결(`H0STCNT0`)과
-해외(미국) 호가(`HDFSASP0`)·체결(`HDFSCNT0`) 프레임을 UTC 일별 JSONL
+NXT 호가(`H0NXASP0`), 해외(미국) 호가(`HDFSASP0`)·체결(`HDFSCNT0`) 프레임을 UTC 일별 JSONL
 증거 파일로 기록하는 serve 모듈입니다. 기본값은 꺼짐이며 주문 경로가
 없습니다.
 
@@ -39,19 +39,27 @@
    필요한데 슬롯이 하나면 호가만 등록됩니다.
 
 따라서 상한 설정은 `fills + books + 안전 + 승격 종목 수×2 + 선물옵션
-고정 등록 수 + 기록 종목 수×2` 이상이어야 모든 등록이 들어갑니다.
+고정 등록 수 + 기록 종목 수×2 + NXT 대상 수` 이상이어야 모든 등록이 들어갑니다.
 serve 시작 시 이 예산을 한 번에 확보해 두므로(futures 활성·실서버일 때
 선물옵션 등록분도 예약) 나중에 뜨는 레인이 이미 기록 중인 구독을 강등해
 밀어내지 않습니다.
+
+NXT 호가는 평일 08:00–08:50 및 15:40–20:00 KST에 대상당 슬롯
+하나를 더 사용합니다(종료 시각 제외). 우선순위는 -1이며 나머지 기록
+구독보다 낮습니다. 예산이 부족한 NXT 구독은 다음 창에서 다시 시도하고,
+창이 닫히면 등록을 해제해 슬롯을 돌려줍니다. NXT 호가는 같은
+`kis-book/<UTC 날짜>/kr.jsonl`에 `venue: "NXT"`로 기록합니다.
+[공식 KIS 샘플](https://github.com/koreainvestment/open-trading-api/blob/f098dc73cd418042d74f3c09c8dc6b80ee50f6a0/examples_llm/domestic_stock/asking_price_nxt/asking_price_nxt.py)은
+`H0NXASP0`와 65개 필드의 순서를 정의합니다.
 
 ## 대상 목록
 
 `targets_file` 또는 `targets_url` 중 정확히 하나를 설정합니다.
 
 - `targets_file`: 로컬 JSON 파일
-  `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},
+  `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX","nxt_eligible":true},
   {"market":"us","symbol":"BRK.B","venue":"NYSE"}]}`. KR 심볼은 6자리,
-  `venue`는 `KRX`만 허용(NXT 제외). US 심볼은 DB 점 표기를 쓰며 실시간
+  `venue`는 `KRX`이며 `nxt_eligible: true`인 종목에 NXT 호가도 추가합니다. US 심볼은 DB 점 표기를 쓰며 실시간
   키(`DNYSBRK/B`처럼 `D`+venue+KIS 표기)로 변환됩니다.
 - `targets_url`: auto_trader의 research-minutes 대상 엔드포인트
   `/trading/api/research-minutes/targets?market=kr`와 `?market=us`를 각각
@@ -66,7 +74,8 @@ serve 시작 시 이 예산을 한 번에 확보해 두므로(futures 활성·�
     (`{"NVDA":"NASD","BRK.B":"NYSE"}`, venue는 `NASD|NYSE|AMEX`). 맵에
     없는 US 심볼은 경고를 남기고 건너뜁니다. KR 종목은 `KRX`로 고정됩니다.
   - 응답은 실제 `targets_report` 스키마(`targeted_symbols` 배열)와 정적
-    파일과 같은 `targets` 배열 둘 다 받습니다. 잘못된 스키마는 설정 오류로
+    파일과 같은 `targets` 배열 둘 다 받습니다. `targeted_symbols`와 함께
+    제공되는 `nxt_eligible` 종목 배열을 사용합니다. 잘못된 스키마는 설정 오류로
     간주해 영구 실패하고, 전송/5xx 오류만 재시도합니다.
 
 ## 설정

@@ -155,6 +155,7 @@ type endpointPayload struct {
 	Market          string   `json:"market"`
 	Targets         []Target `json:"targets"`
 	TargetedSymbols []string `json:"targeted_symbols"`
+	NXTEligible     []string `json:"nxt_eligible"`
 }
 
 func decodeEndpointTargets(data []byte, market string, usVenues map[string]string, warn func(string, ...any)) ([]Target, error) {
@@ -173,12 +174,16 @@ func decodeEndpointTargets(data []byte, market string, usVenues map[string]strin
 	if doc.Market != "" && doc.Market != market {
 		return nil, fmt.Errorf("%w: targets response market %q, requested %s", ErrTargetsInvalid, doc.Market, market)
 	}
+	eligible := make(map[string]bool, len(doc.NXTEligible))
+	for _, symbol := range doc.NXTEligible {
+		eligible[strings.TrimSpace(symbol)] = true
+	}
 	out := make([]Target, 0, len(doc.TargetedSymbols))
 	for _, symbol := range doc.TargetedSymbols {
 		symbol = strings.TrimSpace(symbol)
 		switch market {
 		case MarketKR:
-			out = append(out, Target{Market: MarketKR, Symbol: symbol, Venue: "KRX"})
+			out = append(out, Target{Market: MarketKR, Symbol: symbol, Venue: "KRX", NXTEligible: eligible[symbol]})
 		case MarketUS:
 			symbol = DBSymbol(symbol)
 			venue, ok := usVenues[symbol]
@@ -215,10 +220,12 @@ func validateTargets(list []Target) ([]Target, error) {
 		if t.Market == MarketUS {
 			t.Symbol = DBSymbol(t.Symbol)
 		}
-		if seen[t] {
+		identity := t
+		identity.NXTEligible = false
+		if seen[identity] {
 			return nil, fmt.Errorf("%w: duplicate target %s %s %s", ErrTargetsInvalid, t.Market, t.Venue, t.Symbol)
 		}
-		seen[t] = true
+		seen[identity] = true
 		out = append(out, t)
 	}
 	return out, nil

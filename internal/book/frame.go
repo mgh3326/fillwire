@@ -15,8 +15,9 @@ import (
 
 // KIS transaction IDs this package records.
 const (
-	TRBook  = "H0STASP0"
-	TRTrade = "H0STCNT0"
+	TRNXTBook = "H0NXASP0"
+	TRBook    = "H0STASP0"
+	TRTrade   = "H0STCNT0"
 )
 
 // Depth is the number of price levels on each side of an H0STASP0 record.
@@ -111,6 +112,23 @@ type Frame struct {
 //
 // whose payload holds count records of equal width separated by '^'.
 func ParseFrame(raw []byte) (Frame, error) {
+	return parseFrame(raw, false)
+}
+
+// ParseNXTFrame parses only the NXT order book, whose depth fields share the
+// KRX offsets. The official KIS sample defines a 65-field record:
+// https://github.com/koreainvestment/open-trading-api/blob/f098dc73cd418042d74f3c09c8dc6b80ee50f6a0/examples_llm/domestic_stock/asking_price_nxt/asking_price_nxt.py
+func ParseNXTFrame(raw []byte) (Frame, error) {
+	return parseFrame(raw, true)
+}
+
+func parseFrame(raw []byte, nxtOnly bool) (Frame, error) {
+	recorded := func(tr string) bool {
+		if nxtOnly {
+			return tr == TRNXTBook
+		}
+		return tr == TRBook || tr == TRTrade
+	}
 	text := strings.TrimRight(string(raw), "\r\n")
 	if strings.HasPrefix(strings.TrimLeft(text, " \t\r\n"), "{") {
 		return Frame{}, ErrNotRealtime
@@ -119,13 +137,13 @@ func ParseFrame(raw []byte) (Frame, error) {
 	if len(parts) < 4 || (parts[0] != "0" && parts[0] != "1") || parts[1] == "" {
 		// A damaged header that still names a recorded transaction is a
 		// malformed frame, kept as evidence, not noise to ignore.
-		if len(parts) > 1 && (parts[1] == TRBook || parts[1] == TRTrade) {
+		if len(parts) > 1 && recorded(parts[1]) {
 			return Frame{TR: parts[1]}, fmt.Errorf("%w: header %q", ErrMalformed, text)
 		}
 		return Frame{}, ErrNotRealtime
 	}
 	tr := parts[1]
-	if tr != TRBook && tr != TRTrade {
+	if !recorded(tr) {
 		return Frame{TR: tr}, ErrUnsupportedTR
 	}
 	if parts[0] == "1" {
@@ -140,10 +158,13 @@ func ParseFrame(raw []byte) (Frame, error) {
 		return Frame{TR: tr}, fmt.Errorf("%w: %d fields do not split into %d records", ErrMalformed, len(fields), count)
 	}
 	width := len(fields) / count
+	if nxtOnly && width != 65 {
+		return Frame{TR: tr}, fmt.Errorf("%w: NXT book has %d fields per record, want 65", ErrMalformed, width)
+	}
 	frame := Frame{TR: tr}
 	for i := 0; i < count; i++ {
 		record := fields[i*width : (i+1)*width]
-		if tr == TRBook {
+		if tr != TRTrade {
 			parsed, err := parseBook(record)
 			if err != nil {
 				return Frame{TR: tr}, fmt.Errorf("%w: record %d: %v", ErrMalformed, i, err)
