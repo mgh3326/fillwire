@@ -46,8 +46,9 @@ func TestRecordedTradesProduceExactOHLCV(t *testing.T) {
 	slices.Reverse(frames)
 	frames = append(frames, frames[0])
 	s := tradeStream{
-		since:   fixtureMinute,
-		buckets: map[string]map[time.Time]*bucket{"KRW-XRP": {}, "KRW-BTC": {}},
+		since:       fixtureMinute,
+		confirmedAt: fixtureMinute.Add(time.Minute + closeMargin),
+		buckets:     map[string]map[time.Time]*bucket{"KRW-XRP": {}, "KRW-BTC": {}},
 	}
 	for i, frame := range frames {
 		trade, err := decodeTrade(frame, fixtureMinute.Add(time.Duration(i)*time.Second))
@@ -56,7 +57,7 @@ func TestRecordedTradesProduceExactOHLCV(t *testing.T) {
 		}
 		s.add(trade)
 	}
-	_, bar, ok := s.snapshot("KRW-XRP", fixtureMinute, fixtureMinute.Add(time.Minute+closeMargin))
+	_, bar, ok, _ := s.snapshot("KRW-XRP", fixtureMinute, fixtureMinute.Add(time.Minute+closeMargin))
 	want := Bar{
 		Market: "KRW-XRP", Time: fixtureMinute, Open: "1273", High: "1273", Low: "1272",
 		Close: "1272", BaseVolume: "5358.98854325", QuoteVolume: "6818708.08514731",
@@ -95,8 +96,9 @@ func TestReconnectRecoversPartialMinuteAndSkipsNoTrade(t *testing.T) {
 	from := fixtureMinute.Add(-6 * time.Minute)
 	until := fixtureMinute
 	s := tradeStream{
-		since:   fixtureMinute.Add(-2*time.Minute + 30*time.Second),
-		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+		since:       fixtureMinute.Add(-2*time.Minute + 30*time.Second),
+		confirmedAt: fixtureMinute.Add(closeMargin),
+		buckets:     map[string]map[time.Time]*bucket{"KRW-BTC": {}},
 	}
 	// This local bucket is incomplete, so its volume must be discarded.
 	s.add(tradeForRESTMinute(t, fixtureMinute.Add(-2*time.Minute)))
@@ -143,7 +145,7 @@ func tradeForRESTMinute(t *testing.T, at time.Time) trade {
 func TestFailedWriteKeepsUncommittedCursor(t *testing.T) {
 	from := fixtureMinute
 	until := from.Add(time.Minute)
-	s := tradeStream{since: from, buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}}}
+	s := tradeStream{since: from, confirmedAt: until.Add(closeMargin), buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}}}
 	s.add(tradeForRESTMinute(t, from))
 	fetch := func(context.Context, string, time.Time, time.Time) (map[time.Time]Bar, error) {
 		t.Fatal("complete websocket minute should use websocket aggregation")
@@ -237,5 +239,44 @@ func TestCLIDefaultOffReadsNoEnvironment(t *testing.T) {
 	status := RunCLI(nil, func(string) string { t.Fatal("off mode read environment"); return "" }, &stdout, &stderr)
 	if status != 0 || stdout.String() != "upbit-minute: disabled\n" || stderr.Len() != 0 {
 		t.Fatalf("off mode status %d, stdout %q, stderr %q", status, &stdout, &stderr)
+	}
+}
+
+func TestUnconfirmedSocketMinuteUsesREST(t *testing.T) {
+	from := fixtureMinute
+	until := from.Add(time.Minute)
+	eligible := until.Add(closeMargin)
+	state := marketProgress{next: from}
+	s := tradeStream{
+		since: from, confirmedAt: from.Add(30 * time.Second),
+		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+	}
+	s.add(tradeForRESTMinute(t, from))
+	requests := 0
+	fetch := func(_ context.Context, market string, start, end time.Time) (map[time.Time]Bar, error) {
+		requests++
+		if market != "KRW-BTC" || start != from || end != until {
+			t.Errorf("unexpected recovery window %s [%s, %s)", market, start, end)
+		}
+		return map[time.Time]Bar{start: {Source: SourceREST, BaseVolume: "123"}}, nil
+	}
+	writes := 0
+	sink := func(_ context.Context, b Bar) error {
+		writes++
+		if b.Source != SourceREST || b.BaseVolume != "123" {
+			t.Errorf("unconfirmed websocket bucket was used: %+v", b)
+		}
+		return nil
+	}
+	logger := slog.New(slog.DiscardHandler)
+	if err := state.reconcile(t.Context(), &s, fetch, sink, logger, "KRW-BTC", until, eligible, false); err != nil ||
+		state.next != from || requests != 0 || writes != 0 {
+		t.Fatalf("minute finalized while awaiting socket proof: cursor %s, fetches %d, writes %d, error %v",
+			state.next, requests, writes, err)
+	}
+	if err := state.reconcile(t.Context(), &s, fetch, sink, logger, "KRW-BTC", until, eligible.Add(2*time.Second), false); err != nil ||
+		state.next != until || requests != 1 || writes != 1 {
+		t.Fatalf("unconfirmed minute was not recovered: cursor %s, fetches %d, writes %d, error %v",
+			state.next, requests, writes, err)
 	}
 }

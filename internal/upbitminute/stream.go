@@ -13,20 +13,27 @@ import (
 )
 
 type tradeStream struct {
-	mu      sync.Mutex
-	since   time.Time
-	buckets map[string]map[time.Time]*bucket
+	mu          sync.Mutex
+	since       time.Time
+	confirmedAt time.Time
+	buckets     map[string]map[time.Time]*bucket
 }
 
 func (s *tradeStream) add(t trade) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.since.IsZero() {
+		s.since = t.received
+	}
+	if t.received.After(s.confirmedAt) {
+		s.confirmedAt = t.received
+	}
 	at := time.UnixMilli(t.stamp).UTC().Truncate(time.Minute)
 	// Older buckets can be recovered from REST. Bound state during failures
 	// and ignore implausibly future-dated data.
 	if at.Before(t.received.Add(-wsRetention)) || at.After(t.received.Truncate(time.Minute)) {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	buckets, ok := s.buckets[t.market]
 	if !ok {
 		return
@@ -55,11 +62,11 @@ func (s *tradeStream) prune(now time.Time) {
 
 // snapshot reports the first minute the current connection covered completely,
 // retaining that distinction even for a market with no trades.
-func (s *tradeStream) snapshot(market string, from time.Time, now time.Time) (time.Time, Bar, bool) {
+func (s *tradeStream) snapshot(market string, from time.Time, now time.Time) (coverageTo time.Time, bar Bar, hasTrade, awaitingProof bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.since.IsZero() {
-		return now, Bar{}, false
+		return now, Bar{}, false, false
 	}
 	firstPossible := now.Add(-wsRetention)
 	if s.since.After(firstPossible) {
@@ -70,15 +77,21 @@ func (s *tradeStream) snapshot(market string, from time.Time, now time.Time) (ti
 		first = first.Add(time.Minute)
 	}
 	if from.Before(first) {
-		return first, Bar{}, false
+		return first, Bar{}, false, false
+	}
+	// Evidence must arrive through the socket after the close margin. A
+	// half-open connection otherwise looks like an illiquid market.
+	proofDue := from.Add(time.Minute + closeMargin)
+	if s.confirmedAt.Before(proofDue) {
+		return from.Add(time.Minute), Bar{}, false, now.Before(proofDue.Add(2 * time.Second))
 	}
 	if b := s.buckets[market][from]; b != nil {
 		if b.closed.IsZero() {
 			b.closed = now
 		}
-		return from, b.bar(market, from), true
+		return from, b.bar(market, from), true, false
 	}
-	return from, Bar{}, false
+	return from, Bar{}, false, false
 }
 
 func (s *tradeStream) run(ctx context.Context, endpoint string, markets []string, logger *slog.Logger) {
@@ -128,13 +141,13 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 	pingDone := make(chan struct{})
 	go func() {
 		defer close(pingDone)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
+		timer := time.NewTimer(untilPing())
+		defer timer.Stop()
 		for {
 			select {
 			case <-sessionCtx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				pingCtx, stop := context.WithTimeout(sessionCtx, 10*time.Second)
 				err := c.Ping(pingCtx)
 				stop()
@@ -142,15 +155,22 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 					cancel()
 					return
 				}
+				now := time.Now().UTC()
+				s.mu.Lock()
+				if now.After(s.confirmedAt) {
+					s.confirmedAt = now
+				}
+				s.mu.Unlock()
+				timer.Reset(untilPing())
 			}
 		}
 	}()
 	defer func() {
-		s.mu.Lock()
-		s.since = time.Time{}
-		s.mu.Unlock()
 		cancel()
 		<-pingDone
+		s.mu.Lock()
+		s.since, s.confirmedAt = time.Time{}, time.Time{}
+		s.mu.Unlock()
 	}()
 
 	buckets := make(map[string]map[time.Time]*bucket, len(markets))
@@ -176,13 +196,17 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 		if _, subscribed := buckets[t.market]; !subscribed {
 			return errors.New("Upbit sent a trade for an unsubscribed pair")
 		}
-		s.mu.Lock()
-		if s.since.IsZero() {
-			s.since = received
-		}
-		s.mu.Unlock()
 		s.add(t)
 	}
+}
+
+// Probe at seconds 02 and 32 so a quiet minute can be certified soon after
+// its closing margin without relying on instrument liquidity.
+func untilPing() time.Duration {
+	now := time.Now()
+	const interval = 30 * time.Second
+	next := now.Add(-closeMargin).Truncate(interval).Add(interval + closeMargin)
+	return next.Sub(now)
 }
 
 const defaultWS = upbit.Endpoint

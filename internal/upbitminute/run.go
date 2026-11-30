@@ -140,7 +140,10 @@ func (p *marketProgress) reconcile(ctx context.Context, stream *tradeStream, fet
 			return err
 		}
 		from := p.next
-		coveredFrom, ws, hasTrades := stream.snapshot(market, from, now)
+		coveredFrom, ws, hasTrades, awaitingProof := stream.snapshot(market, from, now)
+		if awaitingProof {
+			return nil
+		}
 		if from.Before(coveredFrom) {
 			end := until
 			for _, boundary := range []time.Time{coveredFrom.Truncate(time.Minute), from.Add(pageSize * time.Minute)} {

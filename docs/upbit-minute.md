@@ -23,7 +23,8 @@ The target list refreshes every five minutes by default. A selection error
 leaves the last successfully loaded targets in service.
 
 The writer builds bars from realtime trades and makes a minute eligible
-two seconds after its close. REST recovers minutes with incomplete websocket
+two seconds after its close. A trade or pong confirms that the socket was
+active after the closing margin. REST recovers minutes with incomplete websocket
 coverage, including the minute interrupted by a reconnect. The default startup
 lookback is five minutes. Use `-startup-lookback` to select a longer recovery
 window when restarting after an extended outage. Recovery cursors are
