@@ -50,7 +50,13 @@ NXT 호가는 평일 08:00–08:50 및 15:40–20:00 KST에 대상당 슬롯
 창이 닫히면 등록을 해제해 슬롯을 돌려줍니다. NXT 호가는 같은
 `kis-book/<UTC 날짜>/kr.jsonl`에 `venue: "NXT"`로 기록합니다.
 [공식 KIS 샘플](https://github.com/koreainvestment/open-trading-api/blob/f098dc73cd418042d74f3c09c8dc6b80ee50f6a0/examples_llm/domestic_stock/asking_price_nxt/asking_price_nxt.py)은
-`H0NXASP0`와 65개 필드의 순서를 정의합니다.
+`H0NXASP0`와 65개 필드의 순서를 정의하지만, 운영에서 받은 실제 프레임은
+레코드당 62개 필드입니다(2026-12-01 확인). 기록기는 62개와 65개를 모두 받고
+그 밖의 개수는 `frame_error`로 남깁니다. 두 형식 모두 앞 45개 필드(종목,
+시각, 시간 구분, 매도·매수 호가 각 10개, 매도·매수 잔량 각 10개, 총 매도·매수
+잔량)가 KRX와 같은 위치이고, 나머지 필드는 해석하지 않고 `raw`에 그대로
+둡니다. 가격과 잔량이 모두 0이고 예상체결가만 있는 장전 프레임도 KRX와 같이
+빈 호가의 `book` 줄로 기록합니다.
 
 ## 대상 목록
 
