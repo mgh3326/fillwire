@@ -199,6 +199,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	}
 
 	var sink binancebars.Sink
+	var skipped map[string][]string // venue -> symbols without an instrument row
 	var dry *binancebars.DrySink
 	switch opts.mode {
 	case "dry":
@@ -218,6 +219,12 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 			fmt.Fprintln(stderr, "binance-bars: -out is in use by another writer")
 			return ExitConfiguration
 		}
+		// Only a file this writer produced may be repaired and appended
+		// to; any other existing file is refused untouched.
+		if err := binancebars.CheckShadowOwned(f); err != nil {
+			fmt.Fprintln(stderr, "binance-bars: refusing -out:", err)
+			return ExitConfiguration
+		}
 		// A crash or full disk can leave a torn last line; cut it so new
 		// rows start at a record boundary.
 		if cut, err := binancebars.RepairShadowTail(f); err != nil {
@@ -233,6 +240,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 			return ExitConfiguration
 		}
 		ids := map[binancebars.Venue]map[string]int64{}
+		skipped = map[string][]string{}
 		for _, v := range venues {
 			found, missing, err := binancebars.Instruments(ctx, q, v, perVenue[v])
 			if err != nil {
@@ -240,7 +248,10 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 				return 1
 			}
 			if len(missing) > 0 {
-				logger.Warn("no crypto_instruments row; symbols skipped", "venue", v, "product", v.Product(), "symbols", missing)
+				// Instruments are read once at startup: seeding them later
+				// needs a restart to cover these symbols.
+				logger.Warn("no crypto_instruments row; symbols skipped until restart", "venue", v, "product", v.Product(), "symbols", missing)
+				skipped[string(v)] = missing
 			}
 			kept := perVenue[v][:0]
 			for _, s := range perVenue[v] {
@@ -271,7 +282,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	logger.Info("binance-bars starting", "mode", opts.mode, "symbols", perVenue)
 	err = runner.Run(ctx)
 	stats := runner.Stats()
-	summary, _ := json.Marshal(map[string]any{"mode": opts.mode, "stats": stats})
+	summary, _ := json.Marshal(map[string]any{"mode": opts.mode, "stats": stats, "skipped_symbols": skipped})
 	fmt.Fprintln(stdout, string(summary))
 	if err != nil {
 		fmt.Fprintln(stderr, "binance-bars:", err)
@@ -284,6 +295,9 @@ type compareReport struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 	OK   bool   `json:"ohlcv_equal"`
+	// MissingRequired lists expected (-venues x -symbols) series with no
+	// minute on both sides; any makes the run fail.
+	MissingRequired []string `json:"missing_required_series"`
 	// Compared counts series with at least one minute on both sides.
 	Compared     int                        `json:"compared_series"`
 	Inconclusive bool                       `json:"inconclusive"`
@@ -416,12 +430,16 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 		rep.OK = rep.OK && sr.OHLCVEqual
 		if !sr.Inconclusive {
 			rep.Compared++
+		} else if slices.Contains(watchVenues, k.v) && slices.Contains(watchSymbols, k.s) {
+			rep.MissingRequired = append(rep.MissingRequired, string(k.v)+" "+k.s)
 		}
 		rep.Series = append(rep.Series, sr)
 	}
 	// With no minute present on both sides the run proves nothing.
 	rep.Inconclusive = rep.Compared == 0
-	rep.OK = rep.OK && !rep.Inconclusive
+	// Every expected series must be compared: one matching venue cannot
+	// stand in for another that has no reference or no capture.
+	rep.OK = rep.OK && !rep.Inconclusive && len(rep.MissingRequired) == 0
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(rep); err != nil {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"regexp"
 	"strings"
@@ -74,7 +75,9 @@ func (b Bar) Validate() error {
 	c, ok4 := ratOf(b.Close)
 	_, ok5 := ratOf(b.BaseVolume)
 	_, ok6 := ratOf(b.QuoteVolume)
-	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6) || b.TradeCount < 0 {
+	// trade_count is a PostgreSQL integer: a larger count would fail the
+	// whole INSERT it is batched in.
+	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6) || b.TradeCount < 0 || b.TradeCount > math.MaxInt32 {
 		return fmt.Errorf("%w: numeric field", ErrInvalidBar)
 	}
 	if h.Cmp(l) < 0 || h.Cmp(o) < 0 || h.Cmp(c) < 0 || l.Cmp(o) > 0 || l.Cmp(c) > 0 {
@@ -152,6 +155,12 @@ func ParseStreamFrame(venue Venue, raw []byte, subscribed map[string]bool, recei
 			return Bar{}, false, fmt.Errorf("%w: zero trades with volume", ErrFrame)
 		}
 		return Bar{}, false, ErrNoTrade
+	}
+	// The writer contract rejects a receipt before the minute start: such a
+	// frame would claim a future (instrument_id, time) key and, first write
+	// winning, shut out the real close for that minute.
+	if receivedAt.Before(time.UnixMilli(k.Start)) {
+		return Bar{}, false, fmt.Errorf("%w: received before the minute start", ErrFrame)
 	}
 	bar := Bar{
 		Venue: venue, Symbol: k.Symbol,

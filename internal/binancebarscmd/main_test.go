@@ -101,7 +101,7 @@ func TestCompareAgainstAReferenceFile(t *testing.T) {
 	to := bars[0].OpenTime.Add(time.Minute).Format(time.RFC3339)
 
 	var stdout, stderr bytes.Buffer
-	scope := []string{"-venues", "spot", "-symbols", "BTCUSDT,ETHUSDT"}
+	scope := []string{"-venues", "spot", "-symbols", "BTCUSDT"}
 	code := run(append([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to}, scope...), &stdout, &stderr, noEnv)
 	if code != 0 {
 		t.Fatalf("code %d: %s", code, stderr.String())
@@ -142,8 +142,9 @@ func TestCompareReportsSeriesMissingFromTheShadowFile(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to, "-venues", "spot", "-symbols", "SOLUSDT"}, &stdout, &stderr, noEnv)
 	var rep compareReport
-	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil || code != 0 {
-		t.Fatalf("code %d %v %s", code, err, stderr.String())
+	// SOLUSDT is expected but has no rows on either side: the run fails.
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil || code != 1 || len(rep.MissingRequired) != 1 || rep.MissingRequired[0] != "spot SOLUSDT" {
+		t.Fatalf("code %d %v missing %v %s", code, err, rep.MissingRequired, stderr.String())
 	}
 	got := map[string]binancebars.SeriesReport{}
 	for _, s := range rep.Series {
@@ -259,5 +260,48 @@ func TestConnectionTeardownIsBounded(t *testing.T) {
 	}
 	if budget := 8*time.Second + poolCloseWait; budget >= 10*time.Second {
 		t.Fatalf("default shutdown budget %s is not below a 10s stop grace", budget)
+	}
+}
+
+// With both venues expected and a spot-only reference, a matching spot
+// minute cannot pass the check for the futures series (the first high
+// finding on #81).
+func TestCompareFailsWhenAnExpectedVenueHasNoOverlap(t *testing.T) {
+	bars := recorded(t)
+	fill := writeShadow(t, "fill.jsonl", bars[:1])
+	ref := writeShadow(t, "ref.jsonl", bars[:1])
+	from := bars[0].OpenTime.Format(time.RFC3339)
+	to := bars[0].OpenTime.Add(time.Minute).Format(time.RFC3339)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"compare", "-shadow", fill, "-ref", ref, "-from", from, "-to", to, "-symbols", "BTCUSDT"}, &stdout, &stderr, noEnv)
+	var rep compareReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil || code != 1 || rep.OK ||
+		len(rep.MissingRequired) != 1 || rep.MissingRequired[0] != "usdm_futures BTCUSDT" {
+		t.Fatalf("code %d ok %v missing %v err %v", code, rep.OK, rep.MissingRequired, err)
+	}
+	// Scoped to spot, the same files pass.
+	stdout.Reset()
+	if code := run([]string{"compare", "-shadow", fill, "-ref", ref, "-from", from, "-to", to, "-venues", "spot", "-symbols", "BTCUSDT"}, &stdout, &stderr, noEnv); code != 0 {
+		t.Fatalf("spot-scoped code %d %s", code, stdout.String())
+	}
+}
+
+// An existing -out that is not a shadow log is refused and left byte for
+// byte as it was (the second high finding on #81).
+func TestShadowRefusesAForeignOutputFile(t *testing.T) {
+	for name, body := range map[string]string{
+		"one json line, no newline": `{"some":"other file"}`,
+		"text":                      "hello\nworld\n",
+	} {
+		out := filepath.Join(t.TempDir(), "s.jsonl")
+		if err := os.WriteFile(out, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out}, &stdout, &stderr, noEnv)
+		got, _ := os.ReadFile(out)
+		if code != ExitConfiguration || string(got) != body || !strings.Contains(stderr.String(), "not a shadow log") {
+			t.Fatalf("%s: code %d file %q stderr %s", name, code, got, stderr.String())
+		}
 	}
 }

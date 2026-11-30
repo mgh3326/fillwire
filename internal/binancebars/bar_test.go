@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -169,5 +170,30 @@ func TestClosedStreamKlineWithoutTradesIsAbsent(t *testing.T) {
 		if _, ok, err := ParseStreamFrame(Spot, []byte(bad), both, time.Now()); ok || !errors.Is(err, ErrFrame) || errors.Is(err, ErrNoTrade) {
 			t.Errorf("%s: ok %v err %v", name, ok, err)
 		}
+	}
+}
+
+// A frame received before its minute starts is refused (the writer
+// contract's receipt rule), and a trade count above the integer column's
+// range is invalid before it can poison a chunk.
+func TestFrameReceiptAndTradeCountBounds(t *testing.T) {
+	lines := fixtureLines(t, "ws_spot_kline.jsonl")
+	closed := lines[len(lines)-1]
+	open := time.UnixMilli(1796012280000)
+	if _, _, err := ParseStreamFrame(Spot, closed, both, open.Add(-time.Second)); !errors.Is(err, ErrFrame) {
+		t.Fatalf("early receipt: err %v", err)
+	}
+	if _, ok, err := ParseStreamFrame(Spot, closed, both, open.Add(time.Minute)); !ok || err != nil {
+		t.Fatalf("normal receipt: %v %v", ok, err)
+	}
+	bars, _ := closedFrames(t, Spot, "ws_spot_kline.jsonl")
+	b := bars[0]
+	b.TradeCount = math.MaxInt32
+	if err := b.Validate(); err != nil {
+		t.Fatalf("int32 max refused: %v", err)
+	}
+	b.TradeCount = math.MaxInt32 + 1
+	if err := b.Validate(); !errors.Is(err, ErrInvalidBar) {
+		t.Fatalf("int32 overflow accepted: %v", err)
 	}
 }

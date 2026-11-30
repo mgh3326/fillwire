@@ -46,7 +46,9 @@ AT `app/services/brokers/binance/ingest.py`(`BinanceCandleIngester`)와
 (auto_trader origin/main `e6f8cd27b`).
 
 - `instrument_id`: `crypto_instruments`에서 `(venue='binance', product, venue_symbol)`로 찾는다.
-  행이 없는 종목은 건너뛰고 경고만 남긴다. fillwire는 종목 행을 만들지 않는다.
+  행이 없는 종목은 건너뛰고 경고만 남긴다. fillwire는 종목 행을 만들지 않는다. 종목 행은 시작할 때
+  한 번만 읽으므로, 나중에 종목(예: USD-M)을 넣었다면 **재시작해야** 그 종목을 받는다. 건너뛴 종목은
+  시작 경고와 종료 요약(`skipped_symbols`)에 나온다.
 - `time` = 봉 시작, `source_event_at` = Binance 봉 마감 시각(`k.T`, 59.999초).
 - `open`·`high`·`low`·`close`·`base_volume`·`quote_volume`은 Binance가 보낸 십진 문자열을
   그대로 `numeric`으로 넣는다. `trade_count` = `n`, `is_closed` = TRUE.
@@ -75,6 +77,8 @@ UPDATE·DELETE 권한은 없는지 확인한다. 아니면 78로 끝난다. DSN 
 다시 시작할 때 파일 끝의 잘린 줄을 잘라 내고 이어 쓴다. 줄바꿈만 빠진 완전한 행은 지우지 않고
 줄바꿈을 붙인다. `-out` 파일에는 배타 잠금(`flock`)을 걸어, 같은 파일에 두 번째 프로세스가
 붙으면 78로 거부한다.
+이미 있는 `-out` 파일이 비어 있지 않은데 첫 줄이 그림자 행이 아니면(다른 파일을 가리킨 경우) 손대지
+않고 78로 거부한다. 잘린 꼬리 복구는 이 writer가 만든 파일에만 한다.
 
 ## 감시 종목
 
@@ -105,7 +109,9 @@ AT_MARKETDATA_WRITER_DSN=... fillwire binance-bars run -enabled -mode write
 
 1. Python 적재기가 표의 유일한 writer인 동안 fillwire는 `-mode shadow`로만 돈다.
 2. `compare -shadow <파일> -dsn-env <읽기 DSN>`로 같은 분·같은 날을 비교한다. DB 쪽 행은
-   Python만 썼으므로 출처가 독립적이다.
+   Python만 썼으므로 출처가 독립적이다. Python 웹소켓 적재기는 **현물만** 쓰므로 이 비교는
+   `-venues spot`으로 한다. USD-M은 Python 행이 없으니 거래소 REST 확정값 같은 독립 기준을 따로
+   만들어(hk 7508) USD-M만 비교한 뒤에 켠다. 기대한 계열 중 하나라도 겹치는 분이 없으면 비교가 실패한다.
 3. 동등성이 확인되면 Python 적재기를 **먼저 끄고**, 그 뒤 `-mode write`를 켠다.
    둘이 동시에 쓰는 구간을 두지 않는다.
 
@@ -119,7 +125,7 @@ DB에 Python 행이 없으면 2단계는 다른 기준(예: 거래소 REST 확�
 
 ```bash
 fillwire binance-bars compare -shadow binance.jsonl -dsn-env AT_READ_DSN -day 2026-11-30 \
-  -ref-sources binance_sdk_ws
+  -venues spot -ref-sources binance_sdk_ws
 fillwire binance-bars compare -shadow ws.jsonl -ref reference.jsonl -from 2026-11-30T04:00:00Z -to 2026-11-30T05:00:00Z
 ```
 
@@ -128,5 +134,6 @@ fillwire binance-bars compare -shadow ws.jsonl -ref reference.jsonl -from 2026-1
 적용하고, 공백은 `from` 이후 첫 정각 분부터 센다. 같은 분이 여러 번 있으면 양쪽 모두 첫 행만 쓴다.
 종목·거래소별로 OHLCV·거래대금·체결 수 일치(값 비교라 `1.50`과 `1.5`는 같다), 한쪽에만
 있는 분, 양쪽의 공백 구간, 마감 후 지연(fillwire `received_at`, 참조 쪽 `ingested_at`의
-p50·p95·max)을 JSON으로 낸다. OHLCV가 하나라도 다르거나, 양쪽에 모두 있는 분이 하나도 없어 아무것도 비교하지
-못했으면(`inconclusive`) 종료 코드 1이다.
+p50·p95·max)을 JSON으로 낸다. OHLCV가 하나라도 다르거나, 기대 감시 집합(`-venues` × `-symbols`)의
+계열 중 하나라도 양쪽에 겹치는 분이 없으면(`missing_required_series`), 또는 아무것도 비교하지
+못했으면(`inconclusive`) 종료 코드 1이다. 한 거래소가 맞아도 다른 거래소의 빈 비교를 덮지 못한다.

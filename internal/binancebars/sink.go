@@ -74,6 +74,43 @@ func (s *JSONLSink) Write(_ context.Context, bars []Bar) (int, error) {
 	return len(bars), nil
 }
 
+// ErrNotShadowLog marks an existing -out file that is not a shadow log this
+// writer produced; it is left untouched.
+var ErrNotShadowLog = errors.New("binancebars: existing file is not a shadow log")
+
+// CheckShadowOwned reports whether f is empty or starts with a valid shadow
+// row (complete first line, or the whole file when it has no newline). Only
+// such a file may be repaired and appended to; anything else is refused
+// before a byte is changed.
+func CheckShadowOwned(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return nil
+	}
+	buf := make([]byte, min(info.Size(), 1<<20))
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && n < len(buf) {
+		return err
+	}
+	first := buf[:n]
+	if i := bytes.IndexByte(first, '\n'); i >= 0 {
+		first = first[:i]
+	} else if int64(n) < info.Size() {
+		return ErrNotShadowLog // first line longer than any shadow row
+	}
+	var row ShadowRow
+	if json.Unmarshal(first, &row) != nil {
+		return ErrNotShadowLog
+	}
+	if _, err := row.Bar(); err != nil {
+		return ErrNotShadowLog
+	}
+	return nil
+}
+
 // RepairShadowTail makes the file end at a record boundary. A last record
 // that is complete but lacks its newline (a short write that stopped after
 // the closing brace) is kept and terminated; only an incomplete suffix is

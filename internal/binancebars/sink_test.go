@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -79,5 +80,40 @@ func TestRepairShadowTailKeepsACompleteUnterminatedRow(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if err != nil || cut != 0 || string(got) != full {
 		t.Fatalf("cut %d err %v\n%q", cut, err, got)
+	}
+}
+
+func TestCheckShadowOwned(t *testing.T) {
+	spot, _ := recordedBars(t)
+	var buf bytes.Buffer
+	if _, err := NewJSONLSink(&buf).Write(t.Context(), spot); err != nil {
+		t.Fatal(err)
+	}
+	row := buf.String()
+	for name, tc := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"empty":                   {"", true},
+		"shadow rows":             {row, true},
+		"shadow rows, torn tail":  {row + `{"venue":"sp`, true},
+		"one row, no newline":     {row[:len(row)/2-1], false},
+		"foreign json":            {`{"some":"other"}`, false},
+		"foreign text":            {"a\nb\n", false},
+		"row lacking its newline": {strings.SplitN(row, "\n", 2)[0], true},
+	} {
+		path := filepath.Join(t.TempDir(), "s.jsonl")
+		if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = CheckShadowOwned(f)
+		f.Close()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err %v", name, err)
+		}
 	}
 }
