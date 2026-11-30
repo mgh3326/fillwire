@@ -17,17 +17,20 @@ import (
 const strategyName = "trend-breakout"
 
 type options struct {
-	mode, qty, redisURL                        string
-	registry, fixture, registryTokenEnv        string
-	gateway, gatewayTokenEnv, mandate, journal string
-	maxAge                                     time.Duration
-	allowLive                                  bool
+	strategy, mode, qty, redisURL                               string
+	registry, fixture, registryTokenEnv, plansURL, plansFixture string
+	gateway, gatewayTokenEnv, mandate, journal                  string
+	maxAge                                                      time.Duration
+	allowLive                                                   bool
 }
 
 func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.Writer) int {
 	var opts options
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout or level")
+	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans endpoint")
+	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
 	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (no compatible E1 live contract yet)")
 	fs.StringVar(&opts.qty, "qty", "1", "desired quantity for the sample trend-breakout strategy")
@@ -37,22 +40,45 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs.StringVar(&opts.registryTokenEnv, "registry-token-env", "", "environment variable for the registry bearer token")
 	fs.StringVar(&opts.gateway, "gateway-url", "", "E1 /execution-intents/children endpoint")
 	fs.StringVar(&opts.gatewayTokenEnv, "gateway-token-env", "", "environment variable for the E1 token")
-	fs.StringVar(&opts.mandate, "mandate", "", "approved E1 kis_mock intent JSON dedicated to stratrun")
+	fs.StringVar(&opts.mandate, "mandate", "", "approved E1 intent JSON, or level mandate bundle")
 	fs.StringVar(&opts.journal, "journal-dir", "", "persistent directory shared by all instances using this mandate")
-	fs.DurationVar(&opts.maxAge, "max-age", 6*time.Minute, "maximum event age in mock/shadow mode")
+	fs.DurationVar(&opts.maxAge, "max-age", 6*time.Minute, "maximum event age (level defaults to 3s)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	if fs.NArg() != 0 || positive(opts.qty) == nil || (opts.registry == "") == (opts.fixture == "") || opts.maxAge <= 0 {
-		fmt.Fprintln(stderr, "stratrun: supply exactly one registry source, a positive quantity and a positive maximum age")
-		return 2
-	}
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "stratrun: %v\n", err)
 		return 1
+	}
+	if fs.NArg() != 0 || opts.maxAge <= 0 {
+		fmt.Fprintln(stderr, "stratrun: unexpected arguments or nonpositive maximum age")
+		return 2
+	}
+	switch opts.strategy {
+	case "level":
+		maxAgeSet := false
+		fs.Visit(func(f *flag.Flag) { maxAgeSet = maxAgeSet || f.Name == "max-age" })
+		if !maxAgeSet {
+			opts.maxAge = 3 * time.Second
+		}
+		if (opts.plansURL == "") == (opts.plansFixture == "") || opts.registry != "" || opts.fixture != "" {
+			fmt.Fprintln(stderr, "stratrun: level requires exactly one level plan source")
+			return 2
+		}
+		if err := runLevel(ctx, opts, input, output, stderr); err != nil && !errors.Is(err, context.Canceled) {
+			return fail(err)
+		}
+		return 0
+	case strategyName:
+	default:
+		return fail(errors.New("unknown strategy"))
+	}
+	if positive(opts.qty) == nil || (opts.registry == "") == (opts.fixture == "") || opts.plansURL != "" || opts.plansFixture != "" {
+		fmt.Fprintln(stderr, "stratrun: supply exactly one registry source and a positive quantity")
+		return 2
 	}
 	var gateway *mockGateway
 	switch opts.mode {

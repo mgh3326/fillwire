@@ -33,7 +33,7 @@ type watchEntry struct {
 
 type watchlist map[Instrument]watchEntry
 
-func loadWatchlist(ctx context.Context, endpoint, fixture, token string) (watchlist, error) {
+func readRegistry(ctx context.Context, endpoint, fixture, token string) ([]byte, error) {
 	var reader io.ReadCloser
 	if fixture != "" {
 		file, err := os.Open(fixture)
@@ -74,7 +74,15 @@ func loadWatchlist(ctx context.Context, endpoint, fixture, token string) (watchl
 	const max = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(reader, max+1))
 	if err != nil || len(data) > max {
-		return nil, errors.New("watchlist unreadable or too large")
+		return nil, errors.New("registry unreadable or too large")
+	}
+	return data, nil
+}
+
+func loadWatchlist(ctx context.Context, endpoint, fixture, token string) (watchlist, error) {
+	data, err := readRegistry(ctx, endpoint, fixture, token)
+	if err != nil {
+		return nil, err
 	}
 	var registry registryFile
 	if err := jsonx.DecodeStrict(data, &registry); err != nil {

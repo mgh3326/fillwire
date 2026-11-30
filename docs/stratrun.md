@@ -71,3 +71,52 @@ mandate.
 Live requires `-allow-live` and currently fails closed because the available
 E1 client and intent schema support only KRX mock. US day, Upbit and Binance
 produce dry decisions with this gateway contract.
+
+## Level plans
+
+Select `-strategy level` to buy KRX equities at operator-specified prices.
+Plans load at startup from `-level-plans-fixture` or from the provisional
+`GET /trading/api/level-plans` endpoint via `-level-plans-url`. Use
+`-registry-token-env` if the endpoint requires a bearer token. The
+[fixture](../internal/stratruncmd/testdata/level-plans.json) shows the hk 7464
+stub format. Each symbol admits one plan, and plan IDs and versions identify
+immutable orders. Restart to load a new set of plans. Include unsettled plans
+and their original mandates on restart so the runner can resume monitoring them.
+
+```sh
+go run ./cmd/stratrun -strategy level \
+  -level-plans-fixture internal/stratruncmd/testdata/level-plans.json \
+  < internal/stratruncmd/testdata/level-books.jsonl
+```
+
+Dry replay uses the recorded receive clock and simulates a full fill on a
+subsequent eligible book. Mock and shadow use the Redis KIS book streams and
+wall-clock expiry. The maximum age of a book used for a price trigger defaults
+to 3 seconds and can be set with `-max-age`.
+
+- At or below the buy limit, send the full plan quantity at the buy limit once.
+  At expiry, cancel the working entry's remainder even if the book is silent.
+- Send a target sell as soon as gateway status reports entry fills. Additional
+  shares get a new target child when the previous one settles. This keeps one
+  working target and sizes each sell from the remaining confirmed position.
+- When the bid reaches the stop, latch the trigger and cancel any working
+  entry and target. Wait for final gateway fill and cancellation evidence,
+  then send one sell limit for the remaining position at the fresh bid or stop
+  price, whichever is lower. The order waits for a bid within
+  `max_slippage_bps` below the stop price, rounded up to a valid KRX tick.
+
+Mock and shadow require `-redis`, `-gateway-url`, `-gateway-token-env`,
+`-journal-dir`, and `-mandate`. The mandate file wraps approved E1 intent
+objects as `{"mandates":[{"plan_id":"…","version":1,"entry":{…},"target":{…},"stop":{…}}]}`.
+Each leg uses a dedicated `kis_mock` E1 intent with strategy `level`, the
+matching symbol and side, and sufficient price, quantity, inventory and
+notional bounds. Exit mandates need to stay valid for the intended holding
+period. The stop mandate needs to cover the entire configured slippage band.
+
+Use the same persistent journal directory for all instances. A symbol lock
+prevents concurrent execution and a versioned reservation is synced before
+each POST. A refused submit or ambiguous POST halts execution and retains
+the reservation for gateway reconciliation. An unresolved cancel blocks any
+dependent sell until gateway status proves the order terminal. The current
+KRX E1 contract authorizes mock execution. Live requires both `-allow-live`
+and a compatible live route and mandate.

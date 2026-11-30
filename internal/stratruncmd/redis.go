@@ -29,6 +29,10 @@ func redisStreams(watch watchlist) []string {
 }
 
 func readRedis(ctx context.Context, raw string, watch watchlist, handle func(feedEvent) error) error {
+	return readRedisStreams(ctx, raw, redisStreams(watch), handle, func() error { return nil })
+}
+
+func readRedisStreams(ctx context.Context, raw string, keys []string, handle func(feedEvent) error, tick func() error) error {
 	if err := netpolicy.ValidateRedisURL(raw); err != nil {
 		return err
 	}
@@ -36,7 +40,6 @@ func readRedis(ctx context.Context, raw string, watch watchlist, handle func(fee
 	if err != nil {
 		return errors.New("invalid Redis URL")
 	}
-	keys := redisStreams(watch)
 	if len(keys) == 0 {
 		return errors.New("Redis mode needs a KIS instrument in the watchlist")
 	}
@@ -56,6 +59,9 @@ func readRedis(ctx context.Context, raw string, watch watchlist, handle func(fee
 		}
 	}
 	for ctx.Err() == nil {
+		if err := tick(); err != nil {
+			return err
+		}
 		batches, err := client.XRead(ctx, &redis.XReadArgs{Streams: streams, Count: 100, Block: time.Second}).Result()
 		if errors.Is(err, redis.Nil) {
 			continue

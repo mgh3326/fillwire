@@ -1,0 +1,7 @@
+{
+  "plans": [
+    {"plan_id":"samsung-level","version":1,"market":"kr","venue":"KRX","symbol":"005930",
+     "quantity":4,"buy_limit_krw":70300,"sell_target_krw":71000,"stop_price_krw":69800,
+     "max_slippage_bps":50,"expires_at":"2026-11-30T01:00:05Z"}
+  ]
+}

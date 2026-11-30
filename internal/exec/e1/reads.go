@@ -134,3 +134,52 @@ func (c *Client) query(intentID string) (exec.View, error) {
 	}
 	return *s.View, nil
 }
+
+// LevelStatus reads the reconciled view and the broker terminal evidence for
+// the current order lineage. A cancel acknowledgment alone may precede the
+// final fill records.
+func (c *Client) LevelStatus(ctx context.Context, root string) (exec.View, bool, error) {
+	var answer struct {
+		IntentID   string `json:"intent_id"`
+		Reconciled bool   `json:"reconciled"`
+		View       *struct {
+			Order     *exec.Order `json:"order,omitempty"`
+			FilledQty *int64      `json:"filled_qty"`
+		} `json:"view"`
+		Unresolved []json.RawMessage `json:"unresolved"`
+		Children   []json.RawMessage `json:"children"`
+		Exposure   struct {
+			Basis   string `json:"basis"`
+			Release string `json:"release"`
+			Orders  []struct {
+				Root           string `json:"root_idempotency_key"`
+				Quantity       int64  `json:"high_water_quantity"`
+				Notional       int64  `json:"high_water_notional_krw"`
+				CancelEvidence struct {
+					Terminal  string `json:"broker_terminal"`
+					FillQty   string `json:"ledger_fill_qty"`
+					Confirmed bool   `json:"confirmed_cancel_no_fill"`
+					Reason    string `json:"reason"`
+				} `json:"cancel_evidence"`
+			} `json:"orders"`
+			Cap       json.RawMessage `json:"cap"`
+			Counted   json.RawMessage `json:"counted"`
+			Remaining json.RawMessage `json:"remaining"`
+		} `json:"exposure"`
+	}
+	if err := c.read(ctx, "", &answer); err != nil {
+		return exec.View{}, false, err
+	}
+	if answer.IntentID != c.intent.IntentID || !answer.Reconciled || answer.View == nil || len(answer.Unresolved) > 0 || answer.View.FilledQty == nil || *answer.View.FilledQty < 0 {
+		return exec.View{}, false, ErrNoReconcile
+	}
+	view := exec.View{Order: answer.View.Order, FilledQty: *answer.View.FilledQty}
+	for _, lineage := range answer.Exposure.Orders {
+		if lineage.Root == root {
+			e := lineage.CancelEvidence
+			terminal := e.Terminal == "cancelled" || e.Terminal == "expired"
+			return view, terminal && (e.Confirmed || e.Reason == "filled" || e.Reason == "expired_not_cancel"), nil
+		}
+	}
+	return view, false, nil
+}
