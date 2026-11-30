@@ -30,7 +30,7 @@ var ErrNoCalendar = errors.New("dailycandle: KR and US sessions need the exchang
 
 // Validate reports a missing calendar for KR or US.
 func (s Sessions) Validate() error {
-	if s.Market != MarketCrypto && s.Calendar == nil {
+	if !s.Market.EveryDay() && s.Calendar == nil {
 		return ErrNoCalendar
 	}
 	return nil
@@ -49,7 +49,7 @@ func (s Sessions) TradingDay(date string) bool {
 		}
 		_, ok := s.Calendar.USRegularClose(date)
 		return ok
-	case MarketCrypto:
+	case MarketCrypto, MarketBinanceUSDM:
 		_, err := time.Parse("2006-01-02", date)
 		return err == nil
 	}
@@ -82,6 +82,11 @@ func (s Sessions) Settle(date string) (time.Time, bool) {
 func (s Sessions) ExpectedLastSession(startedAt time.Time) string {
 	if s.Market == MarketCrypto {
 		return LastClosedUpbitDay(startedAt)
+	}
+	if s.Market == MarketBinanceUSDM {
+		// The Binance day closes at 00:00 UTC: the last closed day is the
+		// UTC date before the run's.
+		return startedAt.UTC().AddDate(0, 0, -1).Format("2006-01-02")
 	}
 	var day time.Time
 	if s.Market == MarketKR {

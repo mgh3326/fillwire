@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Market is one daily table. Markets never share a run or a table.
@@ -16,16 +17,24 @@ const (
 	MarketKR     Market = "kr"
 	MarketUS     Market = "us"
 	MarketCrypto Market = "crypto"
+	// MarketBinanceUSDM is Binance USD-M perpetual daily bars in
+	// crypto_candles_1d (crypto_instruments venue binance, product
+	// usdm_futures), the rows auto_trader's
+	// scripts/collect_binance_usdm_daily.py writes (hk 7584, hk 7644).
+	MarketBinanceUSDM Market = "binance-usdm"
 )
 
-// ParseMarket accepts the three Python --market values.
+// ParseMarket accepts the three Python --market values and binance-usdm.
 func ParseMarket(raw string) (Market, error) {
 	switch Market(raw) {
-	case MarketKR, MarketUS, MarketCrypto:
+	case MarketKR, MarketUS, MarketCrypto, MarketBinanceUSDM:
 		return Market(raw), nil
 	}
-	return "", fmt.Errorf("dailycandle: market must be kr, us or crypto")
+	return "", fmt.Errorf("dailycandle: market must be kr, us, crypto or binance-usdm")
 }
+
+// EveryDay reports a market that trades every UTC day (no calendar).
+func (m Market) EveryDay() bool { return m == MarketCrypto || m == MarketBinanceUSDM }
 
 // Source labels, exactly as the Python writer stores them.
 const (
@@ -34,6 +43,9 @@ const (
 	SourceTossFallback  = "toss_fallback" // US Toss lane
 	SourceYahooFallback = "yahoo_fallback"
 	SourceUpbit         = "upbit"
+	// SourceBinanceUSDMDemoKlines is the hk 7584 collector's label: the bars
+	// come from the Futures Demo public data host.
+	SourceBinanceUSDMDemoKlines = "binance_usdm_demo_klines"
 )
 
 // Partition values. KR writes only KRX (the Python universe has no NTX
@@ -41,6 +53,9 @@ const (
 const (
 	PartitionKRX      = "KRX"
 	PartitionUpbitKRW = "upbit_krw"
+	// PartitionBinance is the hk 7584 collector's DailyCandleRow partition.
+	// crypto_candles_1d has no partition column; it only names the target.
+	PartitionBinance = "binance"
 )
 
 var usExchanges = map[string]bool{"NASD": true, "NYSE": true, "AMEX": true}
@@ -78,10 +93,31 @@ func (t Target) Validate() error {
 		if t.Partition != partition {
 			return fmt.Errorf("dailycandle: crypto partition must match the Upbit market code")
 		}
+	case MarketBinanceUSDM:
+		if !usdmSymbol(t.Symbol) || t.Partition != PartitionBinance {
+			return fmt.Errorf("dailycandle: binance-usdm target must be an upper-case USD-M symbol on partition binance")
+		}
 	default:
 		return fmt.Errorf("dailycandle: unknown market")
 	}
 	return nil
+}
+
+// usdmSymbol accepts an exchangeInfo symbol as the hk 7584 collector keeps
+// it: upper case (it upper-cases --symbols), no blank or control character,
+// and at most 64 bytes. Whether it is a trading USDT perpetual is decided by
+// exchangeInfo at run time, not here: Binance lists non-ASCII symbols, and the
+// collector stores whatever exchangeInfo calls tradable.
+func usdmSymbol(symbol string) bool {
+	if symbol == "" || len(symbol) > 64 || symbol != strings.ToUpper(symbol) {
+		return false
+	}
+	for _, r := range symbol {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '|' {
+			return false
+		}
+	}
+	return true
 }
 
 // UpbitPartition is auto_trader's upbit_daily_candle_partition: KRW-<base> or

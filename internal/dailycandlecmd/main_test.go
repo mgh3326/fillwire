@@ -22,6 +22,7 @@ type fakeStore struct {
 	inserted    []dailycandle.Bar
 	rows        []dailycandle.StoredBar
 	closed      bool
+	seeded      map[string]int
 }
 
 func (f *fakeStore) Universe(context.Context, dailycandle.Market) ([]dailycandle.Target, error) {
@@ -51,6 +52,13 @@ func (f *fakeStore) Rows(_ context.Context, _ dailycandle.Market, symbols []stri
 	return out, nil
 }
 func (f *fakeStore) Close() { f.closed = true }
+func (f *fakeStore) USDMInstrument(_ context.Context, symbol, _ string) (int64, error) {
+	if f.seeded == nil {
+		f.seeded = map[string]int{}
+	}
+	f.seeded[symbol]++
+	return 77, nil
+}
 
 func opener(store dailycandle.Store) storeOpener {
 	return func(context.Context, string) (dailycandle.Store, error) {
@@ -445,5 +453,131 @@ func TestKISTokenComesFromGatewaydOnly(t *testing.T) {
 	}
 	if code, _, stderr := run(t, opener(nil), base...); code != ExitConfiguration || !strings.Contains(stderr, "gatewayd") {
 		t.Fatalf("KR without gatewayd: exit %d %s", code, stderr)
+	}
+}
+
+// usdmServer serves the documented-shape Binance USD-M fixtures: BTCUSDT has
+// bars, every other symbol none.
+func usdmServer(t *testing.T) (*httptest.Server, *[]string) {
+	t.Helper()
+	read := func(name string) []byte {
+		body, err := os.ReadFile(filepath.Join("..", "dailycandle", "testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		seen = append(seen, request.Method+" "+request.URL.Path+"?"+request.URL.Query().Get("symbol"))
+		switch request.URL.Path {
+		case "/fapi/v1/exchangeInfo":
+			_, _ = w.Write(read("usdm_exchange_info.json"))
+		case "/fapi/v1/ticker/24hr":
+			_, _ = w.Write(read("usdm_ticker_24hr.json"))
+		case "/fapi/v1/klines":
+			if request.URL.Query().Get("symbol") == "BTCUSDT" {
+				_, _ = w.Write(read("usdm_klines_btcusdt.json"))
+				return
+			}
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &seen
+}
+
+func TestUSDMShadowRunReadsTheExchangeUniverseWithoutTheDatabase(t *testing.T) {
+	server, seen := usdmServer(t)
+	dir := t.TempDir()
+	code, stdout, stderr := run(t, opener(nil), "sync", "-market", "binance-usdm", "-mode", "shadow", "-out", dir,
+		"-usdm-host", server.URL, "-max-symbols", "3")
+	if code != 0 {
+		t.Fatalf("exit %d stderr %q stdout %q", code, stderr, stdout)
+	}
+	var summary dailycandle.Summary
+	if err := json.Unmarshal([]byte(stdout), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary.Status != "ok" || summary.TargetsTotal != 3 || summary.RowsKept == 0 ||
+		summary.SourceCounts[dailycandle.SourceBinanceUSDMDemoKlines] != summary.RowsKept ||
+		summary.OutFile != filepath.Join(dir, "binance-usdm-"+summary.RunID+".jsonl") {
+		t.Fatalf("summary %+v", summary)
+	}
+	record, bars := readOut(t, summary.OutFile)
+	if record.Market != dailycandle.MarketBinanceUSDM || len(record.Targets) != 3 || len(bars) != summary.RowsKept {
+		t.Fatalf("record %+v, %d bars", record, len(bars))
+	}
+	lastClosed := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	for _, bar := range bars {
+		if bar.Symbol != "BTCUSDT" || bar.Partition != dailycandle.PartitionBinance || bar.Date > lastClosed {
+			t.Fatalf("bar %+v", bar)
+		}
+	}
+	// exchangeInfo, the ticker, then one kline read per selected symbol;
+	// every request a GET.
+	want := []string{"GET /fapi/v1/exchangeInfo?", "GET /fapi/v1/ticker/24hr?", "GET /fapi/v1/klines?ADAUSDT",
+		"GET /fapi/v1/klines?BTCUSDT", "GET /fapi/v1/klines?XRPUSDT"}
+	if strings.Join(*seen, ",") != strings.Join(want, ",") {
+		t.Fatalf("requests %v, want %v", *seen, want)
+	}
+}
+
+func TestUSDMWriteRunSeedsAndInserts(t *testing.T) {
+	server, seen := usdmServer(t)
+	targets := writeTargets(t, `{"targets":[{"market":"binance-usdm","symbol":"BTCUSDT","partition":"binance"},`+
+		`{"market":"binance-usdm","symbol":"NOPEUSDT","partition":"binance"}]}`)
+	store := &fakeStore{}
+	code, stdout, stderr := run(t, opener(store), "sync", "-market", "binance-usdm", "-mode", "write", "-universe", "none",
+		"-targets", targets, "-usdm-host", server.URL)
+	if code != exitAttention || store.seeded["BTCUSDT"] != 1 || len(store.seeded) != 1 || len(store.inserted) == 0 || !store.closed {
+		t.Fatalf("exit %d seeded %v inserted %d stderr %q", code, store.seeded, len(store.inserted), stderr)
+	}
+	var summary dailycandle.Summary
+	if err := json.Unmarshal([]byte(stdout), &summary); err != nil || summary.FailedCount != 1 ||
+		summary.FailedSymbols[0] != (dailycandle.Failure{Symbol: "NOPEUSDT", ErrorClass: "not_tradable_usdt_perpetual"}) {
+		t.Fatalf("summary %q %v", stdout, err)
+	}
+	// -universe none reads exchangeInfo but never the ticker, as --symbols.
+	for _, request := range *seen {
+		if strings.Contains(request, "ticker") {
+			t.Fatalf("requests %v", *seen)
+		}
+	}
+}
+
+func TestUSDMRefusesUnfitConfiguration(t *testing.T) {
+	lower := writeTargets(t, `{"targets":[{"market":"binance-usdm","symbol":"btcusdt","partition":"binance"}]}`)
+	for name, args := range map[string][]string{
+		"db universe":     {"sync", "-market", "binance-usdm", "-mode", "dry", "-universe", "db"},
+		"limit over 100":  {"sync", "-market", "binance-usdm", "-mode", "dry", "-horizon", "101"},
+		"max symbols 0":   {"sync", "-market", "binance-usdm", "-mode", "dry", "-max-symbols", "0"},
+		"production host": {"sync", "-market", "binance-usdm", "-mode", "dry", "-usdm-host", "https://fapi.binance.com"},
+		"lookalike host":  {"sync", "-market", "binance-usdm", "-mode", "dry", "-usdm-host", "https://demo-fapi.binance.com.example"},
+		"lower-case":      {"sync", "-market", "binance-usdm", "-mode", "dry", "-universe", "none", "-targets", lower},
+		"exchange for kr": {"sync", "-market", "kr", "-mode", "dry", "-universe", "exchange"},
+	} {
+		if code, _, stderr := run(t, opener(nil), args...); code != ExitConfiguration {
+			t.Errorf("%s: exit %d (stderr %q), want %d", name, code, stderr, ExitConfiguration)
+		}
+	}
+	// Off by default: no request, exit 0.
+	if code, stdout, _ := run(t, opener(nil), "sync", "-market", "binance-usdm"); code != 0 || !strings.Contains(stdout, "disabled") {
+		t.Fatalf("default: exit %d %q", code, stdout)
+	}
+}
+
+func TestUSDMUniverseFailureFailsTheJob(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	t.Cleanup(server.Close)
+	dir := t.TempDir()
+	code, stdout, _ := run(t, opener(nil), "sync", "-market", "binance-usdm", "-mode", "shadow", "-out", dir, "-usdm-host", server.URL)
+	var summary dailycandle.Summary
+	if code != exitFailed || json.Unmarshal([]byte(stdout), &summary) != nil || summary.Status != "failed" || summary.OutFile == "" {
+		t.Fatalf("exit %d summary %q", code, stdout)
 	}
 }

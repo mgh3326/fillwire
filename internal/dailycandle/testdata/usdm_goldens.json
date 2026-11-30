@@ -1,0 +1,803 @@
+{
+ "default_top200": {
+  "bars": {
+   "1000PEPEUSDT": [
+    "2026-11-28",
+    "2026-11-29"
+   ],
+   "ADAUSDT": [],
+   "BTCUSDT": [
+    "2026-11-26",
+    "2026-11-27",
+    "2026-11-28",
+    "2026-11-29"
+   ],
+   "DOGEUSDT": [],
+   "ETHUSDT": [],
+   "LINKUSDT": []
+  },
+  "discovered": 8,
+  "errors": {
+   "SOLUSDT": "ValueError",
+   "XRPUSDT": "HTTPStatusError"
+  },
+  "requests": [
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/exchangeInfo",
+    "query": {}
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/ticker/24hr",
+    "query": {}
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "BTCUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "XRPUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "ADAUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "ETHUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "LINKUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "1000PEPEUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "DOGEUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "SOLUSDT"
+    }
+   }
+  ],
+  "selected": [
+   "BTCUSDT",
+   "XRPUSDT",
+   "ADAUSDT",
+   "ETHUSDT",
+   "LINKUSDT",
+   "1000PEPEUSDT",
+   "DOGEUSDT",
+   "SOLUSDT"
+  ]
+ },
+ "default_top3": {
+  "bars": {
+   "ADAUSDT": [],
+   "BTCUSDT": [
+    "2026-11-26",
+    "2026-11-27",
+    "2026-11-28",
+    "2026-11-29"
+   ]
+  },
+  "discovered": 8,
+  "errors": {
+   "XRPUSDT": "HTTPStatusError"
+  },
+  "requests": [
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/exchangeInfo",
+    "query": {}
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/ticker/24hr",
+    "query": {}
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "BTCUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "XRPUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "ADAUSDT"
+    }
+   }
+  ],
+  "selected": [
+   "BTCUSDT",
+   "XRPUSDT",
+   "ADAUSDT"
+  ]
+ },
+ "explicit": {
+  "bars": {
+   "1000PEPEUSDT": [
+    "2026-11-28",
+    "2026-11-29"
+   ],
+   "BTCUSDT": [
+    "2026-11-26",
+    "2026-11-27",
+    "2026-11-28",
+    "2026-11-29"
+   ],
+   "ETHUSDT": []
+  },
+  "discovered": 8,
+  "errors": {
+   "NOPEUSDT": "not_tradable_usdt_perpetual",
+   "OLDUSDT": "not_tradable_usdt_perpetual"
+  },
+  "requests": [
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/exchangeInfo",
+    "query": {}
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "1000PEPEUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "BTCUSDT"
+    }
+   },
+   {
+    "host": "demo-fapi.binance.com",
+    "method": "GET",
+    "path": "/fapi/v1/klines",
+    "query": {
+     "interval": "1d",
+     "limit": "5",
+     "symbol": "ETHUSDT"
+    }
+   }
+  ],
+  "selected": [
+   "1000PEPEUSDT",
+   "BTCUSDT",
+   "ETHUSDT"
+  ]
+ },
+ "in_progress_malformed_dates": [
+  "2026-11-26",
+  "2026-11-27",
+  "2026-11-28",
+  "2026-11-29"
+ ],
+ "refused": {
+  "cases": {
+   "bad_time": [
+    [
+     "x",
+     "1",
+     "1",
+     "1",
+     "1",
+     "1",
+     0,
+     "1"
+    ]
+   ],
+   "close_before_open": [
+    [
+     1763251200000,
+     "100.5",
+     "110.0",
+     "95.25",
+     "105.0",
+     "12.5",
+     1763251199999,
+     "1312.5",
+     7,
+     "6.0",
+     "630.0",
+     "0"
+    ]
+   ],
+   "nan": [
+    [
+     1763251200000,
+     "nan",
+     "110.0",
+     "95.25",
+     "105.0",
+     "12.5",
+     1763337599999,
+     "1312.5",
+     7,
+     "6.0",
+     "630.0",
+     "0"
+    ]
+   ],
+   "negative": [
+    [
+     1763251200000,
+     "-1",
+     "110.0",
+     "95.25",
+     "105.0",
+     "12.5",
+     1763337599999,
+     "1312.5",
+     7,
+     "6.0",
+     "630.0",
+     "0"
+    ]
+   ],
+   "not_a_list": "not-a-list",
+   "null_number": [
+    [
+     1763251200000,
+     "100.5",
+     "110.0",
+     "95.25",
+     "105.0",
+     "12.5",
+     1763337599999,
+     null,
+     7,
+     "6.0",
+     "630.0",
+     "0"
+    ]
+   ],
+   "short_row": [
+    [
+     1763251200000,
+     "100.5",
+     "110.0",
+     "95.25",
+     "105.0"
+    ]
+   ],
+   "unaligned": [
+    [
+     1763251200001,
+     "1",
+     "1",
+     "1",
+     "1",
+     "1",
+     1763251200002,
+     "1"
+    ]
+   ]
+  },
+  "outcomes": {
+   "bad_time": "refused",
+   "close_before_open": "refused",
+   "nan": "refused",
+   "negative": "refused",
+   "not_a_list": "refused",
+   "null_number": "refused",
+   "short_row": "refused",
+   "unaligned": "refused"
+  }
+ },
+ "store": {
+  "statements": [
+   {
+    "params": {
+     "base": "1000PEPE",
+     "product": "usdm_futures",
+     "symbol": "1000PEPEUSDT",
+     "venue": "binance"
+    },
+    "sql": "INSERT INTO public.crypto_instruments (venue, product, venue_symbol, base_asset, quote_asset, status) VALUES (:venue, :product, :symbol, :base, 'USDT', 'active') ON CONFLICT (venue, product, venue_symbol) DO NOTHING"
+   },
+   {
+    "params": {
+     "product": "usdm_futures",
+     "symbol": "1000PEPEUSDT",
+     "venue": "binance"
+    },
+    "sql": "SELECT id FROM public.crypto_instruments WHERE venue = :venue AND product = :product AND venue_symbol = :symbol"
+   },
+   {
+    "params": [
+     {
+      "base_volume": {
+       "numeric": "9.876543210123456E+16",
+       "scale": 0
+      },
+      "close": {
+       "numeric": "0.0105",
+       "scale": 4
+      },
+      "high": {
+       "numeric": "0.011",
+       "scale": 3
+      },
+      "instrument_id": 501,
+      "is_closed": true,
+      "low": {
+       "numeric": "0.0099999",
+       "scale": 7
+      },
+      "open": {
+       "numeric": "0.010123",
+       "scale": 6
+      },
+      "quote_volume": {
+       "numeric": "1012345678.1234568",
+       "scale": 7
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-28T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "0.0",
+       "scale": 1
+      },
+      "close": {
+       "numeric": "0.0102",
+       "scale": 4
+      },
+      "high": {
+       "numeric": "0.0106",
+       "scale": 4
+      },
+      "instrument_id": 501,
+      "is_closed": true,
+      "low": {
+       "numeric": "0.00001",
+       "scale": 5
+      },
+      "open": {
+       "numeric": "0.0105",
+       "scale": 4
+      },
+      "quote_volume": {
+       "numeric": "0.0",
+       "scale": 1
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-29T00:00:00+00:00"
+     }
+    ],
+    "sql": "INSERT INTO public.crypto_candles_1d ( instrument_id, time, open, high, low, close, base_volume, quote_volume, is_closed, source, ingested_at, first_received_at ) VALUES ( :instrument_id, :time, :open, :high, :low, :close, :base_volume, :quote_volume, :is_closed, :source, statement_timestamp(), statement_timestamp() ) ON CONFLICT (instrument_id, time) DO NOTHING"
+   },
+   {
+    "params": [
+     {
+      "base_volume": {
+       "numeric": "9.876543210123456E+16",
+       "scale": 0
+      },
+      "close": {
+       "numeric": "0.0105",
+       "scale": 4
+      },
+      "high": {
+       "numeric": "0.011",
+       "scale": 3
+      },
+      "instrument_id": 501,
+      "is_closed": true,
+      "low": {
+       "numeric": "0.0099999",
+       "scale": 7
+      },
+      "open": {
+       "numeric": "0.010123",
+       "scale": 6
+      },
+      "quote_volume": {
+       "numeric": "1012345678.1234568",
+       "scale": 7
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-28T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "0.0",
+       "scale": 1
+      },
+      "close": {
+       "numeric": "0.0102",
+       "scale": 4
+      },
+      "high": {
+       "numeric": "0.0106",
+       "scale": 4
+      },
+      "instrument_id": 501,
+      "is_closed": true,
+      "low": {
+       "numeric": "0.00001",
+       "scale": 5
+      },
+      "open": {
+       "numeric": "0.0105",
+       "scale": 4
+      },
+      "quote_volume": {
+       "numeric": "0.0",
+       "scale": 1
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-29T00:00:00+00:00"
+     }
+    ],
+    "sql": "WITH held AS ( SELECT t.instrument_id, t.time, t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source, t.ingested_at, ((t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source) IS DISTINCT FROM (CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric), CAST(:close AS numeric), CAST(:base_volume AS numeric), CAST(:quote_volume AS numeric), CAST(:is_closed AS boolean), CAST(:source AS text))) AS differs FROM public.crypto_candles_1d AS t WHERE t.instrument_id = CAST(:instrument_id AS bigint) AND t.time = CAST(:time AS timestamptz) AND ( (((t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source) IS DISTINCT FROM (CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric), CAST(:close AS numeric), CAST(:base_volume AS numeric), CAST(:quote_volume AS numeric), CAST(:is_closed AS boolean), CAST(:source AS text))) AND (NOT (t.is_closed = TRUE AND CAST(:is_closed AS boolean) = TRUE AND t.source = CAST(:source AS text)))) OR ( NOT ((t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source) IS DISTINCT FROM (CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric), CAST(:close AS numeric), CAST(:base_volume AS numeric), CAST(:quote_volume AS numeric), CAST(:is_closed AS boolean), CAST(:source AS text))) AND t.ingested_at < CAST(CAST(t.time AT TIME ZONE 'UTC' AS date) + 1 AS timestamp) AT TIME ZONE 'UTC' AND CAST(:fetch_started_at AS timestamptz) >= CAST(CAST(t.time AT TIME ZONE 'UTC' AS date) + 1 AS timestamp) AT TIME ZONE 'UTC' AND clock_timestamp() >= CAST(CAST(t.time AT TIME ZONE 'UTC' AS date) + 1 AS timestamp) AT TIME ZONE 'UTC' ) ) FOR UPDATE ), revision AS ( INSERT INTO public.crypto_candles_1d_revisions (instrument_id, time, prev_open, prev_high, prev_low, prev_close, prev_base_volume, prev_quote_volume, prev_is_closed, prev_source, prev_ingested_at, new_open, new_high, new_low, new_close, new_base_volume, new_quote_volume, new_is_closed, new_source, observed_at, batch_id, kind) SELECT held.instrument_id, held.time, held.open, held.high, held.low, held.close, held.base_volume, held.quote_volume, held.is_closed, held.source, held.ingested_at, CASE WHEN held.differs THEN CAST(:open AS numeric) ELSE held.open END, CASE WHEN held.differs THEN CAST(:high AS numeric) ELSE held.high END, CASE WHEN held.differs THEN CAST(:low AS numeric) ELSE held.low END, CASE WHEN held.differs THEN CAST(:close AS numeric) ELSE held.close END, CASE WHEN held.differs THEN CAST(:base_volume AS numeric) ELSE held.base_volume END, CASE WHEN held.differs THEN CAST(:quote_volume AS numeric) ELSE held.quote_volume END, CASE WHEN held.differs THEN CAST(:is_closed AS boolean) ELSE held.is_closed END, CASE WHEN held.differs THEN CAST(:source AS text) ELSE held.source END, clock_timestamp(), CAST(:batch_id AS text), CASE WHEN held.differs THEN 'change' ELSE 'confirmation' END FROM held RETURNING instrument_id, time, new_open, new_high, new_low, new_close, new_base_volume, new_quote_volume, new_is_closed, new_source, observed_at ) UPDATE public.crypto_candles_1d AS c SET open = revision.new_open, high = revision.new_high, low = revision.new_low, close = revision.new_close, base_volume = revision.new_base_volume, quote_volume = revision.new_quote_volume, is_closed = revision.new_is_closed, source = revision.new_source, ingested_at = revision.observed_at FROM revision WHERE c.instrument_id = CAST(:instrument_id AS bigint) AND c.instrument_id = revision.instrument_id AND c.time = CAST(:time AS timestamptz) AND c.time = revision.time"
+   },
+   {
+    "params": {
+     "base": "BTC",
+     "product": "usdm_futures",
+     "symbol": "BTCUSDT",
+     "venue": "binance"
+    },
+    "sql": "INSERT INTO public.crypto_instruments (venue, product, venue_symbol, base_asset, quote_asset, status) VALUES (:venue, :product, :symbol, :base, 'USDT', 'active') ON CONFLICT (venue, product, venue_symbol) DO NOTHING"
+   },
+   {
+    "params": {
+     "product": "usdm_futures",
+     "symbol": "BTCUSDT",
+     "venue": "binance"
+    },
+    "sql": "SELECT id FROM public.crypto_instruments WHERE venue = :venue AND product = :product AND venue_symbol = :symbol"
+   },
+   {
+    "params": [
+     {
+      "base_volume": {
+       "numeric": "123456.789",
+       "scale": 3
+      },
+      "close": {
+       "numeric": "92500.0",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "92810.0",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "90150.1",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "91234.5",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "11389012345.6789",
+       "scale": 4
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-26T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "98765.432",
+       "scale": 3
+      },
+      "close": {
+       "numeric": "91871.3",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "93999.9",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "91000.0",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "92500.0",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "9000000000.1",
+       "scale": 1
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-27T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "150000.0",
+       "scale": 1
+      },
+      "close": {
+       "numeric": "88123.4",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "91871.3",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "88000.0",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "91871.3",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "13456789012.3456",
+       "scale": 4
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-28T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "110234.001",
+       "scale": 3
+      },
+      "close": {
+       "numeric": "90233.1",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "90500.0",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "87750.5",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "88123.4",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "9876543210.987654",
+       "scale": 6
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-29T00:00:00+00:00"
+     }
+    ],
+    "sql": "INSERT INTO public.crypto_candles_1d ( instrument_id, time, open, high, low, close, base_volume, quote_volume, is_closed, source, ingested_at, first_received_at ) VALUES ( :instrument_id, :time, :open, :high, :low, :close, :base_volume, :quote_volume, :is_closed, :source, statement_timestamp(), statement_timestamp() ) ON CONFLICT (instrument_id, time) DO NOTHING"
+   },
+   {
+    "params": [
+     {
+      "base_volume": {
+       "numeric": "123456.789",
+       "scale": 3
+      },
+      "close": {
+       "numeric": "92500.0",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "92810.0",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "90150.1",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "91234.5",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "11389012345.6789",
+       "scale": 4
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-26T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "98765.432",
+       "scale": 3
+      },
+      "close": {
+       "numeric": "91871.3",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "93999.9",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "91000.0",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "92500.0",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "9000000000.1",
+       "scale": 1
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-27T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "150000.0",
+       "scale": 1
+      },
+      "close": {
+       "numeric": "88123.4",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "91871.3",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "88000.0",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "91871.3",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "13456789012.3456",
+       "scale": 4
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-28T00:00:00+00:00"
+     },
+     {
+      "base_volume": {
+       "numeric": "110234.001",
+       "scale": 3
+      },
+      "close": {
+       "numeric": "90233.1",
+       "scale": 1
+      },
+      "high": {
+       "numeric": "90500.0",
+       "scale": 1
+      },
+      "instrument_id": 502,
+      "is_closed": true,
+      "low": {
+       "numeric": "87750.5",
+       "scale": 1
+      },
+      "open": {
+       "numeric": "88123.4",
+       "scale": 1
+      },
+      "quote_volume": {
+       "numeric": "9876543210.987654",
+       "scale": 6
+      },
+      "source": "binance_usdm_demo_klines",
+      "time": "2026-11-29T00:00:00+00:00"
+     }
+    ],
+    "sql": "WITH held AS ( SELECT t.instrument_id, t.time, t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source, t.ingested_at, ((t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source) IS DISTINCT FROM (CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric), CAST(:close AS numeric), CAST(:base_volume AS numeric), CAST(:quote_volume AS numeric), CAST(:is_closed AS boolean), CAST(:source AS text))) AS differs FROM public.crypto_candles_1d AS t WHERE t.instrument_id = CAST(:instrument_id AS bigint) AND t.time = CAST(:time AS timestamptz) AND ( (((t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source) IS DISTINCT FROM (CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric), CAST(:close AS numeric), CAST(:base_volume AS numeric), CAST(:quote_volume AS numeric), CAST(:is_closed AS boolean), CAST(:source AS text))) AND (NOT (t.is_closed = TRUE AND CAST(:is_closed AS boolean) = TRUE AND t.source = CAST(:source AS text)))) OR ( NOT ((t.open, t.high, t.low, t.close, t.base_volume, t.quote_volume, t.is_closed, t.source) IS DISTINCT FROM (CAST(:open AS numeric), CAST(:high AS numeric), CAST(:low AS numeric), CAST(:close AS numeric), CAST(:base_volume AS numeric), CAST(:quote_volume AS numeric), CAST(:is_closed AS boolean), CAST(:source AS text))) AND t.ingested_at < CAST(CAST(t.time AT TIME ZONE 'UTC' AS date) + 1 AS timestamp) AT TIME ZONE 'UTC' AND CAST(:fetch_started_at AS timestamptz) >= CAST(CAST(t.time AT TIME ZONE 'UTC' AS date) + 1 AS timestamp) AT TIME ZONE 'UTC' AND clock_timestamp() >= CAST(CAST(t.time AT TIME ZONE 'UTC' AS date) + 1 AS timestamp) AT TIME ZONE 'UTC' ) ) FOR UPDATE ), revision AS ( INSERT INTO public.crypto_candles_1d_revisions (instrument_id, time, prev_open, prev_high, prev_low, prev_close, prev_base_volume, prev_quote_volume, prev_is_closed, prev_source, prev_ingested_at, new_open, new_high, new_low, new_close, new_base_volume, new_quote_volume, new_is_closed, new_source, observed_at, batch_id, kind) SELECT held.instrument_id, held.time, held.open, held.high, held.low, held.close, held.base_volume, held.quote_volume, held.is_closed, held.source, held.ingested_at, CASE WHEN held.differs THEN CAST(:open AS numeric) ELSE held.open END, CASE WHEN held.differs THEN CAST(:high AS numeric) ELSE held.high END, CASE WHEN held.differs THEN CAST(:low AS numeric) ELSE held.low END, CASE WHEN held.differs THEN CAST(:close AS numeric) ELSE held.close END, CASE WHEN held.differs THEN CAST(:base_volume AS numeric) ELSE held.base_volume END, CASE WHEN held.differs THEN CAST(:quote_volume AS numeric) ELSE held.quote_volume END, CASE WHEN held.differs THEN CAST(:is_closed AS boolean) ELSE held.is_closed END, CASE WHEN held.differs THEN CAST(:source AS text) ELSE held.source END, clock_timestamp(), CAST(:batch_id AS text), CASE WHEN held.differs THEN 'change' ELSE 'confirmation' END FROM held RETURNING instrument_id, time, new_open, new_high, new_low, new_close, new_base_volume, new_quote_volume, new_is_closed, new_source, observed_at ) UPDATE public.crypto_candles_1d AS c SET open = revision.new_open, high = revision.new_high, low = revision.new_low, close = revision.new_close, base_volume = revision.new_base_volume, quote_volume = revision.new_quote_volume, is_closed = revision.new_is_closed, source = revision.new_source, ingested_at = revision.observed_at FROM revision WHERE c.instrument_id = CAST(:instrument_id AS bigint) AND c.instrument_id = revision.instrument_id AND c.time = CAST(:time AS timestamptz) AND c.time = revision.time"
+   }
+  ],
+  "submitted": 6
+ },
+ "tradable": {
+  "1000PEPEUSDT": "1000PEPE",
+  "ADAUSDT": "ADA",
+  "BTCUSDT": "BTC",
+  "DOGEUSDT": "DOGE",
+  "ETHUSDT": "ETH",
+  "LINKUSDT": "LINK",
+  "SOLUSDT": "SOL",
+  "XRPUSDT": "XRP"
+ }
+}

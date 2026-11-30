@@ -54,6 +54,10 @@ func ErrorClass(err error) string {
 		return "database_unavailable"
 	case errors.Is(err, ErrNotSeeded):
 		return "instrument_not_seeded"
+	case errors.Is(err, ErrNotTradable):
+		return "not_tradable_usdt_perpetual"
+	case errors.Is(err, ErrUSDMHost):
+		return "credential_host"
 	case errors.Is(err, ErrRefused):
 		return "fetch_error"
 	default:

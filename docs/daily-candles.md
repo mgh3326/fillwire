@@ -1,6 +1,6 @@
 # 일봉 적재기 (`fillwire daily-candles`)
 
-hk 7495. 근거 결정:
+hk 7495, Binance USD-M 레인은 hk 7644. 근거 결정:
 - `decision/2026-11-30/at-market-data-to-fillwire` §1–10: 시세 적재를 fillwire 로 옮김. §9 에
   따라 전환 기준은 "Python 과 동일"이 아니라 시장별 품질입니다.
 - `decision/2026-11-30/fillwire-toss-rest-allowed`: Toss REST 시세 읽기 허용.
@@ -20,6 +20,7 @@ origin/main `e6f8cd27b8dad5f0c5b61d4ad971673b9ba15db2` 의
 |---|---|---|
 | KR | KIS `FHKST03010100`(시장 `J`, 수정주가) **만** | 실행 시각의 **KST 날짜와 같거나 뒤인 봉은 버림**(아직 거래 중). 16:30 실행은 D-1 까지, 다음 날 07:10 실행이 D 를 씀. venue 는 `KRX` 만. Python 은 KIS 실패 시 Toss 로 대체하지만, Toss KR 일봉은 KRX+NXT 통합값이라 KRX 일봉과 다르므로 쓰지 않음(hk 7495 운영자 범위) |
 | US | 레인 `[kis]`, Toss 를 켜면 `[kis, toss]`. 첫 레인은 `sha256(symbol)[:8] mod 레인 수`, 오류·빈 응답이면 다음 레인, 끝으로 Yahoo | **한 실행에서 종목당 원천 하나**. 라벨 `kis`·`toss_fallback`(Toss 레인은 배정 레인이어도 이 라벨)·`yahoo_fallback`. 100 종목 단위 동시 수집, KIS 10 동시·10/s, Toss 15 동시(요청은 아래 ratebudget), Yahoo 5 동시 |
+| binance-usdm | Binance USD-M `GET /fapi/v1/klines`(Futures Demo 공개 호스트) | 아래 "Binance USD-M 레인" |
 | crypto | Upbit `/v1/candles/days` | 닫힌 버킷만(KST 09:00 경계). 경계는 요청 **전에** 정하고 열린 버킷의 시작을 `to`(배타)로 보냄. 그래서 09:00 직전 요청의 응답이 09:00 뒤에 끝나도 열린 날은 들어오지 않고, 열린 봉이 요청 개수를 차지하지도 않음. `source=upbit`, `is_closed=TRUE`, `crypto_instruments.id` 로 저장. 파티션은 `KRW-`/`USDT-` 시장 코드에서만 유도 |
 
 공통 규칙:
@@ -33,6 +34,47 @@ origin/main `e6f8cd27b8dad5f0c5b61d4ad971673b9ba15db2` 의
 
 종료 코드: `0` 전부 성공, `3` 일부 실패(attention), `1` 작업 실패(전부 실패, DB 연결 끊김 등).
 작업 실패는 요약 `status` 도 `failed` 입니다. 설정 거부는 `78`.
+
+### Binance USD-M 레인 (`-market binance-usdm`, hk 7644)
+
+auto_trader `scripts/collect_binance_usdm_daily.py`(hk 7584, auto_trader `1794ede52`의
+`app/services/brokers/binance/usdm_daily_klines.py`·`app/services/candidate_scoring/usdm_daily.py`)가
+쓰는 행과 같은 행을 씁니다. 후보 점수(hk 7457)가 `crypto_candles_1d` 에서 읽는 행입니다.
+
+- **호스트:** 수집기가 고정한 Futures Demo 공개 데이터 호스트 `https://demo-fapi.binance.com` **만**
+  씁니다(`-usdm-host` 는 이 값 또는 테스트용 loopback `http://` 만 허용, 하위 도메인·포트·경로 거부).
+  키·서명 없이 GET 세 개만 보냅니다: `/fapi/v1/exchangeInfo`, `/fapi/v1/ticker/24hr`, `/fapi/v1/klines`.
+  주문·계정·서명 경로는 없습니다(`binance_usdm_test.go` 가 소스와 요청을 검사).
+  수집기와 같이, 데모 시리즈가 운영 USD-M 시리즈와 같은지는 여기서 검증하지 않습니다.
+- **종목:** 기본(`-universe exchange`)은 exchangeInfo 의 `TRADING`·`PERPETUAL`·`quoteAsset=USDT`
+  종목 중 24시간 `quoteVolume` 상위 `-max-symbols`(기본 200)개. 거래대금이 없거나 읽을 수 없는
+  종목은 뒤로, 같으면 이름순. 거래대금은 float 가 아닌 정확한 십진수로 비교합니다(Decimal).
+  `-universe none -targets` 는 수집기의 `--symbols` 입니다(ticker 를 읽지 않음). exchangeInfo 에 없는
+  종목은 `not_tradable_usdt_perpetual` 실패. 대상 파일의 기호는 대문자여야 합니다(수집기는 대문자로
+  바꿈). exchangeInfo·ticker 읽기 실패는 작업 실패입니다.
+- **봉:** `interval=1d&limit=<-horizon>`(기본 100, 1–100). 진행 중인 날도 개수에 들어가고 응답 뒤에
+  버립니다. 닫힌 봉 기준은 `close_time <= 실행 시작 시각`(UTC 00:00 경계)이며, 진행 중인 행은 숫자를
+  읽기 **전에** 버립니다. 열린 시각이 UTC 00:00 에 맞지 않거나 `close < open`, 8 칸 미만, 숫자가
+  아니거나 음수·비유한이면 그 종목 실패(짧은 시리즈를 쓰지 않음). 닫힌 봉이 없는 종목은 실패가
+  아니고 아무것도 쓰지 않습니다. kline 요청은 초당 10 개(수집기의 0.1 초 간격).
+- **행:** `crypto_candles_1d`, `open`..`close`, `base_volume`=5번 칸, `quote_volume`=7번 칸(거래대금),
+  숫자는 `repr(float(Decimal(text)))`, `is_closed=TRUE`, `source=binance_usdm_demo_klines`, 봉 시각은
+  봉 날짜 00:00 UTC. INSERT 문은 Upbit crypto 와 바이트까지 같습니다(`testdata/insert_binance-usdm.sql`).
+- **종목 행:** write 모드에서 닫힌 봉이 있는 종목마다 수집기의 `_ensure_instrument` 를 그대로
+  보냅니다: `INSERT INTO public.crypto_instruments (venue, product, venue_symbol, base_asset,
+  quote_asset, status) VALUES ('binance', 'usdm_futures', <symbol>, <baseAsset>, 'USDT', 'active')
+  ON CONFLICT (venue, product, venue_symbol) DO NOTHING` 뒤 같은 키로 `id` 를 읽습니다. 이미 있는 행의
+  메타데이터는 바꾸지 않습니다. `at_marketdata_writer` 는 `crypto_instruments` SELECT·INSERT 와
+  id 시퀀스 USAGE 를 가집니다(hk 7488). AT writer contract(`docs/contracts/market-data-writer.md`)는
+  "Binance 등 조회 전용 경로는 식별자를 못 찾으면 보고하고 건너뜀"이라 적고 있어, 이 레인의 시드와
+  다릅니다. hk 7644 브리프가 수집기의 시드 형태를 따르라고 했으므로 시드하며, 계약 문서 갱신은
+  AT 쪽 후속입니다.
+
+수집기와 다른 점: 종료 코드는 이 명령의 규칙(일부 실패 `3`, 수집기는 `1`), 실패 분류는 닫힌 어휘
+(`HTTPStatusError`→`fetch_error`, `ValueError`→`malformed_response`), 쓰기는 아래 INSERT 전용(수집기
+저장소의 두 번째 문장인 변경·정산 확인은 없음. 그 문장이 바꿨을 기존 봉, 즉 값이 다르고 원천이
+다르거나 열린 행인 봉은 요약 `write.python_would_change` 로 셈), 종목별로 커밋(수집기는 한 트랜잭션), `-universe exchange` 에
+`-targets` 를 주면 합집합.
 
 ### Toss REST (US 레인)
 
@@ -79,13 +121,15 @@ fillwire daily-candles compare -market us -shadow <out_file> -calendar /etc/fill
 
 | 플래그 | 기본값 | 의미 |
 |---|---|---|
-| `-market` | — | `kr`·`us`·`crypto` 중 하나 |
+| `-market` | — | `kr`·`us`·`crypto`·`binance-usdm` 중 하나 |
 | `-mode` | `off` | `dry`(수집·요약만), `shadow`(JSONL), `write`(DB INSERT) |
 | `-out` | — | 이미 있는 **디렉터리**. 실행마다 `<market>-<run_id>.jsonl` 한 파일을 씀(shadow 에서 필수) |
 | `-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | DB DSN 환경변수 이름. 값은 출력하지 않음 |
-| `-universe` | `db` | `db`: 시장의 universe 표 활성 행. `none`: `-targets` 만 |
+| `-universe` | `db`(binance-usdm 은 `exchange`) | `db`: 시장의 universe 표 활성 행. `exchange`(binance-usdm 만): 24시간 거래대금 상위 `-max-symbols` 개. `none`: `-targets` 만 |
 | `-targets` | — | `{"targets":[{"market","symbol","partition"}]}`. universe 에 합집합(보유 종목 등) |
-| `-horizon` | 10 | 종목당 봉 수, 1–400 |
+| `-horizon` | 10(binance-usdm 100) | 종목당 봉 수, 1–400. binance-usdm 은 klines `limit`(진행 중인 날 포함), 1–100 |
+| `-max-symbols` | 200 | binance-usdm `-universe exchange` 의 종목 수 |
+| `-usdm-host` | `https://demo-fapi.binance.com` | 이 값 또는 loopback `http://` 만 허용 |
 | `-kis-host` / `-kis-rate` | 실전 / 10 | KIS REST 호스트와 프로세스 요청 한도 |
 | `-app-key-env` / `-app-secret-env` | `KIS_APP_KEY` / `KIS_APP_SECRET` | KR·US 에 필요 |
 | (KIS 토큰) | gatewayd `/fetch` 만 | KR·US 에 `-gatewayd-url`·`-gatewayd-token-env` 필요. KIS 가 토큰을 거부하면 gatewayd 가 재발급하므로(`failed_token_sha256`) 거부된 토큰을 다시 보내지 않음. Redis 캐시 모드는 없음(hk 7495 7차 범위 축소) |
@@ -235,6 +279,11 @@ exit 3(일부 실패)은 attention 으로 남기고 성공 처리합니다. 실�
 `compare` 가 `failed_targets` 로 보고하고 `3` 으로 끝납니다. US 는 `CRON_TZ=UTC 0 22 * * 1-5`
 (07:00 KST)에 같은 gatewayd 플래그로 돌립니다. Toss 레인을 쓰면 `-toss-token-source gatewayd-fetch`
 를 더합니다. crypto 는 `CRON_TZ=UTC 0 0 * * *`(09:00 KST)이고, KIS·gatewayd 플래그가 필요 없습니다.
+binance-usdm 은 지금의 Dagu 브리지와 같은 09:10 KST(`CRON_TZ=UTC 10 0 * * *`)에
+`daily-candles sync -market binance-usdm -mode shadow -out /var/lib/fillwire/daily` 로 돌리고, KIS·gatewayd·
+universe DSN 이 필요 없습니다(shadow·dry 는 DB 를 열지 않음). `compare -market binance-usdm` 은 달력 없이
+매 UTC 일을 세션으로 봅니다. 쓰기 전환 순서는 다른 시장과 같습니다: AT 수집기가 끝난 뒤 쓰기를
+돌려 `write.existing_same`·`existing_differs` 로 대조한 다음, 수집기와 브리지를 정리합니다(설계 세션).
 
 ## Python 과 다른 점 (결정 §9: 같을 필요 없음)
 
@@ -254,6 +303,11 @@ exit 3(일부 실패)은 attention 으로 남기고 성공 처리합니다. 실�
 넣어 `goldens.json` 을 만듭니다. Go 테스트는 봉 시각·숫자 텍스트·원천을 바이트 단위로
 대조합니다. Upbit 픽스처는 실제 공개 응답(2026-11-30) 녹화이고, KIS·Toss 는 문서화된 응답
 형식, Yahoo 는 v8 chart 형식입니다.
+
+Binance USD-M 은 `testdata/gen_usdm_goldens.py` 가 auto_trader `1794ede52` 의 수집기
+(`collect_usdm_daily`, `store_usdm_daily`)를 문서 형식 픽스처(`usdm_*.json`)와 기록용 세션으로 돌려
+`usdm_goldens.json` 을 만듭니다. Go 테스트는 선택 종목 순서, 요청, 실패 종목, 봉 날짜, 그리고 수집기가
+보낸 종목 시드 문장·값과 모든 봉의 모든 열(숫자는 값과 저장 자릿수)을 대조합니다.
 
 ```sh
 GOMAXPROCS=4 go test -p 2 ./internal/dailycandle ./internal/dailycandlecmd ./cmd/daily-candles ./internal/quote

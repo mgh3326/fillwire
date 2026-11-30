@@ -77,6 +77,22 @@ type fakeStore struct {
 	result      WriteResult
 	insertErr   map[string]error
 	instruments map[string]int64
+	// seeded records USDMInstrument calls as symbol -> base asset.
+	seeded  map[string]string
+	seedErr map[string]error
+}
+
+func (f *fakeStore) USDMInstrument(_ context.Context, symbol, base string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.seedErr[symbol]; err != nil {
+		return 0, err
+	}
+	if f.seeded == nil {
+		f.seeded = map[string]string{}
+	}
+	f.seeded[symbol] = base
+	return int64(1000 + len(f.seeded)), nil
 }
 
 func (f *fakeStore) Universe(context.Context, Market) ([]Target, error) { return nil, nil }

@@ -17,6 +17,12 @@
 //   - Crypto: Upbit day candles, closed buckets only (a KST 09:00 boundary),
 //     source "upbit", is_closed TRUE, keyed by crypto_instruments.id.
 //
+//   - Binance USD-M (hk 7644): the rows auto_trader's
+//     scripts/collect_binance_usdm_daily.py writes (hk 7584): klines from the
+//     Futures Demo public data host, closed days only (UTC 00:00), source
+//     "binance_usdm_demo_klines", is_closed TRUE, into crypto_candles_1d under
+//     a crypto_instruments row (binance, usdm_futures). See binance_usdm.go.
+//
 // Every bar's time is the bar date at 00:00 UTC, and every numeric value is
 // the text Python's numeric_bind(float(x)) binds (the shortest float repr),
 // so the stored numeric scale matches the Python writer's rows.
@@ -28,8 +34,10 @@
 // settlement confirmation with a *_revisions row) needs UPDATE and is not
 // reproduced; each run counts the existing bars whose values differ and the
 // subset the Python source precedence would have changed, so the gap is
-// visible before cutover. Crypto instruments are never seeded (no INSERT
-// grant on crypto_instruments): an unseeded market is a symbol failure.
+// visible before cutover. Upbit instruments are never seeded: an unseeded
+// market is a symbol failure. Binance USD-M instruments are seeded as the hk
+// 7584 collector seeds them (INSERT ... ON CONFLICT DO NOTHING, then read the
+// id); at_marketdata_writer holds INSERT on crypto_instruments (hk 7488).
 //
 // The package imports no order, ledger or token-issuance code.
 package dailycandle
