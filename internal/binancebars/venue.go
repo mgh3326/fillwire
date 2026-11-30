@@ -1,8 +1,9 @@
 // Package binancebars builds closed Binance 1-minute bars for spot and USD-M
 // futures and writes them to auto_trader's public.crypto_candles_1m (hk 7494).
 //
-// Spot and USD-M futures are separate venues end to end: separate websocket
-// hosts, separate REST hosts, separate crypto_instruments rows (product
+// Bars come from the public kline_1m websockets only; REST gap recovery is
+// the follow-up hk 7526. Spot and USD-M futures are separate venues end to
+// end: separate websocket hosts, separate crypto_instruments rows (product
 // "spot" vs "usdm_futures") and separate source labels. A bar never carries a
 // symbol alone; its identity is (Venue, Symbol).
 //
@@ -53,30 +54,20 @@ type venueSpec struct {
 	// wsPath is the only stream path the venue's URL may use.
 	wsPath string
 	// wsPort is the only port the venue's stream URL may name ("" = default).
-	wsPort   string
-	restHost string
-	restPath string
-	// wsSource and restSource are crypto_candles_1m.source, as the hk 7488
-	// writer contract's Binance table names them (the spot websocket label
-	// is also the Python ingester's).
-	wsSource   string
-	restSource string
-	// restWeight is the request weight of one klines call with limit 1000.
-	restWeight int
+	wsPort string
+	// wsSource is crypto_candles_1m.source, as the hk 7488 writer contract's
+	// Binance table names it (the spot label is also the Python ingester's).
+	wsSource string
 }
 
 var specs = map[Venue]venueSpec{
 	Spot: {
-		product:    "spot",
-		wsHost:     "stream.binance.com",
-		wsBase:     "wss://stream.binance.com:9443/stream",
-		wsPath:     "/stream",
-		wsPort:     "9443",
-		restHost:   "api.binance.com",
-		restPath:   "/api/v3/klines",
-		wsSource:   "binance_sdk_ws",
-		restSource: "binance_rest_1m",
-		restWeight: 2,
+		product:  "spot",
+		wsHost:   "stream.binance.com",
+		wsBase:   "wss://stream.binance.com:9443/stream",
+		wsPath:   "/stream",
+		wsPort:   "9443",
+		wsSource: "binance_sdk_ws",
 	},
 	USDM: {
 		product: "usdm_futures",
@@ -84,13 +75,9 @@ var specs = map[Venue]venueSpec{
 		// USD-M market streams (kline included) moved to /market; the
 		// legacy /stream path still accepts the connection but sends no
 		// kline frames (probed 2026-11-30).
-		wsBase:     "wss://fstream.binance.com/market/stream",
-		wsPath:     "/market/stream",
-		restHost:   "fapi.binance.com",
-		restPath:   "/fapi/v1/klines",
-		wsSource:   "binance_usdm_ws",
-		restSource: "binance_usdm_rest_1m",
-		restWeight: 10,
+		wsBase:   "wss://fstream.binance.com/market/stream",
+		wsPath:   "/market/stream",
+		wsSource: "binance_usdm_ws",
 	},
 }
 
@@ -105,12 +92,8 @@ func (v Venue) spec() venueSpec {
 // Product is the crypto_instruments.product value for the venue.
 func (v Venue) Product() string { return v.spec().product }
 
-// WSSource and RESTSource are the crypto_candles_1m.source labels.
-func (v Venue) WSSource() string   { return v.spec().wsSource }
-func (v Venue) RESTSource() string { return v.spec().restSource }
-
-// Sources lists both source labels of the venue.
-func (v Venue) Sources() []string { return []string{v.WSSource(), v.RESTSource()} }
+// WSSource is the crypto_candles_1m.source label of the venue's rows.
+func (v Venue) WSSource() string { return v.spec().wsSource }
 
 // StreamURL is the combined kline_1m stream URL for symbols on this venue.
 func (v Venue) StreamURL(symbols []string) string {
@@ -120,9 +103,6 @@ func (v Venue) StreamURL(symbols []string) string {
 	}
 	return v.spec().wsBase + "?streams=" + strings.Join(streams, "/")
 }
-
-// RESTBase is the scheme and host of the venue's public REST API.
-func (v Venue) RESTBase() string { return "https://" + v.spec().restHost }
 
 // ValidateStreamURL accepts only this venue's public market stream. It runs
 // before every dial and performs no I/O, so a spot connection can never be
@@ -138,22 +118,6 @@ func (v Venue) ValidateStreamURL(raw string) error {
 	}
 	if u.Path != s.wsPath || u.User != nil || u.Fragment != "" {
 		return errors.New("binancebars: stream URL path, userinfo or fragment is not allowed")
-	}
-	return nil
-}
-
-// ValidateRESTBase accepts only this venue's public REST host. Tests may pass
-// a loopback httptest URL when allowLoopback is true.
-func (v Venue) ValidateRESTBase(raw string, allowLoopback bool) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") {
-		return errors.New("binancebars: malformed REST base")
-	}
-	if allowLoopback && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1" || u.Hostname() == "localhost") {
-		return nil
-	}
-	if u.Scheme != "https" || u.Hostname() != v.spec().restHost || u.Port() != "" {
-		return fmt.Errorf("binancebars: %s REST base must be %s", v, v.RESTBase())
 	}
 	return nil
 }

@@ -1,6 +1,6 @@
 // Package binancebarscmd is the binance-bars command (hk 7494): closed
 // Binance 1-minute bars for spot and USD-M futures from the public kline_1m
-// websockets, with REST klines filling missed minutes, written to auto_trader's
+// websockets, written to auto_trader's
 // public.crypto_candles_1m.
 //
 //	binance-bars run -enabled -mode dry|shadow|write [options]
@@ -106,9 +106,7 @@ type writerOptions struct {
 	watchlist bool
 	out       string
 	dsnEnv    string
-	backfill  time.Duration
-	sweep     time.Duration
-	once      bool
+	retry     time.Duration
 }
 
 func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
@@ -122,9 +120,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	flags.BoolVar(&opts.watchlist, "watchlist", false, "add the operator watchlist's binance rows (spot) read from the DSN")
 	flags.StringVar(&opts.out, "out", "", "shadow JSONL output file (appended)")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", DefaultDSNEnv, "environment variable holding the PostgreSQL DSN")
-	flags.DurationVar(&opts.backfill, "backfill", time.Hour, "how far back to fill at start when nothing newer is stored")
-	flags.DurationVar(&opts.sweep, "sweep", 30*time.Second, "how often every series is checked for missing minutes")
-	flags.BoolVar(&opts.once, "once", false, "fill from REST up to the newest closed bar and exit (no websocket)")
+	flags.DurationVar(&opts.retry, "retry", 30*time.Second, "how often bars whose write failed are written again")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -145,8 +141,8 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		fmt.Fprintln(stderr, "binance-bars:", err)
 		return 2
 	}
-	if opts.backfill <= 0 || opts.backfill > 7*24*time.Hour || opts.sweep < 5*time.Second {
-		fmt.Fprintln(stderr, "binance-bars: -backfill must be in (0, 168h] and -sweep at least 5s")
+	if opts.retry < 5*time.Second {
+		fmt.Fprintln(stderr, "binance-bars: -retry must be at least 5s")
 		return 2
 	}
 	switch opts.mode {
@@ -201,7 +197,6 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	}
 
 	var sink binancebars.Sink
-	var stored func(context.Context, binancebars.Venue, string, time.Time, time.Time) ([]time.Time, error)
 	var dry *binancebars.DrySink
 	switch opts.mode {
 	case "dry":
@@ -262,34 +257,17 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 			return ExitConfiguration
 		}
 		sink = binancebars.NewPGSink(q, ids)
-		stored = func(ctx context.Context, v binancebars.Venue, s string, from, to time.Time) ([]time.Time, error) {
-			return binancebars.StoredMinutes(ctx, q, ids[v][s], from, to)
-		}
 	}
 
-	rest := map[binancebars.Venue]*binancebars.RESTClient{}
-	for v := range perVenue {
-		c, err := binancebars.NewRESTClient(v, v.RESTBase(), false)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return ExitConfiguration
-		}
-		rest[v] = c
-	}
 	runner, err := binancebars.NewRunner(binancebars.Config{
-		Symbols: perVenue, Sink: sink, REST: rest, Stored: stored,
-		Backfill: opts.backfill, Sweep: opts.sweep, Logger: logger,
+		Symbols: perVenue, Sink: sink, Retry: opts.retry, Logger: logger,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return ExitConfiguration
 	}
-	logger.Info("binance-bars starting", "mode", opts.mode, "symbols", perVenue, "once", opts.once)
-	if opts.once {
-		err = runner.RunOnce(ctx)
-	} else {
-		err = runner.Run(ctx)
-	}
+	logger.Info("binance-bars starting", "mode", opts.mode, "symbols", perVenue)
+	err = runner.Run(ctx)
 	stats := runner.Stats()
 	summary, _ := json.Marshal(map[string]any{"mode": opts.mode, "stats": stats})
 	fmt.Fprintln(stdout, string(summary))

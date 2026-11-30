@@ -42,13 +42,6 @@ type Key struct {
 // Key returns the bar's identity.
 func (b Bar) Key() Key { return Key{b.Venue, b.Symbol, b.OpenTime} }
 
-// RESTCloseMargin is how long after a bar's open a REST kline must be before
-// it is taken as closed: auto_trader's Upbit REST collector uses the same
-// 62 s CANDLE_FINALIZATION_DELAY (minute_candles/upbit_collector.py). The
-// websocket path takes only frames Binance marks closed (k.x == true), as
-// the Python websocket client does.
-const RESTCloseMargin = 62 * time.Second
-
 // minOpen is the earliest bar start the writer contract admits.
 var minOpen = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -171,99 +164,6 @@ func ParseStreamFrame(venue Venue, raw []byte, subscribed map[string]bool, recei
 		return Bar{}, false, err
 	}
 	return bar, true, nil
-}
-
-// RESTPage is one parsed klines page.
-type RESTPage struct {
-	// Bars are the closed, traded, valid klines of the page.
-	Bars []Bar
-	// Rows is the raw row count; paging decides on it, never on len(Bars),
-	// so skipped rows cannot end a fill early or pin it in place.
-	Rows    int
-	Forming int
-	NoTrade int
-	Invalid int
-	// InvalidAt lists the minutes of closed rows that failed to decode or
-	// validate. They are not "empty": the runner keeps them for a retry.
-	InvalidAt []time.Time
-	// Untimed counts rows without a usable open time; no minute of the page
-	// can then be called empty.
-	Untimed int
-	// Next is the minute after the last closed raw row (zero if none).
-	Next time.Time
-}
-
-// ParseRESTKlines decodes a /api/v3/klines or /fapi/v1/klines array. Only
-// klines whose open is at least RESTCloseMargin before observedBefore (read
-// before the request was sent) are closed. A closed kline with no trades is
-// left absent (hk 7488 writer contract) and a malformed row is skipped; both
-// still advance Next so one bad row cannot stop recovery of later minutes.
-func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time.Time) (RESTPage, error) {
-	// A top-level null (or anything but an array) is not an empty page:
-	// it would otherwise read as "no klines" and mark every minute empty.
-	var members []json.RawMessage
-	if err := json.Unmarshal(raw, &members); err != nil || members == nil {
-		return RESTPage{}, fmt.Errorf("%w: klines json", ErrFrame)
-	}
-	page := RESTPage{Rows: len(members)}
-	for _, member := range members {
-		// Each member is decoded on its own, so one member of the wrong
-		// JSON type cannot hide its valid siblings. A member that is not an
-		// array, or whose open time is null, non-numeric, before 2000 or
-		// off the minute grid, cannot be placed: the page is uncertain.
-		var row []json.RawMessage
-		var start int64
-		if json.Unmarshal(member, &row) != nil || len(row) == 0 || string(row[0]) == "null" ||
-			json.Unmarshal(row[0], &start) != nil || start < minOpen.UnixMilli() || start%time.Minute.Milliseconds() != 0 {
-			page.Invalid++
-			page.Untimed++
-			continue
-		}
-		open := time.UnixMilli(start).UTC()
-		if open.Add(RESTCloseMargin).After(observedBefore) {
-			page.Forming++
-			continue
-		}
-		if next := open.Add(time.Minute); next.After(page.Next) {
-			page.Next = next
-		}
-		var end, trades int64
-		var o, h, l, c, v, q string
-		decoded := len(row) >= 9 && string(row[8]) != "null"
-		for i, dst := range []any{&o, &h, &l, &c, &v, &end, &q, &trades} {
-			if decoded && json.Unmarshal(row[i+1], dst) != nil {
-				decoded = false
-			}
-		}
-		if !decoded {
-			page.Invalid++
-			page.InvalidAt = append(page.InvalidAt, open)
-			continue
-		}
-		if trades == 0 {
-			// Confirmed no-trade only with zero volumes; a zero count with
-			// volume is contradictory and stays unresolved.
-			if isZero(v) && isZero(q) {
-				page.NoTrade++
-			} else {
-				page.Invalid++
-				page.InvalidAt = append(page.InvalidAt, open)
-			}
-			continue
-		}
-		bar := Bar{
-			Venue: venue, Symbol: symbol, OpenTime: open, CloseTime: time.UnixMilli(end).UTC(),
-			Open: o, High: h, Low: l, Close: c, BaseVolume: v, QuoteVolume: q, TradeCount: trades,
-			Source: venue.RESTSource(),
-		}
-		if bar.Validate() != nil {
-			page.Invalid++
-			page.InvalidAt = append(page.InvalidAt, open)
-			continue
-		}
-		page.Bars = append(page.Bars, bar)
-	}
-	return page, nil
 }
 
 // isZero reports whether s is a plain decimal equal to zero.

@@ -4,20 +4,15 @@
 마감된 1분봉을 만들어 auto_trader의 `public.crypto_candles_1m`에 넣는다.
 결정 문서 `decision/2026-11-30/at-market-data-to-fillwire` §1–8의 Binance 단계다.
 
-- 실시간: 공개 웹소켓 `kline_1m`에서 Binance가 마감 표시(`k.x = true`)한 봉만 받는다.
-- 공백 채우기: 시작 시, 재접속 시, `-sweep` 주기마다 REST `klines`로 빠진 분을 채운다.
-  REST 봉은 시작 후 62초가 지나야 마감으로 본다(AT Upbit REST 수집기의
-  `CANDLE_FINALIZATION_DELAY`). 채우는 범위는 언제나 `-backfill` 창(지금 − backfill
-  이후) 안이다. 오래 끊겼다 돌아와도 그보다 오래된 분은 채우지 않는다.
-- 체결이 없는 분(Binance가 `n = 0`, 거래량 0으로 보내는 이월 봉)은 쓰지 않는다. 체결 수가 0인데
-  거래량이 있거나 체결 수가 없는(null) 봉은 무체결이 아니라 형식 오류로 보고 다시 요청한다.
-- `-once`는 시작할 때 창(지금 − backfill ~ 최신 REST 마감 봉)을 고정하고, 풀리지 않은 분만 최대 3번
-  다시 읽는다. 창의 모든 분이 쓰였거나 저장돼 있거나 무체결로 확인되지 않으면 남은 구간(거래소·종목·
-  시각)을 적은 오류로 1을 반환한다.
-- 받아 온 체결 봉은 저장소가 받아들일 때까지 보관하고 다시 쓴다. 그 사이 REST가 그 분을 빼고
-  답하거나 최상위 `null`을 보내도 그 분을 무체결로 치지 않는다(`null`은 형식 오류다).
-  hk 7488 writer contract의 "no-trade minutes absent" 규칙이다. 형식이 틀린 REST 행은
-  그 행만 건너뛰고, 페이지 진행은 원본 행 기준이라 뒤 분의 복구가 막히지 않는다.
+- 공개 웹소켓 `kline_1m`에서 Binance가 마감 표시(`k.x = true`)한 봉만 받는다.
+- **REST 누락 복구는 이 명령에 없다.** 재접속·장애로 스트림이 놓친 분은 채우지 않는다.
+  분 단위 증거로 복구하는 REST 경로는 후속 hk 7526에서 따로 넣는다. 그 전까지 놓친 분은
+  `compare`의 공백 구간으로 드러난다.
+- 체결이 없는 분(Binance가 `n = 0`, 거래량 0으로 보내는 마감 봉)은 쓰지 않는다
+  (hk 7488 writer contract의 "no-trade minutes absent"). 체결 수가 0인데 거래량이 있거나
+  체결 수가 없는 프레임은 형식 오류로 세고 버린다.
+- 쓰기에 실패한 봉은 버리지 않는다. 보관해 두고 `-retry`(기본 30초)마다 다시 쓰며, 종료 시에도
+  한 번 더 쓴다. 종료 때도 쓰지 못하면 1로 끝난다.
 - 기본값은 꺼짐이다. `-enabled`가 없으면 아무것도 읽거나 쓰지 않는다.
 
 ## 거래소 분리
@@ -27,10 +22,8 @@
 | | 현물 `spot` | USD-M 선물 `usdm_futures` |
 |---|---|---|
 | 웹소켓 | `wss://stream.binance.com:9443/stream` | `wss://fstream.binance.com/market/stream` |
-| REST | `https://api.binance.com/api/v3/klines` | `https://fapi.binance.com/fapi/v1/klines` |
 | `crypto_instruments.product` | `spot` | `usdm_futures` |
-| `source` (웹소켓) | `binance_sdk_ws` | `binance_usdm_ws` |
-| `source` (REST) | `binance_rest_1m` | `binance_usdm_rest_1m` |
+| `source` | `binance_sdk_ws` | `binance_usdm_ws` |
 
 USD-M 시세 스트림은 `/market` 경로로 옮겨졌다. 예전 `/stream` 경로는 연결은 되지만
 kline 프레임을 보내지 않는다(2026-11-30 확인). 각 연결은 자기 거래소 호스트·경로만
@@ -53,8 +46,8 @@ AT `app/services/brokers/binance/ingest.py`(`BinanceCandleIngester`)와
   열이 없다.
 - 암호화폐는 24시간 시장이라 세션 라벨 열이 없다.
 
-위 네 source 값은 hk 7488 writer contract(`docs/contracts/market-data-writer.md`)의
-Binance 표와 같다.
+위 source 값은 hk 7488 writer contract(`docs/contracts/market-data-writer.md`)의 Binance 표의
+웹소켓 값과 같다. REST 값(`binance_rest_1m`, `binance_usdm_rest_1m`)은 hk 7526에서 쓴다.
 
 ## 모드
 
@@ -67,14 +60,10 @@ Binance 표와 같다.
 `write`는 시작 시 로그인 계정이 `at_marketdata_writer` 구성원이고 INSERT 권한이 있으며
 UPDATE·DELETE 권한은 없는지 확인한다. 아니면 78로 끝난다. DSN 값은 로그에 쓰지 않는다.
 `write`는 `has_any_column_privilege`로 열 단위 UPDATE도 보고, TRUNCATE 권한도 거부한다.
-시작할 때 종목별로 `-backfill`(기본 1h) 창 안에 이미 저장된 분(어느 source든)을 읽고,
-창 안의 나머지 분을 모두 채운다. 최신 저장 봉 뒤만 보지 않으므로 그 앞의 구멍(쓰기 실패 후
-재시작 등)도 메운다. DB 쓰기가 실패한 봉은 쓴 것으로 표시하지 않으므로 다음 sweep이 REST로
-다시 읽어 넣는다. `shadow`는 배치를 한 번에 덧붙이고, 쓰기가 한 번이라도 실패하면 더 쓰지 않고
-종료한다(1). 다시 시작할 때 파일 끝의 잘린 줄을 잘라 내고 이어 쓴다. 줄바꿈만 빠진 완전한 행은
-지우지 않고 줄바꿈을 붙인다. `-out` 파일에는 배타 잠금(`flock`)을 걸어, 같은 파일에 두 번째
-프로세스가 붙으면 78로 거부한다. 형식이 틀린 REST 행의 분은 빈 분으로 치지 않고 다음 sweep에서
-다시 요청한다.
+`shadow`는 배치를 한 번에 덧붙이고, 쓰기가 한 번이라도 실패하면 더 쓰지 않고 종료한다(1).
+다시 시작할 때 파일 끝의 잘린 줄을 잘라 내고 이어 쓴다. 줄바꿈만 빠진 완전한 행은 지우지 않고
+줄바꿈을 붙인다. `-out` 파일에는 배타 잠금(`flock`)을 걸어, 같은 파일에 두 번째 프로세스가
+붙으면 78로 거부한다.
 
 ## 감시 종목
 
@@ -88,7 +77,6 @@ hk 7488 역할에 SELECT가 있다). 읽지 못하면 경고 후 고정 종목�
 ```bash
 fillwire binance-bars run -enabled                                   # dry, 양쪽 거래소
 fillwire binance-bars run -enabled -mode shadow -out binance.jsonl   # 그림자
-fillwire binance-bars run -enabled -mode shadow -out b.jsonl -once   # REST로 한 번 채우고 종료
 AT_MARKETDATA_WRITER_DSN=... fillwire binance-bars run -enabled -mode write
 ```
 
@@ -100,7 +88,7 @@ AT_MARKETDATA_WRITER_DSN=... fillwire binance-bars run -enabled -mode write
   `binance_sdk_ws`이므로 `-ref-sources binance_sdk_ws`가 fillwire 자신의 행을 고를 수 있다.
 - Python `MinuteCandlesRepository.upsert_rows`는 source가 다르면 마감 봉도 덮어쓴다
   (`ON CONFLICT ... DO UPDATE ... WHERE NOT (같은 source)`). 늦게 온 Python 웹소켓 봉이
-  fillwire REST 행을 바꾸고 `ingested_at`을 다시 찍는다.
+  fillwire 행을 바꾸고 `ingested_at`을 다시 찍는다.
 
 그래서 순서는 다음과 같다.
 
@@ -111,7 +99,8 @@ AT_MARKETDATA_WRITER_DSN=... fillwire binance-bars run -enabled -mode write
    둘이 동시에 쓰는 구간을 두지 않는다.
 
 AT의 Python Binance 적재기는 현재 실행 진입점이 없다(AT data-plane inventory #20).
-DB에 Python 행이 없으면 2단계는 REST `-once` 그림자 파일을 `-ref`로 써서 비교한다.
+DB에 Python 행이 없으면 2단계는 다른 기준(예: 거래소 REST 확정값으로 만든 파일, hk 7508)을
+`-ref`로 써서 비교한다.
 
 ## 비교 도구
 
@@ -120,7 +109,7 @@ DB에 Python 행이 없으면 2단계는 REST `-once` 그림자 파일을 `-ref`
 ```bash
 fillwire binance-bars compare -shadow binance.jsonl -dsn-env AT_READ_DSN -day 2026-11-30 \
   -ref-sources binance_sdk_ws
-fillwire binance-bars compare -shadow ws.jsonl -ref rest.jsonl -from 2026-11-30T04:00:00Z -to 2026-11-30T05:00:00Z
+fillwire binance-bars compare -shadow ws.jsonl -ref reference.jsonl -from 2026-11-30T04:00:00Z -to 2026-11-30T05:00:00Z
 ```
 
 보고서는 예상 감시 집합(`-venues` × `-symbols`, 기본은 양쪽 거래소 × 기본 종목), 그림자 파일의

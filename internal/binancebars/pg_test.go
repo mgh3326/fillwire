@@ -66,7 +66,7 @@ func (f *fakeDB) Query(_ context.Context, sql string, args []any, row func(func(
 // Every statement the package can send is a SELECT or an INSERT that does
 // nothing on conflict; the writer role has no UPDATE or DELETE.
 func TestStatementsAreSelectOrInsertDoNothing(t *testing.T) {
-	statements := []string{sqlRoleCheck, sqlInstruments, sqlStoredMinutes, sqlWatchlist, sqlRefRows, insertSQL(1), insertSQL(3)}
+	statements := []string{sqlRoleCheck, sqlInstruments, sqlWatchlist, sqlRefRows, insertSQL(1), insertSQL(3)}
 	mutation := regexp.MustCompile(`(?i)\b(UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|MERGE)\s+(SET|FROM|TABLE|INTO|public\.)|DO\s+UPDATE`)
 	for _, s := range statements {
 		head := strings.ToUpper(strings.Fields(s)[0])
@@ -173,28 +173,15 @@ func TestCheckWriterRole(t *testing.T) {
 	}
 }
 
-func TestInstrumentsAndStoredMinutes(t *testing.T) {
-	kst := time.FixedZone("KST", 9*3600)
+func TestInstruments(t *testing.T) {
 	db := &fakeDB{answer: func(sql string, args []any) ([][]any, error) {
-		if sql == sqlInstruments {
-			if args[0] != "usdm_futures" {
-				return nil, fmt.Errorf("product %v", args[0])
-			}
-			return [][]any{{int64(7), "BTCUSDT"}}, nil
+		if args[0] != "usdm_futures" {
+			return nil, fmt.Errorf("product %v", args[0])
 		}
-		return [][]any{{time.Date(2026, 11, 30, 13, 0, 0, 0, kst)}, {time.Date(2026, 11, 30, 13, 2, 0, 0, kst)}}, nil
+		return [][]any{{int64(7), "BTCUSDT"}}, nil
 	}}
 	ids, missing, err := Instruments(t.Context(), db, USDM, []string{"BTCUSDT", "ETHUSDT"})
 	if err != nil || ids["BTCUSDT"] != 7 || len(missing) != 1 || missing[0] != "ETHUSDT" {
 		t.Fatalf("ids %v missing %v err %v", ids, missing, err)
-	}
-	from := time.Date(2026, 11, 30, 4, 0, 0, 0, time.UTC)
-	got, err := StoredMinutes(t.Context(), db, 7, from, from.Add(time.Hour))
-	if err != nil || len(got) != 2 || got[0].Location() != time.UTC || got[1].Minute() != 2 {
-		t.Fatalf("stored %v %v", got, err)
-	}
-	last := db.calls[len(db.calls)-1]
-	if last.sql != sqlStoredMinutes || last.args[0] != int64(7) || last.args[1] != from {
-		t.Fatalf("query %+v", last)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -33,9 +32,6 @@ const (
 
 	sqlInstruments = `SELECT id, venue_symbol FROM public.crypto_instruments
 WHERE venue = 'binance' AND product = $1 AND venue_symbol = ANY($2::text[])`
-
-	sqlStoredMinutes = `SELECT time FROM public.crypto_candles_1m
-WHERE instrument_id = $1 AND time >= $2 AND time < $3`
 
 	sqlWatchlist = `SELECT symbol FROM public.operator_watchlist_current WHERE market = 'binance'`
 
@@ -126,22 +122,6 @@ func Instruments(ctx context.Context, q Querier, venue Venue, symbols []string) 
 		}
 	}
 	return ids, missing, nil
-}
-
-// StoredMinutes lists an instrument's stored bar starts in [from, to), from
-// any source, so a restart can fill every hole in the window, not only the
-// minutes after the newest row.
-func StoredMinutes(ctx context.Context, q Querier, instrumentID int64, from, to time.Time) ([]time.Time, error) {
-	var out []time.Time
-	err := q.Query(ctx, sqlStoredMinutes, []any{instrumentID, from.UTC(), to.UTC()}, func(scan func(...any) error) error {
-		var t time.Time
-		if err := scan(&t); err != nil {
-			return err
-		}
-		out = append(out, t.UTC())
-		return nil
-	})
-	return out, err
 }
 
 // WatchlistSymbols reads the operator watchlist's binance (spot) symbols.

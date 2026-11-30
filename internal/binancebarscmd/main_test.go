@@ -28,7 +28,8 @@ func TestDefaultOffAndArgumentRefusals(t *testing.T) {
 		{[]string{"run", "-enabled", "-mode", "live"}, 2, "-mode must be"},
 		{[]string{"run", "-enabled", "-venues", "spot,coinm"}, 2, "unknown venue"},
 		{[]string{"run", "-enabled", "-symbols", "BTCBUSD"}, 2, "invalid symbol"},
-		{[]string{"run", "-enabled", "-backfill", "0s"}, 2, "-backfill"},
+		{[]string{"run", "-enabled", "-retry", "1s"}, 2, "-retry"},
+		{[]string{"run", "-enabled", "-once"}, 2, "flag provided but not defined"},
 		{[]string{"run", "-enabled", "-mode", "write"}, ExitConfiguration, "AT_MARKETDATA_WRITER_DSN is not set"},
 		{[]string{"run", "-enabled", "-watchlist"}, ExitConfiguration, "is not set"},
 		{[]string{"compare", "-shadow", "x"}, 2, "usage"},
@@ -160,12 +161,12 @@ func TestCompareReportsSeriesMissingFromTheShadowFile(t *testing.T) {
 	}
 }
 
-func TestSweepFloorIsCheckedBeforeAnyIO(t *testing.T) {
+func TestRetryFloorIsCheckedBeforeAnyIO(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "s.jsonl")
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out, "-venues", "spot", "-backfill", "1h", "-sweep", "1s"}, &stdout, &stderr, noEnv)
-	if code != 2 || !strings.Contains(stderr.String(), "-sweep") {
-		t.Fatalf("code %d %s", code, stderr.String())
+	code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out, "-venues", "spot", "-retry", "1s"}, &stdout, &stderr, noEnv)
+	if _, err := os.Stat(out); code != 2 || !strings.Contains(stderr.String(), "-retry") || err == nil {
+		t.Fatalf("code %d %s (out created: %v)", code, stderr.String(), err == nil)
 	}
 }
 
@@ -208,7 +209,7 @@ func TestShadowOutputHasOneWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out, "-once"}, &stdout, &stderr, noEnv)
+	code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out}, &stdout, &stderr, noEnv)
 	got, _ := os.ReadFile(out)
 	if code != ExitConfiguration || !strings.Contains(stderr.String(), "in use") || string(got) != "{\"torn" {
 		t.Fatalf("code %d stderr %s file %q", code, stderr.String(), got)

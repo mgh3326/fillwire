@@ -9,7 +9,7 @@ func TestVenuesNeverShareHostsProductsOrSources(t *testing.T) {
 	seen := map[string]Venue{}
 	for _, v := range Venues {
 		s := v.spec()
-		for _, value := range []string{s.product, s.wsHost, s.restHost, s.wsSource, s.restSource} {
+		for _, value := range []string{s.product, s.wsHost, s.wsSource} {
 			if other, dup := seen[value]; dup {
 				t.Fatalf("%q is used by %s and %s", value, other, v)
 			}
@@ -48,32 +48,6 @@ func TestStreamURLStaysOnItsVenue(t *testing.T) {
 		if err := tc.venue.ValidateStreamURL(tc.url); err == nil {
 			t.Errorf("%s accepted %s", tc.venue, tc.url)
 		}
-	}
-}
-
-func TestRESTBaseStaysOnItsVenue(t *testing.T) {
-	for _, v := range Venues {
-		if err := v.ValidateRESTBase(v.RESTBase(), false); err != nil {
-			t.Fatalf("%s own base refused: %v", v, err)
-		}
-	}
-	for _, tc := range []struct {
-		venue Venue
-		base  string
-	}{
-		{Spot, USDM.RESTBase()},
-		{USDM, Spot.RESTBase()},
-		{Spot, "http://api.binance.com"},
-		{Spot, "https://api.binance.com/api"},
-		{Spot, "http://127.0.0.1:8080"}, // loopback only when allowed
-		{USDM, "https://testnet.binancefuture.com"},
-	} {
-		if err := tc.venue.ValidateRESTBase(tc.base, false); err == nil {
-			t.Errorf("%s accepted %s", tc.venue, tc.base)
-		}
-	}
-	if err := Spot.ValidateRESTBase("http://127.0.0.1:8080", true); err != nil {
-		t.Fatal(err)
 	}
 }
 

@@ -80,34 +80,6 @@ func TestRecordedStreamFramesKeepOnlyClosedKlines(t *testing.T) {
 	}
 }
 
-// The recorded websocket close and the REST kline of the same minute must be
-// the same row: the gap filler cannot write a different bar than the stream.
-func TestRecordedStreamAndRESTAgreeOnTheSameMinute(t *testing.T) {
-	for _, tc := range []struct {
-		venue     Venue
-		ws, rest  string
-		restLabel string
-	}{
-		{Spot, "ws_spot_kline.jsonl", "rest_spot_btcusdt_ws_minute.json", "binance_rest_1m"},
-		{USDM, "ws_usdm_kline.jsonl", "rest_usdm_btcusdt_ws_minute.json", "binance_usdm_rest_1m"},
-	} {
-		wsBars, _ := closedFrames(t, tc.venue, tc.ws)
-		ws := wsBars[0]
-		page, err := ParseRESTKlines(tc.venue, "BTCUSDT", readFixture(t, tc.rest), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
-		if err != nil || len(page.Bars) == 0 {
-			t.Fatalf("%s rest: %v %d", tc.venue, err, len(page.Bars))
-		}
-		rest := page.Bars[0]
-		if rest.Source != tc.restLabel {
-			t.Fatalf("%s rest source %q", tc.venue, rest.Source)
-		}
-		rest.Source, rest.ReceivedAt = ws.Source, ws.ReceivedAt
-		if rest != ws {
-			t.Fatalf("%s: stream and REST differ\nws   %+v\nrest %+v", tc.venue, ws, rest)
-		}
-	}
-}
-
 func TestStreamFrameIdentityIsChecked(t *testing.T) {
 	good := string(fixtureLines(t, "ws_spot_kline.jsonl")[len(fixtureLines(t, "ws_spot_kline.jsonl"))-1])
 	at := time.Now()
@@ -124,25 +96,6 @@ func TestStreamFrameIdentityIsChecked(t *testing.T) {
 		}
 		if _, _, err := ParseStreamFrame(Spot, []byte(frame), subscribed, at); !errors.Is(err, ErrFrame) {
 			t.Errorf("%s: err = %v, want ErrFrame", name, err)
-		}
-	}
-}
-
-func TestRESTCloseMargin(t *testing.T) {
-	raw := readFixture(t, "rest_spot_btcusdt_ws_minute.json")
-	open := time.UnixMilli(1796012280000).UTC()
-	// Three klines starting at open, open+1m, open+2m.
-	for _, tc := range []struct {
-		observed time.Duration
-		closed   int
-	}{
-		{61 * time.Second, 0},
-		{62 * time.Second, 1},
-		{2*time.Minute + 62*time.Second, 3},
-	} {
-		page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, open.Add(tc.observed))
-		if err != nil || len(page.Bars) != tc.closed || page.Forming != 3-tc.closed || page.Rows != 3 {
-			t.Fatalf("observed +%s: %+v %v", tc.observed, page, err)
 		}
 	}
 }
@@ -216,49 +169,5 @@ func TestClosedStreamKlineWithoutTradesIsAbsent(t *testing.T) {
 		if _, ok, err := ParseStreamFrame(Spot, []byte(bad), both, time.Now()); ok || !errors.Is(err, ErrFrame) || errors.Is(err, ErrNoTrade) {
 			t.Errorf("%s: ok %v err %v", name, ok, err)
 		}
-	}
-}
-
-// REST: a non-array member does not hide valid siblings; a null count or a
-// zero count with volume stays unresolved; only zero count + zero volume is
-// confirmed no-trade.
-func TestRESTMembersAreClassifiedIndependently(t *testing.T) {
-	raw := []byte(`["junk",{"a":1},` +
-		`[1796012280000,"1","1","1","1","0",1796012339999,"0",0,"0","0","0"],` +
-		`[1796012340000,"1","1","1","1","5",1796012399999,"5",0,"0","0","0"],` +
-		`[1796012400000,"1","1","1","1","0",1796012459999,"0",null,"0","0","0"],` +
-		`[1796012460000,"1","1","1","1","1",1796012519999,"1",1,"0","0","0"]]`)
-	page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
-	if err != nil || page.Untimed != 2 || page.NoTrade != 1 || len(page.InvalidAt) != 2 || len(page.Bars) != 1 {
-		t.Fatalf("%+v %v", page, err)
-	}
-}
-
-func TestRESTRowsWithoutAUsableTimeMakeThePageUncertain(t *testing.T) {
-	raw := []byte(`[["x"],[1796012280000,"1","1","1","1","1",1796012339999,"1",1,"0","0","0"]]`)
-	page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
-	if err != nil || page.Untimed != 1 || len(page.Bars) != 1 || len(page.InvalidAt) != 0 {
-		t.Fatalf("%+v %v", page, err)
-	}
-}
-
-func TestRESTRowsWithNullZeroOrOffMinuteOpensAreUntimed(t *testing.T) {
-	raw := []byte(`[[null,"1","1","1","1","1",59999,"1",1,"0","0","0"],` +
-		`[0,"1","1","1","1","1",59999,"1",1,"0","0","0"],` +
-		`[1796012280001,"1","1","1","1","1",1796012340000,"1",1,"0","0","0"]]`)
-	page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
-	if err != nil || page.Untimed != 3 || len(page.InvalidAt) != 0 || len(page.Bars) != 0 || !page.Next.IsZero() {
-		t.Fatalf("%+v %v", page, err)
-	}
-}
-
-func TestRESTTopLevelNullIsNotAnEmptyPage(t *testing.T) {
-	for _, raw := range []string{"null", "{}", `"x"`} {
-		if _, err := ParseRESTKlines(Spot, "BTCUSDT", []byte(raw), time.Now()); !errors.Is(err, ErrFrame) {
-			t.Errorf("%s: err %v", raw, err)
-		}
-	}
-	if page, err := ParseRESTKlines(Spot, "BTCUSDT", []byte("[]"), time.Now()); err != nil || page.Rows != 0 {
-		t.Errorf("[]: %+v %v", page, err)
 	}
 }

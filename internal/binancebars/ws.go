@@ -47,12 +47,9 @@ type stream struct {
 	now        func() time.Time
 	sleep      func(context.Context, time.Duration) error
 	log        *slog.Logger
-	// connected is called after each successful dial, so the runner can
-	// REST-fill whatever the previous connection missed.
-	connected func()
-	bars      chan<- Bar
-	malformed func()
-	noTrade   func()
+	bars       chan<- Bar
+	malformed  func()
+	noTrade    func()
 }
 
 func (s *stream) run(ctx context.Context) {
@@ -87,7 +84,6 @@ func (s *stream) session(ctx context.Context) error {
 		return err
 	}
 	defer conn.CloseNow()
-	s.connected()
 	for {
 		readCtx, cancel := context.WithTimeout(ctx, streamIdle)
 		kind, raw, err := conn.Read(readCtx)
