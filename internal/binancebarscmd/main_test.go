@@ -232,3 +232,32 @@ func TestCompareIgnoresShadowSeriesOutsideTheWindow(t *testing.T) {
 		t.Fatalf("code %d %v %s", code, err, stdout.String())
 	}
 }
+
+// Connection teardown cannot stretch shutdown past its budget: a close that
+// stalls (pgx cancelling a stuck INSERT on a silent network) is abandoned
+// after poolCloseWait, and the default drain plus that wait stays below a
+// 10 s supervisor stop grace (the two high findings on f17cf2b).
+func TestConnectionTeardownIsBounded(t *testing.T) {
+	stalled := make(chan struct{})
+	defer close(stalled)
+	start := time.Now()
+	if closeBounded(func() { <-stalled }, 100*time.Millisecond) {
+		t.Fatal("a stalled close reported as finished")
+	}
+	if waited := time.Since(start); waited > time.Second {
+		t.Fatalf("waited %s for a stalled close", waited)
+	}
+	if !closeBounded(func() {}, time.Second) {
+		t.Fatal("a quick close reported as unfinished")
+	}
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "defer closeBounded(pool.Close, poolCloseWait)") {
+		t.Fatal("the writer's pool is not closed through closeBounded")
+	}
+	if budget := 8*time.Second + poolCloseWait; budget >= 10*time.Second {
+		t.Fatalf("default shutdown budget %s is not below a 10s stop grace", budget)
+	}
+}

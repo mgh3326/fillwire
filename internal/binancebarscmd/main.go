@@ -122,7 +122,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	flags.StringVar(&opts.out, "out", "", "shadow JSONL output file (appended)")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", DefaultDSNEnv, "environment variable holding the PostgreSQL DSN")
 	flags.DurationVar(&opts.retry, "retry", 30*time.Second, "how often bars whose write failed are written again")
-	flags.DurationVar(&opts.drain, "drain-timeout", 8*time.Second, "deadline of the final write at shutdown (keep below the supervisor's stop grace)")
+	flags.DurationVar(&opts.drain, "drain-timeout", 8*time.Second, "deadline of the final write at shutdown; with 1s for connection teardown it must stay below the supervisor's stop grace")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -177,7 +177,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 			fmt.Fprintln(stderr, "binance-bars: invalid DSN")
 			return ExitConfiguration
 		}
-		defer pool.Close()
+		defer closeBounded(pool.Close, poolCloseWait)
 	}
 	q := binancebars.PoolQuerier{Pool: pool}
 
@@ -431,6 +431,31 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 		return 1
 	}
 	return 0
+}
+
+// poolCloseWait bounds the wait for database connection teardown at exit.
+// Cancelling a stuck INSERT makes pgx close the connection and send a
+// CancelRequest that can take up to 15 s on a silent network; the process
+// must still report its status before the supervisor's stop grace ends, so
+// the whole shutdown is -drain-timeout plus this wait.
+const poolCloseWait = time.Second
+
+// closeBounded runs fn and waits for it at most wait. It reports whether
+// fn finished; one still running is abandoned and ends with the process.
+func closeBounded(fn func(), wait time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		fn()
+		close(done)
+	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func window(day, fromRaw, toRaw string) (time.Time, time.Time, error) {
