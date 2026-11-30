@@ -26,22 +26,18 @@ const (
 // fetch_daily_toss_unclamped makes for both KR and US symbols. The token is
 // read from the shared cache; Toss allows one live token per client, so this
 // client never issues or refreshes one.
+//
+// The origin is pinned to TossHost: the client carries the shared Toss bearer
+// token auto_trader orders with, so no configuration can point it elsewhere.
+// Tests reach fixtures through the HTTP client's transport, never by host.
 type TossClient struct {
 	Token TokenSource
-	Host  string
 	HTTP  *http.Client
 	// Budget is fillwire's ratebudget for the Toss MARKET_DATA_CHART group
 	// (decision/2026-11-30/fillwire-toss-rest-allowed); one slot per page.
 	// Nil means no budget (tests only).
 	Budget *ratebudget.Limiter
 	Sleep  func(context.Context, time.Duration) error
-}
-
-func (c *TossClient) host() string {
-	if c.Host == "" {
-		return TossHost
-	}
-	return strings.TrimRight(c.Host, "/")
 }
 
 type tossCandle struct {
@@ -61,9 +57,6 @@ type tossCandle struct {
 func (c *TossClient) Daily(ctx context.Context, target Target, n int, source string) ([]Bar, error) {
 	if n < 1 {
 		return nil, ErrMalformed
-	}
-	if err := ValidateHost(c.host()); err != nil {
-		return nil, err
 	}
 	started := time.Now()
 	remaining := n
@@ -137,7 +130,7 @@ func (c *TossClient) page(ctx context.Context, symbol string, count int, before 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
 	header.Set("Accept", "application/json")
-	body, status, retryAfter, err := getJSONRetry(ctx, c.HTTP, c.host()+tossCandles+"?"+query.Encode(), header)
+	body, status, retryAfter, err := getJSONRetry(ctx, c.HTTP, TossHost+tossCandles+"?"+query.Encode(), header)
 	if c.Budget != nil {
 		// A 429's Retry-After keeps the endpoint closed for as long as Toss
 		// asked; without one the budget's own backoff applies.

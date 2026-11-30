@@ -285,6 +285,19 @@ func Compare(sessions Sessions, from, to string, run RunRecord, fillwire []Bar, 
 		if !withBars[target.Symbol+"|"+target.Partition] {
 			report.TargetsWithoutBars = append(report.TargetsWithoutBars, target.Symbol)
 		}
+		// Open rows block a key for every attempted target, an exempt one
+		// included: -expect-empty only relaxes missing-bar coverage, and the
+		// cutover check on blocked keys must see every key an INSERT would
+		// skip.
+		for _, date := range report.SessionDates {
+			key := target.Symbol + "|" + target.Partition + "|" + date
+			if open[key] {
+				report.Coverage.BlockedByOpenRow++
+				if len(report.Coverage.BlockedByOpenRowKeys) < MaxDifferences {
+					report.Coverage.BlockedByOpenRowKeys = append(report.Coverage.BlockedByOpenRowKeys, key)
+				}
+			}
+		}
 		if exempt[target.Symbol] {
 			continue
 		}
@@ -304,12 +317,9 @@ func Compare(sessions Sessions, from, to string, run RunRecord, fillwire []Bar, 
 			case held:
 				report.Coverage.Stored++
 			case open[key]:
+				// Counted as blocked above; a stored gap no INSERT can fill.
 				report.Coverage.StoredMissing++
 				report.Coverage.StoredMissingByDate[date]++
-				report.Coverage.BlockedByOpenRow++
-				if len(report.Coverage.BlockedByOpenRowKeys) < MaxDifferences {
-					report.Coverage.BlockedByOpenRowKeys = append(report.Coverage.BlockedByOpenRowKeys, key)
-				}
 			default:
 				report.Coverage.StoredMissing++
 				report.Coverage.StoredMissingByDate[date]++

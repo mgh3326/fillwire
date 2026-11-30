@@ -93,7 +93,7 @@ fillwire daily-candles compare -market us -shadow <out_file> -calendar /etc/fill
 | `-toss-rate` / `-toss-share` | 5 / 1 | Toss `MARKET_DATA_CHART` 그룹 초당 요청과 이 프로세스 몫((0,1]). 병행 기간에 Python 과 같은 그룹을 쓰면 몫을 줄임 |
 | `-redis-url-env` | `REDIS_URL` | 토큰 캐시 Redis URL 환경변수 이름 |
 | `-gatewayd-url` / `-gatewayd-token-env` | — | `gatewayd-fetch` 설정(KIS `kis-live`, Toss `toss`) |
-| `-upbit-host` / `-toss-host` / `-yahoo-host` | 공식 호스트 | `https://` 또는 loopback `http://` 만 허용 |
+| `-upbit-host` / `-yahoo-host` | 공식 호스트 | `https://` 또는 loopback `http://` 만 허용. Toss 주소는 설정할 수 없음(공유 Toss 토큰이 다른 곳으로 가지 않도록 `openapi.tossinvest.com` 고정) |
 
 **요약:** 표준 출력에 JSON 한 줄로 나옵니다. `run_id`, `out_file`, `status`, `targets_total`,
 `fallback_count`, `failed_symbols`, `failed_count`, `rows_fetched`, `rows_kept`, `source_counts`,
@@ -201,10 +201,12 @@ steps:
   - name: sync
     script: |
       rc=0
-      docker run --rm --network host --env-file /etc/fillwire/daily-candles.env \
+      # 요약은 셸 변수로 받아 이 단계의 Dagu 로그에 남긴다(공유 /tmp 파일을 쓰지 않음).
+      summary=$(docker run --rm --network host --env-file /etc/fillwire/daily-candles.env \
         --volume /var/lib/fillwire/daily:/var/lib/fillwire/daily \
         "$(cat /var/lib/fillwire/daily-candles.image)" \
-        daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily > /tmp/kr-summary.json || rc=$?
+        daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily) || rc=$?
+      printf '%s\n' "$summary"
       if [ "$rc" -eq 3 ]; then logger -t fillwire-daily "market=kr status=attention" || true; exit 0; fi
       exit "$rc"
     timeout_sec: 1800

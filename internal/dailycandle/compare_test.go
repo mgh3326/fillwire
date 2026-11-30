@@ -153,6 +153,24 @@ func TestCompareCountsOpenRowsAsBlocked(t *testing.T) {
 	}
 }
 
+// -expect-empty relaxes coverage only: a newly listed pair's closed candle
+// whose key holds an open row is still counted as blocked.
+func TestBlockedRowsCountForExemptTargets(t *testing.T) {
+	btc, fresh := crypto("KRW-BTC"), crypto("KRW-NEW")
+	mine := append(bars(btc, SourceUpbit, "2026-11-28", "2026-11-29"), bars(fresh, SourceUpbit, "2026-11-29")...)
+	open := false
+	at := time.Date(2026, 11, 29, 0, 1, 0, 0, time.UTC)
+	rows := []StoredBar{stored(mine[0], at), stored(mine[1], at),
+		{Bar: mine[2], IngestedAt: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC), Closed: &open}}
+	run := okRun(btc, fresh)
+	run.StartedAt = time.Date(2026, 11, 30, 0, 5, 0, 0, time.UTC)
+	report := Compare(sessionsFor(t, MarketCrypto), "2026-11-28", "2026-11-29", run, mine, rows, []string{"KRW-NEW"})
+	if report.Coverage.BlockedByOpenRow != 1 || len(report.Coverage.BlockedByOpenRowKeys) != 1 ||
+		report.Coverage.BlockedByOpenRowKeys[0] != "KRW-NEW|upbit_krw|2026-11-29" {
+		t.Fatalf("an exempt target's blocked key was skipped: %+v", report.Coverage)
+	}
+}
+
 // The US settle is the calendar's close: 13:00 ET on 2026-11-27, so a 14:00
 // ET fetch is an hour after settle and confirmed.
 func TestCompareUsesTheEarlyClose(t *testing.T) {

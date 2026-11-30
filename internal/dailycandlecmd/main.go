@@ -107,7 +107,6 @@ type syncOptions struct {
 	kisTokenKey   string
 	tossToken     string
 	tossTokenKey  string
-	tossHost      string
 	tossRate      float64
 	tossShare     float64
 	redisURLEnv   string
@@ -136,7 +135,6 @@ func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 	flags.StringVar(&opts.kisTokenKey, "kis-token-key", kisread.AccessTokenLiveKey, "Redis key of the cached KIS access token")
 	flags.StringVar(&opts.tossToken, "toss-token-source", "none", "none (US Toss lane off), redis (cached token) or gatewayd-fetch")
 	flags.StringVar(&opts.tossTokenKey, "toss-token-key", "", "Redis key toss:oauth:<16 hex>:access_token for -toss-token-source redis")
-	flags.StringVar(&opts.tossHost, "toss-host", dailycandle.TossHost, "Toss open API host")
 	flags.Float64Var(&opts.tossRate, "toss-rate", 5, "Toss MARKET_DATA_CHART group requests per second (ratebudget)")
 	flags.Float64Var(&opts.tossShare, "toss-share", 1, "fixed share of the Toss group budget this process may use, (0,1]")
 	flags.StringVar(&opts.redisURLEnv, "redis-url-env", "REDIS_URL", "environment variable holding the Redis URL of the token caches")
@@ -189,7 +187,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 	if opts.universe == "none" && len(extra) == 0 {
 		return refuse("-universe none needs -targets")
 	}
-	for _, host := range []string{opts.kisHost, opts.tossHost, opts.upbitHost, opts.yahooHost} {
+	for _, host := range []string{opts.kisHost, opts.upbitHost, opts.yahooHost} {
 		if err := dailycandle.ValidateHost(host); err != nil {
 			return refuse("%v", err)
 		}
@@ -485,7 +483,7 @@ func newToss(opts *syncOptions) (*dailycandle.TossClient, func(), error) {
 			rc.Close()
 			return nil, noop, err
 		}
-		return &dailycandle.TossClient{Host: opts.tossHost, Budget: budget, Token: func(ctx context.Context) (string, error) {
+		return &dailycandle.TossClient{Budget: budget, Token: func(ctx context.Context) (string, error) {
 			token, err := cached.Token(ctx)
 			if err != nil {
 				return "", dailycandle.ErrTokenUnavailable
@@ -501,7 +499,7 @@ func newToss(opts *syncOptions) (*dailycandle.TossClient, func(), error) {
 		if err != nil {
 			return nil, noop, err
 		}
-		return &dailycandle.TossClient{Host: opts.tossHost, Budget: budget, Token: func(ctx context.Context) (string, error) {
+		return &dailycandle.TossClient{Budget: budget, Token: func(ctx context.Context) (string, error) {
 			token, err := source.Token(ctx)
 			if err != nil {
 				return "", dailycandle.ErrTokenUnavailable

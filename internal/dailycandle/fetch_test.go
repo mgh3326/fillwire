@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -269,7 +272,7 @@ func TestKISUSSymbolUsesSlash(t *testing.T) {
 
 func TestTossKRDailyMatchesPython(t *testing.T) {
 	server, log := serve(t, fixture(t, "toss_daily_005930_page1.json"), fixture(t, "toss_daily_005930_page2.json"))
-	client := &TossClient{Token: staticToken("toss"), Host: server.URL}
+	client := &TossClient{Token: staticToken("toss"), HTTP: toServer(server)}
 	bars, err := client.Daily(context.Background(), Target{Market: MarketKR, Symbol: "005930", Partition: PartitionKRX}, 10, SourceToss)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +297,7 @@ func TestTossKRDailyMatchesPython(t *testing.T) {
 
 func TestTossUSDailyMatchesPython(t *testing.T) {
 	server, _ := serve(t, fixture(t, "toss_daily_aapl.json"))
-	client := &TossClient{Token: staticToken("toss"), Host: server.URL}
+	client := &TossClient{Token: staticToken("toss"), HTTP: toServer(server)}
 	bars, err := client.Daily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10, SourceTossFallback)
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +474,7 @@ func TestTossUsesTheRateBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	var waits []time.Duration
-	client := &TossClient{Token: staticToken("toss"), Host: server.URL, Budget: budget,
+	client := &TossClient{Token: staticToken("toss"), HTTP: toServer(server), Budget: budget,
 		Sleep: func(_ context.Context, d time.Duration) error { waits = append(waits, d); time.Sleep(d); return nil }}
 	target := Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}
 	if _, err := client.Daily(context.Background(), target, 10, SourceTossFallback); ErrorClass(err) != "rate_limited" {
@@ -499,7 +502,7 @@ func TestTossRetryAfterReachesTheBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &TossClient{Token: staticToken("toss"), Host: server.URL, Budget: budget}
+	client := &TossClient{Token: staticToken("toss"), HTTP: toServer(server), Budget: budget}
 	if _, err := client.Daily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10, SourceTossFallback); ErrorClass(err) != "rate_limited" {
 		t.Fatalf("429: %v", err)
 	}
@@ -515,5 +518,39 @@ func TestTossRetryAfterReachesTheBudget(t *testing.T) {
 	date := time.Date(2026, 11, 30, 0, 1, 0, 0, time.UTC)
 	if got := parseRetryAfter(date.Format(http.TimeFormat), date.Add(-30*time.Second)); got != 30*time.Second {
 		t.Errorf("HTTP-date Retry-After = %s", got)
+	}
+}
+
+// toServer is the test transport: requests addressed to the pinned Toss
+// origin are delivered to the fixture server, recording the origin asked for.
+func toServer(server *httptest.Server) *http.Client {
+	target, _ := url.Parse(server.URL)
+	return &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Scheme+"://"+request.URL.Host != TossHost {
+			return nil, fmt.Errorf("request left the pinned Toss origin: %s", request.URL)
+		}
+		clone := request.Clone(request.Context())
+		clone.URL.Scheme, clone.URL.Host, clone.Host = target.Scheme, target.Host, target.Host
+		return http.DefaultTransport.RoundTrip(clone)
+	})}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
+
+// The Toss client only ever addresses the pinned production origin: the
+// bearer token never goes to a configured host.
+func TestTossOriginIsPinned(t *testing.T) {
+	var asked []string
+	client := &TossClient{Token: staticToken("secret-bearer"), HTTP: &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
+		asked = append(asked, request.URL.Scheme+"://"+request.URL.Host+request.URL.Path)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"result":{"candles":[]}}`)), Header: http.Header{}}, nil
+	})}}
+	if _, err := client.Daily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10, SourceTossFallback); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || asked[0] != TossHost+tossCandles {
+		t.Fatalf("requests %v, want only %s%s", asked, TossHost, tossCandles)
 	}
 }

@@ -420,3 +420,14 @@ func TestUnionKeepsTheUniversePartition(t *testing.T) {
 		t.Fatalf("union %+v", got)
 	}
 }
+
+// The Toss origin cannot be configured: the shared Toss bearer token only
+// ever goes to openapi.tossinvest.com.
+func TestTossHostCannotBeConfigured(t *testing.T) {
+	targets := writeTargets(t, `{"targets":[{"market":"us","symbol":"AAPL","partition":"NASD"}]}`)
+	code, _, stderr := run(t, opener(nil), "sync", "-market", "us", "-mode", "dry", "-universe", "none", "-targets", targets,
+		"-toss-token-source", "gatewayd-fetch", "-toss-host", "https://attacker.example")
+	if code != 2 || !strings.Contains(stderr, "toss-host") {
+		t.Fatalf("-toss-host accepted: exit %d %s", code, stderr)
+	}
+}
