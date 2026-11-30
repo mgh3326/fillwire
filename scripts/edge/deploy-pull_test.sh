@@ -16,11 +16,13 @@ set -eu
 printf '%s\n' "$*" >> "$TEST_LOG/docker"
 case "$1" in
   buildx)
-    [ "$2" = build ] && [ "$3" = --push ] && [ "$4" = --file ] &&
-      [ -f "$5" ] && [ "$6" = --tag ] &&
-      [ "$7" = "$BROKER_EDGE_IMAGE_REPOSITORY:main" ] &&
-      [ "$8" = --metadata-file ] && [ -f "${10}/go.mod" ] || exit 1
-    printf '{"containerimage.digest":"%s"}\n' "${BUILD_DIGEST-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" > "$9"
+    [ "$2" = build ] && [ "$3" = --push ] && [ "$4" = --platform ] &&
+      [ "$5" = linux/amd64,linux/arm64 ] || exit 1
+    shift 5
+    [ "$1" = --file ] && [ -f "$2" ] && [ "$3" = --tag ] &&
+      [ "$4" = "$BROKER_EDGE_IMAGE_REPOSITORY:main" ] &&
+      [ "$5" = --metadata-file ] && [ -f "$7/go.mod" ] || exit 1
+    printf '{"containerimage.digest":"%s"}\n' "${BUILD_DIGEST-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" > "$6"
     ;;
   pull)
     [ "$2" = "$BROKER_EDGE_IMAGE_REPOSITORY@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]
