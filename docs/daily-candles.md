@@ -72,7 +72,7 @@ SQL 원문은 `internal/dailycandle/testdata/insert_{kr,us,crypto}.sql` 에 고�
 ```sh
 # 그림자: DB 에 쓰지 않고 JSONL 만. 요약 JSON 의 out_file 을 받아 둔다.
 fillwire daily-candles sync -market us -mode shadow -out /var/lib/fillwire/daily \
-  -toss-token-source gatewayd-fetch -gatewayd-url https://gatewayd.example.invalid -gatewayd-token-env GATEWAYD_TOKEN
+  -toss-token-source gatewayd-fetch -gatewayd-url https://gatewayd.example.invalid -gatewayd-token-env GATEWAYD_FETCH_TOKEN
 # 품질 보고 (그 실행의 파일)
 fillwire daily-candles compare -market us -shadow <out_file> -calendar /etc/fillwire/calendar.json
 ```
@@ -191,6 +191,18 @@ distroless `nonroot`(uid/gid 65532)로 실행되고 `-out` 디렉터리는 미�
 sudo install -d -o 65532 -g 65532 -m 0750 /var/lib/fillwire/daily
 ```
 
+KR·US 는 KIS 토큰을 gatewayd `/fetch`(provider `kis-live`)에서만 받습니다. 그래서 KR·US 명령에는
+`-gatewayd-url` 과 `-gatewayd-token-env` 가 꼭 있어야 하고, 없으면 수집 전에 78 로 끝납니다.
+`--env-file` 은 값만 넣고 플래그는 넣지 못합니다. env 파일(`/etc/fillwire/daily-candles.env`,
+값은 Infisical)에 넣는 항목은 다음과 같습니다(이름은 자리표시자).
+
+```sh
+FILLWIRE_MARKETDATA_DSN=...     # at_marketdata_writer (universe 읽기·write 모드)
+KIS_APP_KEY=...                 # KIS REST 헤더
+KIS_APP_SECRET=...
+GATEWAYD_FETCH_TOKEN=...        # gatewayd /v1/tokens/kis-live/fetch 호출 자격증명(-gatewayd-token-env 가 이 이름을 가리킴)
+```
+
 ```yaml
 # at-batch2-daily-candles-kr 대체: 16:30 KST 월–금, 익일 07:10 KST 화–토
 schedule:
@@ -205,7 +217,8 @@ steps:
       summary=$(docker run --rm --network host --env-file /etc/fillwire/daily-candles.env \
         --volume /var/lib/fillwire/daily:/var/lib/fillwire/daily \
         "$(cat /var/lib/fillwire/daily-candles.image)" \
-        daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily) || rc=$?
+        daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily \
+          -gatewayd-url https://gatewayd.example.invalid -gatewayd-token-env GATEWAYD_FETCH_TOKEN) || rc=$?
       printf '%s\n' "$summary"
       if [ "$rc" -eq 3 ]; then logger -t fillwire-daily "market=kr status=attention" || true; exit 0; fi
       exit "$rc"
@@ -214,7 +227,8 @@ steps:
 
 exit 3(일부 실패)은 attention 으로 남기고 성공 처리합니다. 실패한 대상은 실행 기록에 남으므로
 `compare` 가 `failed_targets` 로 보고하고 `3` 으로 끝납니다. US 는 `CRON_TZ=UTC 0 22 * * 1-5`
-(07:00 KST), crypto 는 `CRON_TZ=UTC 0 0 * * *`(09:00 KST) 입니다.
+(07:00 KST)에 같은 gatewayd 플래그로 돌립니다. Toss 레인을 쓰면 `-toss-token-source gatewayd-fetch`
+를 더합니다. crypto 는 `CRON_TZ=UTC 0 0 * * *`(09:00 KST)이고, KIS·gatewayd 플래그가 필요 없습니다.
 
 ## Python 과 다른 점 (결정 §9: 같을 필요 없음)
 
