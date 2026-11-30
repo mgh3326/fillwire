@@ -52,6 +52,7 @@ type stream struct {
 	connected func()
 	bars      chan<- Bar
 	malformed func()
+	noTrade   func()
 }
 
 func (s *stream) run(ctx context.Context) {
@@ -99,6 +100,10 @@ func (s *stream) session(ctx context.Context) error {
 			continue
 		}
 		bar, closed, err := ParseStreamFrame(s.venue, raw, s.subscribed, s.now())
+		if errors.Is(err, ErrNoTrade) {
+			s.noTrade()
+			continue
+		}
 		if err != nil {
 			s.malformed()
 			continue

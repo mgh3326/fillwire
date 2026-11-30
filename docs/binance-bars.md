@@ -7,8 +7,11 @@
 - 실시간: 공개 웹소켓 `kline_1m`에서 Binance가 마감 표시(`k.x = true`)한 봉만 받는다.
 - 공백 채우기: 시작 시, 재접속 시, `-sweep` 주기마다 REST `klines`로 빠진 분을 채운다.
   REST 봉은 시작 후 62초가 지나야 마감으로 본다(AT Upbit REST 수집기의
-  `CANDLE_FINALIZATION_DELAY`). 한 번의 채우기는 1000봉 × 10페이지가 상한이며
-  남은 구간은 다음 sweep이 이어 채운다.
+  `CANDLE_FINALIZATION_DELAY`). 채우는 범위는 언제나 `-backfill` 창(지금 − backfill
+  이후) 안이다. 오래 끊겼다 돌아와도 그보다 오래된 분은 채우지 않는다.
+- 체결이 없는 분(Binance가 `n = 0`, 거래량 0으로 보내는 이월 봉)은 쓰지 않는다.
+  hk 7488 writer contract의 "no-trade minutes absent" 규칙이다. 형식이 틀린 REST 행은
+  그 행만 건너뛰고, 페이지 진행은 원본 행 기준이라 뒤 분의 복구가 막히지 않는다.
 - 기본값은 꺼짐이다. `-enabled`가 없으면 아무것도 읽거나 쓰지 않는다.
 
 ## 거래소 분리
@@ -44,8 +47,8 @@ AT `app/services/brokers/binance/ingest.py`(`BinanceCandleIngester`)와
   열이 없다.
 - 암호화폐는 24시간 시장이라 세션 라벨 열이 없다.
 
-현물 웹소켓의 `binance_sdk_ws` 외의 source 값과 USD-M 행은 Python 쪽에 대응 적재기가 없어
-새로 정했다. hk 7488 writer contract가 다른 값을 정하면 그 값으로 맞춘다.
+위 네 source 값은 hk 7488 writer contract(`docs/contracts/market-data-writer.md`)의
+Binance 표와 같다.
 
 ## 모드
 
@@ -57,16 +60,19 @@ AT `app/services/brokers/binance/ingest.py`(`BinanceCandleIngester`)와
 
 `write`는 시작 시 로그인 계정이 `at_marketdata_writer` 구성원이고 INSERT 권한이 있으며
 UPDATE·DELETE 권한은 없는지 확인한다. 아니면 78로 끝난다. DSN 값은 로그에 쓰지 않는다.
-시작 위치는 종목별로 표의 최신 봉(어느 source든) 다음 분이며, `-backfill`(기본 1h)보다
-오래된 공백은 채우지 않는다. DB 쓰기가 실패한 봉은 쓴 것으로 표시하지 않으므로 다음 sweep이
-REST로 다시 읽어 넣는다.
+`write`는 `has_any_column_privilege`로 열 단위 UPDATE도 보고, TRUNCATE 권한도 거부한다.
+시작할 때 종목별로 `-backfill`(기본 1h) 창 안에 이미 저장된 분(어느 source든)을 읽고,
+창 안의 나머지 분을 모두 채운다. 최신 저장 봉 뒤만 보지 않으므로 그 앞의 구멍(쓰기 실패 후
+재시작 등)도 메운다. DB 쓰기가 실패한 봉은 쓴 것으로 표시하지 않으므로 다음 sweep이 REST로
+다시 읽어 넣는다. `shadow`는 배치를 한 번에 덧붙이고, 쓰기가 한 번이라도 실패하면 더 쓰지 않고
+종료한다(1). 다시 시작할 때 파일 끝의 잘린 줄을 잘라 내고 이어 쓴다.
 
 ## 감시 종목
 
 기본은 `BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT`(P4 유니버스, `usdm_live_pilot/readiness.py` `UNIVERSE`)이며
 모든 거래소에 적용한다. `-symbols`로 바꿀 수 있다. `-watchlist`는
-`public.operator_watchlist_current`의 `market='binance'` 행을 현물에 더한다(읽기 전용).
-hk 7488 초안의 권한 목록에는 이 뷰의 SELECT가 없으므로, 읽지 못하면 경고 후 고정 종목으로 계속한다.
+`public.operator_watchlist_current`의 `market='binance'` 행을 현물에 더한다(읽기 전용,
+hk 7488 역할에 SELECT가 있다). 읽지 못하면 경고 후 고정 종목으로 계속한다.
 
 ## 실행
 
@@ -76,6 +82,27 @@ fillwire binance-bars run -enabled -mode shadow -out binance.jsonl   # 그림자
 fillwire binance-bars run -enabled -mode shadow -out b.jsonl -once   # REST로 한 번 채우고 종료
 AT_MARKETDATA_WRITER_DSN=... fillwire binance-bars run -enabled -mode write
 ```
+
+## 전환 순서 (병행 비교)
+
+검증 동안 `crypto_candles_1m`에 쓰는 쪽은 **하나뿐**이어야 한다.
+
+- 같은 표에 둘이 쓰면 출처를 가를 수 없다. 현물 웹소켓 행은 Python과 fillwire가 모두
+  `binance_sdk_ws`이므로 `-ref-sources binance_sdk_ws`가 fillwire 자신의 행을 고를 수 있다.
+- Python `MinuteCandlesRepository.upsert_rows`는 source가 다르면 마감 봉도 덮어쓴다
+  (`ON CONFLICT ... DO UPDATE ... WHERE NOT (같은 source)`). 늦게 온 Python 웹소켓 봉이
+  fillwire REST 행을 바꾸고 `ingested_at`을 다시 찍는다.
+
+그래서 순서는 다음과 같다.
+
+1. Python 적재기가 표의 유일한 writer인 동안 fillwire는 `-mode shadow`로만 돈다.
+2. `compare -shadow <파일> -dsn-env <읽기 DSN>`로 같은 분·같은 날을 비교한다. DB 쪽 행은
+   Python만 썼으므로 출처가 독립적이다.
+3. 동등성이 확인되면 Python 적재기를 **먼저 끄고**, 그 뒤 `-mode write`를 켠다.
+   둘이 동시에 쓰는 구간을 두지 않는다.
+
+AT의 Python Binance 적재기는 현재 실행 진입점이 없다(AT data-plane inventory #20).
+DB에 Python 행이 없으면 2단계는 REST `-once` 그림자 파일을 `-ref`로 써서 비교한다.
 
 ## 비교 도구
 
@@ -87,6 +114,10 @@ fillwire binance-bars compare -shadow binance.jsonl -dsn-env AT_READ_DSN -day 20
 fillwire binance-bars compare -shadow ws.jsonl -ref rest.jsonl -from 2026-11-30T04:00:00Z -to 2026-11-30T05:00:00Z
 ```
 
+보고서는 예상 감시 집합(`-venues` × `-symbols`, 기본은 양쪽 거래소 × 기본 종목), 그림자 파일의
+계열, 참조 파일의 계열을 합친 범위를 다룬다. 그림자에 빠진 계열도 나온다. 창은 `[from, to)` 그대로
+적용하고, 공백은 `from` 이후 첫 정각 분부터 센다. 같은 분이 여러 번 있으면 양쪽 모두 첫 행만 쓴다.
 종목·거래소별로 OHLCV·거래대금·체결 수 일치(값 비교라 `1.50`과 `1.5`는 같다), 한쪽에만
 있는 분, 양쪽의 공백 구간, 마감 후 지연(fillwire `received_at`, 참조 쪽 `ingested_at`의
-p50·p95·max)을 JSON으로 낸다. OHLCV가 하나라도 다르면 종료 코드 1이다.
+p50·p95·max)을 JSON으로 낸다. OHLCV가 하나라도 다르거나, 양쪽에 모두 있는 분이 하나도 없어 아무것도 비교하지
+못했으면(`inconclusive`) 종료 코드 1이다.

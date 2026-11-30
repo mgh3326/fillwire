@@ -99,7 +99,8 @@ func TestCompareAgainstAReferenceFile(t *testing.T) {
 	to := bars[0].OpenTime.Add(time.Minute).Format(time.RFC3339)
 
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to}, &stdout, &stderr, noEnv)
+	scope := []string{"-venues", "spot", "-symbols", "BTCUSDT,ETHUSDT"}
+	code := run(append([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to}, scope...), &stdout, &stderr, noEnv)
 	if code != 0 {
 		t.Fatalf("code %d: %s", code, stderr.String())
 	}
@@ -107,7 +108,7 @@ func TestCompareAgainstAReferenceFile(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 		t.Fatal(err)
 	}
-	if !rep.OK || len(rep.Series) != 2 || rep.Series[0].Symbol != "BTCUSDT" || rep.Series[0].Matched != 1 || rep.Series[1].OnlyFill != 1 {
+	if !rep.OK || rep.Compared != 1 || len(rep.Series) != 2 || rep.Series[0].Symbol != "BTCUSDT" || rep.Series[0].Matched != 1 || rep.Series[1].OnlyFill != 1 {
 		t.Fatalf("report %s", stdout.String())
 	}
 
@@ -116,14 +117,45 @@ func TestCompareAgainstAReferenceFile(t *testing.T) {
 	ref.Low = "60340.00000000"
 	refPath = writeShadow(t, "ref2.jsonl", []binancebars.Bar{ref})
 	stdout.Reset()
-	if code := run([]string{"compare", "-shadow", fill, "-ref", refPath, "-day", bars[0].OpenTime.Format(time.DateOnly)}, &stdout, &stderr, noEnv); code != 1 {
+	if code := run(append([]string{"compare", "-shadow", fill, "-ref", refPath, "-day", bars[0].OpenTime.Format(time.DateOnly)}, scope...), &stdout, &stderr, noEnv); code != 1 {
 		t.Fatalf("mismatch exit %d: %s", code, stdout.String())
 	}
-	// A source filter that excludes the reference leaves only missing rows.
+	// A source filter that excludes the reference leaves nothing compared:
+	// the run is inconclusive and fails rather than reporting parity.
 	stdout.Reset()
-	code = run([]string{"compare", "-shadow", fill, "-ref", refPath, "-ref-sources", "binance_sdk_ws", "-from", from, "-to", to}, &stdout, &stderr, noEnv)
-	if code != 0 || !strings.Contains(stdout.String(), `"reference_rows": 0`) {
+	code = run(append([]string{"compare", "-shadow", fill, "-ref", refPath, "-ref-sources", "binance_sdk_ws", "-from", from, "-to", to}, scope...), &stdout, &stderr, noEnv)
+	if code != 1 || !strings.Contains(stdout.String(), `"inconclusive": true`) || !strings.Contains(stdout.String(), `"reference_rows": 0`) {
 		t.Fatalf("filtered: %d %s", code, stdout.String())
+	}
+}
+
+// A series the shadow file lacks is still reported (from the reference and
+// from the expected watch set), and an empty shadow file never passes.
+func TestCompareReportsSeriesMissingFromTheShadowFile(t *testing.T) {
+	bars := recorded(t) // spot BTCUSDT and ETHUSDT, same minute
+	fill := writeShadow(t, "fill.jsonl", bars[:1])
+	refPath := writeShadow(t, "ref.jsonl", bars)
+	from := bars[0].OpenTime.Format(time.RFC3339)
+	to := bars[0].OpenTime.Add(time.Minute).Format(time.RFC3339)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to, "-venues", "spot", "-symbols", "SOLUSDT"}, &stdout, &stderr, noEnv)
+	var rep compareReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil || code != 0 {
+		t.Fatalf("code %d %v %s", code, err, stderr.String())
+	}
+	got := map[string]binancebars.SeriesReport{}
+	for _, s := range rep.Series {
+		got[s.Symbol] = s
+	}
+	if len(rep.Series) != 3 || got["ETHUSDT"].OnlyRef != 1 || got["ETHUSDT"].FillRows != 0 || !got["SOLUSDT"].Inconclusive || rep.Compared != 1 {
+		t.Fatalf("report %s", stdout.String())
+	}
+
+	empty := writeShadow(t, "empty.jsonl", nil)
+	stdout.Reset()
+	code = run([]string{"compare", "-shadow", empty, "-ref", refPath, "-from", from, "-to", to}, &stdout, &stderr, noEnv)
+	if code != 1 || !strings.Contains(stdout.String(), `"ohlcv_equal": false`) || !strings.Contains(stdout.String(), `"only_reference": 1`) {
+		t.Fatalf("empty shadow: %d %s", code, stdout.String())
 	}
 }
 

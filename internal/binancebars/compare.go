@@ -101,6 +101,9 @@ type SeriesReport struct {
 	RefSources   []string   `json:"reference_sources"`
 	OHLCVEqual   bool       `json:"ohlcv_equal"`
 	NoMissingRow bool       `json:"no_missing_rows"`
+	// Inconclusive is set when no minute had a row on both sides, so
+	// OHLCVEqual proves nothing for this series.
+	Inconclusive bool `json:"inconclusive"`
 }
 
 // maxMismatches bounds the detail kept per series.
@@ -113,11 +116,21 @@ func numEqual(a, b string) bool {
 }
 
 // CompareSeries compares fillwire bars with reference rows of one series over
-// [from, to). Decimals are compared by value, so "1.50" equals "1.5".
-// Rows outside the window, or of another series, must not be passed in.
+// [from, to) exactly as given. Decimals are compared by value, so "1.50"
+// equals "1.5". Rows outside the window or of another fillwire series are
+// ignored. On either side the first row of a minute counts and later
+// duplicates (re-appended shadow rows) are dropped. Gaps are counted on the
+// minute grid starting at the first minute open at or after from.
 func CompareSeries(venue Venue, symbol string, fill []Bar, ref []RefRow, from, to time.Time) SeriesReport {
-	from, to = from.UTC().Truncate(time.Minute), to.UTC().Truncate(time.Minute)
-	rep := SeriesReport{Venue: venue, Symbol: symbol, Minutes: int(to.Sub(from) / time.Minute)}
+	from, to = from.UTC(), to.UTC()
+	gridFrom := from.Truncate(time.Minute)
+	if gridFrom.Before(from) {
+		gridFrom = gridFrom.Add(time.Minute)
+	}
+	rep := SeriesReport{Venue: venue, Symbol: symbol}
+	for t := gridFrom; t.Before(to); t = t.Add(time.Minute) {
+		rep.Minutes++
+	}
 	fills := map[time.Time]Bar{}
 	sources := map[string]bool{}
 	var fillLat, refLat []time.Duration
@@ -136,6 +149,9 @@ func CompareSeries(venue Venue, symbol string, fill []Bar, ref []RefRow, from, t
 	refSources := map[string]bool{}
 	for _, r := range ref {
 		if r.Time.Before(from) || !r.Time.Before(to) {
+			continue
+		}
+		if _, dup := refs[r.Time]; dup {
 			continue
 		}
 		refs[r.Time] = r
@@ -182,12 +198,13 @@ func CompareSeries(venue Venue, symbol string, fill []Bar, ref []RefRow, from, t
 		}
 	}
 	sort.Slice(rep.Mismatches, func(i, j int) bool { return rep.Mismatches[i].Time < rep.Mismatches[j].Time })
-	rep.FillGaps = gaps(from, to, func(t time.Time) bool { _, ok := fills[t]; return ok })
-	rep.RefGaps = gaps(from, to, func(t time.Time) bool { _, ok := refs[t]; return ok })
+	rep.FillGaps = gaps(gridFrom, to, func(t time.Time) bool { _, ok := fills[t]; return ok })
+	rep.RefGaps = gaps(gridFrom, to, func(t time.Time) bool { _, ok := refs[t]; return ok })
 	rep.FillLatency, rep.RefLatency = latencyOf(fillLat), latencyOf(refLat)
 	rep.FillSources, rep.RefSources = keys(sources), keys(refSources)
 	rep.OHLCVEqual = rep.Mismatched == 0
 	rep.NoMissingRow = rep.OnlyFill == 0 && rep.OnlyRef == 0
+	rep.Inconclusive = rep.Matched+rep.Mismatched == 0
 	return rep
 }
 

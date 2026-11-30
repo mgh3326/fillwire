@@ -22,14 +22,20 @@ type Querier interface {
 }
 
 const (
+	// has_table_privilege misses column-level grants, so UPDATE is checked
+	// with has_any_column_privilege; TRUNCATE erases rows without UPDATE or
+	// DELETE and is refused too.
 	sqlRoleCheck = `SELECT pg_has_role(current_user, '` + WriterRole + `', 'MEMBER'),
        has_table_privilege('public.crypto_candles_1m', 'INSERT'),
-       has_table_privilege('public.crypto_candles_1m', 'UPDATE') OR has_table_privilege('public.crypto_candles_1m', 'DELETE')`
+       has_any_column_privilege('public.crypto_candles_1m', 'UPDATE')
+         OR has_table_privilege('public.crypto_candles_1m', 'DELETE')
+         OR has_table_privilege('public.crypto_candles_1m', 'TRUNCATE')`
 
 	sqlInstruments = `SELECT id, venue_symbol FROM public.crypto_instruments
 WHERE venue = 'binance' AND product = $1 AND venue_symbol = ANY($2::text[])`
 
-	sqlLastTime = `SELECT max(time) FROM public.crypto_candles_1m WHERE instrument_id = $1`
+	sqlStoredMinutes = `SELECT time FROM public.crypto_candles_1m
+WHERE instrument_id = $1 AND time >= $2 AND time < $3`
 
 	sqlWatchlist = `SELECT symbol FROM public.operator_watchlist_current WHERE market = 'binance'`
 
@@ -92,7 +98,7 @@ func CheckWriterRole(ctx context.Context, q Querier) error {
 	case !insert:
 		return errors.New("binancebars: DSN login cannot INSERT into public.crypto_candles_1m")
 	case mutate:
-		return errors.New("binancebars: DSN login can UPDATE or DELETE public.crypto_candles_1m; use the insert-only writer login")
+		return errors.New("binancebars: DSN login can UPDATE, DELETE or TRUNCATE public.crypto_candles_1m; use the insert-only writer login")
 	}
 	return nil
 }
@@ -122,16 +128,20 @@ func Instruments(ctx context.Context, q Querier, venue Venue, symbols []string) 
 	return ids, missing, nil
 }
 
-// LastTime is the newest stored bar of an instrument from any source.
-func LastTime(ctx context.Context, q Querier, instrumentID int64) (time.Time, bool, error) {
-	var last *time.Time
-	err := q.Query(ctx, sqlLastTime, []any{instrumentID}, func(scan func(...any) error) error {
-		return scan(&last)
+// StoredMinutes lists an instrument's stored bar starts in [from, to), from
+// any source, so a restart can fill every hole in the window, not only the
+// minutes after the newest row.
+func StoredMinutes(ctx context.Context, q Querier, instrumentID int64, from, to time.Time) ([]time.Time, error) {
+	var out []time.Time
+	err := q.Query(ctx, sqlStoredMinutes, []any{instrumentID, from.UTC(), to.UTC()}, func(scan func(...any) error) error {
+		var t time.Time
+		if err := scan(&t); err != nil {
+			return err
+		}
+		out = append(out, t.UTC())
+		return nil
 	})
-	if err != nil || last == nil {
-		return time.Time{}, false, err
-	}
-	return last.UTC(), true, nil
+	return out, err
 }
 
 // WatchlistSymbols reads the operator watchlist's binance (spot) symbols.

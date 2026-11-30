@@ -92,11 +92,11 @@ func TestRecordedStreamAndRESTAgreeOnTheSameMinute(t *testing.T) {
 	} {
 		wsBars, _ := closedFrames(t, tc.venue, tc.ws)
 		ws := wsBars[0]
-		restBars, _, err := ParseRESTKlines(tc.venue, "BTCUSDT", readFixture(t, tc.rest), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
-		if err != nil || len(restBars) == 0 {
-			t.Fatalf("%s rest: %v %d", tc.venue, err, len(restBars))
+		page, err := ParseRESTKlines(tc.venue, "BTCUSDT", readFixture(t, tc.rest), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+		if err != nil || len(page.Bars) == 0 {
+			t.Fatalf("%s rest: %v %d", tc.venue, err, len(page.Bars))
 		}
-		rest := restBars[0]
+		rest := page.Bars[0]
 		if rest.Source != tc.restLabel {
 			t.Fatalf("%s rest source %q", tc.venue, rest.Source)
 		}
@@ -139,9 +139,9 @@ func TestRESTCloseMargin(t *testing.T) {
 		{62 * time.Second, 1},
 		{2*time.Minute + 62*time.Second, 3},
 	} {
-		bars, forming, err := ParseRESTKlines(Spot, "BTCUSDT", raw, open.Add(tc.observed))
-		if err != nil || len(bars) != tc.closed || forming != 3-tc.closed {
-			t.Fatalf("observed +%s: %d closed %d forming %v", tc.observed, len(bars), forming, err)
+		page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, open.Add(tc.observed))
+		if err != nil || len(page.Bars) != tc.closed || page.Forming != 3-tc.closed || page.Rows != 3 {
+			t.Fatalf("observed +%s: %+v %v", tc.observed, page, err)
 		}
 	}
 }
@@ -196,5 +196,13 @@ func TestShadowRowRoundTrip(t *testing.T) {
 	row := `{"venue":"spot","product":"usdm_futures","symbol":"BTCUSDT","time_utc":"2026-11-30T04:18:00Z","source_event_at":"2026-11-30T04:18:59.999Z","open":"1","high":"1","low":"1","close":"1","base_volume":"0","quote_volume":"0","trade_count":0,"source":"binance_sdk_ws","received_at":"2026-11-30T04:19:00.100Z"}`
 	if _, err := ReadShadow(strings.NewReader(row)); !errors.Is(err, ErrInvalidBar) {
 		t.Fatalf("mixed venue/product row: %v", err)
+	}
+}
+
+func TestClosedStreamKlineWithoutTradesIsAbsent(t *testing.T) {
+	lines := fixtureLines(t, "ws_spot_kline.jsonl")
+	closed := strings.Replace(string(lines[len(lines)-1]), `"n":`, `"n":0,"_n":`, 1)
+	if _, ok, err := ParseStreamFrame(Spot, []byte(closed), both, time.Now()); ok || !errors.Is(err, ErrNoTrade) {
+		t.Fatalf("ok %v err %v", ok, err)
 	}
 }

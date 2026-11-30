@@ -201,19 +201,27 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	}
 
 	var sink binancebars.Sink
-	var start func(context.Context, binancebars.Venue, string) (time.Time, bool, error)
+	var stored func(context.Context, binancebars.Venue, string, time.Time, time.Time) ([]time.Time, error)
 	var dry *binancebars.DrySink
 	switch opts.mode {
 	case "dry":
 		dry = &binancebars.DrySink{}
 		sink = dry
 	case "shadow":
-		f, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 		if err != nil {
 			fmt.Fprintln(stderr, "binance-bars: cannot open -out:", err)
 			return ExitConfiguration
 		}
 		defer f.Close()
+		// A crash or full disk can leave a torn last line; cut it so new
+		// rows start at a record boundary.
+		if cut, err := binancebars.RepairShadowTail(f); err != nil {
+			fmt.Fprintln(stderr, "binance-bars: cannot repair -out tail:", err)
+			return 1
+		} else if cut > 0 {
+			logger.Warn("shadow file had a torn last record; truncated", "bytes", cut)
+		}
 		sink = binancebars.NewJSONLSink(f)
 	case "write":
 		if err := binancebars.CheckWriterRole(ctx, q); err != nil {
@@ -247,8 +255,8 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 			return ExitConfiguration
 		}
 		sink = binancebars.NewPGSink(q, ids)
-		start = func(ctx context.Context, v binancebars.Venue, s string) (time.Time, bool, error) {
-			return binancebars.LastTime(ctx, q, ids[v][s])
+		stored = func(ctx context.Context, v binancebars.Venue, s string, from, to time.Time) ([]time.Time, error) {
+			return binancebars.StoredMinutes(ctx, q, ids[v][s], from, to)
 		}
 	}
 
@@ -262,7 +270,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		rest[v] = c
 	}
 	runner, err := binancebars.NewRunner(binancebars.Config{
-		Symbols: perVenue, Sink: sink, REST: rest, Start: start,
+		Symbols: perVenue, Sink: sink, REST: rest, Stored: stored,
 		Backfill: opts.backfill, Sweep: opts.sweep, Logger: logger,
 	})
 	if err != nil {
@@ -286,10 +294,13 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 }
 
 type compareReport struct {
-	From   string                     `json:"from"`
-	To     string                     `json:"to"`
-	OK     bool                       `json:"ohlcv_equal"`
-	Series []binancebars.SeriesReport `json:"series"`
+	From string `json:"from"`
+	To   string `json:"to"`
+	OK   bool   `json:"ohlcv_equal"`
+	// Compared counts series with at least one minute on both sides.
+	Compared     int                        `json:"compared_series"`
+	Inconclusive bool                       `json:"inconclusive"`
+	Series       []binancebars.SeriesReport `json:"series"`
 }
 
 func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
@@ -302,6 +313,8 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 	day := flags.String("day", "", "UTC day YYYY-MM-DD")
 	fromRaw := flags.String("from", "", "window start, RFC3339")
 	toRaw := flags.String("to", "", "window end (exclusive), RFC3339")
+	venuesRaw := flags.String("venues", "spot,usdm_futures", "venues of the expected watch set, always reported")
+	symbolsRaw := flags.String("symbols", strings.Join(binancebars.DefaultSymbols, ","), "symbols of the expected watch set, always reported")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -317,6 +330,16 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 		fmt.Fprintln(stderr, "binance-bars:", err)
 		return 2
 	}
+	watchVenues, err := parseVenues(*venuesRaw)
+	if err != nil {
+		fmt.Fprintln(stderr, "binance-bars:", err)
+		return 2
+	}
+	watchSymbols, err := parseSymbols(*symbolsRaw)
+	if err != nil {
+		fmt.Fprintln(stderr, "binance-bars:", err)
+		return 2
+	}
 	fill, err := readShadowFile(*shadow)
 	if err != nil {
 		fmt.Fprintln(stderr, "binance-bars: shadow file:", err)
@@ -326,16 +349,26 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 		v binancebars.Venue
 		s string
 	}
+	// The report covers the union of the expected watch set, the shadow
+	// file's series and (for a file reference) the reference's series, so
+	// a series missing from the shadow file is reported, not dropped.
 	var order []sk
+	add := func(k sk) {
+		if !slices.Contains(order, k) {
+			order = append(order, k)
+		}
+	}
+	for _, v := range watchVenues {
+		for _, s := range watchSymbols {
+			add(sk{v, s})
+		}
+	}
 	fillBy := map[sk][]binancebars.Bar{}
 	for _, b := range fill {
 		k := sk{b.Venue, b.Symbol}
-		if _, ok := fillBy[k]; !ok {
-			order = append(order, k)
-		}
+		add(k)
 		fillBy[k] = append(fillBy[k], b)
 	}
-	slices.SortFunc(order, func(a, b sk) int { return strings.Compare(string(a.v)+a.s, string(b.v)+b.s) })
 	refBy := map[sk][]binancebars.RefRow{}
 	var sources []string
 	if *refSources != "" {
@@ -348,7 +381,8 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 			return 1
 		}
 		for _, b := range ref {
-			if len(sources) == 0 || slices.Contains(sources, b.Source) {
+			if (len(sources) == 0 || slices.Contains(sources, b.Source)) && !b.OpenTime.Before(from) && b.OpenTime.Before(to) {
+				add(sk{b.Venue, b.Symbol})
 				refBy[sk{b.Venue, b.Symbol}] = append(refBy[sk{b.Venue, b.Symbol}], binancebars.RefFromBar(b))
 			}
 		}
@@ -366,6 +400,7 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 		}
 		defer pool.Close()
 		q := binancebars.PoolQuerier{Pool: pool}
+		slices.SortFunc(order, func(a, b sk) int { return strings.Compare(string(a.v)+a.s, string(b.v)+b.s) })
 		for _, k := range order {
 			ids, _, err := binancebars.Instruments(ctx, q, k.v, []string{k.s})
 			if err != nil {
@@ -384,12 +419,19 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 			refBy[k] = rows
 		}
 	}
+	slices.SortFunc(order, func(a, b sk) int { return strings.Compare(string(a.v)+a.s, string(b.v)+b.s) })
 	rep := compareReport{From: from.Format(time.RFC3339), To: to.Format(time.RFC3339), OK: true}
 	for _, k := range order {
 		sr := binancebars.CompareSeries(k.v, k.s, fillBy[k], refBy[k], from, to)
 		rep.OK = rep.OK && sr.OHLCVEqual
+		if !sr.Inconclusive {
+			rep.Compared++
+		}
 		rep.Series = append(rep.Series, sr)
 	}
+	// With no minute present on both sides the run proves nothing.
+	rep.Inconclusive = rep.Compared == 0
+	rep.OK = rep.OK && !rep.Inconclusive
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(rep); err != nil {

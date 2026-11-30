@@ -75,3 +75,33 @@ func TestCompareSeriesCleanAndGapRuns(t *testing.T) {
 		t.Fatalf("gap run %+v", rep.FillGaps)
 	}
 }
+
+// Bounds are applied exactly: [12:00:30, 12:01:30) holds only the 12:01 bar.
+func TestCompareUsesTheExactWindow(t *testing.T) {
+	spot, _ := recordedBars(t)
+	btc := spot[0]
+	next := btc
+	next.OpenTime, next.CloseTime = btc.OpenTime.Add(time.Minute), btc.CloseTime.Add(time.Minute)
+	ref := RefFromBar(next)
+	ref.Close = "1" // differs: must not be hidden by flooring the window
+	from := btc.OpenTime.Add(30 * time.Second)
+	rep := CompareSeries(Spot, "BTCUSDT", []Bar{btc, next}, []RefRow{RefFromBar(btc), ref}, from, from.Add(time.Minute))
+	if rep.Minutes != 1 || rep.FillRows != 1 || rep.Mismatched != 1 || rep.OnlyFill != 0 {
+		t.Fatalf("%+v", rep)
+	}
+}
+
+// Duplicate reference minutes keep the first row for values and latency.
+func TestCompareKeepsTheFirstReferenceRow(t *testing.T) {
+	spot, _ := recordedBars(t)
+	btc := spot[0]
+	first := RefFromBar(btc)
+	first.IngestedAt = btc.OpenTime.Add(time.Minute + time.Second)
+	later := first
+	later.Close = "1"
+	later.IngestedAt = btc.OpenTime.Add(time.Hour)
+	rep := CompareSeries(Spot, "BTCUSDT", []Bar{btc}, []RefRow{first, later}, btc.OpenTime, btc.OpenTime.Add(time.Minute))
+	if rep.RefRows != 1 || rep.Matched != 1 || rep.RefLatency.Count != 1 || rep.RefLatency.MaxMs != 1000 || rep.Inconclusive {
+		t.Fatalf("%+v", rep)
+	}
+}

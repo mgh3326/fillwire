@@ -17,11 +17,13 @@ type Config struct {
 	Sink    Sink
 	REST    map[Venue]*RESTClient
 	Dial    DialFunc
-	// Start, when set, returns the newest stored bar of a series; filling
-	// resumes the minute after it (write mode reads the table).
-	Start func(context.Context, Venue, string) (time.Time, bool, error)
-	// Backfill is how far back a series is filled at start when Start knows
-	// nothing newer; it also bounds the look-back after a long outage.
+	// Stored, when set, returns the minutes of a series already stored in
+	// [from, to); write mode reads the table. They are not refetched, and
+	// every other minute of the window is filled, so a hole behind the
+	// newest stored row is repaired after a restart.
+	Stored func(ctx context.Context, venue Venue, symbol string, from, to time.Time) ([]time.Time, error)
+	// Backfill is the look-back window: at start, and on every fill, minutes
+	// older than now - Backfill are not filled (outage lookback bound).
 	Backfill time.Duration
 	// Sweep is how often every series is checked for missing minutes.
 	Sweep  time.Duration
@@ -45,7 +47,7 @@ const (
 
 // Stats are cumulative counters of one run.
 type Stats struct {
-	WSBars, RESTBars, Written, Duplicates, Malformed, WriteErrors, FillErrors int64
+	WSBars, RESTBars, Written, Duplicates, Malformed, NoTrade, WriteErrors, FillErrors int64
 }
 
 // Runner streams closed bars for every configured series and fills missing
@@ -57,7 +59,7 @@ type Runner struct {
 	frontier map[series]time.Time
 	state    map[Key]minuteState
 
-	wsBars, restBars, written, duplicates, malformed, writeErrors, fillErrors atomic.Int64
+	wsBars, restBars, written, duplicates, malformed, noTrade, writeErrors, fillErrors atomic.Int64
 }
 
 // NewRunner validates cfg.
@@ -106,7 +108,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 func (r *Runner) Stats() Stats {
 	return Stats{
 		WSBars: r.wsBars.Load(), RESTBars: r.restBars.Load(), Written: r.written.Load(),
-		Duplicates: r.duplicates.Load(), Malformed: r.malformed.Load(),
+		Duplicates: r.duplicates.Load(), Malformed: r.malformed.Load(), NoTrade: r.noTrade.Load(),
 		WriteErrors: r.writeErrors.Load(), FillErrors: r.fillErrors.Load(),
 	}
 }
@@ -120,21 +122,26 @@ func (r *Runner) venues() []Venue {
 	return out
 }
 
+func (r *Runner) floor() time.Time {
+	return r.cfg.Now().UTC().Add(-r.cfg.Backfill).Truncate(time.Minute)
+}
+
 func (r *Runner) init(ctx context.Context) error {
-	floor := r.cfg.Now().UTC().Add(-r.cfg.Backfill).Truncate(time.Minute)
+	floor := r.floor()
+	now := r.cfg.Now().UTC()
 	for _, venue := range r.venues() {
 		for _, symbol := range r.cfg.Symbols[venue] {
-			start := floor
-			if r.cfg.Start != nil {
-				last, ok, err := r.cfg.Start(ctx, venue, symbol)
-				if err != nil {
-					return fmt.Errorf("binancebars: newest stored bar of %s %s: %w", venue, symbol, err)
-				}
-				if ok && !last.Add(time.Minute).Before(start) {
-					start = last.UTC().Truncate(time.Minute).Add(time.Minute)
-				}
+			r.frontier[series{venue, symbol}] = floor
+			if r.cfg.Stored == nil {
+				continue
 			}
-			r.frontier[series{venue, symbol}] = start
+			stored, err := r.cfg.Stored(ctx, venue, symbol, floor, now)
+			if err != nil {
+				return fmt.Errorf("binancebars: stored minutes of %s %s: %w", venue, symbol, err)
+			}
+			for _, t := range stored {
+				r.state[Key{venue, symbol, t.UTC()}] = stateWritten
+			}
 		}
 	}
 	return nil
@@ -144,6 +151,9 @@ func (r *Runner) init(ctx context.Context) error {
 // empty and prunes state well behind it. Callers hold r.mu.
 func (r *Runner) advance(s series) time.Time {
 	f := r.frontier[s]
+	if floor := r.floor(); f.Before(floor) {
+		f = floor
+	}
 	for r.state[Key{s.venue, s.symbol, f}] != 0 {
 		f = f.Add(time.Minute)
 	}
@@ -159,7 +169,8 @@ func (r *Runner) advance(s series) time.Time {
 
 // fill reads from REST every minute of venue's series between its frontier
 // and the newest REST-closed bar, less slack. The slack leaves the newest
-// minute to the websocket, which delivers it first in normal operation.
+// minute to the websocket, which delivers it first in normal operation. It
+// pages on past RESTMaxPages until the range is covered or stops moving.
 func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]Bar, error) {
 	var out []Bar
 	var errs []error
@@ -169,27 +180,33 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 		r.mu.Lock()
 		from := r.advance(s)
 		r.mu.Unlock()
-		if !from.Before(to) {
-			continue
-		}
-		bars, reached, err := r.cfg.REST[venue].Klines(ctx, symbol, from, to)
-		if err != nil {
-			r.fillErrors.Add(1)
-			errs = append(errs, fmt.Errorf("%s %s: %w", venue, symbol, err))
-		}
-		got := make(map[time.Time]bool, len(bars))
-		for _, b := range bars {
-			got[b.OpenTime] = true
-		}
-		r.mu.Lock()
-		for m := from; m.Before(reached); m = m.Add(time.Minute) {
-			if !got[m] && r.state[Key{venue, symbol, m}] == 0 {
-				r.state[Key{venue, symbol, m}] = stateEmpty
+		for from.Before(to) {
+			res, err := r.cfg.REST[venue].Klines(ctx, symbol, from, to)
+			r.noTrade.Add(int64(res.NoTrade))
+			r.malformed.Add(int64(res.Invalid))
+			got := make(map[time.Time]bool, len(res.Bars))
+			for _, b := range res.Bars {
+				got[b.OpenTime] = true
 			}
+			r.mu.Lock()
+			for m := from; m.Before(res.Reached); m = m.Add(time.Minute) {
+				if !got[m] && r.state[Key{venue, symbol, m}] == 0 {
+					r.state[Key{venue, symbol, m}] = stateEmpty
+				}
+			}
+			r.mu.Unlock()
+			r.restBars.Add(int64(len(res.Bars)))
+			out = append(out, res.Bars...)
+			if err != nil {
+				r.fillErrors.Add(1)
+				errs = append(errs, fmt.Errorf("%s %s: %w", venue, symbol, err))
+				break
+			}
+			if !res.Reached.After(from) {
+				break
+			}
+			from = res.Reached
 		}
-		r.mu.Unlock()
-		r.restBars.Add(int64(len(bars)))
-		out = append(out, bars...)
 	}
 	return out, errors.Join(errs...)
 }
@@ -247,7 +264,7 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 }
 
 // Run streams and fills until ctx ends. Sink errors are logged and the bars
-// are refilled later; only start-up errors are returned.
+// are refilled later; start-up errors and ErrSinkFatal are returned.
 func (r *Runner) Run(ctx context.Context) error {
 	if err := r.init(ctx); err != nil {
 		return err
@@ -275,6 +292,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			venue: venue, symbols: symbols, subscribed: subscribed,
 			dial: r.cfg.Dial, now: r.cfg.Now, sleep: r.cfg.Sleep, log: r.cfg.Logger,
 			connected: poke, bars: bars, malformed: func() { r.malformed.Add(1) },
+			noTrade: func() { r.noTrade.Add(1) },
 		}
 		wg.Add(2)
 		go func() { defer wg.Done(); st.run(runCtx) }()
@@ -320,6 +338,11 @@ func (r *Runner) Run(ctx context.Context) error {
 				}
 			}
 			if err := r.write(ctx, batch); err != nil {
+				if errors.Is(err, ErrSinkFatal) {
+					cancel()
+					wg.Wait()
+					return err
+				}
 				r.cfg.Logger.Warn("binance bars write failed; minutes will be refilled", "bars", len(batch), "err", err)
 			}
 		}

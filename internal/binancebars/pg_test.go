@@ -43,6 +43,8 @@ func (f *fakeDB) Query(_ context.Context, sql string, args []any, row func(func(
 					*d = v.(int64)
 				case *string:
 					*d = v.(string)
+				case *time.Time:
+					*d = v.(time.Time)
 				case **time.Time:
 					if v != nil {
 						tv := v.(time.Time)
@@ -64,7 +66,7 @@ func (f *fakeDB) Query(_ context.Context, sql string, args []any, row func(func(
 // Every statement the package can send is a SELECT or an INSERT that does
 // nothing on conflict; the writer role has no UPDATE or DELETE.
 func TestStatementsAreSelectOrInsertDoNothing(t *testing.T) {
-	statements := []string{sqlRoleCheck, sqlInstruments, sqlLastTime, sqlWatchlist, sqlRefRows, insertSQL(1), insertSQL(3)}
+	statements := []string{sqlRoleCheck, sqlInstruments, sqlStoredMinutes, sqlWatchlist, sqlRefRows, insertSQL(1), insertSQL(3)}
 	mutation := regexp.MustCompile(`(?i)\b(UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|MERGE)\s+(SET|FROM|TABLE|INTO|public\.)|DO\s+UPDATE`)
 	for _, s := range statements {
 		head := strings.ToUpper(strings.Fields(s)[0])
@@ -146,6 +148,12 @@ func TestPGSinkBatchesUnderTheBindCap(t *testing.T) {
 }
 
 func TestCheckWriterRole(t *testing.T) {
+	// Column-level UPDATE and TRUNCATE must count as mutation rights.
+	for _, want := range []string{"has_any_column_privilege('public.crypto_candles_1m', 'UPDATE')", "'DELETE'", "'TRUNCATE'"} {
+		if !strings.Contains(sqlRoleCheck, want) {
+			t.Errorf("role check does not ask %s", want)
+		}
+	}
 	for _, tc := range []struct {
 		member, insert, mutate bool
 		ok                     bool
@@ -165,7 +173,8 @@ func TestCheckWriterRole(t *testing.T) {
 	}
 }
 
-func TestInstrumentsAndLastTime(t *testing.T) {
+func TestInstrumentsAndStoredMinutes(t *testing.T) {
+	kst := time.FixedZone("KST", 9*3600)
 	db := &fakeDB{answer: func(sql string, args []any) ([][]any, error) {
 		if sql == sqlInstruments {
 			if args[0] != "usdm_futures" {
@@ -173,20 +182,19 @@ func TestInstrumentsAndLastTime(t *testing.T) {
 			}
 			return [][]any{{int64(7), "BTCUSDT"}}, nil
 		}
-		if args[0] == int64(7) {
-			return [][]any{{time.Date(2026, 11, 30, 4, 0, 0, 0, time.FixedZone("KST", 9*3600))}}, nil
-		}
-		return [][]any{{nil}}, nil
+		return [][]any{{time.Date(2026, 11, 30, 13, 0, 0, 0, kst)}, {time.Date(2026, 11, 30, 13, 2, 0, 0, kst)}}, nil
 	}}
 	ids, missing, err := Instruments(t.Context(), db, USDM, []string{"BTCUSDT", "ETHUSDT"})
 	if err != nil || ids["BTCUSDT"] != 7 || len(missing) != 1 || missing[0] != "ETHUSDT" {
 		t.Fatalf("ids %v missing %v err %v", ids, missing, err)
 	}
-	last, ok, err := LastTime(t.Context(), db, 7)
-	if err != nil || !ok || last.Location() != time.UTC || last.Hour() != 19 {
-		t.Fatalf("last %v %v %v", last, ok, err)
+	from := time.Date(2026, 11, 30, 4, 0, 0, 0, time.UTC)
+	got, err := StoredMinutes(t.Context(), db, 7, from, from.Add(time.Hour))
+	if err != nil || len(got) != 2 || got[0].Location() != time.UTC || got[1].Minute() != 2 {
+		t.Fatalf("stored %v %v", got, err)
 	}
-	if _, ok, err := LastTime(t.Context(), db, 8); ok || err != nil {
-		t.Fatalf("empty table: %v %v", ok, err)
+	last := db.calls[len(db.calls)-1]
+	if last.sql != sqlStoredMinutes || last.args[0] != int64(7) || last.args[1] != from {
+		t.Fatalf("query %+v", last)
 	}
 }

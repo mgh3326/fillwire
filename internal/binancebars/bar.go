@@ -49,6 +49,9 @@ func (b Bar) Key() Key { return Key{b.Venue, b.Symbol, b.OpenTime} }
 // the Python websocket client does.
 const RESTCloseMargin = 62 * time.Second
 
+// minOpen is the earliest bar start the writer contract admits.
+var minOpen = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
 var plainDecimal = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
 func ratOf(s string) (*big.Rat, bool) {
@@ -69,7 +72,7 @@ func (b Bar) Validate() error {
 	if _, err := ParseVenue(string(b.Venue)); err != nil || !ValidSymbol(b.Symbol) || b.Source == "" {
 		return fmt.Errorf("%w: identity", ErrInvalidBar)
 	}
-	if !b.OpenTime.Equal(b.OpenTime.Truncate(time.Minute)) || !b.CloseTime.Equal(b.OpenTime.Add(time.Minute-time.Millisecond)) {
+	if b.OpenTime.Before(minOpen) || !b.OpenTime.Equal(b.OpenTime.Truncate(time.Minute)) || !b.CloseTime.Equal(b.OpenTime.Add(time.Minute-time.Millisecond)) {
 		return fmt.Errorf("%w: not a 1m interval", ErrInvalidBar)
 	}
 	o, ok1 := ratOf(b.Open)
@@ -123,11 +126,16 @@ type wsFrame struct {
 	} `json:"data"`
 }
 
+// ErrNoTrade marks a closed kline with no trades. The hk 7488 writer
+// contract leaves no-trade minutes absent, so such a kline is never written.
+var ErrNoTrade = errors.New("binancebars: closed kline has no trades")
+
 // ErrFrame marks a frame that is not a kline_1m event of the expected shape.
 var ErrFrame = errors.New("binancebars: unexpected stream frame")
 
 // ParseStreamFrame decodes one combined-stream frame from venue. It returns
-// ok=false for a kline that is still forming. subscribed is the set of
+// ok=false for a kline that is still forming, and ErrNoTrade for a closed
+// kline without trades. subscribed is the set of
 // symbols this connection asked for; a frame for any other symbol is an
 // error, so a frame can only ever be attributed to the connection's venue.
 func ParseStreamFrame(venue Venue, raw []byte, subscribed map[string]bool, receivedAt time.Time) (Bar, bool, error) {
@@ -143,6 +151,9 @@ func ParseStreamFrame(venue Venue, raw []byte, subscribed map[string]bool, recei
 	if !k.Closed {
 		return Bar{}, false, nil
 	}
+	if k.Trades == 0 {
+		return Bar{}, false, ErrNoTrade
+	}
 	bar := Bar{
 		Venue: venue, Symbol: k.Symbol,
 		OpenTime: time.UnixMilli(k.Start).UTC(), CloseTime: time.UnixMilli(k.End).UTC(),
@@ -156,28 +167,59 @@ func ParseStreamFrame(venue Venue, raw []byte, subscribed map[string]bool, recei
 	return bar, true, nil
 }
 
+// RESTPage is one parsed klines page.
+type RESTPage struct {
+	// Bars are the closed, traded, valid klines of the page.
+	Bars []Bar
+	// Rows is the raw row count; paging decides on it, never on len(Bars),
+	// so skipped rows cannot end a fill early or pin it in place.
+	Rows    int
+	Forming int
+	NoTrade int
+	Invalid int
+	// Next is the minute after the last closed raw row (zero if none).
+	Next time.Time
+}
+
 // ParseRESTKlines decodes a /api/v3/klines or /fapi/v1/klines array. Only
 // klines whose open is at least RESTCloseMargin before observedBefore (read
-// before the request was sent) are returned; forming is how many were not.
-func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time.Time) (bars []Bar, forming int, err error) {
+// before the request was sent) are closed. A closed kline with no trades is
+// left absent (hk 7488 writer contract) and a malformed row is skipped; both
+// still advance Next so one bad row cannot stop recovery of later minutes.
+func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time.Time) (RESTPage, error) {
 	var rows [][]json.RawMessage
 	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, 0, fmt.Errorf("%w: klines json", ErrFrame)
+		return RESTPage{}, fmt.Errorf("%w: klines json", ErrFrame)
 	}
+	page := RESTPage{Rows: len(rows)}
 	for _, row := range rows {
-		if len(row) < 9 {
-			return nil, 0, fmt.Errorf("%w: kline row width", ErrFrame)
-		}
-		var start, end, trades int64
-		var o, h, l, c, v, q string
-		for i, dst := range []any{&start, &o, &h, &l, &c, &v, &end, &q, &trades} {
-			if err := json.Unmarshal(row[i], dst); err != nil {
-				return nil, 0, fmt.Errorf("%w: kline field %d", ErrFrame, i)
-			}
+		var start int64
+		if len(row) == 0 || json.Unmarshal(row[0], &start) != nil {
+			page.Invalid++
+			continue
 		}
 		open := time.UnixMilli(start).UTC()
 		if open.Add(RESTCloseMargin).After(observedBefore) {
-			forming++
+			page.Forming++
+			continue
+		}
+		if next := open.Truncate(time.Minute).Add(time.Minute); next.After(page.Next) {
+			page.Next = next
+		}
+		var end, trades int64
+		var o, h, l, c, v, q string
+		decoded := len(row) >= 9
+		for i, dst := range []any{&o, &h, &l, &c, &v, &end, &q, &trades} {
+			if decoded && json.Unmarshal(row[i+1], dst) != nil {
+				decoded = false
+			}
+		}
+		if !decoded {
+			page.Invalid++
+			continue
+		}
+		if trades == 0 {
+			page.NoTrade++
 			continue
 		}
 		bar := Bar{
@@ -185,12 +227,13 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 			Open: o, High: h, Low: l, Close: c, BaseVolume: v, QuoteVolume: q, TradeCount: trades,
 			Source: venue.RESTSource(),
 		}
-		if err := bar.Validate(); err != nil {
-			return nil, 0, err
+		if bar.Validate() != nil {
+			page.Invalid++
+			continue
 		}
-		bars = append(bars, bar)
+		page.Bars = append(page.Bars, bar)
 	}
-	return bars, forming, nil
+	return page, nil
 }
 
 // ShadowRow is one JSONL line of shadow mode and the fillwire side of the

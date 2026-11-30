@@ -20,6 +20,8 @@ type klineServer struct {
 	paths    []string
 	queries  []string
 	missing  map[int64]bool
+	noTrade  map[int64]bool
+	invalid  map[int64]bool
 	status   int
 	fixed    []byte
 	requests int
@@ -52,6 +54,14 @@ func (s *klineServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.missing[t] {
 			continue
 		}
+		if s.noTrade[t] { // Binance carry-forward kline: no trades, zero volume
+			rows = append(rows, fmt.Sprintf(`[%d,"100.5","100.5","100.5","100.5","0",%d,"0",0,"0","0","0"]`, t, t+59999))
+			continue
+		}
+		if s.invalid[t] {
+			rows = append(rows, fmt.Sprintf(`[%d,"101.0","99.0","100.0","100.0","1",%d,"100",3,"0","0","0"]`, t, t+59999))
+			continue
+		}
 		rows = append(rows, fmt.Sprintf(`[%d,"100.0","101.0","99.0","100.5","2.5",%d,"250.0",7,"1","100","0"]`, t, t+59999))
 	}
 	_, _ = w.Write([]byte("[" + strings.Join(rows, ",") + "]"))
@@ -82,7 +92,8 @@ func TestKlinesUsesTheVenuePathAndRecordedBody(t *testing.T) {
 		last := time.UnixMilli(1796012280000).UTC()
 		c := newTestREST(t, venue, srv, fixedClock(last.Add(30*time.Second)))
 		from := time.UnixMilli(1796012040000).UTC()
-		bars, reached, err := c.Klines(t.Context(), "BTCUSDT", from, from.Add(10*time.Minute))
+		res, err := c.Klines(t.Context(), "BTCUSDT", from, from.Add(10*time.Minute))
+		bars, reached := res.Bars, res.Reached
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,7 +117,8 @@ func TestKlinesPagesForwardAndStopsAtTheCap(t *testing.T) {
 	srv := &klineServer{}
 	c := newTestREST(t, Spot, srv, fixedClock(now))
 	to := from.Add(2500 * time.Minute)
-	bars, reached, err := c.Klines(t.Context(), "BTCUSDT", from, to)
+	res, err := c.Klines(t.Context(), "BTCUSDT", from, to)
+	bars, reached := res.Bars, res.Reached
 	if err != nil || len(bars) != 2500 || !reached.Equal(to) || srv.requests != 3 {
 		t.Fatalf("bars %d reached %s requests %d err %v", len(bars), reached, srv.requests, err)
 	}
@@ -117,7 +129,8 @@ func TestKlinesPagesForwardAndStopsAtTheCap(t *testing.T) {
 	}
 	srv.requests = 0
 	far := from.Add(RESTMaxPages*RESTPageLimit*time.Minute + 5*time.Minute)
-	bars, reached, err = c.Klines(t.Context(), "BTCUSDT", from, far)
+	res, err = c.Klines(t.Context(), "BTCUSDT", from, far)
+	bars, reached = res.Bars, res.Reached
 	if err != nil || srv.requests != RESTMaxPages || len(bars) != RESTMaxPages*RESTPageLimit ||
 		!reached.Equal(from.Add(RESTMaxPages*RESTPageLimit*time.Minute)) {
 		t.Fatalf("capped: bars %d reached %s requests %d err %v", len(bars), reached, srv.requests, err)
@@ -131,15 +144,41 @@ func TestKlinesRateLimitIsReturnedNotRetried(t *testing.T) {
 		c := newTestREST(t, USDM, srv, fixedClock(now))
 		var slept []time.Duration
 		c.sleep = func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
-		_, reached, err := c.Klines(t.Context(), "BTCUSDT", now.Add(-time.Hour), now)
+		res, err := c.Klines(t.Context(), "BTCUSDT", now.Add(-time.Hour), now)
+		reached := res.Reached
 		var limited *RateLimitedError
 		if !errors.As(err, &limited) || limited.RetryAfter != 7*time.Second || srv.requests != 1 || !reached.Equal(now.Add(-time.Hour)) {
 			t.Fatalf("%d: err %v requests %d", status, err, srv.requests)
 		}
 		// The next request waits out Retry-After.
-		_, _, _ = c.Klines(t.Context(), "BTCUSDT", now.Add(-time.Hour), now)
+		_, _ = c.Klines(t.Context(), "BTCUSDT", now.Add(-time.Hour), now)
 		if slept[len(slept)-1] != 7*time.Second {
 			t.Fatalf("%d: next wait %v", status, slept)
+		}
+	}
+}
+
+// One malformed row and Binance's zero-trade carry-forward rows are skipped
+// without losing the page's valid rows, and paging follows the raw page so a
+// full page of skipped rows still moves on to later traded minutes.
+func TestKlinesSkipsBadAndNoTradeRowsButKeepsPaging(t *testing.T) {
+	from := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	srv := &klineServer{noTrade: map[int64]bool{}, invalid: map[int64]bool{from.Add(3 * time.Minute).UnixMilli(): true}}
+	for m := 1000; m < 2000; m++ { // the whole second page has no trades
+		srv.noTrade[from.Add(time.Duration(m)*time.Minute).UnixMilli()] = true
+	}
+	c := newTestREST(t, Spot, srv, fixedClock(from.Add(30*24*time.Hour)))
+	to := from.Add(2100 * time.Minute)
+	res, err := c.Klines(t.Context(), "BTCUSDT", from, to)
+	if err != nil || !res.Reached.Equal(to) || srv.requests != 3 {
+		t.Fatalf("reached %s requests %d err %v", res.Reached, srv.requests, err)
+	}
+	if len(res.Bars) != 999+100 || res.Invalid != 1 || res.NoTrade != 1000 {
+		t.Fatalf("bars %d invalid %d noTrade %d", len(res.Bars), res.Invalid, res.NoTrade)
+	}
+	for _, b := range res.Bars {
+		if b.TradeCount == 0 || b.OpenTime.Equal(from.Add(3*time.Minute)) {
+			t.Fatalf("written %+v", b)
 		}
 	}
 }

@@ -89,50 +89,66 @@ func (c *RESTClient) backoff(d time.Duration) {
 	}
 }
 
-// Klines returns the closed bars of symbol whose open lies in [from, to),
-// paging forward up to RESTMaxPages. reached is the open time after which
-// nothing has been read yet: to when the range was covered, earlier when the
-// page cap or a forming bar stopped the fill.
-func (c *RESTClient) Klines(ctx context.Context, symbol string, from, to time.Time) (bars []Bar, reached time.Time, err error) {
-	if !ValidSymbol(symbol) {
-		return nil, from, errors.New("binancebars: invalid symbol")
-	}
+// KlinesResult is what one Klines call read.
+type KlinesResult struct {
+	Bars []Bar
+	// Reached is the open time after which nothing has been read yet: the
+	// requested end when the range was covered, earlier when the page cap or
+	// a forming bar stopped the call.
+	Reached time.Time
+	NoTrade int
+	Invalid int
+}
+
+// Klines returns the closed, traded bars of symbol whose open lies in
+// [from, to), paging forward up to RESTMaxPages.
+func (c *RESTClient) Klines(ctx context.Context, symbol string, from, to time.Time) (KlinesResult, error) {
 	cursor := from.UTC().Truncate(time.Minute)
+	res := KlinesResult{Reached: cursor}
+	if !ValidSymbol(symbol) {
+		return res, errors.New("binancebars: invalid symbol")
+	}
 	for page := 0; page < RESTMaxPages && cursor.Before(to); page++ {
 		if err := c.wait(ctx); err != nil {
-			return bars, cursor, err
+			return res, err
 		}
 		observed := c.now()
 		raw, err := c.get(ctx, symbol, cursor, to)
 		if err != nil {
-			return bars, cursor, err
+			return res, err
 		}
-		got, forming, err := ParseRESTKlines(c.venue, symbol, raw, observed)
+		p, err := ParseRESTKlines(c.venue, symbol, raw, observed)
 		if err != nil {
-			return bars, cursor, err
+			return res, err
 		}
 		received := c.now().UTC()
-		for i := range got {
-			got[i].ReceivedAt = received
+		for i := range p.Bars {
+			p.Bars[i].ReceivedAt = received
 		}
-		bars = append(bars, got...)
-		if forming > 0 {
-			// The rest of the range is not closed yet; resume from the
-			// first forming bar next time.
-			if len(got) > 0 {
-				return bars, got[len(got)-1].OpenTime.Add(time.Minute), nil
+		res.Bars = append(res.Bars, p.Bars...)
+		res.NoTrade += p.NoTrade
+		res.Invalid += p.Invalid
+		if p.Forming > 0 {
+			// The rest of the range is not closed yet.
+			if p.Next.After(cursor) {
+				res.Reached = p.Next
 			}
-			return bars, cursor, nil
+			return res, nil
 		}
-		if len(got) < RESTPageLimit {
-			return bars, to, nil
+		if p.Rows < RESTPageLimit {
+			res.Reached = to
+			return res, nil
 		}
-		cursor = got[len(got)-1].OpenTime.Add(time.Minute)
+		if !p.Next.After(cursor) {
+			return res, errors.New("binancebars: klines page made no progress")
+		}
+		cursor = p.Next
+		res.Reached = cursor
 	}
-	if cursor.After(to) {
-		cursor = to
+	if res.Reached.After(to) {
+		res.Reached = to
 	}
-	return bars, cursor, nil
+	return res, nil
 }
 
 func (c *RESTClient) get(ctx context.Context, symbol string, from, to time.Time) ([]byte, error) {

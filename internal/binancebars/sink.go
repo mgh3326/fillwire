@@ -2,9 +2,13 @@ package binancebars
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 )
@@ -28,32 +32,77 @@ func (s *DrySink) Write(_ context.Context, bars []Bar) (int, error) {
 // Count is the number of bars seen.
 func (s *DrySink) Count() int64 { return s.n.Load() }
 
-// JSONLSink is shadow mode: one ShadowRow per line, flushed after each batch
-// so a crash loses at most the batch in flight.
+// ErrSinkFatal marks a sink that cannot take more rows. The runner stops on
+// it instead of retrying, so a supervisor restarts the process (and the
+// shadow file's tail is repaired at open, see RepairShadowTail).
+var ErrSinkFatal = errors.New("binancebars: sink failed")
+
+// JSONLSink is shadow mode: one ShadowRow per line. Each batch goes to the
+// file in one Write; after any write error the sink refuses further rows, so
+// it never appends after a torn record.
 type JSONLSink struct {
-	mu  sync.Mutex
-	buf *bufio.Writer
+	mu     sync.Mutex
+	w      io.Writer
+	broken error
 }
 
-// NewJSONLSink wraps w.
+// NewJSONLSink wraps w, which should be an O_APPEND file.
 func NewJSONLSink(w io.Writer) *JSONLSink {
-	return &JSONLSink{buf: bufio.NewWriterSize(w, 64*1024)}
+	return &JSONLSink{w: w}
 }
 
 // Write implements Sink.
 func (s *JSONLSink) Write(_ context.Context, bars []Bar) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.broken != nil {
+		return 0, s.broken
+	}
+	var buf bytes.Buffer
 	for _, b := range bars {
 		line, err := json.Marshal(b.Shadow())
 		if err != nil {
 			return 0, err
 		}
-		if _, err := s.buf.Write(append(line, '\n')); err != nil {
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if _, err := s.w.Write(buf.Bytes()); err != nil {
+		s.broken = fmt.Errorf("%w: shadow append: %v", ErrSinkFatal, err)
+		return 0, s.broken
+	}
+	return len(bars), nil
+}
+
+// RepairShadowTail truncates a torn last record (bytes after the final
+// newline) so appending resumes at a record boundary. It returns how many
+// bytes were cut.
+func RepairShadowTail(f *os.File) (int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	size := info.Size()
+	end := size
+	chunk := make([]byte, 64*1024)
+	for end > 0 {
+		n := int64(len(chunk))
+		if n > end {
+			n = end
+		}
+		if _, err := f.ReadAt(chunk[:n], end-n); err != nil {
 			return 0, err
 		}
+		if i := bytes.LastIndexByte(chunk[:n], '\n'); i >= 0 {
+			end = end - n + int64(i) + 1
+			break
+		}
+		end -= n
 	}
-	return len(bars), s.buf.Flush()
+	if end == size {
+		return 0, nil
+	}
+	return size - end, f.Truncate(end)
 }
 
 // ReadShadow parses a shadow JSONL stream.

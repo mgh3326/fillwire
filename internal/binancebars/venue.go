@@ -56,9 +56,9 @@ type venueSpec struct {
 	wsPort   string
 	restHost string
 	restPath string
-	// wsSource and restSource are crypto_candles_1m.source. The spot websocket
-	// label is the Python ingester's "binance_sdk_ws"; the others follow the
-	// Python Upbit REST label shape ("upbit_rest_1m").
+	// wsSource and restSource are crypto_candles_1m.source, as the hk 7488
+	// writer contract's Binance table names them (the spot websocket label
+	// is also the Python ingester's).
 	wsSource   string
 	restSource string
 	// restWeight is the request weight of one klines call with limit 1000.

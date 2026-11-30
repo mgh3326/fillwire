@@ -51,8 +51,15 @@ func TestRunOnceFillsFromTheNewestStoredBarAndKeepsVenuesApart(t *testing.T) {
 		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}, USDM: {"BTCUSDT"}},
 		Sink:    sink,
 		REST:    map[Venue]*RESTClient{Spot: newTestREST(t, Spot, spotSrv, fixedClock(now)), USDM: newTestREST(t, USDM, usdmSrv, fixedClock(now))},
-		Start: func(_ context.Context, v Venue, _ string) (time.Time, bool, error) {
-			return stored, v == Spot, nil // futures has no stored row yet
+		Stored: func(_ context.Context, v Venue, _ string, from, _ time.Time) ([]time.Time, error) {
+			if v != Spot {
+				return nil, nil // futures has no stored row yet
+			}
+			var out []time.Time // spot has every minute up to 03:50
+			for m := from; !m.After(stored); m = m.Add(time.Minute) {
+				out = append(out, m)
+			}
+			return out, nil
 		},
 		Backfill: 30 * time.Minute,
 		Now:      fixedClock(now),
@@ -215,5 +222,116 @@ func TestRunStreamsRecordedFramesOnceAndFillsOnConnect(t *testing.T) {
 	}
 	if len(dialed) != 2 {
 		t.Fatalf("dialed %v", dialed)
+	}
+}
+
+// A restart must repair a hole behind the newest stored minute: the 12:00
+// write failed, 12:01 committed, then the process restarted.
+func TestRestartFillsAHoleBehindTheNewestStoredMinute(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 5, 30, 0, time.UTC)
+	hole := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	sink := &memSink{}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink,
+		REST: map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{}, fixedClock(now))},
+		Stored: func(_ context.Context, _ Venue, _ string, from, to time.Time) ([]time.Time, error) {
+			var out []time.Time
+			for m := from; m.Before(to); m = m.Add(time.Minute) {
+				if !m.Equal(hole) {
+					out = append(out, m)
+				}
+			}
+			return out, nil
+		},
+		Backfill: 10 * time.Minute, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := sink.snapshot()
+	if len(got) != 1 || !got[0].OpenTime.Equal(hole) {
+		t.Fatalf("written %d bars, first %v; want only the 12:00 hole", len(got), got)
+	}
+}
+
+// After an outage longer than -backfill, a fill starts at the moving floor,
+// not at the pre-outage frontier.
+func TestFillHonoursTheBackfillFloorAfterAnOutage(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Date(2026, 11, 30, 4, 0, 30, 0, time.UTC)
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	sink := &memSink{}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{USDM: {"BTCUSDT"}}, Sink: sink,
+		REST:     map[Venue]*RESTClient{USDM: newTestREST(t, USDM, &klineServer{}, now)},
+		Backfill: time.Hour, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	clock = clock.Add(6 * time.Hour) // nothing filled for six hours
+	mu.Unlock()
+	bars, err := r.fill(t.Context(), USDM, 0)
+	if err != nil || len(bars) != 60 || !bars[0].OpenTime.Equal(now().Add(-time.Hour).Truncate(time.Minute)) {
+		t.Fatalf("%d bars from %v err %v; want the last hour only", len(bars), bars[0].OpenTime, err)
+	}
+}
+
+// -once covers the whole window even past one Klines call's page cap.
+func TestRunOnceCoversTheWindowPastThePageCap(t *testing.T) {
+	now := time.Date(2026, 11, 30, 4, 0, 30, 0, time.UTC)
+	sink := &memSink{}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink,
+		REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{}, fixedClock(now))},
+		Backfill: 168 * time.Hour, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := sink.snapshot()
+	if len(got) != 168*60 || !got[len(got)-1].OpenTime.Equal(time.Date(2026, 11, 30, 3, 59, 0, 0, time.UTC)) {
+		t.Fatalf("%d bars, last %v", len(got), got[len(got)-1].OpenTime)
+	}
+}
+
+type fatalSink struct{}
+
+func (fatalSink) Write(context.Context, []Bar) (int, error) {
+	return 0, ErrSinkFatal
+}
+
+func TestRunStopsOnAFatalSink(t *testing.T) {
+	now := time.UnixMilli(1796012340500).UTC()
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT", "ETHUSDT"}}, Sink: fatalSink{},
+		REST: map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{}, fixedClock(now))},
+		Dial: func(context.Context, string) (Socket, error) {
+			return &chanSocket{frames: fixtureLines(t, "ws_spot_kline.jsonl")}, nil
+		},
+		Sweep: time.Hour, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.Run(t.Context()) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrSinkFatal) {
+			t.Fatalf("err %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run kept going after a fatal sink error")
 	}
 }
