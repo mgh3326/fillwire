@@ -14,9 +14,12 @@ import (
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/kistape"
+	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/krminutews"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/recording"
+	"github.com/mgh3326/go-kis/kis/ws"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/redis/go-redis/v9"
 )
@@ -58,6 +61,10 @@ type kisTapeSettings struct {
 	redisMirror  bool
 	maxLen       int64
 	buffer       int
+	minuteBars   minuteBarSettings
+	// minuteBarsErr rejects only the optional minute writer: the recorder
+	// and the shared budget keep running, and the writer stays off.
+	minuteBarsErr error
 }
 
 // resolveKisTapeSettings never fails the other lanes' configuration.
@@ -87,6 +94,10 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	default:
 		return reject("enabled must be true or false")
 	}
+	// The optional minute writer's keys are split off and decoded on their
+	// own (kisminutebars.go), so even a wrongly typed minute_bars key only
+	// turns the minute writer off; the recorder's keys stay strict.
+	minuteTable := splitMinuteBarKeys(table)
 	encoded, err := toml.Marshal(table)
 	if err != nil {
 		return reject("invalid [kis_book_tape] table")
@@ -141,6 +152,13 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	}
 	if settings.buffer <= 0 {
 		return reject("buffer must be positive")
+	}
+	minuteBars, err := resolveMinuteBarSettings(minuteTable)
+	if err != nil {
+		settings.minuteBarsErr = errors.New("kis_book_tape: " + err.Error())
+		settings.minuteBars = minuteBarSettings{mode: krcandles.ModeOff}
+	} else {
+		settings.minuteBars = minuteBars
 	}
 	return settings
 }
@@ -344,12 +362,53 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	defer lane.Close()
+	handle, reconnected := lane.Handle, lane.Reconnected
+	var bars *krminutews.Aggregator
+	if settings.minuteBarsErr != nil {
+		logger.Error("KR 웹소켓 분봉 설정이 잘못되어 끈 채로 기록기를 계속합니다", "error", settings.minuteBarsErr.Error())
+	}
+	if settings.minuteBars.mode != krcandles.ModeOff {
+		built, closeBars, err := newMinuteBars(ctx, settings.minuteBars, targets, logger)
+		if err != nil {
+			// The minute bars are an add-on: their failure (a wrong role, an
+			// unreadable calendar, an unreachable database) must not stop the
+			// book and trade recording or change the shared budget. They stay
+			// off until the module restarts; REST covers the minutes.
+			var config minuteBarsConfigError
+			logger.Error("KR 웹소켓 분봉을 시작하지 못해 끈 채로 기록기를 계속합니다",
+				"configuration", errors.As(err, &config), "error", err.Error())
+		} else {
+			bars = built
+			defer closeBars()
+		}
+	}
+	if bars != nil {
+		barsCtx, stopBars := context.WithCancel(ctx)
+		barsDone := make(chan struct{})
+		go func() {
+			defer close(barsDone)
+			_ = bars.Run(barsCtx)
+		}()
+		// Stop the writer before closeBars releases its file or pool.
+		defer func() {
+			stopBars()
+			<-barsDone
+		}()
+		handle = func(event ws.Event) {
+			lane.Handle(event)
+			bars.Handle(event.TR, event.Raw, event.ReceivedAt)
+		}
+		reconnected = func() {
+			lane.Reconnected()
+			bars.Reconnected()
+		}
+	}
 	session, err := h.wait(ctx)
 	if err != nil {
 		return err
 	}
 	session.mu.Lock()
-	session.tape, session.tapeReconnect = lane.Handle, lane.Reconnected
+	session.tape, session.tapeReconnect = handle, reconnected
 	session.mu.Unlock()
 	defer func() {
 		session.mu.Lock()

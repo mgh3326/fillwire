@@ -1,0 +1,167 @@
+package upbitminute
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type tableShape struct {
+	Columns map[string]struct {
+		Type     string
+		Nullable bool
+	}
+	Keys []struct {
+		Columns    []string
+		Kind       string
+		References struct {
+			Table   string
+			Columns []string
+		}
+	}
+}
+
+func candleTable(t *testing.T) tableShape {
+	t.Helper()
+	b, err := os.ReadFile("../../contracts/market-data/v1/tables.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables map[string]tableShape
+	if err := json.Unmarshal(b, &tables); err != nil {
+		t.Fatal(err)
+	}
+	table, ok := tables["public.crypto_candles_1m"]
+	if !ok {
+		t.Fatal("crypto minute table missing from the Auto Trader snapshot")
+	}
+	return table
+}
+
+func TestAutoTraderCandleSchema(t *testing.T) {
+	table := candleTable(t)
+	for field, pgType := range map[string]string{
+		"instrument_id": "bigint", "time": "timestamp with time zone",
+		"open": "numeric", "high": "numeric", "low": "numeric", "close": "numeric",
+		"base_volume": "numeric", "quote_volume": "numeric", "is_closed": "boolean",
+		"source": "text", "source_event_at": "timestamp with time zone",
+		"ingested_at": "timestamp with time zone",
+	} {
+		if got := table.Columns[field].Type; got != pgType {
+			t.Errorf("column %s has type %q, want %q", field, got, pgType)
+		}
+	}
+	pk, fk := false, false
+	for _, key := range table.Keys {
+		pk = pk || key.Kind == "primary_key" && slices.Equal(key.Columns, []string{"instrument_id", "time"})
+		fk = fk || key.Kind == "foreign_key" && slices.Equal(key.Columns, []string{"instrument_id"}) &&
+			key.References.Table == "public.crypto_instruments" && slices.Equal(key.References.Columns, []string{"id"})
+	}
+	if !pk || !fk {
+		t.Fatal("Auto Trader snapshot changed candle identity")
+	}
+}
+
+// The fixture creates only the lookup and chart objects used by this writer.
+// CI uses a fresh PostgreSQL container. No database is needed for local tests.
+func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
+	adminDSN, writerDSN := os.Getenv("UPBIT_MINUTE_CI_ADMIN_DSN"), os.Getenv("UPBIT_MINUTE_CI_WRITER_DSN")
+	if adminDSN == "" || writerDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx := t.Context()
+	admin, err := openDB(adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	table := candleTable(t)
+	var definitions []string
+	for name, col := range table.Columns {
+		definition := fmt.Sprintf("%q %s", name, col.Type)
+		if !col.Nullable {
+			definition += " NOT NULL"
+		}
+		if name == "ingested_at" {
+			definition += " DEFAULT now()"
+		}
+		definitions = append(definitions, definition)
+	}
+	for _, key := range table.Keys {
+		switch key.Kind {
+		case "primary_key":
+			definitions = append(definitions, "PRIMARY KEY ("+strings.Join(key.Columns, ",")+")")
+		case "foreign_key":
+			definitions = append(definitions,
+				"FOREIGN KEY ("+strings.Join(key.Columns, ",")+") REFERENCES "+
+					key.References.Table+"("+strings.Join(key.References.Columns, ",")+")")
+		default:
+			t.Fatalf("unexpected chart key %q", key.Kind)
+		}
+	}
+	for _, stmt := range []string{
+		"CREATE ROLE at_marketdata_writer NOLOGIN",
+		"CREATE ROLE fillwire_ci LOGIN PASSWORD 'fillwire-ci'",
+		"GRANT at_marketdata_writer TO fillwire_ci",
+		"CREATE TABLE public.crypto_instruments (id bigint PRIMARY KEY, venue text, product text, venue_symbol text)",
+		"INSERT INTO public.crypto_instruments VALUES (1, 'upbit', 'spot', 'KRW-BTC')",
+		"CREATE TABLE public.crypto_candles_1m (" + strings.Join(definitions, ",") + ")",
+		"GRANT USAGE ON SCHEMA public TO at_marketdata_writer",
+		"GRANT SELECT ON public.crypto_instruments TO at_marketdata_writer",
+		"GRANT SELECT, INSERT ON public.crypto_candles_1m TO at_marketdata_writer",
+	} {
+		if _, err := admin.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(dbError("create CI test objects", err))
+		}
+	}
+	writer, err := openDB(writerDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := checkWriterRole(ctx, writer); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWriterRole(ctx, admin); err == nil {
+		t.Fatal("superuser accepted as the writer role")
+	}
+	write := postgresSink(writer, slog.New(slog.DiscardHandler))
+	at := fixtureMinute
+	receipt := at.Add(time.Minute + closeMargin)
+	bar := Bar{
+		Market: "KRW-BTC", Time: at, Open: "81514000", High: "81514000", Low: "81514000", Close: "81514000",
+		BaseVolume: "0.002453560123456789", QuoteVolume: "199999.489840",
+		Source: SourceWS, ReceivedAt: receipt,
+	}
+	if err := write(ctx, bar); err != nil {
+		t.Fatal(err)
+	}
+	conflict := bar
+	conflict.Source, conflict.ReceivedAt, conflict.BaseVolume = SourceREST, receipt.Add(time.Minute), "123"
+	if err := write(ctx, conflict); err != nil {
+		t.Fatal(err)
+	}
+	conflict.Market = "KRW-UNKNOWN"
+	if err := write(ctx, conflict); err != nil {
+		t.Fatal(err)
+	}
+	var base, source string
+	var gotReceive time.Time
+	var closed bool
+	if err := writer.QueryRowContext(ctx, `SELECT base_volume::text, source, source_event_at, is_closed
+		FROM public.crypto_candles_1m WHERE instrument_id=1 AND time=$1`, at).Scan(&base, &source, &gotReceive, &closed); err != nil {
+		t.Fatal(err)
+	}
+	if base != bar.BaseVolume || source != bar.Source || !gotReceive.Equal(receipt) || !closed {
+		t.Fatalf("stored candle volume %q source %q received %s closed %v", base, source, gotReceive, closed)
+	}
+	var count int
+	if err := writer.QueryRowContext(ctx, "SELECT count(*) FROM public.crypto_candles_1m").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("stored candle count %d, error %v", count, err)
+	}
+}

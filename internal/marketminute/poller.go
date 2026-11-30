@@ -77,6 +77,19 @@ type FetchResult struct {
 	Err         error
 }
 
+// ReadSink receives every closed bar of one target read, before the
+// watermark dedup that keeps the JSONL and Redis sinks from repeating rows,
+// together with the instant observed BEFORE the request went out. It is
+// called from the worker that made the read, as soon as the read returns
+// (concurrently across targets), so it must be safe for concurrent use. A database
+// writer needs both: re-read bars are what ON CONFLICT DO NOTHING and the KRX
+// auction revision rule are about. An error is recorded for that target only
+// (class from an error that has a Class() string method, else write_failed),
+// the way one symbol x venue failure never stops auto_trader's run.
+type ReadSink interface {
+	WriteRead(ctx context.Context, target Target, observedBefore time.Time, bars []Bar) error
+}
+
 // Reader performs exactly one minute-chart GET for a target.
 type Reader interface {
 	Fetch(context.Context, Target) FetchResult
@@ -122,10 +135,13 @@ type DayMarketReport struct {
 
 // Config wires one poll run.
 type Config struct {
-	Targets    []Target
-	Reader     Reader
-	Limiter    *ratebudget.Limiter
-	Sink       Sink
+	Targets []Target
+	Reader  Reader
+	Limiter *ratebudget.Limiter
+	Sink    Sink
+	// Reads, when set, receives each target's closed bars per read. Sink may
+	// be nil when Reads is set.
+	Reads      ReadSink
 	Calendar   *Calendar
 	Provider   string
 	AccountRef string
@@ -177,7 +193,7 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.Limiter == nil {
 		return nil, fmt.Errorf("%w: ratebudget limiter is required", ErrConfig)
 	}
-	if config.Sink == nil {
+	if config.Sink == nil && config.Reads == nil {
 		return nil, ErrNoSink
 	}
 	if config.Calendar == nil {
@@ -249,9 +265,9 @@ func planTargets(targets []Target, usDayMarket bool) ([]Target, map[string]strin
 }
 
 // SetTargets replaces the listed targets between runs, for a target list that
-// is re-read every poll (auto_trader's targets API). The per-target watermarks
-// are kept, so a target that stays listed does not re-emit rows it already
-// wrote. An invalid list is refused and the current one stays. It must not be
+// is re-read every poll (auto_trader's targets API). Every per-target
+// watermark is kept, also for a target that leaves the list and comes back,
+// so the JSONL and Redis sinks never receive a minute twice. An invalid list is refused and the current one stays. It must not be
 // called while Run is in progress.
 func (p *Poller) SetTargets(targets []Target) error {
 	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
@@ -275,7 +291,11 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 }
 
 type jobResult struct {
-	bars           []Bar
+	bars []Bar
+	// readErr is the ReadSink's failure for this read. The sink is called
+	// by the worker right after the read, so retrieved_at is that read's
+	// receipt, not the end of the pass.
+	readErr        error
 	skippedForming int
 	skippedInvalid int
 	nullValue      int
@@ -356,6 +376,15 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
+		if result.readErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// The ReadSink and the Sink are independent: a database failure
+			// is recorded for this target, and the read still reaches the
+			// JSONL/Redis sink (whose rows a later re-read cannot restore).
+			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
+		}
 		fresh := p.freshBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)
 		if err := p.write(ctx, fresh); err != nil {
@@ -386,11 +415,24 @@ func (p *Poller) freshBars(target Target, bars []Bar) []Bar {
 	return fresh
 }
 
+// readSinkClass names a ReadSink failure by a closed word: the error's own
+// Class() when it has one, else write_failed. The message is never reported.
+func readSinkClass(err error) string {
+	var classed interface{ Class() string }
+	if errors.As(err, &classed) {
+		return classed.Class()
+	}
+	return "write_failed"
+}
+
 func targetKey(target Target) string {
 	return target.Market + "|" + target.Venue + "|" + target.Symbol
 }
 
 func (p *Poller) write(ctx context.Context, bars []Bar) error {
+	if p.config.Sink == nil {
+		return nil
+	}
 	for _, bar := range bars {
 		if err := p.config.Sink.Write(ctx, bar); err != nil {
 			return err
@@ -529,6 +571,9 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		frame.Bars[index].ReceivedAt = receivedAt
 	}
 	result.bars = frame.Bars
+	if p.config.Reads != nil && len(frame.Bars) > 0 {
+		result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars)
+	}
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid
 	result.nullValue = frame.NullValue
