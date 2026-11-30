@@ -10,9 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -200,12 +198,8 @@ func TestKISLiveWitnessStoreDoesNotRequireContextCancellation(t *testing.T) {
 // declaration-only TR table to an HTTP builder is a Phase 2 design change and
 // must fail review before a send can become reachable.
 func TestKISLiveWitnessHasNoEgressDependencies(t *testing.T) {
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate witness source")
-	}
-	directory := path.Dir(filename)
-	file, err := parser.ParseFile(token.NewFileSet(), path.Join(directory, "witness.go"), nil, parser.ImportsOnly)
+	// go test runs in the package's source directory, including with -trimpath.
+	file, err := parser.ParseFile(token.NewFileSet(), "witness.go", nil, parser.ImportsOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +213,7 @@ func TestKISLiveWitnessHasNoEgressDependencies(t *testing.T) {
 			t.Fatalf("shadow witness imports egress dependency %q", name)
 		}
 	}
-	entries, err := os.ReadDir(directory)
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +221,7 @@ func TestKISLiveWitnessHasNoEgressDependencies(t *testing.T) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), path.Join(directory, entry.Name()), nil, parser.ImportsOnly)
+		file, err := parser.ParseFile(token.NewFileSet(), entry.Name(), nil, parser.ImportsOnly)
 		if err != nil {
 			t.Fatal(err)
 		}

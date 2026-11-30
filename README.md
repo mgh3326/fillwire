@@ -1096,7 +1096,7 @@ PR1 exposes a named in-process counter snapshot for validation drops, duplicate 
 
 ## broker-edge now lives here
 
-The `broker-edge` repository (`mgh3326/broker-edge` @ `0bdec8e`) was imported into this repository with its history (hk 5872). Its commands are `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`; the packages are under `internal/{canary,gatewayd,kislive,kismockedge,kismockread}` plus `execution_contracts/`. Behaviour and flags are unchanged. `Dockerfile.edge` builds the same four-binary image that `broker-edge` published, until the deploy cut-over (hk 5874).
+The `broker-edge` repository (`mgh3326/broker-edge` @ `0bdec8e`) was imported into this repository with its history (hk 5872). Its commands are `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`; the packages are under `internal/{canary,gatewayd,kislive,kismockedge,kismockread}` plus `execution_contracts/`. `Dockerfile.edge` builds the four standalone binaries used by the legacy edge image. The [digest-pinned deployment runbook](docs/edge/digest-pin-deploy.md) covers building and installing the image from Fillwire.
 
 Its documents moved:
 
@@ -1177,7 +1177,7 @@ KIS·키움·KB·NH·Toss를 함께 1분봉 출처로 쓰는 라이브러리 계
 
 ## broker-edge 통합
 
-`broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
+`broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있습니다. `Dockerfile.edge`는 기존 edge 이미지의 독립 실행 바이너리 4개를 빌드합니다. Fillwire에서 이미지를 빌드하고 설치하는 절차는 [다이제스트 고정 배포 문서](docs/edge/digest-pin-deploy.md)를 참고하세요. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
 
 ## Strategy runner
 

@@ -92,6 +92,6 @@ WantedBy=multi-user.target
 ```
 
 After Ops has reviewed the environment-file paths, they can run `systemctl
-daemon-reload` and enable the two units. Use `scripts/edge/deploy-pull.sh` to pull,
+daemon-reload` and enable the two units. Use `scripts/edge/deploy-pull.sh` to build from Fillwire, pull by digest,
 pin, restart, and health-check them; do not place credentials in a unit file or
 this repository.
