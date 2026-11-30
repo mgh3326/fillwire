@@ -4,7 +4,10 @@ Fillwire listens to broker execution feeds, persists decoded fills to Redis Stre
 
 The KIS protocol code is go-kis, folded into this repository as
 [`internal/gokis`](internal/gokis/PROVENANCE.md) (hk 7577; the go-kis repository
-is archived). The `fillwire run` and
+is archived). The copied read-only Toss Open API client and its notes are in
+[`internal/tossapi`](internal/tossapi/README.md). Existing Toss REST candle
+code (`internal/dailycandle`) and websocket reader (`internal/tossws`) remain
+separate. The `fillwire run` and
 `fillwire serve` runtimes listen, persist, and deliver. The operator command
 [`fillwire execmock`](docs/e3a-mock-runbook.md) can send approved KIS mock
 intents, with sending off by default.
