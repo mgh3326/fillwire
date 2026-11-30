@@ -80,6 +80,32 @@ jobs:
         if: github.event_name == 'pull_request'
         run: docker buildx build --load --platform linux/amd64 --file Dockerfile.edge --tag "broker-edge:pr-${GITHUB_SHA}" .
 
+  upbit-minute-schema:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'deploy' }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-admin
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go-cached
+      - name: Verify candle inserts against the Auto Trader schema snapshot
+        env:
+          UPBIT_MINUTE_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+          UPBIT_MINUTE_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/upbitminute -run 'Test(AutoTraderCandleSchema|PostgresInsertAgainstAutoTraderSnapshot)$'
+
   secrets:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'deploy' }}
     runs-on: ubuntu-latest
