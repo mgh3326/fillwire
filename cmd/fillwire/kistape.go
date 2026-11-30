@@ -14,6 +14,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/kistape"
+	"github.com/mgh3326/fillwire/internal/krauction"
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/krminutews"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -65,6 +66,9 @@ type kisTapeSettings struct {
 	// minuteBarsErr rejects only the optional minute writer: the recorder
 	// and the shared budget keep running, and the writer stays off.
 	minuteBarsErr error
+	auction       auctionSettings
+	// auctionErr rejects only the optional auction writer, the same way.
+	auctionErr error
 }
 
 // resolveKisTapeSettings never fails the other lanes' configuration.
@@ -98,6 +102,7 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	// own (kisminutebars.go), so even a wrongly typed minute_bars key only
 	// turns the minute writer off; the recorder's keys stay strict.
 	minuteTable := splitMinuteBarKeys(table)
+	auctionTable := splitAuctionKeys(table)
 	encoded, err := toml.Marshal(table)
 	if err != nil {
 		return reject("invalid [kis_book_tape] table")
@@ -159,6 +164,13 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 		settings.minuteBars = minuteBarSettings{mode: krcandles.ModeOff}
 	} else {
 		settings.minuteBars = minuteBars
+	}
+	auction, err := resolveAuctionSettings(auctionTable)
+	if err != nil {
+		settings.auctionErr = errors.New("kis_book_tape: " + err.Error())
+		settings.auction = auctionSettings{mode: krcandles.ModeOff}
+	} else {
+		settings.auction = auction
 	}
 	return settings
 }
@@ -403,6 +415,34 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 			bars.Reconnected()
 		}
 	}
+	// The auction writer (hk 7544) is an add-on like the minute bars: its
+	// failure leaves the recorder and the shared budget unchanged.
+	var auction *krauction.Collector
+	if settings.auctionErr != nil {
+		logger.Error("KIS 예상체결 기록 설정이 잘못되어 끈 채로 기록기를 계속합니다", "error", settings.auctionErr.Error())
+	}
+	if settings.auction.mode != krcandles.ModeOff {
+		built, closeAuction, err := newAuction(ctx, settings.auction, targets, budget.slots, logger)
+		if err != nil {
+			var config auctionConfigError
+			logger.Error("KIS 예상체결 기록을 시작하지 못해 끈 채로 기록기를 계속합니다",
+				"configuration", errors.As(err, &config), "error", err.Error())
+		} else {
+			auction = built
+			defer closeAuction()
+			recorded, recordedReconnect := handle, reconnected
+			handle = func(event ws.Event) {
+				recorded(event)
+				auction.Handle(event)
+			}
+			// After a reconnect go-kis has restored its list; the collector
+			// sweeps registrations the restore may have revived.
+			reconnected = func() {
+				recordedReconnect()
+				auction.Reconnected()
+			}
+		}
+	}
 	session, err := h.wait(ctx)
 	if err != nil {
 		return err
@@ -428,6 +468,24 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	if attached.Failed > 0 || attached.Refused > 0 {
 		logger.Warn("KIS 기록 일부 구독이 시작되지 않았습니다", "admitted", attached.Admitted,
 			"refused", attached.Refused, "failed", attached.Failed)
+	}
+	if auction != nil {
+		// Started after the recorder's own registrations, so the recorder
+		// keeps its place in the budget. Run removes its registrations on
+		// return; the deferred wait runs before closeAuction releases the
+		// shadow file or the pool.
+		auctionCtx, stopAuction := context.WithCancel(ctx)
+		auctionDone := make(chan struct{})
+		go func() {
+			defer close(auctionDone)
+			if err := auction.Run(auctionCtx, session); err != nil {
+				logger.Error("KIS 예상체결 기록이 멈췄습니다", "error", err.Error())
+			}
+		}()
+		defer func() {
+			stopAuction()
+			<-auctionDone
+		}()
 	}
 	ready()
 	return session.wait(ctx)

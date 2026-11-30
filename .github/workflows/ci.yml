@@ -105,6 +105,26 @@ jobs:
           UPBIT_MINUTE_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           UPBIT_MINUTE_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/upbitminute -run 'Test(AutoTraderCandleSchema|PostgresInsertAgainstAutoTraderSnapshot)$'
+      # hk 7544: the auction-observation writer against the same throwaway
+      # service. Cluster-wide roles are provisioned here, in the CI service
+      # only (the Upbit test above may already have created them); the Go
+      # fixture creates no roles and works in its own scratch database.
+      - name: Provision the auction fixture roles in the throwaway service
+        env:
+          ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: |
+          psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'at_marketdata_writer') THEN CREATE ROLE at_marketdata_writer NOLOGIN; END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fillwire_ci') THEN CREATE ROLE fillwire_ci LOGIN PASSWORD 'fillwire-ci'; END IF;
+          END $$;
+          GRANT at_marketdata_writer TO fillwire_ci;
+          SQL
+      - name: Verify auction observation inserts against the Auto Trader schema snapshot
+        env:
+          KR_AUCTION_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          KR_AUCTION_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krauction -run 'Test(ContractMatchesAutoTraderSnapshot|PostgresInsertAgainstAutoTraderSnapshot)$'
       - run: python3 scripts/test-compare-upbit-minute.py
 
   secrets:

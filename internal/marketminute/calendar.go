@@ -46,14 +46,26 @@ func dayKey(at time.Time, location *time.Location) string {
 }
 
 type calendarFile struct {
-	KRClosed     []string          `json:"kr_closed"`
-	USClosed     []string          `json:"us_closed"`
-	USEarlyClose map[string]string `json:"us_early_close"`
-	USDayMarket  []dayWindowFile   `json:"us_day_market"`
+	KRClosed []string `json:"kr_closed"`
+	// KRSessions overrides the KRX regular-session bounds of a trading day
+	// (KST "HH:MM"), e.g. the college entrance exam day. Optional.
+	KRSessions   map[string]krSessionFile `json:"kr_sessions"`
+	USClosed     []string                 `json:"us_closed"`
+	USEarlyClose map[string]string        `json:"us_early_close"`
+	USDayMarket  []dayWindowFile          `json:"us_day_market"`
 }
 
 type clockTime struct {
 	hour, minute int
+}
+
+type krSessionFile struct {
+	Open  string `json:"open"`
+	Close string `json:"close"`
+}
+
+func (c clockTime) on(day time.Time) time.Time {
+	return day.Add(time.Duration(c.hour)*time.Hour + time.Duration(c.minute)*time.Minute)
 }
 
 // Calendar is the exchange calendar the shadow poller labels bars with.
@@ -67,6 +79,7 @@ type clockTime struct {
 // malformed entry.
 type Calendar struct {
 	krClosed     map[string]bool
+	krSessions   map[string][2]clockTime
 	usClosed     map[string]bool
 	usEarlyClose map[string]clockTime
 	// usDayWindows are the day-market windows. The closed days above do not
@@ -83,6 +96,7 @@ func LoadCalendar(data []byte) (*Calendar, error) {
 	}
 	calendar := &Calendar{
 		krClosed:     make(map[string]bool, len(file.KRClosed)),
+		krSessions:   make(map[string][2]clockTime, len(file.KRSessions)),
 		usClosed:     make(map[string]bool, len(file.USClosed)),
 		usEarlyClose: make(map[string]clockTime, len(file.USEarlyClose)),
 	}
@@ -92,6 +106,24 @@ func LoadCalendar(data []byte) (*Calendar, error) {
 			return nil, err
 		}
 		calendar.krClosed[key] = true
+	}
+	for day, session := range file.KRSessions {
+		key, err := parseCalendarDay(day)
+		if err != nil {
+			return nil, err
+		}
+		open, err := parseClockTime(session.Open)
+		if err != nil {
+			return nil, err
+		}
+		close, err := parseClockTime(session.Close)
+		if err != nil {
+			return nil, err
+		}
+		if open.hour*60+open.minute >= close.hour*60+close.minute {
+			return nil, fmt.Errorf("%w: kr_sessions %s opens at or after it closes", ErrCalendar, key)
+		}
+		calendar.krSessions[key] = [2]clockTime{open, close}
 	}
 	for _, day := range file.USClosed {
 		key, err := parseCalendarDay(day)
@@ -152,6 +184,32 @@ func (c *Calendar) krTradingDay(day time.Time) bool {
 // weekday not listed in kr_closed (the same test Segment uses).
 func (c *Calendar) KRTradingDay(at time.Time) bool {
 	return c.krTradingDay(at.In(kst.Zone))
+}
+
+// KRRegularBounds returns the XKRX regular-session open and close of the
+// KST date of at, and false on a closed day. The bounds are 09:00-15:30
+// KST, except that the first trading day of a year opens an hour late at
+// 10:00 (the exchange's new-year rule, as auto_trader's XKRX calendar has
+// it), and a kr_sessions entry overrides both. Only the auction writer
+// (hk 7544) reads these; Segment keeps the fixed minute-bar windows.
+func (c *Calendar) KRRegularBounds(at time.Time) (open, close time.Time, ok bool) {
+	local := at.In(kst.Zone)
+	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
+	if !c.krTradingDay(day) {
+		return time.Time{}, time.Time{}, false
+	}
+	if session, ok := c.krSessions[day.Format("2006-01-02")]; ok {
+		return session[0].on(day), session[1].on(day), true
+	}
+	open = day.Add(9 * time.Hour)
+	first := time.Date(day.Year(), time.January, 1, 0, 0, 0, 0, kst.Zone)
+	for !c.krTradingDay(first) {
+		first = first.AddDate(0, 0, 1)
+	}
+	if first.Equal(day) {
+		open = day.Add(10 * time.Hour)
+	}
+	return open, day.Add(15*time.Hour + 30*time.Minute), true
 }
 
 // usRegularBounds returns the XNYS regular-session bounds for the ET date of

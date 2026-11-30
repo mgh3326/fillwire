@@ -111,3 +111,10 @@ buffer = 1024                     # 기록 큐 상한
 `minute_bars` 키를 켜면 기록기가 받는 `H0STCNT0` 체결로 KRX 분봉을 만들어 `research.kr_candles_1m` 에
 씁니다(`dry`/`shadow`/`write`). 누적 거래량 사슬로 완성이 증명된 봉만 쓰며, 설정과 규칙은
 [kr-minute-writer.md](kr-minute-writer.md) 를 보세요.
+
+## 동시호가 예상체결 (hk 7544, 기본 off)
+
+`auction` 키를 켜면 기록기의 KR 대상과 그 우선주의 예상체결(`H0STANC0` KRX, `H0NXANC0` NXT)을 KRX 개장·마감
+동시호가 창 동안만 같은 세션·공유 구독 예산으로 구독해 `research.kr_auction_observations` 에 씁니다
+(`dry`/`shadow`/`write`). 창이 끝나면 구독을 모두 해제하고 예산을 돌려줍니다. 설정과 규칙은
+[kr-auction-writer.md](kr-auction-writer.md) 를 보세요.
