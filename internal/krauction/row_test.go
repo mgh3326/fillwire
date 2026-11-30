@@ -278,3 +278,41 @@ func TestNextWindow(t *testing.T) {
 		t.Fatalf("margins %v %v", w.SubscribeAt(), w.UnsubscribeAt())
 	}
 }
+
+// Review r4736933882: the windows follow the dated XKRX bounds. On the
+// year's first trading day the opening auction is 09:30-10:00, and a
+// kr_sessions override moves both windows.
+func TestWindowsFollowDatedSessionBounds(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-31","2027-01-01"],
+		"kr_sessions":{"2026-11-19":{"open":"10:00","close":"16:30"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kst := time.FixedZone("KST", 9*3600)
+	at := func(m time.Month, y, d, h, min, s int) time.Time { return time.Date(y, m, d, h, min, s, 0, kst) }
+	w, err := NextWindow(at(12, 2026, 30, 16, 0, 0), calendar)
+	if err != nil || w.Phase != PhaseOpen || !w.Start.Equal(at(1, 2027, 4, 9, 30, 0)) || !w.End.Equal(at(1, 2027, 4, 10, 0, 0)) {
+		t.Fatalf("new-year window %+v %v", w, err)
+	}
+	if !w.UnsubscribeAt().After(at(1, 2027, 4, 10, 0, 0)) {
+		t.Fatal("the opening feed must stay until the delayed open")
+	}
+	for _, tc := range []struct {
+		at   time.Time
+		want Phase
+	}{
+		{at(1, 2027, 4, 8, 45, 0), PhaseOther},
+		{at(1, 2027, 4, 9, 30, 0), PhaseOpen},
+		{at(1, 2027, 4, 9, 59, 59), PhaseOpen},
+		{at(1, 2027, 4, 10, 0, 0), PhaseOther},
+		{at(1, 2027, 5, 8, 45, 0), PhaseOpen},
+		{at(11, 2026, 19, 8, 45, 0), PhaseOther},
+		{at(11, 2026, 19, 9, 45, 0), PhaseOpen},
+		{at(11, 2026, 19, 15, 25, 0), PhaseOther},
+		{at(11, 2026, 19, 16, 25, 0), PhaseClose},
+	} {
+		if got := PhaseAt(tc.at, tc.at.Format("2006-01-02"), calendar); got != tc.want {
+			t.Errorf("%v: %s, want %s", tc.at, got, tc.want)
+		}
+	}
+}

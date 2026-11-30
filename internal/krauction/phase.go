@@ -8,19 +8,31 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
-// The KRX single-price auction windows (KST, start-inclusive, end-exclusive):
-// 30 minutes before the 09:00 regular open and 10 minutes before the 15:30
-// close, the windows auto_trader's reader uses for last_before_end
+// The KRX single-price auction windows (start-inclusive, end-exclusive):
+// the 30 minutes before the regular open and the 10 minutes before the
+// close, the windows auto_trader's reader derives from the XKRX session
+// bounds for last_before_end
 // (https://global.krx.co.kr/contents/GLB/06/0604/0604010100/GLB0604010100T3.jsp).
-// The fillwire calendar knows closed days but not shifted session hours (for
-// example the college entrance exam day), the same limit as the minute
-// writer's session labels.
+// The bounds are per date (marketminute.Calendar.KRRegularBounds): 09:00 and
+// 15:30 KST, 10:00 open on the first trading day of a year, and the
+// calendar's kr_sessions overrides (the college entrance exam day).
 const (
-	openAuctionStart  = 8*time.Hour + 30*time.Minute
-	openAuctionEnd    = 9 * time.Hour
-	closeAuctionStart = 15*time.Hour + 20*time.Minute
-	closeAuctionEnd   = 15*time.Hour + 30*time.Minute
+	openAuctionLength  = 30 * time.Minute
+	closeAuctionLength = 10 * time.Minute
 )
+
+// Windows returns the opening and closing auction windows of the KST date
+// of day, and false on a closed day.
+func Windows(day time.Time, calendar *marketminute.Calendar) ([2]Window, bool) {
+	open, close, ok := calendar.KRRegularBounds(day)
+	if !ok {
+		return [2]Window{}, false
+	}
+	return [2]Window{
+		{Phase: PhaseOpen, Start: open.Add(-openAuctionLength), End: open},
+		{Phase: PhaseClose, Start: close.Add(-closeAuctionLength), End: close},
+	}, true
+}
 
 // Subscription margins around a window: registrations go out Lead before
 // the window opens so they are live at its first second, and stay Tail after
@@ -39,16 +51,17 @@ func PhaseAt(received time.Time, sessionDate string, calendar *marketminute.Cale
 		return PhaseOther
 	}
 	local := received.In(kst.Zone)
-	if local.Format("2006-01-02") != sessionDate || !calendar.KRTradingDay(local) {
+	if local.Format("2006-01-02") != sessionDate {
 		return PhaseOther
 	}
-	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
-	offset := local.Sub(midnight)
-	switch {
-	case openAuctionStart <= offset && offset < openAuctionEnd:
-		return PhaseOpen
-	case closeAuctionStart <= offset && offset < closeAuctionEnd:
-		return PhaseClose
+	windows, ok := Windows(local, calendar)
+	if !ok {
+		return PhaseOther
+	}
+	for _, w := range windows {
+		if !received.Before(w.Start) && received.Before(w.End) {
+			return w.Phase
+		}
 	}
 	return PhaseOther
 }
@@ -75,14 +88,11 @@ func NextWindow(now time.Time, calendar *marketminute.Calendar) (Window, error) 
 	local := now.In(kst.Zone)
 	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
 	for i := 0; i < 30; i++ {
-		d := day.AddDate(0, 0, i)
-		if !calendar.KRTradingDay(d) {
+		windows, ok := Windows(day.AddDate(0, 0, i), calendar)
+		if !ok {
 			continue
 		}
-		for _, w := range []Window{
-			{Phase: PhaseOpen, Start: d.Add(openAuctionStart), End: d.Add(openAuctionEnd)},
-			{Phase: PhaseClose, Start: d.Add(closeAuctionStart), End: d.Add(closeAuctionEnd)},
-		} {
+		for _, w := range windows {
 			if now.Before(w.UnsubscribeAt()) {
 				return w, nil
 			}

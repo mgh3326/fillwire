@@ -1,12 +1,12 @@
 package krauction
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"sync"
 	"time"
@@ -78,6 +78,11 @@ func ValidateRow(row Row) error {
 	if row.FirstReceivedAt.IsZero() {
 		return fail("first_received_at")
 	}
+	// The column is NOT NULL with CHECK (jsonb_typeof = 'object'): a nil map
+	// would marshal as JSON null.
+	if row.FieldReasons == nil {
+		return fail("field_reasons must be an object")
+	}
 	if row.ProviderTimeUTC != nil && row.ProviderTimeRaw == nil {
 		return fail("provider_time_utc without provider_time_raw")
 	}
@@ -128,15 +133,27 @@ func (DryWriter) Write(_ context.Context, batch []Observation) (Result, error) {
 
 // ShadowWriter appends one JSON line per observation: every table column
 // under its column name, exactly as write mode would insert it, plus the
-// raw record. Each batch is flushed.
+// raw record. Each batch goes out in one unbuffered write, so a failure
+// (a full disk) costs that batch only: no error is remembered, and when the
+// failed write left a partial line, the next batch starts on a new line so
+// every later line stays whole.
 type ShadowWriter struct {
-	mu     sync.Mutex
-	buffer *bufio.Writer
+	mu   sync.Mutex
+	w    io.Writer
+	torn bool
 }
 
 // NewShadowWriter wraps w.
 func NewShadowWriter(w io.Writer) *ShadowWriter {
-	return &ShadowWriter{buffer: bufio.NewWriterSize(w, 64*1024)}
+	return &ShadowWriter{w: w}
+}
+
+// StartOnNewLine makes the next batch begin with a newline: the output
+// already ends in a partial line (a process stopped mid-write).
+func (s *ShadowWriter) StartOnNewLine() {
+	s.mu.Lock()
+	s.torn = true
+	s.mu.Unlock()
 }
 
 // Write implements Writer.
@@ -146,19 +163,47 @@ func (s *ShadowWriter) Write(_ context.Context, batch []Observation) (Result, er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var data []byte
+	if s.torn {
+		data = append(data, '\n')
+	}
 	for _, obs := range batch {
 		line, err := json.Marshal(obs)
 		if err != nil {
 			return Result{}, err
 		}
-		if _, err := s.buffer.Write(append(line, '\n')); err != nil {
-			return Result{}, err
-		}
+		data = append(append(data, line...), '\n')
 	}
-	if err := s.buffer.Flush(); err != nil {
+	n, err := s.w.Write(data)
+	if err != nil {
+		if n > 0 {
+			s.torn = n < len(data)
+		}
 		return Result{}, err
 	}
+	s.torn = false
 	return Result{WouldWrite: len(batch)}, nil
+}
+
+// EndsTorn reports whether the file at path ends in a partial line.
+func EndsTorn(path string) (bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
+		return false, err
+	}
+	last := make([]byte, 1)
+	if _, err := file.ReadAt(last, info.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
 }
 
 // InsertSQL is the only statement write mode runs against the table: an

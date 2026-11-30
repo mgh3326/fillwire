@@ -29,6 +29,9 @@ const (
 	reconcileEvery = 5 * time.Second
 	// drainTimeout bounds the shutdown flush of the queue.
 	drainTimeout = 5 * time.Second
+	// retryEvery is how often a removal that could not be confirmed is
+	// retried between windows.
+	retryEvery = time.Minute
 	// MaxRegistrations bounds Limit: the shared session budget is itself at
 	// most 40 (cmd/fillwire kisTapeLimitMax; KIS's numeric per-session cap is
 	// unverified).
@@ -89,12 +92,25 @@ type Collector struct {
 	now   func() time.Time
 	sleep func(context.Context, time.Time) error
 
-	mu      sync.Mutex
-	active  map[Registration]bool
-	stale   map[string]bool
-	batchID string
-	closed  bool
-	stats   Stats
+	// opMu serialises every session operation (window open and close,
+	// reconcile, sweep), so a sweep never races a subscribe of the same pair.
+	opMu sync.Mutex
+
+	mu     sync.Mutex
+	active map[Registration]bool
+	// stale holds registrations whose removal was not confirmed: the wire
+	// registration may still be live, so the slot stays charged until a
+	// later unsubscribe or a reconnect proves it gone (sweep).
+	stale map[Registration]bool
+	// removed holds registrations removed since the last reconnect sweep.
+	// go-kis restores a snapshot of its list after a reconnect, so a pair
+	// removed while that restore runs can come back; the sweep after the
+	// reconnect notice removes it again.
+	removed   map[Registration]bool
+	reconnect chan struct{}
+	batchID   string
+	closed    bool
+	stats     Stats
 
 	queue          chan Observation
 	records        atomic.Uint64
@@ -137,9 +153,11 @@ func New(cfg Config) (*Collector, error) {
 	}
 	return &Collector{
 		cfg: cfg, now: now, sleep: sleep,
-		active: make(map[Registration]bool),
-		stale:  make(map[string]bool),
-		queue:  make(chan Observation, cfg.Buffer),
+		active:    make(map[Registration]bool),
+		stale:     make(map[Registration]bool),
+		removed:   make(map[Registration]bool),
+		reconnect: make(chan struct{}, 1),
+		queue:     make(chan Observation, cfg.Buffer),
 	}, nil
 }
 
@@ -240,10 +258,39 @@ func (c *Collector) Run(ctx context.Context, session Session) error {
 		stopWriter()
 		<-writerDone
 	}()
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		for {
+			select {
+			case <-sweepCtx.Done():
+				return
+			case <-c.reconnect:
+				c.sweep(sweepCtx, session, true)
+			}
+		}
+	}()
+	defer func() {
+		stopSweep()
+		<-sweepDone
+	}()
 	for ctx.Err() == nil {
 		window, err := NextWindow(c.now(), c.cfg.Calendar)
 		if err != nil {
 			return err
+		}
+		// Retry unconfirmed removals until they are proven gone, so a
+		// failed close never keeps shared slots charged until tomorrow.
+		for c.hasStale() && c.now().Before(window.SubscribeAt()) {
+			next := c.now().Add(retryEvery)
+			if next.After(window.SubscribeAt()) {
+				next = window.SubscribeAt()
+			}
+			if err := c.sleep(ctx, next); err != nil {
+				return nil
+			}
+			c.sweep(ctx, session, false)
 		}
 		if err := c.sleep(ctx, window.SubscribeAt()); err != nil {
 			return nil
@@ -251,6 +298,70 @@ func (c *Collector) Run(ctx context.Context, session Session) error {
 		c.runWindow(ctx, session, window)
 	}
 	return nil
+}
+
+// Reconnected tells the collector that the session reconnected and go-kis
+// finished restoring its registrations. It never blocks: the sweep runs on
+// the collector's own goroutine.
+func (c *Collector) Reconnected() {
+	select {
+	case c.reconnect <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Collector) hasStale() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.stale) > 0
+}
+
+// gone reports whether an unsubscribe outcome proves the registration is
+// not live: an acknowledged removal, or the server rejecting it.
+func gone(err error) bool {
+	var rejected *ws.SubscribeError
+	return err == nil || errors.As(err, &rejected)
+}
+
+// sweep removes every registration this collector does not want that may
+// still be live: unconfirmed removals (stale) and, after a reconnect, pairs
+// removed since the previous reconnect that the restore may have revived.
+// A stale slot is released once its removal is proven.
+func (c *Collector) sweep(ctx context.Context, session Session, afterReconnect bool) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	targets := make(map[Registration]bool)
+	for reg := range c.stale {
+		if !c.active[reg] {
+			targets[reg] = true
+		}
+	}
+	if afterReconnect {
+		for reg := range c.removed {
+			if !c.active[reg] {
+				targets[reg] = true
+			}
+		}
+		c.removed = make(map[Registration]bool)
+	}
+	c.mu.Unlock()
+	for reg := range targets {
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+		err := session.Unsubscribe(callCtx, reg.TR, reg.Symbol)
+		cancel()
+		c.mu.Lock()
+		switch {
+		case gone(err):
+			if c.stale[reg] {
+				delete(c.stale, reg)
+				c.cfg.Slots.Release(slotID(reg))
+			}
+		default:
+			c.stale[reg] = true
+		}
+		c.mu.Unlock()
+	}
 }
 
 // runWindow plans, subscribes, holds the window open, then removes every
@@ -265,6 +376,8 @@ func (c *Collector) runWindow(ctx context.Context, session Session, window Windo
 	c.stats.Preferred += plan.Preferred
 	c.stats.Capped += plan.Capped
 	c.mu.Unlock()
+	c.sweep(ctx, session, false)
+	c.opMu.Lock()
 	var admitted, refused, failed int
 	for _, reg := range plan.Registrations {
 		if ctx.Err() != nil {
@@ -280,6 +393,7 @@ func (c *Collector) runWindow(ctx context.Context, session Session, window Windo
 			c.log().Warn("KIS 예상체결 구독 실패", "tr", reg.TR, "symbol", reg.Symbol, "reason", err.Error())
 		}
 	}
+	c.opMu.Unlock()
 	c.mu.Lock()
 	c.stats.Admitted += admitted
 	c.stats.Refused += refused
@@ -302,6 +416,7 @@ func (c *Collector) runWindow(ctx context.Context, session Session, window Windo
 			break
 		}
 		c.reconcile(ctx, session)
+		c.sweep(ctx, session, false)
 	}
 	c.closeWindow(ctx, session)
 	// The window's own counts. Rows still queued are written after this
@@ -354,16 +469,17 @@ func (c *Collector) subscribe(ctx context.Context, session Session, reg Registra
 		uerr := session.UnsubscribeUnheld(cleanCtx, reg.TR, reg.Symbol)
 		clean()
 		c.mu.Lock()
-		if uerr != nil {
-			c.stale[id] = true
-		} else {
+		if gone(uerr) {
 			c.cfg.Slots.Release(id)
+		} else {
+			c.stale[reg] = true
 		}
 		c.mu.Unlock()
 		return err
 	}
 	c.mu.Lock()
 	c.active[reg] = true
+	delete(c.stale, reg)
 	c.mu.Unlock()
 	return nil
 }
@@ -371,6 +487,8 @@ func (c *Collector) subscribe(ctx context.Context, session Session, reg Registra
 // reconcile removes a registration whose slot the shared budget no longer
 // holds (a higher-priority lane demoted it).
 func (c *Collector) reconcile(ctx context.Context, session Session) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	held := make(map[string]bool)
 	for _, h := range c.cfg.Slots.Held() {
 		held[h.ID] = true
@@ -392,6 +510,8 @@ func (c *Collector) reconcile(ctx context.Context, session Session) {
 
 // closeWindow stops routing, then removes every registration it added.
 func (c *Collector) closeWindow(ctx context.Context, session Session) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.mu.Lock()
 	regs := make([]Registration, 0, len(c.active))
 	for reg := range c.active {
@@ -412,11 +532,17 @@ func (c *Collector) unsubscribe(ctx context.Context, session Session, reg Regist
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
 	err := session.Unsubscribe(callCtx, reg.TR, reg.Symbol)
 	cancel()
-	if err != nil {
-		c.log().Warn("KIS 예상체결 구독 해제 실패, 슬롯을 계속 점유합니다", "tr", reg.TR, "symbol", reg.Symbol)
-		c.mu.Lock()
-		c.stale[id] = true
-		c.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removed[reg] = true
+	if !gone(err) {
+		// The slot stays charged (or, for a demoted slot, is charged
+		// again) until sweep proves the registration gone.
+		c.log().Warn("KIS 예상체결 구독 해제 실패, 확인될 때까지 슬롯을 점유합니다", "tr", reg.TR, "symbol", reg.Symbol)
+		if !release {
+			_, _ = c.cfg.Slots.Admit(id, 0)
+		}
+		c.stale[reg] = true
 		return
 	}
 	if release {

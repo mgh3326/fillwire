@@ -160,12 +160,22 @@ func newAuction(ctx context.Context, settings auctionSettings, targets []kistape
 	case krcandles.ModeDry:
 		writer = krauction.DryWriter{}
 	case krcandles.ModeShadow:
+		torn, err := krauction.EndsTorn(settings.out)
+		if err != nil {
+			closeAll()
+			return nil, nop, auctionConfigError{errors.New("kis_book_tape: auction_out is not readable")}
+		}
 		file, err := os.OpenFile(settings.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			closeAll()
 			return nil, nop, auctionConfigError{errors.New("kis_book_tape: auction_out is not writable")}
 		}
-		writer = krauction.NewShadowWriter(file)
+		shadow := krauction.NewShadowWriter(file)
+		if torn {
+			// A previous process stopped mid-line: start on a new line.
+			shadow.StartOnNewLine()
+		}
+		writer = shadow
 		closePool := closeAll
 		closeAll = func() {
 			file.Close()

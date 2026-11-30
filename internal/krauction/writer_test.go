@@ -315,3 +315,109 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(data)
 }
+
+// Review r4736933911: a row with every optional column populated has no
+// reasons; its field_reasons must still be a JSON object, never null.
+func TestFullyPopulatedRowReasonsAreAnObject(t *testing.T) {
+	row, err := BuildRow(records(t, "h0stanc0_one.txt")[0], kstAt(8, 59, 58, 0), testCalendar(t), testBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qty := "152340"
+	row.ExpectedQty = &qty
+	delete(row.FieldReasons, "expected_qty")
+	args, err := InsertArgs(row)
+	if err != nil || ValidateRow(row) != nil || args[len(args)-1] != "{}" {
+		t.Fatalf("populated row: args %v err %v valid %v", args[len(args)-1], err, ValidateRow(row))
+	}
+	row.FieldReasons = nil
+	batch := []Observation{{Row: row}}
+	var out bytes.Buffer
+	for name, writer := range map[string]Writer{"dry": DryWriter{}, "shadow": NewShadowWriter(&out), "write": mustPG(t)} {
+		if _, err := writer.Write(context.Background(), batch); !errors.Is(err, ErrRecord) {
+			t.Errorf("%s accepted a nil field_reasons: %v", name, err)
+		}
+	}
+	if out.Len() != 0 {
+		t.Fatalf("shadow wrote %q", out.String())
+	}
+}
+
+func mustPG(t *testing.T) *PGWriter {
+	t.Helper()
+	w, err := NewPGWriter(&fakeDB{rows: map[string][]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// flakyFile writes part of the first write and fails it (a full disk), then
+// accepts every later write.
+type flakyFile struct {
+	bytes.Buffer
+	failed bool
+}
+
+func (f *flakyFile) Write(p []byte) (int, error) {
+	if !f.failed {
+		f.failed = true
+		n, _ := f.Buffer.Write(p[:10])
+		return n, errors.New("no space left on device")
+	}
+	return f.Buffer.Write(p)
+}
+
+// Review r4736933901: a failed shadow write costs that batch only. Later
+// batches are written, each on whole lines, and the compare tool skips the
+// torn line instead of failing; a restart after a torn line also starts on
+// a new line.
+func TestShadowWriterRecoversFromAFailedWrite(t *testing.T) {
+	file := &flakyFile{}
+	shadow := NewShadowWriter(file)
+	first := observations(t, kstAt(8, 59, 58, 0), testBatch)
+	if _, err := shadow.Write(context.Background(), first[:2]); err == nil {
+		t.Fatal("the failed write was reported as written")
+	}
+	result, err := shadow.Write(context.Background(), first[2:])
+	if err != nil || result.WouldWrite != len(first)-2 {
+		t.Fatalf("write after the failure: %+v %v", result, err)
+	}
+	path := filepath.Join(t.TempDir(), "auction.jsonl")
+	if err := os.WriteFile(path, file.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A process that stopped mid-line, then a restart that appends.
+	appendFile, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendFile.WriteString(`{"symbol":"0059`); err != nil {
+		t.Fatal(err)
+	}
+	torn, err := EndsTorn(path)
+	if err != nil || !torn {
+		t.Fatalf("EndsTorn %v %v", torn, err)
+	}
+	restarted := NewShadowWriter(appendFile)
+	restarted.StartOnNewLine()
+	if _, err := restarted.Write(context.Background(), first[:1]); err != nil {
+		t.Fatal(err)
+	}
+	appendFile.Close()
+	if torn, _ := EndsTorn(path); torn {
+		t.Fatal("the file still ends torn")
+	}
+	var out, errOut bytes.Buffer
+	if code := RunCompare([]string{"-from", "2026-11-30", "-shadow", path}, &out, &errOut); code != ExitReported {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	var report CompareReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	// Whole lines: the two after the failure and the one after the restart.
+	if got := report.Sources["shadow"]; got.Rows != 3 || got.MalformedLines != 2 {
+		t.Fatalf("shadow source %+v", got)
+	}
+}

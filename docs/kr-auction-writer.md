@@ -25,8 +25,15 @@ KRX 개장·마감 동시호가 동안 KIS 실시간 예상체결을 `research.k
   들어갑니다. 다른 구독을 밀어내지 않으며, 자리가 없으면 거부(`refused`)되고 그 구독만 빠집니다. 기록기는 하루
   종일 `대상 수 × 2` 를 쓰므로 `registration_limit` 은 고정 예약 + 기록기 + `auction_registrations` 를 함께
   고려해 정합니다. 다른 레인이 강등시킨 구독은 5초 안에 해제합니다.
-- **구독 시각.** 달력의 거래일마다 개장 08:30–09:00, 마감 15:20–15:30 (KST) 창의 1분 전에 구독하고 창 끝 30초
-  뒤에 모두 해제·반납합니다. 창마다 유니버스를 다시 읽습니다. 읽지 못하면 그 창은 대상의 KRX 만 구독합니다.
+- **구독 시각.** 달력의 거래일마다 정규장 개장 전 30분, 마감 전 10분 창(auto_trader 리더의 `last_before_end`
+  창과 같음)의 1분 전에 구독하고 창 끝 30초 뒤에 모두 해제·반납합니다. 정규장 시각은 날짜별입니다: 보통
+  09:00–15:30 (창 08:30–09:00, 15:20–15:30), 해의 첫 거래일은 10:00 개장(창 09:30–10:00), 그리고 달력 파일의
+  `kr_sessions` 항목이 그날의 개장·마감을 바꿉니다(수능일 등, 아래). 창마다 유니버스를 다시 읽습니다. 읽지
+  못하면 그 창은 대상의 KRX 만 구독합니다.
+- **해제 확인.** 해제가 확인되지 않으면(소켓이 끊긴 사이 창이 끝남 등) 그 구독의 슬롯을 계속 점유하고, 창 사이
+  1분마다·창 안 5초마다 다시 해제합니다. 해제 성공이나 KIS 의 거절 응답(등록 없음)이 오면 슬롯을 돌려줍니다.
+  재접속하면 go-kis 가 구독 목록을 복원한 뒤 기록기가 그 사이 해제한 구독을 다시 해제합니다(복원 중 해제된
+  구독이 되살아날 수 있음).
 
 ## 저장 규칙 (hk 7543 계약)
 
@@ -51,9 +58,9 @@ KRX 개장·마감 동시호가 동안 KIS 실시간 예상체결을 `research.k
   0 으로 남깁니다.
 - `session_date` 는 유효한 `BSOP_DATE`, 없으면 수신 시각의 KST 날짜입니다.
 - `phase` 는 수신 시각(세션 시계)과 달력으로 정합니다: 거래일이고 `session_date` 가 수신 KST 날짜와 같고 수신이
-  08:30–09:00 이면 `open_auction`, 15:20–15:30 이면 `close_auction`, 나머지(구독 여유 구간, 다른 날짜의 재전송)는
-  `other`. NXT 행도 KRX 시계로 표시합니다. fillwire 달력은 휴장일만 알고 변경된 개장 시각(수능일 등)은 모르므로
-  그날의 phase 는 틀릴 수 있습니다(분봉 기록기의 세션 라벨과 같은 한계).
+  그날의 개장 동시호가 창이면 `open_auction`, 마감 창이면 `close_auction`, 나머지(구독 여유 구간, 다른 날짜의
+  재전송)는 `other`. NXT 행도 KRX 시계로 표시합니다. 개장 시각이 바뀌는 날은 달력 파일에 `kr_sessions` 로
+  적어야 합니다(해의 첫 거래일은 자동). 분봉 기록기의 세션 라벨은 이 항목을 쓰지 않습니다.
 - `frame_sha256` 은 여러 레코드가 묶인 프레임에서 분리한 레코드 자신의 KIS 바이트(`^` 로 이은 필드, 전송 헤더
   제외)의 SHA-256 입니다. `first_received_at` 은 프레임 수신 시각(UTC), `source` 는 `KIS`, `batch_id` 는 창마다
   `fillwire-auction-kr-<창 시작 UTC>-<8hex>` 입니다.
@@ -75,6 +82,13 @@ auction_out = "/var/lib/fillwire/kr-auction.jsonl"   # shadow 만
 # auction_role = "at_marketdata_writer"
 ```
 
+달력 파일(market-tap 형식)에는 선택 키 `kr_sessions` 로 날짜별 정규장 시각을 적을 수 있습니다. auto_trader 의
+XKRX 달력과 같은 값을 옮깁니다.
+
+```json
+{"kr_closed": ["2026-12-31"], "kr_sessions": {"2026-11-19": {"open": "10:00", "close": "16:30"}}}
+```
+
 | 모드 | 동작 |
 | --- | --- |
 | `off` | 아무것도 만들지 않음 |
@@ -87,6 +101,8 @@ auction_out = "/var/lib/fillwire/kr-auction.jsonl"   # shadow 만
   그대로 돕니다. 모듈이 다시 시작되면 다시 시도합니다.
 - 웹소켓 수신 경로는 막히지 않습니다. 행은 크기 4096 의 큐로 가고 가득 차면 버리고 셉니다. 쓰기는 최대 256행씩
   한 트랜잭션(클라이언트 기한 20초)입니다. 실패한 묶음은 `write_failed` 로 세고 다시 시도하지 않습니다.
+- shadow 는 묶음마다 한 번에 씁니다. 쓰기가 실패해도(디스크 부족 등) 그 묶음만 잃고 다음 묶음은 씁니다. 실패한
+  쓰기나 이전 프로세스가 줄 중간에서 멈췄으면 다음 묶음은 새 줄에서 시작하므로 이후 줄은 온전합니다.
 - 창마다 `KIS 예상체결 구독 시작`(planned, preferred, capped, universe, admitted, refused, failed)과
   `KIS 예상체결 구독 종료`(records, unsubscribed, refused_records, malformed, dropped, write_failed, inserted,
   already_present, would_write) 로그를 남깁니다.
@@ -94,13 +110,15 @@ auction_out = "/var/lib/fillwire/kr-auction.jsonl"   # shadow 만
 ## 품질 보고: `fillwire kr-auction-compare`
 
 ```sh
-fillwire kr-auction-compare -from 2026-12-01 [-to 2026-12-01] -shadow /var/lib/fillwire/kr-auction.jsonl
+fillwire kr-auction-compare -from 2026-12-01 [-to 2026-12-01] -calendar /etc/fillwire/market-tap-calendar.json \
+  -shadow /var/lib/fillwire/kr-auction.jsonl
 fillwire kr-auction-compare -from 2026-12-01 -db -dsn-env AT_MARKETDATA_WRITER_DSN
 ```
 
 - 원천(shadow 파일, 표)마다 `(session_date, phase, venue)` 별 행·종목 수, 수신 범위, 열별 NULL 사유 수,
   auto_trader 리더가 `last_before_end` 로 고를 KRX `H0STANC0` 행이 있는 종목 수와 창 끝까지의 최대 간격
-  (`max_gap_seconds`), shadow 의 재전송 키 수(`duplicates`)를 보고합니다.
+  (`max_gap_seconds`), shadow 의 재전송 키 수(`duplicates`)와 건너뛴 깨진 줄 수(`malformed_lines`)를 보고합니다.
+  창은 `-calendar` 의 날짜별 정규장 시각으로 정하며, 없으면 09:00/15:30 고정으로 보고 그 사실을 `reasons` 에 남깁니다.
 - 둘을 함께 주면 키별로 맞춰 한쪽에만 있는 행과 제공자 값(가격·호가·잔량·제공자 시각·사유)이 다른 행을 셉니다.
   두 수집기의 수신 시각·`batch_id` 는 원래 다르므로 값 차이로 세지 않고 `receipt_delta_max_ms` 로만 보입니다.
 - 표 읽기는 READ ONLY 트랜잭션입니다. 종료 코드: 0 REPORTED, 4 INCONCLUSIVE(범위에 행 없음), 1 읽기 실패, 2 사용법.
@@ -123,9 +141,10 @@ fillwire kr-auction-compare -from 2026-12-01 -db -dsn-env AT_MARKETDATA_WRITER_D
 ## 검증
 
 ```sh
-go test ./internal/krauction ./internal/reader ./cmd/fillwire
+go test ./internal/krauction ./internal/marketminute ./internal/reader ./cmd/fillwire
 ```
 
 `internal/krauction` 의 `TestPostgresInsertAgainstAutoTraderSnapshot` 은 CI 의 Postgres 서비스
-(`KR_AUCTION_CI_ADMIN_DSN`, `KR_AUCTION_CI_WRITER_DSN`)에서만 돕니다. 스냅숏의 열·키에 마이그레이션의 CHECK 와
-삽입 전용 트리거를 더해 표를 만들고, `at_marketdata_writer` 로 삽입·재생·UPDATE 거부를 확인합니다.
+(`KR_AUCTION_CI_ADMIN_DSN`, `KR_AUCTION_CI_WRITER_DSN`)에서만 돕니다. 고유한 이름의 새 데이터베이스를 만들어 그
+안에서만 스냅숏의 열·키에 마이그레이션의 CHECK 와 삽입 전용 트리거를 더해 표를 만들고, `at_marketdata_writer`
+로 삽입·재생·UPDATE 거부를 확인한 뒤 그 데이터베이스를 지웁니다. 기존 표는 건드리지 않습니다.

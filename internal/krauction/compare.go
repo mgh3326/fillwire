@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 // Compare exit codes, as kr-minute-compare.
@@ -26,7 +27,7 @@ const (
 	ExitInconclusive = 4
 )
 
-const compareUsage = "usage: fillwire kr-auction-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-shadow FILE] [-db -dsn-env NAME [-role ROLE]]\n"
+const compareUsage = "usage: fillwire kr-auction-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-calendar FILE] [-shadow FILE] [-db -dsn-env NAME [-role ROLE]]\n"
 
 // WindowReport summarises one (session_date, phase, venue) group.
 type WindowReport struct {
@@ -52,8 +53,11 @@ type SourceReport struct {
 	Rows int `json:"rows"`
 	// Duplicates counts shadow lines whose key was already seen (a replay
 	// the table would have ignored).
-	Duplicates int            `json:"duplicates"`
-	Windows    []WindowReport `json:"windows"`
+	Duplicates int `json:"duplicates"`
+	// MalformedLines counts shadow lines that are not a valid row (a line
+	// torn by a failed write); they are skipped, not fatal.
+	MalformedLines int            `json:"malformed_lines,omitempty"`
+	Windows        []WindowReport `json:"windows"`
 }
 
 // DiffReport compares two sources key by key. Receipt time and batch differ
@@ -91,6 +95,7 @@ func RunCompare(args []string, stdout, stderr io.Writer) int {
 	useDB := flags.Bool("db", false, "read research.kr_auction_observations")
 	dsnEnv := flags.String("dsn-env", "", "environment variable holding the DSN (with -db)")
 	role := flags.String("role", krcandles.DefaultRole, "role every connection runs as (with -db)")
+	calendarPath := flags.String("calendar", "", "exchange calendar JSON (market-tap format) for the dated auction windows; without it the fixed 09:00/15:30 bounds are used")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitReported
@@ -109,15 +114,31 @@ func RunCompare(args []string, stdout, stderr io.Writer) int {
 	}
 	inRange := func(date string) bool { return *from <= date && date <= *to }
 	report := CompareReport{From: *from, To: *to, Sources: map[string]SourceReport{}}
+	var calendar *marketminute.Calendar
+	if *calendarPath != "" {
+		data, err := os.ReadFile(*calendarPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "kr-auction-compare: calendar unreadable")
+			return ExitReadFailed
+		}
+		if calendar, err = marketminute.LoadCalendar(data); err != nil {
+			fmt.Fprintln(stderr, "kr-auction-compare:", err)
+			return ExitUsage
+		}
+	} else {
+		report.Reasons = append(report.Reasons, "no -calendar: last_before_end uses fixed 09:00/15:30 bounds")
+	}
 	var shadowRows, dbRows []Row
 	if *shadow != "" {
-		rows, err := readShadow(*shadow, inRange)
+		rows, malformed, err := readShadow(*shadow, inRange)
 		if err != nil {
 			fmt.Fprintln(stderr, "kr-auction-compare:", err)
 			return ExitReadFailed
 		}
 		shadowRows = rows
-		report.Sources["shadow"] = summarise(rows)
+		summary := summarise(rows, calendar)
+		summary.MalformedLines = malformed
+		report.Sources["shadow"] = summary
 	}
 	if *useDB {
 		dsn := os.Getenv(*dsnEnv)
@@ -131,7 +152,7 @@ func RunCompare(args []string, stdout, stderr io.Writer) int {
 			return ExitReadFailed
 		}
 		dbRows = rows
-		report.Sources["db"] = summarise(rows)
+		report.Sources["db"] = summarise(rows, calendar)
 	}
 	if *shadow != "" && *useDB {
 		diff := compareRows(shadowRows, dbRows)
@@ -145,6 +166,9 @@ func RunCompare(args []string, stdout, stderr io.Writer) int {
 	for name, source := range report.Sources {
 		if source.Rows == 0 {
 			report.Reasons = append(report.Reasons, name+": no rows")
+		}
+		if source.MalformedLines > 0 {
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s: %d malformed lines skipped", name, source.MalformedLines))
 		}
 		if source.Duplicates > 0 {
 			report.Reasons = append(report.Reasons, fmt.Sprintf("%s: %d replayed keys", name, source.Duplicates))
@@ -165,34 +189,35 @@ func RunCompare(args []string, stdout, stderr io.Writer) int {
 	return ExitReported
 }
 
-func readShadow(path string, inRange func(string) bool) ([]Row, error) {
+// readShadow reads the in-range rows. A line that is not a valid row (a
+// partial line a failed write left) is counted and skipped.
+func readShadow(path string, inRange func(string) bool) ([]Row, int, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, errors.New("shadow file unreadable")
+		return nil, 0, errors.New("shadow file unreadable")
 	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 1<<20), 1<<20)
 	var rows []Row
-	for line := 1; scanner.Scan(); line++ {
+	malformed := 0
+	for scanner.Scan() {
 		if strings.TrimSpace(scanner.Text()) == "" {
 			continue
 		}
 		var row Row
-		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
-			return nil, fmt.Errorf("shadow line %d is not a row", line)
-		}
-		if err := ValidateRow(row); err != nil {
-			return nil, fmt.Errorf("shadow line %d: %v", line, err)
+		if json.Unmarshal(scanner.Bytes(), &row) != nil || ValidateRow(row) != nil {
+			malformed++
+			continue
 		}
 		if inRange(row.SessionDate) {
 			rows = append(rows, row)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, errors.New("shadow file unreadable")
+		return nil, 0, errors.New("shadow file unreadable")
 	}
-	return rows, nil
+	return rows, malformed, nil
 }
 
 const selectSQL = `SELECT symbol, session_date::text, phase, venue, source, tr_id, frame_sha256,
@@ -252,22 +277,34 @@ type windowKey struct {
 	venue string
 }
 
-// windowEnd is the end of a dated auction window, for the gap metric.
-func windowEnd(date string, phase Phase) (start, end time.Time, ok bool) {
+// windowEnd is the dated auction window of phase, from the calendar's
+// session bounds; without a calendar, from the fixed 09:00/15:30 bounds.
+func windowEnd(date string, phase Phase, calendar *marketminute.Calendar) (start, end time.Time, ok bool) {
 	day, err := time.ParseInLocation("2006-01-02", date, kst.Zone)
 	if err != nil {
 		return time.Time{}, time.Time{}, false
 	}
-	switch phase {
-	case PhaseOpen:
-		return day.Add(openAuctionStart), day.Add(openAuctionEnd), true
-	case PhaseClose:
-		return day.Add(closeAuctionStart), day.Add(closeAuctionEnd), true
+	var windows [2]Window
+	if calendar != nil {
+		if windows, ok = Windows(day, calendar); !ok {
+			return time.Time{}, time.Time{}, false
+		}
+	} else {
+		open, close := day.Add(9*time.Hour), day.Add(15*time.Hour+30*time.Minute)
+		windows = [2]Window{
+			{Phase: PhaseOpen, Start: open.Add(-openAuctionLength), End: open},
+			{Phase: PhaseClose, Start: close.Add(-closeAuctionLength), End: close},
+		}
+	}
+	for _, w := range windows {
+		if w.Phase == phase {
+			return w.Start, w.End, true
+		}
 	}
 	return time.Time{}, time.Time{}, false
 }
 
-func summarise(rows []Row) SourceReport {
+func summarise(rows []Row, calendar *marketminute.Calendar) SourceReport {
 	report := SourceReport{Rows: len(rows), Windows: []WindowReport{}}
 	seen := make(map[Key]bool, len(rows))
 	groups := map[windowKey]*WindowReport{}
@@ -302,7 +339,7 @@ func summarise(rows []Row) SourceReport {
 			}
 			group.NullReasons[column][why]++
 		}
-		start, end, ok := windowEnd(row.SessionDate, row.Phase)
+		start, end, ok := windowEnd(row.SessionDate, row.Phase, calendar)
 		if ok && row.TRID == TRKRX && !row.FirstReceivedAt.Before(start) && row.FirstReceivedAt.Before(end) &&
 			(row.ProviderTimeUTC == nil || (!row.ProviderTimeUTC.Before(start) && row.ProviderTimeUTC.Before(end))) {
 			if row.FirstReceivedAt.After(last[key][row.Symbol]) {
@@ -313,7 +350,7 @@ func summarise(rows []Row) SourceReport {
 	for key, group := range groups {
 		group.Symbols = len(symbols[key])
 		group.LastBeforeEnd = len(last[key])
-		_, end, _ := windowEnd(key.date, key.phase)
+		_, end, _ := windowEnd(key.date, key.phase, calendar)
 		for _, at := range last[key] {
 			if gap := end.Sub(at).Seconds(); gap > group.MaxGapSeconds {
 				group.MaxGapSeconds = gap

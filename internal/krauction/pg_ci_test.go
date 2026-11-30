@@ -3,6 +3,7 @@ package krauction
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -37,8 +38,22 @@ func migrationChecks() []string {
 	return checks
 }
 
+// inDatabase points a postgres:// URL DSN at another database.
+func inDatabase(t *testing.T, dsn, database string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		t.Fatal("the CI DSNs must be postgres:// URLs")
+	}
+	u.Path = "/" + database
+	return u.String()
+}
+
 // The fixture runs only in the CI job with a fresh PostgreSQL service (see
-// .github/workflows/ci.yml); no database is needed for local tests. Role
+// .github/workflows/ci.yml); no database is needed for local tests. Every
+// table lives in a database the test creates under a unique name and drops
+// at the end, so the fixture never touches an existing relation, whatever
+// the DSNs point at; it also refuses to run if either relation exists. Role
 // creation is idempotent because the job's Upbit test creates the same
 // roles first.
 func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
@@ -48,11 +63,29 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	server, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	database := fmt.Sprintf("kr_auction_ci_%d", time.Now().UnixNano())
+	if _, err := server.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{database}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = server.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{database}.Sanitize()+" WITH (FORCE)")
+	}()
+	adminDSN, writerDSN = inDatabase(t, adminDSN, database), inDatabase(t, writerDSN, database)
 	admin, err := pgx.Connect(ctx, adminDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close(context.Background())
+	var existing int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM (VALUES (to_regclass('research.kr_auction_observations')),
+		(to_regclass('public.kr_symbol_universe'))) AS r(oid) WHERE oid IS NOT NULL`).Scan(&existing); err != nil || existing != 0 {
+		t.Fatalf("refusing to build fixtures: %d fixture relations already exist (err %v)", existing, err)
+	}
 	table := auctionSnapshot(t)
 	definitions := make([]string, 0, len(Columns))
 	for _, name := range Columns {
@@ -77,7 +110,6 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		END $$`,
 		"GRANT at_marketdata_writer TO fillwire_ci",
 		"CREATE SCHEMA IF NOT EXISTS research",
-		"DROP TABLE IF EXISTS research.kr_auction_observations",
 		"CREATE TABLE research.kr_auction_observations (" + strings.Join(definitions, ",") + ")",
 		`CREATE OR REPLACE FUNCTION research.kr_auction_observations_reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION '% is insert-only', TG_TABLE_NAME USING ERRCODE = 'restrict_violation'; END; $$`,
@@ -85,7 +117,6 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		ON research.kr_auction_observations FOR EACH STATEMENT EXECUTE FUNCTION research.kr_auction_observations_reject_mutation()`,
 		"GRANT USAGE ON SCHEMA research TO at_marketdata_writer",
 		"GRANT SELECT, INSERT ON research.kr_auction_observations TO at_marketdata_writer",
-		"DROP TABLE IF EXISTS public.kr_symbol_universe",
 		"CREATE TABLE public.kr_symbol_universe (symbol varchar(6) PRIMARY KEY, name varchar(100) NOT NULL, exchange varchar(10) NOT NULL, nxt_eligible boolean NOT NULL DEFAULT false, is_active boolean NOT NULL DEFAULT true)",
 		`INSERT INTO public.kr_symbol_universe VALUES
 			('005930', '삼성전자', 'KOSPI', true, true), ('005935', '삼성전자우', 'KOSPI', false, true),
