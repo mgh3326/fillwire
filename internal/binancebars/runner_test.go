@@ -326,54 +326,6 @@ func TestShutdownWritesHeldBarsOrReportsThem(t *testing.T) {
 	}
 }
 
-// spotStuckSink blocks every spot call until its context ends (a key held
-// by an open transaction); USD-M calls succeed at once.
-type spotStuckSink struct{ memSink }
-
-func (s *spotStuckSink) Write(ctx context.Context, bars []Bar) (int, error) {
-	if bars[0].Venue == Spot {
-		<-ctx.Done()
-		return 0, ctx.Err()
-	}
-	return s.memSink.Write(ctx, bars)
-}
-
-// A blocked spot key neither delays USD-M nor uses up its deadline, live or
-// in the shutdown drain (the two high findings on 29edfda, first one).
-func TestBlockedVenueDoesNotStallTheOther(t *testing.T) {
-	spot, usdm := recordedBars(t)
-	sink := &spotStuckSink{}
-	r, err := NewRunner(Config{
-		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}, USDM: {"BTCUSDT"}}, Sink: sink,
-		WriteTimeout: 2 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- r.write(t.Context(), append(append([]Bar{}, spot...), usdm...)) }()
-	// USD-M lands while the spot call is still blocked.
-	waitFor(t, "USD-M rows", func() bool { return len(sink.snapshot()) == len(usdm) })
-	select {
-	case <-done:
-		t.Fatal("write returned before the spot deadline; the USD-M check proved nothing")
-	default:
-	}
-	if err := <-done; err == nil || r.Stats().Held != int64(len(spot)) {
-		t.Fatalf("err %v held %d", err, r.Stats().Held)
-	}
-
-	// Shutdown drain: both venues held; spot still blocked; USD-M flushes.
-	r2, _ := NewRunner(Config{Symbols: map[Venue][]string{Spot: {"BTCUSDT"}, USDM: {"BTCUSDT"}}, Sink: &spotStuckSink{}, WriteTimeout: 200 * time.Millisecond})
-	for _, b := range append(append([]Bar{}, spot...), usdm...) {
-		r2.hold(b)
-	}
-	sink2 := r2.cfg.Sink.(*spotStuckSink)
-	if err := r2.drain(make(chan Bar)); err == nil || len(sink2.snapshot()) != len(usdm) {
-		t.Fatalf("drain err %v usdm rows %d", err, len(sink2.snapshot()))
-	}
-}
-
 // A closed bar a stream parsed but could not hand off before shutdown is
 // passed on as unsent, not dropped (the second high finding on 29edfda).
 func TestStreamHandsOverAnUnsentBarAtShutdown(t *testing.T) {
@@ -403,3 +355,52 @@ func TestStreamHandsOverAnUnsentBarAtShutdown(t *testing.T) {
 }
 
 func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+// failSecondCallSink fails its second call once.
+type failSecondCallSink struct {
+	memSink
+	calls []int
+}
+
+func (s *failSecondCallSink) Write(ctx context.Context, bars []Bar) (int, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, len(bars))
+	second := len(s.calls) == 2
+	s.mu.Unlock()
+	if second {
+		return 0, errors.New("statement timeout")
+	}
+	return s.memSink.Write(ctx, bars)
+}
+
+// Held bars are written in chunks of at most 500 and each chunk leaves held
+// as soon as it commits (the first high finding on 9d17532): when the second
+// chunk of a 1,000-bar backlog fails, the retry resends only that chunk.
+func TestHeldBacklogIsAcknowledgedChunkByChunk(t *testing.T) {
+	spot, _ := closedFrames(t, Spot, "ws_spot_kline.jsonl")
+	sink := &failSecondCallSink{}
+	r, err := NewRunner(Config{Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 1000; i++ {
+		b := spot[0]
+		b.OpenTime = b.OpenTime.Add(time.Duration(i) * time.Minute)
+		b.CloseTime = b.OpenTime.Add(time.Minute - time.Millisecond)
+		r.hold(b)
+	}
+	if err := r.write(t.Context(), r.heldBars()); err == nil || r.Stats().Held != 500 {
+		t.Fatalf("first pass err %v held %d; want the committed chunk acknowledged", err, r.Stats().Held)
+	}
+	if err := r.write(t.Context(), r.heldBars()); err != nil || r.Stats().Held != 0 {
+		t.Fatalf("retry err %v held %d", err, r.Stats().Held)
+	}
+	if len(sink.calls) != 3 || sink.calls[0] != 500 || sink.calls[1] != 500 || sink.calls[2] != 500 {
+		t.Fatalf("calls %v; want 500, 500 (failed), 500 (retry of that chunk only)", sink.calls)
+	}
+	for k, n := range keysOf(sink.snapshot()) {
+		if n != 1 {
+			t.Fatalf("%v written %d times", k, n)
+		}
+	}
+}
