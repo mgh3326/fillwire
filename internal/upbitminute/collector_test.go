@@ -456,3 +456,82 @@ func TestRESTSchedulerSamplesDespitePersistentRecoveryGap(t *testing.T) {
 		t.Fatalf("verification should yield the next turn to recovery, got %+v", third)
 	}
 }
+
+func TestFastLocalClockPongCannotSealOpenExchangeMinute(t *testing.T) {
+	from := fixtureMinute
+	until := from.Add(time.Minute)
+	localClose := until.Add(closeMargin) // Exchange time is still :58.
+	s := tradeStream{
+		since:   from.Add(-time.Minute),
+		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+	}
+	first := tradeForRESTMinute(t, from)
+	first.stamp = until.Add(-3 * time.Second).UnixMilli()
+	first.received = localClose.Add(-time.Second)
+	if err := s.add(first); err != nil {
+		t.Fatal(err)
+	}
+
+	// The next exchange timestamp is observed while the early probe is in
+	// flight and must not upgrade that probe's close evidence.
+	ping := func(context.Context) error {
+		late := first
+		late.stamp = until.Add(-time.Second).UnixMilli()
+		late.received = localClose.Add(time.Second)
+		late.seq++
+		if err := s.add(late); err != nil {
+			return err
+		}
+		next := late
+		next.stamp = until.Add(closeMargin).UnixMilli()
+		next.received = localClose.Add(4 * time.Second)
+		next.seq++
+		return s.add(next)
+	}
+	if err := s.probe(t.Context(), ping); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, hasTrades, _ := s.snapshot("KRW-BTC", from, localClose); hasTrades {
+		t.Fatal("early pong sealed an exchange minute before the post-close timestamp was witnessed")
+	}
+	if err := s.probe(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, bar, hasTrades, awaiting := s.snapshot("KRW-BTC", from, localClose.Add(4*time.Second))
+	expected := new(big.Rat).Mul(first.size, big.NewRat(2, 1))
+	if !hasTrades || awaiting || bar.BaseVolume != decimal(expected) {
+		t.Fatalf("expected both prior-minute trades after a probe with exchange close evidence, got %+v", bar)
+	}
+}
+
+func TestRESTDoesNotCertifyQuietMinuteBeforeExchangeClose(t *testing.T) {
+	from := fixtureMinute
+	until := from.Add(time.Minute)
+	for _, tt := range []struct {
+		name   string
+		date   string
+		mature bool
+	}{
+		{"exchange minute still open", until.Add(-2 * time.Second).Format(http.TimeFormat), false},
+		{"close margin just reached at response", until.Add(closeMargin).Format(http.TimeFormat), false},
+		{"invalid date", "invalid", false},
+		{"exchange minute settled before request", until.Add(closeMargin + 10*time.Second).Format(http.TimeFormat), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Date", tt.date)
+				io.WriteString(w, "[]")
+			}))
+			defer server.Close()
+			client := publicClient{base: server.URL, http: server.Client()}
+			rows, err := client.candles(t.Context(), "KRW-BTC", from, until)
+			if tt.mature {
+				if err != nil || len(rows) != 0 {
+					t.Fatalf("settled quiet window should succeed: %v, %v", rows, err)
+				}
+			} else if err == nil {
+				t.Fatal("REST certified a quiet window without proof of exchange close at request time")
+			}
+		})
+	}
+}

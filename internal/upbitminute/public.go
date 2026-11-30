@@ -29,7 +29,7 @@ type publicClient struct {
 	next time.Time
 }
 
-func (p *publicClient) get(ctx context.Context, path string, query url.Values, out any) (time.Time, error) {
+func (p *publicClient) get(ctx context.Context, path string, query url.Values, out any, closedAt time.Time) (time.Time, error) {
 	if wait := time.Until(p.next); wait > time.Second {
 		return time.Time{}, errors.New("Upbit REST rate-limit cooldown")
 	} else if wait > 0 {
@@ -46,7 +46,9 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	if err != nil {
 		return time.Time{}, err
 	}
+	requestStarted := time.Now()
 	resp, err := p.http.Do(req)
+	roundTrip := time.Since(requestStarted)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -76,6 +78,15 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	if resp.StatusCode != http.StatusOK {
 		return time.Time{}, fmt.Errorf("Upbit %s: HTTP %d", path, resp.StatusCode)
 	}
+	if !closedAt.IsZero() {
+		// Upbit's authenticated HTTPS Date is in whole seconds. Subtract
+		// the measured header round trip to bound the server time at the
+		// start of the request, including when the response was delayed.
+		serverDate, err := http.ParseTime(resp.Header.Get("Date"))
+		if err != nil || serverDate.Add(-roundTrip).Before(closedAt) {
+			return time.Time{}, errors.New("Upbit REST request did not establish a closed candle window")
+		}
+	}
 	const maxBody = 4 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	receivedAt := time.Now().UTC()
@@ -95,7 +106,7 @@ func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]
 	var pairs []struct {
 		Market string `json:"market"`
 	}
-	if _, err := p.get(ctx, "/v1/market/all", nil, &pairs); err != nil {
+	if _, err := p.get(ctx, "/v1/market/all", nil, &pairs, time.Time{}); err != nil {
 		return nil, err
 	}
 	available := make(map[string]bool)
@@ -143,7 +154,7 @@ func (p *publicClient) topMarkets(ctx context.Context, markets []string, n int) 
 			Market   string      `json:"market"`
 			Turnover json.Number `json:"acc_trade_price_24h"`
 		}
-		if _, err := p.get(ctx, "/v1/ticker", url.Values{"markets": {strings.Join(batch, ",")}}, &rows); err != nil {
+		if _, err := p.get(ctx, "/v1/ticker", url.Values{"markets": {strings.Join(batch, ",")}}, &rows, time.Time{}); err != nil {
 			return nil, err
 		}
 		seen := make(map[string]bool)
@@ -191,7 +202,7 @@ func (p *publicClient) candles(ctx context.Context, market string, from, until t
 	}
 	query := url.Values{"market": {market}, "count": {strconv.Itoa(count)}, "to": {until.Format(time.RFC3339)}}
 	var rows []candleWire
-	received, err := p.get(ctx, "/v1/candles/minutes/1", query, &rows)
+	received, err := p.get(ctx, "/v1/candles/minutes/1", query, &rows, until.Add(closeMargin))
 	if err != nil {
 		return nil, err
 	}

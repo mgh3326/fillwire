@@ -23,8 +23,10 @@ The target list refreshes every five minutes by default. A selection error
 leaves the last successfully loaded targets in service.
 
 The writer builds bars from realtime trades and makes a minute eligible
-two seconds after its close. A pong to a probe sent after the closing margin
-confirms read progress through the socket. REST recovers incomplete minutes,
+two seconds after its exchange close. A pong confirms read progress after the
+writer has observed an exchange trade timestamp beyond that margin. REST only
+accepts a recovery window when Upbit’s HTTPS Date, minus the request round trip,
+places the request after the same margin. REST recovers incomplete minutes,
 including the minute interrupted by a reconnect, while websocket publication
 continues for subsequent covered minutes. A removed target drains its staged
 bars and recovers up to the end of the minute in which it was removed. The default startup

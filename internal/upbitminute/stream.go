@@ -15,7 +15,8 @@ import (
 type tradeStream struct {
 	mu          sync.Mutex
 	since       time.Time
-	confirmedAt time.Time
+	confirmedAt time.Time // exchange timestamp witnessed before the acknowledged probe
+	lastTradeAt time.Time
 	buckets     map[string]map[time.Time]*bucket
 }
 
@@ -28,7 +29,7 @@ func (s *tradeStream) add(t trade) error {
 	// future skew invalidates this connection's unsettled coverage immediately.
 	latestExchangeTime := t.received.Add(maxExchangeLead)
 	if stamp.After(latestExchangeTime) {
-		s.since, s.confirmedAt = time.Time{}, time.Time{}
+		s.since, s.confirmedAt, s.lastTradeAt = time.Time{}, time.Time{}, time.Time{}
 		return errors.New("Upbit trade timestamp is too far ahead of the receive clock")
 	}
 	if at.Before(t.received.Add(-wsRetention)) {
@@ -49,6 +50,9 @@ func (s *tradeStream) add(t trade) error {
 		buckets[at] = b
 	}
 	b.add(t)
+	if stamp.After(s.lastTradeAt) {
+		s.lastTradeAt = stamp
+	}
 	return nil
 }
 
@@ -88,7 +92,7 @@ func (s *tradeStream) snapshot(market string, from time.Time, now time.Time) (co
 	// Evidence must arrive through the socket after the close margin. A
 	// half-open connection otherwise looks like an illiquid market.
 	proofDue := from.Add(time.Minute + closeMargin)
-	// A pong proves read progress only back to the time its probe was sent.
+	// The pong covers an exchange timestamp observed before sending the probe.
 	if s.confirmedAt.Before(proofDue) {
 		return from.Add(time.Minute), Bar{}, false, now.Before(proofDue.Add(2 * time.Second))
 	}
@@ -146,6 +150,7 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	pingDone := make(chan struct{})
+	probeDue := make(chan struct{}, 1)
 	go func() {
 		defer close(pingDone)
 		timer := time.NewTimer(untilPing())
@@ -155,24 +160,23 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 			case <-sessionCtx.Done():
 				return
 			case <-timer.C:
-				pingCtx, stop := context.WithTimeout(sessionCtx, 10*time.Second)
-				probedAt := time.Now().UTC()
-				err := c.Ping(pingCtx)
-				stop()
-				if err != nil {
-					cancel()
-					return
-				}
-				s.confirmProbe(probedAt)
-				timer.Reset(untilPing())
+			case <-probeDue:
 			}
+			pingCtx, stop := context.WithTimeout(sessionCtx, 10*time.Second)
+			err := s.probe(pingCtx, c.Ping)
+			stop()
+			if err != nil {
+				cancel()
+				return
+			}
+			timer.Reset(untilPing())
 		}
 	}()
 	defer func() {
 		cancel()
 		<-pingDone
 		s.mu.Lock()
-		s.since, s.confirmedAt = time.Time{}, time.Time{}
+		s.since, s.confirmedAt, s.lastTradeAt = time.Time{}, time.Time{}, time.Time{}
 		s.mu.Unlock()
 	}()
 
@@ -186,6 +190,7 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 
 	// A first valid trade proves the stream accepted the subscription. An
 	// error frame or silent connection cannot certify a no-trade minute.
+	var requestedThrough time.Time
 	for {
 		_, raw, err := c.Read(sessionCtx)
 		received := time.Now().UTC()
@@ -199,7 +204,28 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 		if err := s.add(t); err != nil {
 			return err
 		}
+		closedThrough := time.UnixMilli(t.stamp).UTC().Add(-closeMargin).Truncate(time.Minute)
+		if closedThrough.After(requestedThrough) {
+			requestedThrough = closedThrough
+			select {
+			case probeDue <- struct{}{}:
+			default: // The pending probe will observe at least this trade.
+			}
+		}
 	}
+}
+
+// Capture the exchange clock witness before the ping. Trades read while the
+// ping is in flight belong to a later probe.
+func (s *tradeStream) probe(ctx context.Context, ping func(context.Context) error) error {
+	s.mu.Lock()
+	witness := s.lastTradeAt
+	s.mu.Unlock()
+	if err := ping(ctx); err != nil {
+		return err
+	}
+	s.confirmProbe(witness)
+	return nil
 }
 
 func (s *tradeStream) confirmProbe(sent time.Time) {
@@ -210,8 +236,8 @@ func (s *tradeStream) confirmProbe(sent time.Time) {
 	}
 }
 
-// Probe at seconds 02 and 32 so a quiet minute can be certified soon after
-// its closing margin without relying on instrument liquidity.
+// Keep the connection live in quiet periods. Exchange trades trigger an
+// additional probe when they first witness the closing margin.
 func untilPing() time.Duration {
 	now := time.Now()
 	const interval = 30 * time.Second
