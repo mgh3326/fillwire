@@ -273,7 +273,7 @@ func (c *Calendar) krSegment(venue string, at time.Time) string {
 		nxtPreEnd      = 8*60 + 50
 		nxtMainOpen    = 9 * 60
 		nxtMainEnd     = 15*60 + 20
-		nxtPostOpen    = 16 * 60
+		nxtPostOpen    = 15*60 + 40
 		nxtPostEnd     = 20 * 60
 	)
 	switch venue {

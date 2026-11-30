@@ -39,16 +39,19 @@ type krFixture struct {
 
 // newKRFixture serves a fake KIS domestic minute chart (two closed bars and
 // the forming minute, for both J and NX) and a fake auto_trader targets GET.
-func newKRFixture(t *testing.T, targetsBody string) *krFixture {
+func newKRFixture(t *testing.T, targetsBody string, frameTimes ...time.Time) *krFixture {
 	t.Helper()
 	f := &krFixture{dir: t.TempDir(), open: "100"}
-	now := time.Now().In(kst.Zone).Truncate(time.Minute)
+	if len(frameTimes) == 0 {
+		now := time.Now().In(kst.Zone).Truncate(time.Minute)
+		frameTimes = []time.Time{now, now.Add(-2 * time.Minute), now.Add(-3 * time.Minute)}
+	}
 	f.kis = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.requests = append(f.requests, r.Method+" "+r.Header.Get("tr_id")+" "+r.URL.Query().Get("FID_COND_MRKT_DIV_CODE")+" "+r.URL.Query().Get("FID_INPUT_ISCD"))
 		f.mu.Unlock()
 		var rows []string
-		for i, at := range []time.Time{now, now.Add(-2 * time.Minute), now.Add(-3 * time.Minute)} {
+		for i, at := range frameTimes {
 			f.mu.Lock()
 			open := f.open
 			f.mu.Unlock()
@@ -148,6 +151,47 @@ func TestKRWriterShadowFromTargetsURL(t *testing.T) {
 	}
 	if !strings.Contains(stderr, `\"nxt_source\":\"payload\"`) || !strings.Contains(stderr, `\"would_write\":6`) {
 		t.Fatalf("writer report missing: %q", stderr)
+	}
+}
+
+func TestKRWriterShadowNXTPostStartsAt1540(t *testing.T) {
+	start := time.Date(2026, 11, 24, 15, 40, 0, 0, kst.Zone)
+	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"],"nxt_eligible":["005930"]}`,
+		start.Add(20*time.Minute), start.Add(19*time.Minute), start, start.Add(-time.Minute))
+	out := filepath.Join(f.dir, "shadow.jsonl")
+	code, _, stderr := f.run(t, "-kr-writer", "shadow", "-kr-writer-out", out,
+		"-kr-targets-url", f.at.URL, "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
+	if code != 0 {
+		t.Fatalf("exit %d stderr %q", code, stderr)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type rowKey struct{ venue, stamp string }
+	want := map[rowKey]string{
+		{"KRX", "2026-11-24T06:39:00Z"}: "UNKNOWN",
+		{"KRX", "2026-11-24T06:40:00Z"}: "UNKNOWN",
+		{"KRX", "2026-11-24T06:59:00Z"}: "UNKNOWN",
+		{"KRX", "2026-11-24T07:00:00Z"}: "KRX_AFTER",
+		{"NTX", "2026-11-24T06:39:00Z"}: "UNKNOWN",
+		{"NTX", "2026-11-24T06:40:00Z"}: "NXT_POST",
+		{"NTX", "2026-11-24T06:59:00Z"}: "NXT_POST",
+		{"NTX", "2026-11-24T07:00:00Z"}: "NXT_POST",
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var row shadowRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatal(err)
+		}
+		key := rowKey{row.Venue, row.TimeUTC}
+		if segment := want[key]; row.SessionSegment != segment {
+			t.Errorf("%s %s segment = %q, want %q", row.Venue, row.TimeUTC, row.SessionSegment, segment)
+		}
+		delete(want, key)
+	}
+	if len(want) > 0 {
+		t.Errorf("missing shadow rows: %v", want)
 	}
 }
 
