@@ -137,9 +137,11 @@ func (c *TossClient) page(ctx context.Context, symbol string, count int, before 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
 	header.Set("Accept", "application/json")
-	body, status, err := getJSON(ctx, c.HTTP, c.host()+tossCandles+"?"+query.Encode(), header)
+	body, status, retryAfter, err := getJSONRetry(ctx, c.HTTP, c.host()+tossCandles+"?"+query.Encode(), header)
 	if c.Budget != nil {
-		c.Budget.Observe(TossBudgetKey, ratebudget.Outcome{StatusCode: status, Err: transportErr(status, err)})
+		// A 429's Retry-After keeps the endpoint closed for as long as Toss
+		// asked; without one the budget's own backoff applies.
+		c.Budget.Observe(TossBudgetKey, ratebudget.Outcome{StatusCode: status, Err: transportErr(status, err), RetryAfter: retryAfter})
 	}
 	if err != nil {
 		return nil, "", err

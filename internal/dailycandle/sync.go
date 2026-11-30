@@ -120,8 +120,10 @@ type Summary struct {
 	SourceCounts      map[string]int       `json:"source_counts"`
 	Write             *WriteResult         `json:"write,omitempty"`
 	RunKSTDate        string               `json:"run_kst_date"`
-	// RunID names the run in the JSONL output (compare -run-id).
-	RunID string `json:"run_id,omitempty"`
+	// RunID names the run; OutFile is its published JSONL file (compare
+	// -shadow), set only when the file was published.
+	RunID   string `json:"run_id,omitempty"`
+	OutFile string `json:"out_file,omitempty"`
 }
 
 // ExitCode is scripts/sync_daily_candles.py's: 0 ok, 3 partial (attention),

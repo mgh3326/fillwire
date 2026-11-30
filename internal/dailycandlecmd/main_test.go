@@ -138,12 +138,26 @@ func upbitServer(t *testing.T) *httptest.Server {
 	return server
 }
 
+func readOut(t *testing.T, path string) (dailycandle.RunRecord, []dailycandle.Bar) {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	record, bars, err := dailycandle.ReadRun(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record, bars
+}
+
 func TestCryptoShadowRunWritesJSONLWithoutTheDatabase(t *testing.T) {
 	server := upbitServer(t)
 	targets := writeTargets(t, `{"targets":[{"market":"crypto","symbol":"KRW-BTC","partition":"upbit_krw"}]}`)
-	out := filepath.Join(t.TempDir(), "crypto.jsonl")
+	dir := t.TempDir()
 	code, stdout, stderr := run(t, opener(nil), "sync", "-market", "crypto", "-mode", "shadow", "-universe", "none",
-		"-targets", targets, "-out", out, "-upbit-host", server.URL)
+		"-targets", targets, "-out", dir, "-upbit-host", server.URL)
 	if code != 0 {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
@@ -151,27 +165,34 @@ func TestCryptoShadowRunWritesJSONLWithoutTheDatabase(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &summary); err != nil {
 		t.Fatalf("summary %q: %v", stdout, err)
 	}
-	if summary.Status != "ok" || summary.Mode != dailycandle.ModeShadow || summary.RowsKept == 0 || summary.Write != nil {
+	if summary.Status != "ok" || summary.Mode != dailycandle.ModeShadow || summary.RowsKept == 0 || summary.Write != nil ||
+		summary.OutFile != filepath.Join(dir, "crypto-"+summary.RunID+".jsonl") {
 		t.Fatalf("summary %+v", summary)
 	}
-	file, err := os.Open(out)
-	if err != nil {
-		t.Fatal(err)
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("output directory holds %d files; want the one published run (no .partial left)", len(entries))
 	}
-	defer file.Close()
-	parsed, err := dailycandle.ReadShadow(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	run, bars, err := parsed.Run(dailycandle.MarketCrypto, "")
-	if err != nil || len(bars) != summary.RowsKept || run.Status != "ok" || len(run.Targets) != 1 || run.Targets[0].Symbol != "KRW-BTC" {
-		t.Fatalf("run %+v: %d shadow rows, summary kept %d (%v)", run, len(bars), summary.RowsKept, err)
+	record, bars := readOut(t, summary.OutFile)
+	if len(bars) != summary.RowsKept || record.Status != "ok" || record.RunID != summary.RunID ||
+		len(record.Targets) != 1 || record.Targets[0].Symbol != "KRW-BTC" {
+		t.Fatalf("run %+v: %d shadow rows, summary kept %d", record, len(bars), summary.RowsKept)
 	}
 	today := dailycandle.LastClosedUpbitDay(time.Now())
 	for _, bar := range bars {
 		if bar.Source != dailycandle.SourceUpbit || bar.Partition != "upbit_krw" || bar.Date > today {
 			t.Fatalf("bar %+v", bar)
 		}
+	}
+	// A second run publishes its own file; the first is untouched.
+	if code, _, _ := run(t, opener(nil), "sync", "-market", "crypto", "-mode", "shadow", "-universe", "none",
+		"-targets", targets, "-out", dir, "-upbit-host", server.URL); code != 0 {
+		t.Fatalf("second run exit %d", code)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Fatalf("two runs left %d files", len(entries))
+	}
+	if again, _ := readOut(t, summary.OutFile); again.RunID != summary.RunID {
+		t.Fatal("the first run's file changed")
 	}
 }
 
@@ -210,33 +231,45 @@ type shadowRun struct {
 	status  string
 }
 
-// writeShadow appends runs to one JSONL file, the way repeated scheduled
-// sync runs do.
-func writeShadow(t *testing.T, runs ...shadowRun) string {
+// writeShadow publishes one run's file, as sync -out does.
+func writeShadow(t *testing.T, run shadowRun) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "kr.jsonl")
+	path := filepath.Join(t.TempDir(), "kr-"+run.id+".jsonl")
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	for _, run := range runs {
-		sink := dailycandle.NewJSONLSink(file, run.id)
-		if err := sink.WriteBars(run.bars); err != nil {
-			t.Fatal(err)
-		}
-		status := run.status
-		if status == "" {
-			status = "ok"
-		}
-		// Monday 2026-11-30 16:30 KST: the expected last session is 11-27.
-		if err := sink.WriteRun(dailycandle.RunRecord{Market: dailycandle.MarketKR, Status: status,
-			StartedAt: time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC),
-			Targets:   run.targets, FailedSymbols: run.failed}); err != nil || sink.Flush() != nil {
-			t.Fatal(err)
-		}
+	sink := dailycandle.NewJSONLSink(file, run.id)
+	if err := sink.WriteBars(run.bars); err != nil {
+		t.Fatal(err)
+	}
+	status := run.status
+	if status == "" {
+		status = "ok"
+	}
+	// Monday 2026-11-30 16:30 KST: the expected last session is 11-27.
+	if err := sink.WriteRun(dailycandle.RunRecord{Market: dailycandle.MarketKR, Status: status,
+		StartedAt: time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC),
+		Targets:   run.targets, FailedSymbols: run.failed}); err != nil || sink.Flush() != nil {
+		t.Fatal(err)
 	}
 	return path
+}
+
+// calendarFile is the operator calendar for the KR compare tests.
+func calendarFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(path, []byte(`{"kr_closed":[],"us_closed":["2026-11-26"],"us_early_close":{"2026-11-27":"13:00"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func compareKR(t *testing.T, store dailycandle.Store, path string, extra ...string) (int, string, string) {
+	t.Helper()
+	return run(t, opener(store), append([]string{"compare", "-market", "kr", "-shadow", path, "-calendar", calendarFile(t)}, extra...)...)
 }
 
 var (
@@ -252,10 +285,13 @@ func storedRow(bar dailycandle.Bar) dailycandle.StoredBar {
 // compare reports quality: a value that differs from the stored (Python) row
 // is reported, and the run still passes when fillwire's own coverage is
 // complete.
+// compare reports quality: a value that differs from the stored (Python) row
+// is reported, and the run still passes when fillwire's own coverage is
+// complete.
 func TestCompareExitCodes(t *testing.T) {
 	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}})
 	equal := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
-	code, stdout, stderr := run(t, opener(equal), "compare", "-market", "kr", "-shadow", path)
+	code, stdout, stderr := compareKR(t, equal, path)
 	if code != 0 || !strings.Contains(stdout, `"exact_text": 1`) || !strings.Contains(stdout, `"run_id": "r1"`) ||
 		!strings.Contains(stdout, `"quality_ok": true`) {
 		t.Fatalf("exit %d stdout %s stderr %s", code, stdout, stderr)
@@ -263,11 +299,37 @@ func TestCompareExitCodes(t *testing.T) {
 	changed := krBar
 	changed.Close = "1.6"
 	differs := &fakeStore{rows: []dailycandle.StoredBar{storedRow(changed)}}
-	if code, stdout, _ := run(t, opener(differs), "compare", "-market", "kr", "-shadow", path); code != 0 || !strings.Contains(stdout, `"value_mismatch": 1`) {
+	if code, stdout, _ := compareKR(t, differs, path); code != 0 || !strings.Contains(stdout, `"value_mismatch": 1`) {
 		t.Fatalf("a difference from Python failed the run: exit %d stdout %s", code, stdout)
 	}
-	if code, _, _ := run(t, opener(equal), "compare", "-market", "us", "-shadow", path); code != exitFailed {
-		t.Fatalf("a shadow file without the market's run exit %d", code)
+	if code, _, _ := run(t, opener(equal), "compare", "-market", "us", "-shadow", path, "-calendar", calendarFile(t)); code != exitFailed {
+		t.Fatalf("another market's run exit %d", code)
+	}
+}
+
+// compare needs the calendar for KR and US, refuses an unfinished .partial
+// file and a file of another run id.
+func TestCompareRefusesUnfitInput(t *testing.T) {
+	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}})
+	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
+	if code, _, stderr := run(t, opener(store), "compare", "-market", "kr", "-shadow", path); code != exitFailed || !strings.Contains(stderr, "calendar") {
+		t.Fatalf("no calendar: exit %d %s", code, stderr)
+	}
+	partial := path + ".partial"
+	if err := os.Rename(path, partial); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := compareKR(t, store, partial); code != exitFailed || !strings.Contains(stderr, ".partial") {
+		t.Fatalf(".partial: exit %d %s", code, stderr)
+	}
+	if err := os.Rename(partial, path); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := compareKR(t, store, path, "-run-id", "other"); code != exitFailed {
+		t.Fatalf("run-id mismatch exit %d", code)
+	}
+	if code, _, _ := compareKR(t, store, path, "-run-id", "r1"); code != 0 {
+		t.Fatalf("run-id match exit %d", code)
 	}
 }
 
@@ -279,87 +341,70 @@ func TestCompareCoversTargetsWithoutBars(t *testing.T) {
 	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar), storedRow(hynixBar)}}
 	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, status: "partial",
 		targets: []dailycandle.Target{samsung, hynix}, failed: []dailycandle.Failure{{Symbol: "000660", ErrorClass: "fetch_error"}}})
-	code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path)
+	code, stdout, _ := compareKR(t, store, path)
 	if code != exitAttention || !strings.Contains(stdout, `"fillwire_missing": 1`) || !strings.Contains(stdout, `"000660"`) {
 		t.Fatalf("exit %d stdout %s", code, stdout)
 	}
 	// Zero bars without a failure (an empty answer) is the same gap.
 	path = writeShadow(t, shadowRun{id: "r2", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung, hynix}})
-	if code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path); code != exitAttention || !strings.Contains(stdout, `"fillwire_missing": 1`) {
+	if code, stdout, _ := compareKR(t, store, path); code != exitAttention || !strings.Contains(stdout, `"fillwire_missing": 1`) {
 		t.Fatalf("exit %d stdout %s", code, stdout)
 	}
-	if code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-expect-empty", "000660"); code != 0 {
+	if code, stdout, _ := compareKR(t, store, path, "-expect-empty", "000660"); code != 0 {
 		t.Fatalf("exempt target: exit %d stdout %s", code, stdout)
 	}
 }
 
-// The default end is the expected last session, not the run's newest bar: a
-// run that returned only older bars cannot hide the newest session.
+// The default end is the expected last session from the calendar, not the
+// run's newest bar: a run that returned only older bars cannot hide the
+// newest session.
 func TestCompareEndsAtTheExpectedSession(t *testing.T) {
 	older := krBar
 	older.Date = "2026-11-26"
 	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(older), storedRow(krBar)}}
 	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{older}, targets: []dailycandle.Target{samsung}})
-	code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path)
+	code, stdout, _ := compareKR(t, store, path)
 	if code != exitAttention || !strings.Contains(stdout, `"to": "2026-11-27"`) || !strings.Contains(stdout, `"2026-11-27": 1`) {
 		t.Fatalf("exit %d stdout %s", code, stdout)
 	}
 }
 
-// Repeated runs append to one file; compare reads one run only (the newest,
-// or -run-id), so an older observation never stands in for the newest.
-func TestCompareUsesTheNewestRun(t *testing.T) {
-	changed := krBar
-	changed.Close = "1.6"
-	path := writeShadow(t,
-		shadowRun{id: "old", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}},
-		shadowRun{id: "new", bars: []dailycandle.Bar{changed}, targets: []dailycandle.Target{samsung}})
-	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
-	if code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path); code != 0 ||
-		!strings.Contains(stdout, `"run_id": "new"`) || !strings.Contains(stdout, `"value_mismatch": 1`) {
-		t.Fatalf("exit %d stdout %s", code, stdout)
-	}
-	if code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-run-id", "old"); code != 0 ||
-		!strings.Contains(stdout, `"value_mismatch": 0`) {
-		t.Fatalf("selected old run exit %d stdout %s", code, stdout)
-	}
-}
-
-// A run that cannot reach the database still closes with a failed record and
-// prints its run id, so a scheduled check never falls back to an older run.
+// A run that cannot reach the database still publishes its file with a
+// failed record and prints its run id and out_file.
 func TestSyncRecordsAFailedRunWhenTheDatabaseIsUnreachable(t *testing.T) {
-	out := filepath.Join(t.TempDir(), "crypto.jsonl")
-	code, stdout, _ := run(t, opener(nil), "sync", "-market", "crypto", "-mode", "shadow", "-out", out)
+	dir := t.TempDir()
+	code, stdout, _ := run(t, opener(nil), "sync", "-market", "crypto", "-mode", "shadow", "-out", dir)
 	if code != exitFailed {
 		t.Fatalf("exit %d", code)
 	}
 	var summary dailycandle.Summary
-	if err := json.Unmarshal([]byte(stdout), &summary); err != nil || summary.RunID == "" || summary.Status != "failed" {
+	if err := json.Unmarshal([]byte(stdout), &summary); err != nil || summary.RunID == "" || summary.Status != "failed" || summary.OutFile == "" {
 		t.Fatalf("summary %q %v", stdout, err)
 	}
-	file, err := os.Open(out)
-	if err != nil {
+	record, _ := readOut(t, summary.OutFile)
+	if record.RunID != summary.RunID || record.Status != "failed" || record.JobError != "database_unavailable" {
+		t.Fatalf("record %+v", record)
+	}
+}
+
+func TestSyncNeedsAnOutputDirectory(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-a-dir.jsonl")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
-	parsed, err := dailycandle.ReadShadow(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	record, _, err := parsed.Run(dailycandle.MarketCrypto, summary.RunID)
-	if err != nil || record.Status != "failed" || record.JobError != "database_unavailable" {
-		t.Fatalf("record %+v err %v", record, err)
+	if code, _, stderr := run(t, opener(nil), "sync", "-market", "crypto", "-mode", "shadow", "-out", file); code != ExitConfiguration || !strings.Contains(stderr, "directory") {
+		t.Fatalf("exit %d %s", code, stderr)
 	}
 }
 
 func TestCompareRefusesAnInvertedRange(t *testing.T) {
 	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}})
 	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
-	code, _, stderr := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-from", "2026-11-28", "-to", "2026-11-27")
+	code, _, stderr := compareKR(t, store, path, "-from", "2026-11-28", "-to", "2026-11-27")
 	if code != exitFailed || !strings.Contains(stderr, "-from is after -to") {
 		t.Fatalf("exit %d stderr %s", code, stderr)
 	}
-	if code, _, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-to", "2026-11-26"); code != exitFailed {
+	if code, _, _ := compareKR(t, store, path, "-to", "2026-11-26"); code != exitFailed {
 		t.Fatalf("a -to before the run's first bar exit %d", code)
 	}
 }

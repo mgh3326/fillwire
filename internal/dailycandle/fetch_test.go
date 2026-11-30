@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 type goldenRow struct {
@@ -481,5 +484,36 @@ func TestTossUsesTheRateBudget(t *testing.T) {
 	}
 	if _, err := NewTossBudget(5, 1.5); err == nil {
 		t.Fatal("a share above 1 was accepted")
+	}
+}
+
+// A 429's Retry-After reaches the budget: the endpoint stays closed for the
+// 60 seconds Toss asked for, not the budget's one-second fallback.
+func TestTossRetryAfterReachesTheBudget(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	budget, err := NewTossBudget(5, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &TossClient{Token: staticToken("toss"), Host: server.URL, Budget: budget}
+	if _, err := client.Daily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10, SourceTossFallback); ErrorClass(err) != "rate_limited" {
+		t.Fatalf("429: %v", err)
+	}
+	var refusal *ratebudget.Refusal
+	if err := budget.Acquire(TossBudgetKey); !errors.As(err, &refusal) || refusal.RetryAfter < 55*time.Second {
+		t.Fatalf("endpoint after a Retry-After: 60 answer: %v", err)
+	}
+	for raw, want := range map[string]time.Duration{"": 0, "7": 7 * time.Second, "-3": 0, "soon": 0} {
+		if got := parseRetryAfter(raw, time.Now()); got != want {
+			t.Errorf("parseRetryAfter(%q) = %s, want %s", raw, got, want)
+		}
+	}
+	date := time.Date(2026, 11, 30, 0, 1, 0, 0, time.UTC)
+	if got := parseRetryAfter(date.Format(http.TimeFormat), date.Add(-30*time.Second)); got != 30*time.Second {
+		t.Errorf("HTTP-date Retry-After = %s", got)
 	}
 }

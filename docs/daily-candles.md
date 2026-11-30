@@ -71,18 +71,18 @@ SQL 원문은 `internal/dailycandle/testdata/insert_{kr,us,crypto}.sql` 에 고�
 ## 실행
 
 ```sh
-# 그림자: DB 에 쓰지 않고 JSONL 만. 요약 JSON 의 run_id 를 받아 둔다.
-fillwire daily-candles sync -market us -mode shadow -out /var/lib/fillwire/daily/us.jsonl \
+# 그림자: DB 에 쓰지 않고 JSONL 만. 요약 JSON 의 out_file 을 받아 둔다.
+fillwire daily-candles sync -market us -mode shadow -out /var/lib/fillwire/daily \
   -toss-token-source gatewayd-fetch -gatewayd-url https://gatewayd.example.invalid -gatewayd-token-env GATEWAYD_TOKEN
-# 품질 보고 (그 실행만)
-fillwire daily-candles compare -market us -shadow /var/lib/fillwire/daily/us.jsonl -run-id <run_id>
+# 품질 보고 (그 실행의 파일)
+fillwire daily-candles compare -market us -shadow <out_file> -calendar /etc/fillwire/calendar.json
 ```
 
 | 플래그 | 기본값 | 의미 |
 |---|---|---|
 | `-market` | — | `kr`·`us`·`crypto` 중 하나 |
 | `-mode` | `off` | `dry`(수집·요약만), `shadow`(JSONL), `write`(DB INSERT) |
-| `-out` | — | 실행 결과를 JSONL 로 추가(shadow 에서 필수). 상위 디렉터리는 미리 있어야 함 |
+| `-out` | — | 이미 있는 **디렉터리**. 실행마다 `<market>-<run_id>.jsonl` 한 파일을 씀(shadow 에서 필수) |
 | `-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | DB DSN 환경변수 이름. 값은 출력하지 않음 |
 | `-universe` | `db` | `db`: 시장의 universe 표 활성 행. `none`: `-targets` 만 |
 | `-targets` | — | `{"targets":[{"market","symbol","partition"}]}`. universe 에 합집합(보유 종목 등) |
@@ -96,47 +96,58 @@ fillwire daily-candles compare -market us -shadow /var/lib/fillwire/daily/us.jso
 | `-gatewayd-url` / `-gatewayd-token-env` | — | `gatewayd-fetch` 설정(KIS `kis-live`, Toss `toss`) |
 | `-upbit-host` / `-toss-host` / `-yahoo-host` | 공식 호스트 | `https://` 또는 loopback `http://` 만 허용 |
 
-**요약:** 표준 출력에 JSON 한 줄로 나옵니다. `run_id`, `status`, `targets_total`,
+**요약:** 표준 출력에 JSON 한 줄로 나옵니다. `run_id`, `out_file`, `status`, `targets_total`,
 `fallback_count`, `failed_symbols`, `failed_count`, `rows_fetched`, `rows_kept`, `source_counts`,
 `write` 를 담고, US 는 `lane_counts`·`lane_fallbacks`, KR 은 `in_progress_dropped` 를 더합니다.
 `error_class` 는 닫힌 어휘(`fetch_error`, `rate_limited`, `token_unavailable`,
 `malformed_response`, `no_data`, `instrument_not_seeded`, `database_unavailable`, …)입니다.
 
-**JSONL:** 실행마다 다음 순서로 덧붙입니다.
-1. 봉 줄(`run_id` 포함)
-2. 시도한 대상·실패 종목 청크 줄(`run_targets`·`run_failures`, 줄마다 500 개 이하)
-3. 닫는 **실행 기록**(`"kind":"run"`: 상태, 작업 오류, 대상·실패 수)
-
-DB 연결이나 universe 읽기에 실패한 실행도 실패 기록을 남기므로, 그 실행이 예전 정상 실행으로
-보이지 않습니다. 앞선 실행이 줄 중간에서 끊겨 남긴 조각은 다음 실행이 덧붙이기 전에 잘라
-냅니다.
+**JSONL:** 실행마다 자기 파일 하나를 씁니다.
+- `O_EXCL` 로 `<market>-<run_id>.jsonl.partial` 을 만들고 다음 순서로 씁니다.
+  1. 봉 줄(`run_id` 포함)
+  2. 시도한 대상·실패 종목 청크 줄(`run_targets`·`run_failures`, 줄마다 500 개 이하)
+  3. 닫는 **실행 기록**(`"kind":"run"`: 상태, 작업 오류, 대상·실패 수)
+- 마지막에 fsync 하고 `.jsonl` 로 이름을 바꿔 게시합니다. 요약의 `out_file` 이 그 경로입니다.
+- 두 실행이 파일이나 위치를 공유하지 않습니다. 중간에 죽은 실행은 `.partial` 만 남기고,
+  `compare` 는 `.partial` 을 거부합니다.
+- DB 연결이나 universe 읽기에 실패한 실행도 실패 기록으로 게시합니다.
 
 ## 품질 보고 (`compare`)
 
-결정 §9 의 전환 기준을 실행 하나 단위로 보고합니다.
-- **실행 선택:** `-run-id`, 없으면 그 시장의 마지막 완료 실행입니다. 청크 수가 맞지 않는 실행은
-  완료로 보지 않습니다.
-- **저장 쪽:** 그 실행이 **시도한 모든 대상**을 읽습니다.
+결정 §9 의 전환 기준을 실행 하나 단위로 보고합니다. 무엇이 있어야 하는지는 남은 행이 아니라
+실행 기록과 거래소 달력으로 정합니다.
+- **입력:** `-shadow` 는 게시된 실행 파일 하나(요약의 `out_file`)입니다. 실행이 둘 이상이거나
+  닫는 기록이 없거나 청크 수가 맞지 않는 파일은 거부합니다. `-run-id` 를 주면 파일의 실행과
+  같아야 합니다.
+- **달력:** `-calendar` 는 kr·us 에 필수입니다. market-tap 과 같은 운영자 달력 파일을 씁니다
+  (`kr_closed`, `us_closed`, `us_early_close`). crypto 는 매일이 세션입니다.
+- **저장 쪽:** 그 실행이 **시도한 모든 대상**을 읽습니다. crypto 는 열린 행(`is_closed=false`)
+  까지 읽습니다.
 - **범위:** `-from` 기본값은 실행 봉의 최소 날짜입니다. `-to` 기본값은 실행 봉의 최대 날짜와
-  **기대 마지막 세션** 중 늦은 쪽입니다. 기대 마지막 세션은 실행 시작 시각과 시장 규칙에서
-  따로 계산합니다(KR 실행 KST 날짜 전 평일, US 마지막으로 닫힌 NYSE 평일, crypto 마지막으로
-  닫힌 Upbit 일). 그래서 최신 세션을 놓친 실행이 범위를 앞당겨 숨기지 못합니다. 거꾸로 된
-  범위는 실패합니다.
+  **기대 마지막 세션** 중 늦은 쪽입니다. 기대 마지막 세션은 실행 시작 시각에서 달력으로 계산합니다:
+  - KR: 실행 KST 날짜 전의 마지막 거래일
+  - US: 정규장 마감이 실행 시작 이전인 마지막 세션
+  - crypto: 마지막으로 닫힌 Upbit 일
+
+  그래서 최신 세션을 놓친 실행이 범위를 앞당겨 숨기지 못합니다. 거꾸로 된 범위는 실패합니다.
 
 보고 항목:
-- **세션:** 범위 안 평일(crypto 는 매일) 가운데 어느 쪽이든 봉이 있는 날이 세션이고, 양쪽
-  모두 없는 날은 `non_session_dates`(휴장일 추정)입니다.
-- **커버리지:** `coverage.expected` 는 대상 × 세션 수입니다. 여기에 `fillwire_missing`·
-  `stored_missing` 과 날짜별 수, `recovered_by_fillwire`(fillwire 가 채울 저장 쪽 빈 곳)를
-  보고합니다. 예를 들어 US 2026-11-27(반일장)이 저장 쪽에 없으면
-  `stored_missing_by_date["2026-11-27"]` 로 나옵니다.
-- **정확성:** 둘 다 가진 봉의 일치 정도입니다. `exact_text` 는 숫자 텍스트까지 같음,
+- **세션:** 범위 안, 기대 마지막 세션까지의 달력 거래일입니다(crypto 는 닫힌 날 전부). 양쪽
+  모두 없는 날도 기대 봉으로 남아 `fillwire_missing_by_date` 에 잡힙니다.
+- **커버리지:** `coverage.expected` 는 대상 × 세션 수입니다. 여기에 다음을 보고합니다.
+  - `fillwire_missing`·`stored_missing` 과 날짜별 수. 예를 들어 US 2026-11-27(반일장)이 저장
+    쪽에 없으면 `stored_missing_by_date["2026-11-27"]` 로 나옵니다.
+  - `recovered_by_fillwire`: fillwire INSERT 가 채울 수 있는 저장 쪽 빈 곳.
+  - `blocked_by_open_row`: crypto 키를 열린 행이 차지해 INSERT 로 채울 수 없는 빈 곳.
+- **정확성:** 둘 다 가진(닫힌) 봉의 일치 정도입니다. `exact_text` 는 숫자 텍스트까지 같음,
   `numeric_equal` 은 자릿수만 다름, `float_equal` 은 numeric_bind 이전에 저장된 행입니다. 그 밖에
-  `value_mismatch` 와 필드별 수, `source_differs` 를 보고합니다. 차이마다 마감 후에 관측한 쪽
-  (`confirmed`: fillwire/stored/both/neither)을 적어, 확정값 기준을 판단할 수 있게 합니다.
-- **확정과 지연:** `fillwire_confirmed`·`stored_confirmed` 는 마감 후 관측 수입니다.
-  `latency_fillwire`·`latency_stored` 는 마감 후 초입니다. 마감은 KR 20:00 KST, US 16:00 ET,
-  crypto 다음 UTC 자정입니다.
+  `value_mismatch` 와 필드별 수, `source_differs` 를 보고합니다. 차이마다 `fillwire_confirmed`
+  (fillwire 가 마감 후 가져왔는지)를 적습니다. 저장 쪽의 확정 여부는 `first_received_at` 으로
+  알 수 없으므로 `stored_confirmed: "unknown"` 입니다. Python 정산 확인 리비전 읽기는 hk 7488
+  권한 이후의 후속 작업입니다.
+- **지연:** `latency_fillwire`·`latency_stored` 는 마감 후 초입니다. 마감은 KR 20:00 KST, US 그
+  날의 달력 마감(조기 마감일은 13:00 ET), crypto 다음 UTC 자정입니다.
+  `stored_received_after_settle` 은 지연 사실일 뿐 확정이 아닙니다.
 
 **판정:** Python 행과의 차이는 보고만 하고 실패로 치지 않습니다. `quality_ok`(종료 `0`)는
 다음 세 가지를 모두 만족할 때입니다.
@@ -155,24 +166,27 @@ DB 연결이나 universe 읽기에 실패한 실행도 실패 기록을 남기�
    `public.upbit_symbol_universe` SELECT 가 필요합니다(초안 7488 권한에 없음). 그 전에는
    `-universe none -targets` 로 대상을 줍니다.
 2. **그림자:** Python DAG 를 유지한 채 같은 일정으로 `-mode shadow` 를 돌립니다. **그 회차의**
-   `run_id` 로 `compare -run-id` 를 실행합니다. 그 회차의 sync 가 0(또는 3) 으로 끝나 요약에
-   `run_id` 가 있어야 하고, 없으면 품질 확인 실패로 봅니다. `quality_ok`, 커버리지, 지연,
-   정확성 차이를 기록합니다.
+   `out_file` 로 `compare -shadow <out_file> -calendar ...` 를 실행합니다. 요약이나 그 파일이
+   없으면 품질 확인 실패로 봅니다. `quality_ok`, 커버리지, 지연, 정확성 차이를 기록합니다.
 3. **병행 쓰기:** 쓰기는 비대칭입니다. fillwire 는 충돌하면 아무것도 바꾸지 않습니다. Python 은
    INSERT 뒤에 값 변경·정산 확인 문장을 실행하므로, fillwire 가 먼저 쓴 봉도 바꾸고 리비전을
    남길 수 있습니다. 그래서 fillwire 쓰기 실행을 **Python 실행이 끝난 뒤**로 잡습니다(예: KR
    16:50, 다음 날 07:30). 그러면:
    - 요약 `write.existing_same`·`existing_differs` 가 Python 관측과의 독립 대조가 됩니다.
-   - `write.inserted` 는 Python 이 그 회차에 쓰지 않은 봉(독립 관측 없음)입니다. 같은 회차
-     `compare -run-id` 의 `recovered_by_fillwire` 와 대조해 설명합니다.
+   - `write.inserted` 는 Python 이 그 회차에 쓰지 않은 봉(독립 관측 없음)이고, 이것이 쓰기
+     시점의 누락 복구 증거입니다. 같은 회차 `compare` 는 fillwire 가 쓴 뒤의 표를 읽으므로
+     정확성 증거가 아닙니다. 그 compare 는 커버리지·지연·`blocked_by_open_row` 를 주며,
+     `recovered_by_fillwire` 는 0 이어야 합니다.
    - 그 회차 창의 `public.*_candles_1d_revisions`(`batch_id` 가 `daily-sync-` 로 시작)를 함께
      봅니다.
-4. 품질이 확인되면 그 시장의 Python 수집기·Dagu 잡·코드를 정리합니다(결정 §10).
+4. 품질이 확인되면 그 시장의 Python 수집기·Dagu 잡·코드를 정리합니다(결정 §10). crypto 는
+   `blocked_by_open_row` 가 0 이거나 그 행을 고친 뒤여야 합니다. 열린 행은 fillwire 의 INSERT 로
+   대체되지 않습니다.
 
-Dagu 예시(일정은 기존 AT DAG, 이미지·env 파일 경로는 자리표시자). 출력 파일은 컨테이너 밖에
-남아야 `compare` 가 읽으므로 호스트 디렉터리를 같은 경로로 마운트합니다. 이미지는 distroless
-`nonroot`(uid/gid 65532)로 실행되고 `-out` 은 상위 디렉터리를 만들지 않으므로, 먼저 만들어
-둡니다.
+Dagu 예시(일정은 기존 AT DAG, 이미지·env·달력 파일 경로는 자리표시자). 출력 파일은 컨테이너
+밖에 남아야 `compare` 가 읽으므로 호스트 디렉터리를 같은 경로로 마운트합니다. 이미지는
+distroless `nonroot`(uid/gid 65532)로 실행되고 `-out` 디렉터리는 미리 있어야 하므로, 먼저 만들어
+둡니다. compare 단계에는 sync 요약의 `out_file` 을 넘깁니다.
 
 ```sh
 sudo install -d -o 65532 -g 65532 -m 0750 /var/lib/fillwire/daily
@@ -191,7 +205,7 @@ steps:
       docker run --rm --network host --env-file /etc/fillwire/daily-candles.env \
         --volume /var/lib/fillwire/daily:/var/lib/fillwire/daily \
         "$(cat /var/lib/fillwire/daily-candles.image)" \
-        daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily/kr.jsonl || rc=$?
+        daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily > /tmp/kr-summary.json || rc=$?
       if [ "$rc" -eq 3 ]; then logger -t fillwire-daily "market=kr status=attention" || true; exit 0; fi
       exit "$rc"
     timeout_sec: 1800

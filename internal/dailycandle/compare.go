@@ -1,6 +1,7 @@
 package dailycandle
 
 import (
+	"errors"
 	"math/big"
 	"sort"
 	"strconv"
@@ -9,23 +10,98 @@ import (
 	"github.com/mgh3326/fillwire/internal/kst"
 )
 
-// Settle is when a stored bar can no longer move, as the Python repository
-// defines it: KR 20:00 KST of the bar date, US the 16:00 ET regular close
-// (early closes are not modelled), crypto the next UTC midnight.
-func Settle(market Market, date string) (time.Time, bool) {
-	day, err := time.Parse("2006-01-02", date)
-	if err != nil {
+// Calendar is the operator-supplied exchange calendar (the market-tap file:
+// kr_closed, us_closed, us_early_close), as marketminute.Calendar exposes it.
+type Calendar interface {
+	KRTradingDay(date string) bool
+	USRegularClose(date string) (time.Time, bool)
+}
+
+// Sessions answers the session questions of one market from the calendar,
+// never from which rows exist. Crypto trades every day and needs no
+// calendar; KR and US need one.
+type Sessions struct {
+	Market   Market
+	Calendar Calendar
+}
+
+// ErrNoCalendar refuses a KR or US session question without a calendar.
+var ErrNoCalendar = errors.New("dailycandle: KR and US sessions need the exchange calendar")
+
+// Validate reports a missing calendar for KR or US.
+func (s Sessions) Validate() error {
+	if s.Market != MarketCrypto && s.Calendar == nil {
+		return ErrNoCalendar
+	}
+	return nil
+}
+
+// TradingDay reports whether date is a session of the market.
+func (s Sessions) TradingDay(date string) bool {
+	switch s.Market {
+	case MarketKR:
+		return s.Calendar != nil && s.Calendar.KRTradingDay(date)
+	case MarketUS:
+		if s.Calendar == nil {
+			return false
+		}
+		_, ok := s.Calendar.USRegularClose(date)
+		return ok
+	case MarketCrypto:
+		_, err := time.Parse("2006-01-02", date)
+		return err == nil
+	}
+	return false
+}
+
+// Settle is when a bar of date can no longer move: KR 20:00 KST of the bar
+// date (the Python repository's settle), US that date's regular close from
+// the calendar (13:00 ET on an early-close day), crypto the next UTC
+// midnight. ok is false on a non-session date.
+func (s Sessions) Settle(date string) (time.Time, bool) {
+	if !s.TradingDay(date) {
 		return time.Time{}, false
 	}
-	switch market {
+	day, _ := time.Parse("2006-01-02", date)
+	switch s.Market {
 	case MarketKR:
 		return time.Date(day.Year(), day.Month(), day.Day(), 20, 0, 0, 0, kst.Zone), true
 	case MarketUS:
-		return time.Date(day.Year(), day.Month(), day.Day(), 16, 0, 0, 0, Eastern), true
-	case MarketCrypto:
+		return s.Calendar.USRegularClose(date)
+	default:
 		return day.AddDate(0, 0, 1).UTC(), true
 	}
-	return time.Time{}, false
+}
+
+// ExpectedLastSession is the newest session a run started at should hold:
+// KR the last trading day before the run's KST date (the same-day cutoff),
+// US the last session whose regular close is at or before the start, crypto
+// the last closed Upbit day.
+func (s Sessions) ExpectedLastSession(startedAt time.Time) string {
+	if s.Market == MarketCrypto {
+		return LastClosedUpbitDay(startedAt)
+	}
+	var day time.Time
+	if s.Market == MarketKR {
+		local := startedAt.In(kst.Zone)
+		day = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
+	} else {
+		local := startedAt.In(Eastern)
+		day = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	for range 40 {
+		date := day.Format("2006-01-02")
+		if s.Market == MarketKR && s.TradingDay(date) {
+			return date
+		}
+		if s.Market == MarketUS {
+			if closeAt, ok := s.Calendar.USRegularClose(date); ok && !closeAt.After(startedAt) {
+				return date
+			}
+		}
+		day = day.AddDate(0, 0, -1)
+	}
+	return day.Format("2006-01-02")
 }
 
 // Latency summarises seconds after Settle.
@@ -48,28 +124,6 @@ func summarise(values []float64) Latency {
 	return Latency{Count: len(values), MinSeconds: values[0], P50Seconds: at(0.5), P95Seconds: at(0.95), MaxSeconds: values[len(values)-1]}
 }
 
-// ExpectedLastSession is the newest session a run started at should hold,
-// derived from the clock and the market rules, independent of what either side
-// returned: KR the last weekday before the run's KST date (the same-day
-// cutoff), US the last closed NYSE weekday, crypto the last closed Upbit day.
-// Holidays are not modelled here; a date neither side has is reported as a
-// non-session date instead.
-func ExpectedLastSession(market Market, startedAt time.Time) string {
-	switch market {
-	case MarketKR:
-		local := startedAt.In(kst.Zone)
-		day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
-		for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
-			day = day.AddDate(0, 0, -1)
-		}
-		return day.Format("2006-01-02")
-	case MarketUS:
-		return LastClosedNYSEDay(startedAt)
-	default:
-		return LastClosedUpbitDay(startedAt)
-	}
-}
-
 // Difference is one bar that is not equal on both sides, or one-sided.
 type Difference struct {
 	Key            string   `json:"key"`
@@ -77,14 +131,16 @@ type Difference struct {
 	Fields         []string `json:"fields,omitempty"`
 	FillwireSource string   `json:"fillwire_source,omitempty"`
 	StoredSource   string   `json:"stored_source,omitempty"`
-	// Confirmed says which side observed the bar after it settled
-	// ("fillwire", "stored", "both", "neither"): the confirmed observation is
-	// the reference for an accuracy difference.
-	Confirmed string `json:"confirmed,omitempty"`
+	// FillwireConfirmed is true when fillwire fetched the bar at or after it
+	// settled. StoredConfirmed is "unknown": first_received_at cannot show a
+	// later Python confirmation (that needs *_candles_1d_revisions, a
+	// follow-up on the hk 7488 grants).
+	FillwireConfirmed bool   `json:"fillwire_confirmed"`
+	StoredConfirmed   string `json:"stored_confirmed,omitempty"`
 }
 
-// Coverage counts expected bars: every attempted target on every session date
-// in [From, To].
+// Coverage counts expected bars: every attempted target on every calendar
+// session in [From, To], up to the expected last session.
 type Coverage struct {
 	Expected int `json:"expected"`
 	Fillwire int `json:"fillwire"`
@@ -96,15 +152,20 @@ type Coverage struct {
 	StoredMissing         int            `json:"stored_missing"`
 	StoredMissingByDate   map[string]int `json:"stored_missing_by_date"`
 	// RecoveredByFillwire are expected bars fillwire has and the stored
-	// table lacks: the gaps a fillwire write would fill.
+	// table lacks with a free key: gaps a fillwire INSERT would fill.
 	RecoveredByFillwire int `json:"recovered_by_fillwire"`
+	// BlockedByOpenRow are expected bars whose key holds an open crypto row
+	// (is_closed = false). They are stored gaps, but INSERT ... DO NOTHING
+	// cannot fill them: they need repair before the Python updater retires.
+	BlockedByOpenRow     int      `json:"blocked_by_open_row"`
+	BlockedByOpenRowKeys []string `json:"blocked_by_open_row_keys"`
 }
 
 // CompareReport is the per-market quality report of one fillwire sync run
 // (decision/2026-11-30/at-market-data-to-fillwire §9): coverage against the
-// expected bars, post-close latency, agreement with the stored rows and which
-// side was confirmed after settle, and gap recovery. A difference from the
-// Python-written rows is reported, not a failure by itself.
+// calendar's expected bars, post-close latency, agreement with the stored
+// rows, and gap recovery. A difference from the Python-written rows is
+// reported, not a failure by itself.
 type CompareReport struct {
 	Market              Market `json:"market"`
 	From                string `json:"from"`
@@ -118,15 +179,12 @@ type CompareReport struct {
 	FailedTargets      []Failure `json:"failed_targets"`
 	TargetsWithoutBars []string  `json:"targets_without_bars"`
 	ExpectEmpty        []string  `json:"expect_empty"`
-	// SessionDates are the dates counted as sessions; NonSessionDates are
-	// weekdays (any day for crypto) in range with no bar on either side for
-	// any target, taken as holidays.
-	SessionDates    []string `json:"session_dates"`
-	NonSessionDates []string `json:"non_session_dates"`
-	Coverage        Coverage `json:"coverage"`
-	FillwireRows    int      `json:"fillwire_rows"`
-	StoredRows      int      `json:"stored_rows"`
-	// Agreement on bars both sides hold.
+	// SessionDates are the calendar sessions counted.
+	SessionDates []string `json:"session_dates"`
+	Coverage     Coverage `json:"coverage"`
+	FillwireRows int      `json:"fillwire_rows"`
+	StoredRows   int      `json:"stored_rows"`
+	// Agreement on bars both sides hold (closed stored rows only).
 	Matched        int            `json:"matched"`
 	ExactText      int            `json:"exact_text"`
 	NumericEqual   int            `json:"numeric_equal"`
@@ -134,11 +192,13 @@ type CompareReport struct {
 	ValueMismatch  int            `json:"value_mismatch"`
 	MismatchFields map[string]int `json:"mismatch_fields"`
 	SourceDiffers  int            `json:"source_differs"`
-	// Confirmation: bars observed after they settled.
-	FillwireConfirmed int `json:"fillwire_confirmed"`
-	StoredConfirmed   int `json:"stored_confirmed"`
+	// FillwireConfirmed counts bars fillwire fetched at or after settle.
+	// StoredReceivedAfterSettle is a latency fact only: first_received_at at
+	// or after settle. It does not show a stored value's confirmation.
+	FillwireConfirmed         int `json:"fillwire_confirmed"`
+	StoredReceivedAfterSettle int `json:"stored_received_after_settle"`
 	// LatencyStored is first_received_at (ingested_at for older rows) after
-	// Settle; LatencyFillwire is fillwire's fetch start after Settle.
+	// settle; LatencyFillwire is fillwire's fetch start after settle.
 	LatencyStored   Latency      `json:"latency_stored"`
 	LatencyFillwire Latency      `json:"latency_fillwire"`
 	Differences     []Difference `json:"differences"`
@@ -149,29 +209,24 @@ type CompareReport struct {
 	Problems  []string `json:"problems"`
 }
 
-// MaxDifferences bounds the listed differences; the counts stay complete.
+// MaxDifferences bounds the listed differences and keys; counts stay complete.
 const MaxDifferences = 50
 
-// sessionDay reports whether date can be a session of market: weekdays for KR
-// and US, every day for crypto.
-func sessionDay(market Market, date time.Time) bool {
-	if market == MarketCrypto {
-		return true
-	}
-	return date.Weekday() != time.Saturday && date.Weekday() != time.Sunday
-}
-
 // Compare reports one run's quality against the stored rows over [from, to].
-// stored must cover every target of run over that range; bars of another
-// market or outside the range are ignored. expectEmpty names targets
-// expected to have no closed bar (a new listing), exempt from coverage.
-func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stored []StoredBar, expectEmpty []string) CompareReport {
+// Sessions come from the calendar, so a session neither side holds is still
+// expected. stored must cover every target of run over that range (open
+// crypto rows included); bars of another market or outside the range are
+// ignored. expectEmpty names targets expected to have no closed bar (a new
+// listing), exempt from coverage.
+func Compare(sessions Sessions, from, to string, run RunRecord, fillwire []Bar, stored []StoredBar, expectEmpty []string) CompareReport {
+	market := sessions.Market
 	report := CompareReport{
-		Market: market, From: from, To: to, ExpectedLastSession: ExpectedLastSession(market, run.StartedAt),
+		Market: market, From: from, To: to, ExpectedLastSession: sessions.ExpectedLastSession(run.StartedAt),
 		RunID: run.RunID, RunStatus: run.Status, TargetsTotal: len(run.Targets),
 		FailedTargets: append([]Failure{}, run.FailedSymbols...), TargetsWithoutBars: []string{},
-		ExpectEmpty: append([]string{}, expectEmpty...), SessionDates: []string{}, NonSessionDates: []string{},
-		Coverage:       Coverage{FillwireMissingByDate: map[string]int{}, StoredMissingByDate: map[string]int{}},
+		ExpectEmpty: append([]string{}, expectEmpty...), SessionDates: []string{},
+		Coverage: Coverage{FillwireMissingByDate: map[string]int{}, StoredMissingByDate: map[string]int{},
+			BlockedByOpenRowKeys: []string{}},
 		MismatchFields: map[string]int{}, Differences: []Difference{}, Problems: []string{},
 	}
 	if run.JobError != "" {
@@ -190,34 +245,28 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 			}
 		}
 	}
-	theirs := map[string]StoredBar{}
+	theirs := map[string]StoredBar{} // closed stored rows
+	open := map[string]bool{}        // keys held by an open crypto row
 	for _, row := range stored {
-		if row.Market == market && row.Date >= from && row.Date <= to {
-			theirs[row.Key()] = row
+		if row.Market != market || row.Date < from || row.Date > to {
+			continue
 		}
+		if !row.IsClosed() {
+			open[row.Key()] = true
+			continue
+		}
+		theirs[row.Key()] = row
 	}
 	report.FillwireRows, report.StoredRows = len(mine), len(theirs)
-	datesWithBars := map[string]bool{}
-	for _, bar := range mine {
-		datesWithBars[bar.Date] = true
-	}
-	for _, row := range theirs {
-		datesWithBars[row.Date] = true
-	}
 
-	// Session dates: candidate days in range that some side holds.
+	// Calendar sessions in range, never after the expected last session.
+	end := min(to, report.ExpectedLastSession)
 	start, errStart := time.Parse("2006-01-02", from)
-	end, errEnd := time.Parse("2006-01-02", to)
-	if errStart == nil && errEnd == nil {
-		for day := start; !day.After(end); day = day.AddDate(0, 0, 1) {
-			if !sessionDay(market, day) {
-				continue
-			}
-			date := day.Format("2006-01-02")
-			if datesWithBars[date] {
+	stop, errStop := time.Parse("2006-01-02", end)
+	if errStart == nil && errStop == nil {
+		for day := start; !day.After(stop); day = day.AddDate(0, 0, 1) {
+			if date := day.Format("2006-01-02"); sessions.TradingDay(date) {
 				report.SessionDates = append(report.SessionDates, date)
-			} else {
-				report.NonSessionDates = append(report.NonSessionDates, date)
 			}
 		}
 	}
@@ -249,9 +298,17 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 				report.Coverage.FillwireMissingByDate[date]++
 				note(Difference{Key: key, Kind: "fillwire_missing"})
 			}
-			if held {
+			switch {
+			case held:
 				report.Coverage.Stored++
-			} else {
+			case open[key]:
+				report.Coverage.StoredMissing++
+				report.Coverage.StoredMissingByDate[date]++
+				report.Coverage.BlockedByOpenRow++
+				if len(report.Coverage.BlockedByOpenRowKeys) < MaxDifferences {
+					report.Coverage.BlockedByOpenRowKeys = append(report.Coverage.BlockedByOpenRowKeys, key)
+				}
+			default:
 				report.Coverage.StoredMissing++
 				report.Coverage.StoredMissingByDate[date]++
 				if have {
@@ -270,7 +327,7 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 	sort.Strings(keys)
 	for _, key := range keys {
 		bar := mine[key]
-		settle, settleOK := Settle(market, bar.Date)
+		settle, settleOK := sessions.Settle(bar.Date)
 		mineConfirmed := settleOK && !bar.FetchStartedAt.IsZero() && !bar.FetchStartedAt.Before(settle)
 		if mineConfirmed {
 			report.FillwireConfirmed++
@@ -280,15 +337,14 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 		}
 		row, ok := theirs[key]
 		if !ok {
-			note(Difference{Key: key, Kind: "only_fillwire", FillwireSource: bar.Source, Confirmed: confirmedSide(mineConfirmed, false)})
+			kind := "only_fillwire"
+			if open[key] {
+				kind = "blocked_by_open_row"
+			}
+			note(Difference{Key: key, Kind: kind, FillwireSource: bar.Source, FillwireConfirmed: mineConfirmed})
 			continue
 		}
 		report.Matched++
-		received := row.IngestedAt
-		if row.FirstReceivedAt != nil {
-			received = *row.FirstReceivedAt
-		}
-		storedConfirmed := settleOK && !received.IsZero() && !received.Before(settle)
 		kind, fields := compareValues(bar, row.Bar)
 		switch kind {
 		case "exact":
@@ -312,7 +368,7 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 				label = "source_differs"
 			}
 			note(Difference{Key: key, Kind: label, Fields: fields, FillwireSource: bar.Source, StoredSource: row.Source,
-				Confirmed: confirmedSide(mineConfirmed, storedConfirmed)})
+				FillwireConfirmed: mineConfirmed, StoredConfirmed: "unknown"})
 		}
 	}
 	storedKeys := make([]string, 0, len(theirs))
@@ -326,14 +382,14 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 		if row.FirstReceivedAt != nil {
 			received = *row.FirstReceivedAt
 		}
-		if settle, ok := Settle(market, row.Date); ok && !received.IsZero() {
+		if settle, ok := sessions.Settle(row.Date); ok && !received.IsZero() {
 			storedLatency = append(storedLatency, received.Sub(settle).Seconds())
 			if !received.Before(settle) {
-				report.StoredConfirmed++
+				report.StoredReceivedAfterSettle++
 			}
 		}
 		if _, ok := mine[key]; !ok {
-			note(Difference{Key: key, Kind: "only_stored", StoredSource: row.Source})
+			note(Difference{Key: key, Kind: "only_stored", StoredSource: row.Source, StoredConfirmed: "unknown"})
 		}
 	}
 	report.LatencyStored = summarise(storedLatency)
@@ -351,33 +407,9 @@ func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stor
 	if report.Coverage.Expected == 0 {
 		report.Problems = append(report.Problems, "no expected bar in range: nothing was compared")
 	}
-	if !containsString(report.SessionDates, report.ExpectedLastSession) && report.ExpectedLastSession >= from && report.ExpectedLastSession <= to {
-		report.Problems = append(report.Problems, "expected last session "+report.ExpectedLastSession+" has no bar on either side (holiday?)")
-	}
 	report.QualityOK = report.RunStatus == "ok" && len(report.FailedTargets) == 0 &&
 		report.Coverage.FillwireMissing == 0 && report.Coverage.Expected > 0
 	return report
-}
-
-func confirmedSide(fillwire, stored bool) string {
-	switch {
-	case fillwire && stored:
-		return "both"
-	case fillwire:
-		return "fillwire"
-	case stored:
-		return "stored"
-	}
-	return "neither"
-}
-
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
 }
 
 // compareValues returns the weakest equality that holds for every value:

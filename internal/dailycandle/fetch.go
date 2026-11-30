@@ -89,9 +89,16 @@ const maxBody = 4 << 20
 // getJSON performs one GET and returns the body of a 2xx answer. 429 is
 // ErrRateLimited; any other status is ErrRefused. Redirects are not followed.
 func getJSON(ctx context.Context, client *http.Client, target string, header http.Header) ([]byte, int, error) {
+	body, status, _, err := getJSONRetry(ctx, client, target, header)
+	return body, status, err
+}
+
+// getJSONRetry is getJSON that also returns the Retry-After of a 429, as
+// delta-seconds or an HTTP-date; zero when absent or unreadable.
+func getJSONRetry(ctx context.Context, client *http.Client, target string, header http.Header) ([]byte, int, time.Duration, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, 0, ErrMalformed
+		return nil, 0, 0, ErrMalformed
 	}
 	for key, values := range header {
 		for _, value := range values {
@@ -109,22 +116,43 @@ func getJSON(ctx context.Context, client *http.Client, target string, header htt
 	response, err := httpClient.Do(request)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, 0, ctxErr
+			return nil, 0, 0, ctxErr
 		}
-		return nil, 0, ErrRefused
+		return nil, 0, 0, ErrRefused
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
-		return nil, response.StatusCode, ErrMalformed
+		return nil, response.StatusCode, 0, ErrMalformed
 	}
 	switch {
 	case response.StatusCode == http.StatusTooManyRequests:
-		return body, response.StatusCode, ErrRateLimited
+		return body, response.StatusCode, parseRetryAfter(response.Header.Get("Retry-After"), time.Now()), ErrRateLimited
 	case response.StatusCode < 200 || response.StatusCode > 299:
-		return body, response.StatusCode, ErrRefused
+		return body, response.StatusCode, 0, ErrRefused
 	}
-	return body, response.StatusCode, nil
+	return body, response.StatusCode, 0, nil
+}
+
+// parseRetryAfter reads a Retry-After header: delta-seconds or an HTTP-date
+// relative to now. Absent, negative or unreadable is zero.
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		if seconds > 0 {
+			return time.Duration(seconds) * time.Second
+		}
+		return 0
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if wait := when.Sub(now); wait > 0 {
+			return wait
+		}
+	}
+	return 0
 }
 
 // jsonText reads a JSON scalar as text: a string as is, a number in its

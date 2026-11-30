@@ -46,7 +46,13 @@ type StoredBar struct {
 	Bar
 	IngestedAt      time.Time  `json:"ingested_at"`
 	FirstReceivedAt *time.Time `json:"first_received_at"`
+	// Closed is crypto_candles_1d.is_closed; KR and US rows are always
+	// closed (nil means closed).
+	Closed *bool `json:"is_closed,omitempty"`
 }
+
+// IsClosed reports whether the stored row is a closed bar.
+func (s StoredBar) IsClosed() bool { return s.Closed == nil || *s.Closed }
 
 // Store is the database boundary.
 type Store interface {
@@ -276,11 +282,13 @@ func (s *PGStore) Rows(ctx context.Context, market Market, symbols []string, fro
 	var out []StoredBar
 	for rows.Next() {
 		stored := StoredBar{Bar: Bar{Market: market}}
+		var closed bool
 		if err := rows.Scan(&stored.Symbol, &stored.Partition, &stored.Date, &stored.Open, &stored.High,
 			&stored.Low, &stored.Close, &stored.AdjClose, &stored.Volume, &stored.Value, &stored.Source,
-			&stored.IngestedAt, &stored.FirstReceivedAt); err != nil {
+			&stored.IngestedAt, &stored.FirstReceivedAt, &closed); err != nil {
 			return nil, err
 		}
+		stored.Closed = &closed
 		out = append(out, stored)
 	}
 	return out, rows.Err()
@@ -300,6 +308,7 @@ type writePlan struct {
 	readWhere  string
 	readIdent  string
 	readValues string
+	readClosed string
 }
 
 type column struct {
@@ -323,6 +332,7 @@ var writePlans = map[Market]writePlan{
 		readWhere:  "t.symbol = ANY($1::text[])",
 		readIdent:  "t.symbol, t.venue",
 		readValues: "t.open::text, t.high::text, t.low::text, t.close::text, NULL::text, t.volume::text, t.value::text",
+		readClosed: "TRUE",
 	},
 	MarketUS: {
 		table:      "us_candles_1d",
@@ -333,6 +343,7 @@ var writePlans = map[Market]writePlan{
 		readWhere:  "t.symbol = ANY($1::text[])",
 		readIdent:  "t.symbol, t.exchange",
 		readValues: "t.open::text, t.high::text, t.low::text, t.close::text, t.adj_close::text, t.volume::text, t.value::text",
+		readClosed: "TRUE",
 	},
 	MarketCrypto: {
 		table:      "crypto_candles_1d",
@@ -340,9 +351,10 @@ var writePlans = map[Market]writePlan{
 		values:     []column{{"open", "numeric"}, {"high", "numeric"}, {"low", "numeric"}, {"close", "numeric"}, {"base_volume", "numeric"}, {"quote_volume", "numeric"}, {"is_closed", "boolean"}, {"source", "text"}},
 		precedence: cryptoPrecedence,
 		readFrom:   "public.crypto_candles_1d AS t JOIN public.crypto_instruments AS ci ON ci.id = t.instrument_id AND ci.venue = 'upbit' AND ci.product = 'spot'",
-		// Only closed rows: the Python crypto reader filters is_closed, so an
-		// open stored row is a gap, not a match.
-		readWhere:  "ci.venue_symbol = ANY($1::text[]) AND t.is_closed = TRUE",
+		// Every row, open ones included: an open row is a coverage gap that
+		// still occupies the key (compare reports it as blocked_by_open_row).
+		readWhere:  "ci.venue_symbol = ANY($1::text[])",
+		readClosed: "t.is_closed",
 		readIdent:  "ci.venue_symbol, 'upbit_' || lower(ci.quote_asset)",
 		readValues: "t.open::text, t.high::text, t.low::text, t.close::text, NULL::text, t.base_volume::text, COALESCE(t.quote_volume::text, '')",
 	},
@@ -426,10 +438,10 @@ ORDER BY 1`,
 }
 
 func (p writePlan) readSQL() string {
-	return fmt.Sprintf(`SELECT %s, to_char(t.time AT TIME ZONE 'UTC', 'YYYY-MM-DD'), %s, t.source, t.ingested_at, t.first_received_at
+	return fmt.Sprintf(`SELECT %s, to_char(t.time AT TIME ZONE 'UTC', 'YYYY-MM-DD'), %s, t.source, t.ingested_at, t.first_received_at, %s
 FROM %s
 WHERE %s AND t.time >= $2 AND t.time <= $3
-ORDER BY 1, 3`, p.readIdent, p.readValues, p.readFrom, p.readWhere)
+ORDER BY 1, 3`, p.readIdent, p.readValues, p.readClosed, p.readFrom, p.readWhere)
 }
 
 // args builds one text array per column.

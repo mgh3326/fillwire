@@ -165,9 +165,9 @@ func TestKRRunIsKISOnlyWithSameDayCutoff(t *testing.T) {
 	if summary.Write == nil || summary.Write.Inserted != 2 {
 		t.Fatalf("write %+v", summary.Write)
 	}
-	shadowFile, err := ReadShadow(&shadow)
-	if err != nil || len(shadowFile.Rows) != 2 || shadowFile.Rows[0].RunID != "run-1" {
-		t.Fatalf("shadow rows %+v err %v", shadowFile.Rows, err)
+	sink.Flush()
+	if lines := bytes.Count(shadow.Bytes(), []byte("\n")); lines != 2 || !bytes.Contains(shadow.Bytes(), []byte(`"run_id":"run-1"`)) {
+		t.Fatalf("shadow lines %d: %s", lines, shadow.String())
 	}
 }
 

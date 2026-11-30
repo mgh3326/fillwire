@@ -6,10 +6,10 @@
 //	fillwire daily-candles sync -market kr -mode write
 //	fillwire daily-candles compare -market kr -shadow kr.jsonl
 //
-// sync is off unless -mode is dry, shadow or write. With -out, each run
-// appends its bars and then one run record (attempted targets, failures,
-// status); compare reads one run (the last by default, or -run-id) so an
-// older observation never stands in for the newest. Exit codes follow
+// sync is off unless -mode is dry, shadow or write. With -out (a
+// directory), each run publishes its own file <market>-<run_id>.jsonl: its
+// bars, then its run record (attempted targets, failures, status). compare
+// reads one such file and judges it against the exchange calendar. Exit codes follow
 // scripts/sync_daily_candles.py: 0 every target synced, 3 partial (attention),
 // 1 job failed; 78 refuses a configuration. compare prints a quality report
 // and exits 0 when fillwire's run is complete (run ok, no failed target, every
@@ -30,6 +30,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -39,6 +40,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/dailycandle"
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/kisread"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/tokenfetch"
@@ -121,7 +123,7 @@ func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 	flags.SetOutput(stderr)
 	flags.StringVar(&opts.market, "market", "", "kr, us or crypto (one market per run)")
 	flags.StringVar(&opts.mode, "mode", string(dailycandle.ModeOff), "off (default), dry, shadow (JSONL) or write (database insert)")
-	flags.StringVar(&opts.out, "out", "", "append kept bars as JSONL (required for shadow; optional for write)")
+	flags.StringVar(&opts.out, "out", "", "existing directory for this run's JSONL file <market>-<run_id>.jsonl (required for shadow; optional for write)")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", DefaultDSNEnv, "environment variable holding the at_marketdata_writer DSN")
 	flags.StringVar(&opts.universe, "universe", "db", "db (active rows of the market's universe table) or none")
 	flags.StringVar(&opts.targets, "targets", "", "JSON {\"targets\":[{market,symbol,partition}]} unioned with the universe (held symbols)")
@@ -226,22 +228,46 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 	// interrupted occurrence is never mistaken for the previous good run.
 	runID := uuid.NewString()
 	startedAt := time.Now().UTC()
-	var sink *dailycandle.JSONLSink
+	// -out names a directory. Each run writes its own file with O_EXCL,
+	// <market>-<run_id>.jsonl.partial, and publishes it by fsync and rename
+	// to .jsonl when the run record is written. No two runs share a file or
+	// an offset, and a run that dies leaves only a .partial file, which
+	// compare refuses.
+	var (
+		sink      *dailycandle.JSONLSink
+		outFile   *os.File
+		partial   string
+		published string
+	)
 	if opts.out != "" {
-		file, err := os.OpenFile(opts.out, os.O_CREATE|os.O_RDWR, 0o644)
+		info, err := os.Stat(opts.out)
+		if err != nil || !info.IsDir() {
+			return refuse("-out must be an existing directory")
+		}
+		published = filepath.Join(opts.out, string(market)+"-"+runID+".jsonl")
+		partial = published + ".partial"
+		outFile, err = os.OpenFile(partial, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err != nil {
 			return refuse("JSONL output is not writable")
 		}
-		closers = append(closers, func() { file.Close() })
-		// Drop an unterminated fragment a failed earlier run left, then append.
-		if err := dailycandle.RepairTail(file); err != nil {
-			return refuse("JSONL output is not writable")
-		}
-		if _, err := file.Seek(0, io.SeekEnd); err != nil {
-			return refuse("JSONL output is not writable")
-		}
-		sink = dailycandle.NewJSONLSink(file, runID)
+		closers = append(closers, func() { outFile.Close() })
+		sink = dailycandle.NewJSONLSink(outFile, runID)
 		cfg.Sink = sink
+	}
+	publish := func(record dailycandle.RunRecord) error {
+		if err := sink.WriteRun(record); err != nil {
+			return err
+		}
+		if err := sink.Flush(); err != nil {
+			return err
+		}
+		if err := outFile.Sync(); err != nil {
+			return err
+		}
+		if err := outFile.Close(); err != nil {
+			return err
+		}
+		return os.Rename(partial, published)
 	}
 	finish := func(summary dailycandle.Summary, targets []dailycandle.Target, runErr error) int {
 		summary.RunID = runID
@@ -260,13 +286,13 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 			if runErr != nil {
 				record.JobError = dailycandle.ErrorClass(runErr)
 			}
-			err := sink.WriteRun(record)
-			if err == nil {
-				err = sink.Flush()
-			}
-			if err != nil && runErr == nil {
-				runErr = errors.New("JSONL flush failed")
+			if err := publish(record); err != nil {
+				if runErr == nil {
+					runErr = errors.New("JSONL output could not be published")
+				}
 				summary.Status = "failed"
+			} else {
+				summary.OutFile = published
 			}
 		}
 		encoded, _ := json.Marshal(summary)
@@ -490,8 +516,9 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 	flags := flag.NewFlagSet("daily-candles compare", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	marketFlag := flags.String("market", "", "kr, us or crypto")
-	shadow := flags.String("shadow", "", "fillwire JSONL from sync -out")
-	runID := flags.String("run-id", "", "sync run to compare (default: the file's last completed run of the market)")
+	shadow := flags.String("shadow", "", "one run's published JSONL file (the sync summary's out_file)")
+	runID := flags.String("run-id", "", "when given, must equal the file's run id")
+	calendarPath := flags.String("calendar", "", "exchange calendar JSON (market-tap format: kr_closed, us_closed, us_early_close); required for kr and us")
 	from := flags.String("from", "", "first bar date YYYY-MM-DD (default: the run's earliest bar)")
 	to := flags.String("to", "", "last bar date YYYY-MM-DD (default: the later of the run's latest bar and the expected last closed session)")
 	expectEmpty := flags.String("expect-empty", "", "comma-separated symbols expected to have no closed bar (exempt from coverage)")
@@ -504,20 +531,45 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
+	sessions := dailycandle.Sessions{Market: market}
+	if *calendarPath != "" {
+		data, err := os.ReadFile(*calendarPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "daily-candles: calendar unreadable")
+			return exitFailed
+		}
+		calendar, err := marketminute.LoadCalendar(data)
+		if err != nil {
+			fmt.Fprintf(stderr, "daily-candles: %v\n", err)
+			return exitFailed
+		}
+		sessions.Calendar = calendar
+	}
+	if err := sessions.Validate(); err != nil {
+		fmt.Fprintf(stderr, "daily-candles: %v (-calendar)\n", err)
+		return exitFailed
+	}
+	if strings.HasSuffix(*shadow, ".partial") {
+		fmt.Fprintln(stderr, "daily-candles: a .partial file is an unfinished run; it is never compared")
+		return exitFailed
+	}
 	file, err := os.Open(*shadow)
 	if err != nil {
 		fmt.Fprintln(stderr, "daily-candles: shadow file unreadable")
 		return exitFailed
 	}
-	parsed, err := dailycandle.ReadShadow(file)
+	run, bars, err := dailycandle.ReadRun(file)
 	file.Close()
 	if err != nil {
 		fmt.Fprintf(stderr, "daily-candles: %v\n", err)
 		return exitFailed
 	}
-	run, bars, err := parsed.Run(market, *runID)
-	if err != nil {
-		fmt.Fprintf(stderr, "daily-candles: %v\n", err)
+	if run.Market != market {
+		fmt.Fprintln(stderr, "daily-candles: the shadow file is another market's run")
+		return exitFailed
+	}
+	if *runID != "" && run.RunID != *runID {
+		fmt.Fprintln(stderr, "daily-candles: the shadow file is not run "+*runID)
 		return exitFailed
 	}
 	// The end defaults to the session the run should have reached, derived
@@ -525,7 +577,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 	// the newest session must not hide it by ending the range early.
 	first, last := *from, *to
 	if *to == "" {
-		last = dailycandle.ExpectedLastSession(market, run.StartedAt)
+		last = sessions.ExpectedLastSession(run.StartedAt)
 	}
 	for _, bar := range bars {
 		if *from == "" && (first == "" || bar.Date < first) {
@@ -578,7 +630,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 			exempt = append(exempt, symbol)
 		}
 	}
-	report := dailycandle.Compare(market, first, last, run, bars, stored, exempt)
+	report := dailycandle.Compare(sessions, first, last, run, bars, stored, exempt)
 	encoded, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Fprintln(stdout, string(encoded))
 	if !report.QualityOK {

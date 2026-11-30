@@ -2,11 +2,9 @@ package dailycandle
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"time"
 )
 
@@ -104,144 +102,98 @@ func (s *JSONLSink) WriteRun(record RunRecord) error {
 	return nil
 }
 
-// RepairTail truncates file after its last newline. A run that died in the
-// middle of a line (a full disk, a crash) leaves an unterminated fragment; the
-// next run would append to it and make the file unreadable. The fragment
-// belongs to a run without a closing record, which compare never selects.
-func RepairTail(file *os.File) error {
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	size := info.Size()
-	if size == 0 {
-		return nil
-	}
-	const block = 64 * 1024
-	buffer := make([]byte, block)
-	end := size
-	for end > 0 {
-		start := max(end-block, 0)
-		chunk := buffer[:end-start]
-		if _, err := file.ReadAt(chunk, start); err != nil {
-			return err
-		}
-		if index := bytes.LastIndexByte(chunk, '\n'); index >= 0 {
-			keep := start + int64(index) + 1
-			if keep == size {
-				return nil
-			}
-			return file.Truncate(keep)
-		}
-		end = start
-	}
-	return file.Truncate(0)
-}
-
 // Flush writes buffered lines.
 func (s *JSONLSink) Flush() error { return s.buffer.Flush() }
 
-// ShadowFile is a parsed JSONL file: bar lines and run records.
-type ShadowFile struct {
-	Rows []ShadowRow
-	Runs []RunRecord
-}
-
 var errShadowLine = errors.New("dailycandle: shadow line is neither a daily bar nor a run record")
 
-// ReadShadow reads a JSONL file. Blank lines are skipped; any other
-// unreadable line is an error, so a truncated file is not compared silently.
-func ReadShadow(r io.Reader) (ShadowFile, error) {
+// ErrNoRun reports a file without its completed run record (an interrupted
+// run, or chunks that do not add up): it is never compared.
+var ErrNoRun = errors.New("dailycandle: the shadow file holds no completed run")
+
+// ErrMixedRun reports a file with more than one run, or lines of another
+// run: a shadow file holds exactly one run.
+var ErrMixedRun = errors.New("dailycandle: the shadow file mixes runs")
+
+// ReadRun reads a per-run JSONL file: bar lines, chunk lines and exactly one
+// closing run record, all of one run_id. Any unreadable line is an error, so
+// a truncated file is never compared.
+func ReadRun(r io.Reader) (RunRecord, []Bar, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	var file ShadowFile
-	chunks := map[string]*runChunk{}
+	var (
+		record  *RunRecord
+		bars    []Bar
+		runIDs  = map[string]bool{}
+		targets []Target
+		failed  []Failure
+	)
 	for scanner.Scan() {
 		raw := scanner.Bytes()
 		if len(raw) == 0 {
 			continue
 		}
 		var probe struct {
-			Kind string `json:"kind"`
+			Kind  string `json:"kind"`
+			RunID string `json:"run_id"`
 		}
-		if err := json.Unmarshal(raw, &probe); err != nil {
-			return ShadowFile{}, errShadowLine
+		if err := json.Unmarshal(raw, &probe); err != nil || probe.RunID == "" {
+			return RunRecord{}, nil, errShadowLine
 		}
+		runIDs[probe.RunID] = true
 		switch probe.Kind {
 		case "run_targets", "run_failures":
 			var chunk runChunk
-			if err := json.Unmarshal(raw, &chunk); err != nil || chunk.RunID == "" {
-				return ShadowFile{}, errShadowLine
+			if err := json.Unmarshal(raw, &chunk); err != nil {
+				return RunRecord{}, nil, errShadowLine
 			}
-			if chunks[chunk.RunID] == nil {
-				chunks[chunk.RunID] = &runChunk{}
-			}
-			chunks[chunk.RunID].Targets = append(chunks[chunk.RunID].Targets, chunk.Targets...)
-			chunks[chunk.RunID].FailedSymbols = append(chunks[chunk.RunID].FailedSymbols, chunk.FailedSymbols...)
-			continue
+			targets = append(targets, chunk.Targets...)
+			failed = append(failed, chunk.FailedSymbols...)
 		case "run":
-			var record RunRecord
-			if err := json.Unmarshal(raw, &record); err != nil || record.RunID == "" {
-				return ShadowFile{}, errShadowLine
+			if record != nil {
+				return RunRecord{}, nil, ErrMixedRun
 			}
-			if _, err := ParseMarket(string(record.Market)); err != nil {
-				return ShadowFile{}, errShadowLine
+			var closing RunRecord
+			if err := json.Unmarshal(raw, &closing); err != nil {
+				return RunRecord{}, nil, errShadowLine
 			}
-			collected := chunks[record.RunID]
-			if collected == nil {
-				collected = &runChunk{}
+			if _, err := ParseMarket(string(closing.Market)); err != nil {
+				return RunRecord{}, nil, errShadowLine
 			}
-			if len(collected.Targets) != record.TargetsTotal || len(collected.FailedSymbols) != record.FailedCount {
-				// The chunks do not add up: the run is not complete.
-				continue
+			record = &closing
+		case "":
+			var row ShadowRow
+			if err := json.Unmarshal(raw, &row); err != nil {
+				return RunRecord{}, nil, errShadowLine
 			}
-			record.Targets, record.FailedSymbols = collected.Targets, collected.FailedSymbols
-			if record.Targets == nil {
-				record.Targets = []Target{}
+			if _, err := ParseMarket(string(row.Market)); err != nil || row.Symbol == "" || row.Date == "" {
+				return RunRecord{}, nil, errShadowLine
 			}
-			if record.FailedSymbols == nil {
-				record.FailedSymbols = []Failure{}
-			}
-			file.Runs = append(file.Runs, record)
-			continue
+			bars = append(bars, row.Bar)
+		default:
+			return RunRecord{}, nil, errShadowLine
 		}
-		var row ShadowRow
-		if err := json.Unmarshal(raw, &row); err != nil || probe.Kind != "" {
-			return ShadowFile{}, errShadowLine
-		}
-		if _, err := ParseMarket(string(row.Market)); err != nil || row.Symbol == "" || row.Date == "" || row.RunID == "" {
-			return ShadowFile{}, errShadowLine
-		}
-		file.Rows = append(file.Rows, row)
 	}
-	return file, scanner.Err()
-}
-
-// ErrNoRun reports a file without a completed run of the market (or of the
-// requested id): bars without their run record are not compared.
-var ErrNoRun = errors.New("dailycandle: the shadow file has no completed run to compare")
-
-// Run selects one completed run of market: runID when given, otherwise the
-// last run record of that market in the file. It returns the run and only
-// that run's bars, so an older observation of the same key never stands in
-// for the newest one.
-func (f ShadowFile) Run(market Market, runID string) (RunRecord, []Bar, error) {
-	var selected *RunRecord
-	for index := range f.Runs {
-		run := &f.Runs[index]
-		if run.Market != market || (runID != "" && run.RunID != runID) {
-			continue
-		}
-		selected = run
+	if err := scanner.Err(); err != nil {
+		return RunRecord{}, nil, err
 	}
-	if selected == nil {
+	if len(runIDs) > 1 {
+		return RunRecord{}, nil, ErrMixedRun
+	}
+	if record == nil || len(targets) != record.TargetsTotal || len(failed) != record.FailedCount {
 		return RunRecord{}, nil, ErrNoRun
 	}
-	var bars []Bar
-	for _, row := range f.Rows {
-		if row.RunID == selected.RunID && row.Market == market {
-			bars = append(bars, row.Bar)
+	for _, bar := range bars {
+		if bar.Market != record.Market {
+			return RunRecord{}, nil, ErrMixedRun
 		}
 	}
-	return *selected, bars, nil
+	record.Targets, record.FailedSymbols = targets, failed
+	if record.Targets == nil {
+		record.Targets = []Target{}
+	}
+	if record.FailedSymbols == nil {
+		record.FailedSymbols = []Failure{}
+	}
+	return *record, bars, nil
 }

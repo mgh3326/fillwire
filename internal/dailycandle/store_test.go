@@ -1,11 +1,9 @@
 package dailycandle
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,58 +193,16 @@ func TestJobWideDBFailureClassification(t *testing.T) {
 	}
 }
 
-// The compare read sees only closed crypto rows, as the Python reader does.
-func TestCryptoCompareReadsClosedRowsOnly(t *testing.T) {
-	if sql := writePlans[MarketCrypto].readSQL(); !strings.Contains(sql, "t.is_closed = TRUE") {
-		t.Fatalf("crypto compare read includes open rows:\n%s", sql)
+// The compare read returns open crypto rows too, with is_closed, so compare
+// can report a key an open row blocks; KR and US rows are always closed.
+func TestCompareReadCarriesIsClosed(t *testing.T) {
+	crypto := writePlans[MarketCrypto].readSQL()
+	if strings.Contains(crypto, "is_closed = TRUE") || !strings.Contains(crypto, "t.first_received_at, t.is_closed") {
+		t.Fatalf("crypto compare read:\n%s", crypto)
 	}
-}
-
-// A fragment left by a run that died mid-line is dropped before the next run
-// appends, so the file stays readable and earlier complete runs stay usable.
-func TestRepairTailDropsAnUnterminatedFragment(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "kr.jsonl")
-	var good bytes.Buffer
-	sink := NewJSONLSink(&good, "good")
-	target := kr("005930")
-	if err := sink.WriteBars(bars(target, SourceKIS, "2026-11-27")); err != nil {
-		t.Fatal(err)
-	}
-	if err := sink.WriteRun(RunRecord{Market: MarketKR, Status: "ok", Targets: []Target{target}}); err != nil || sink.Flush() != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, append(good.Bytes(), []byte(`{"market":"kr","symbol":"0059`)...), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.OpenFile(path, os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	if err := RepairTail(file); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.Seek(0, io.SeekEnd); err != nil {
-		t.Fatal(err)
-	}
-	next := NewJSONLSink(file, "next")
-	if err := next.WriteRun(RunRecord{Market: MarketKR, Status: "ok", Targets: []Target{target}}); err != nil || next.Flush() != nil {
-		t.Fatal(err)
-	}
-	data, _ := os.ReadFile(path)
-	parsed, err := ReadShadow(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("file unreadable after repair: %v", err)
-	}
-	if run, bars, err := parsed.Run(MarketKR, "good"); err != nil || len(bars) != 1 || run.RunID != "good" {
-		t.Fatalf("good run %+v %v", run, err)
-	}
-	// A terminated file is left as it is.
-	before := len(data)
-	if err := RepairTail(file); err != nil {
-		t.Fatal(err)
-	}
-	if info, _ := file.Stat(); info.Size() != int64(before) {
-		t.Fatalf("a clean file was truncated to %d", info.Size())
+	for _, market := range []Market{MarketKR, MarketUS} {
+		if sql := writePlans[market].readSQL(); !strings.Contains(sql, "t.first_received_at, TRUE") {
+			t.Fatalf("%s compare read:\n%s", market, sql)
+		}
 	}
 }
