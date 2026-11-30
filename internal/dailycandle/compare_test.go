@@ -171,6 +171,27 @@ func TestBlockedRowsCountForExemptTargets(t *testing.T) {
 	}
 }
 
+// A bucket that closed during the run (the 09:00 KST rollover) is after the
+// run-start cutoff, so it is not an expected session; its candle's key held
+// by an open row is still blocked, counted once.
+func TestBlockedRowsIncludeBucketsClosedDuringTheRun(t *testing.T) {
+	fresh := crypto("KRW-NEW")
+	mine := bars(fresh, SourceUpbit, "2026-11-28", "2026-11-29")
+	open := false
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	rows := []StoredBar{stored(mine[0], at), {Bar: mine[1], IngestedAt: at, Closed: &open}}
+	run := okRun(fresh)
+	run.StartedAt = time.Date(2026, 11, 29, 23, 59, 0, 0, time.UTC) // 08:59 KST 11-30: 11-29 still open
+	report := Compare(sessionsFor(t, MarketCrypto), "2026-11-28", "2026-11-29", run, mine, rows, []string{"KRW-NEW"})
+	if strings.Join(report.SessionDates, ",") != "2026-11-28" {
+		t.Fatalf("sessions %v: coverage must keep the run-start cutoff", report.SessionDates)
+	}
+	if report.Coverage.BlockedByOpenRow != 1 || len(report.Coverage.BlockedByOpenRowKeys) != 1 ||
+		report.Coverage.BlockedByOpenRowKeys[0] != "KRW-NEW|upbit_krw|2026-11-29" {
+		t.Fatalf("blocked %+v", report.Coverage)
+	}
+}
+
 // The US settle is the calendar's close: 13:00 ET on 2026-11-27, so a 14:00
 // ET fetch is an hour after settle and confirmed.
 func TestCompareUsesTheEarlyClose(t *testing.T) {

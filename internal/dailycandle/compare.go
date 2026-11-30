@@ -281,6 +281,24 @@ func Compare(sessions Sessions, from, to string, run RunRecord, fillwire []Bar, 
 	for _, bar := range mine {
 		withBars[bar.Symbol+"|"+bar.Partition] = true
 	}
+	// blocked counts a key held by an open crypto row once. Keys come from the
+	// expected sessions of every attempted target and from every bar fillwire
+	// fetched in range: a bucket that closed during the run lies after the
+	// run-start cutoff but is still a candle an INSERT would skip.
+	blockedSeen := map[string]bool{}
+	blocked := func(key string) {
+		if !open[key] || blockedSeen[key] {
+			return
+		}
+		blockedSeen[key] = true
+		report.Coverage.BlockedByOpenRow++
+		if len(report.Coverage.BlockedByOpenRowKeys) < MaxDifferences {
+			report.Coverage.BlockedByOpenRowKeys = append(report.Coverage.BlockedByOpenRowKeys, key)
+		}
+	}
+	for key := range mine {
+		blocked(key)
+	}
 	for _, target := range run.Targets {
 		if !withBars[target.Symbol+"|"+target.Partition] {
 			report.TargetsWithoutBars = append(report.TargetsWithoutBars, target.Symbol)
@@ -290,13 +308,7 @@ func Compare(sessions Sessions, from, to string, run RunRecord, fillwire []Bar, 
 		// cutover check on blocked keys must see every key an INSERT would
 		// skip.
 		for _, date := range report.SessionDates {
-			key := target.Symbol + "|" + target.Partition + "|" + date
-			if open[key] {
-				report.Coverage.BlockedByOpenRow++
-				if len(report.Coverage.BlockedByOpenRowKeys) < MaxDifferences {
-					report.Coverage.BlockedByOpenRowKeys = append(report.Coverage.BlockedByOpenRowKeys, key)
-				}
-			}
+			blocked(target.Symbol + "|" + target.Partition + "|" + date)
 		}
 		if exempt[target.Symbol] {
 			continue
