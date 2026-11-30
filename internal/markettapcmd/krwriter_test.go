@@ -101,7 +101,7 @@ func TestKRWriterShadowFromTargetsURL(t *testing.T) {
 	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930","000660"],"nxt_eligible":["005930"],"targets_tiers":[]}`)
 	out := filepath.Join(f.dir, "shadow.jsonl")
 	code, _, stderr := f.run(t, "-kr-writer", "shadow", "-kr-writer-out", out,
-		"-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
+		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
 	if code != 0 {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
@@ -162,7 +162,7 @@ func TestKRWriterDryWithStaticTargetsWritesNothing(t *testing.T) {
 func TestKRWriterWithoutNXTSourceReadsKRXOnly(t *testing.T) {
 	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"]}`)
 	code, _, stderr := f.run(t, "-kr-writer", "dry",
-		"-targets-url", f.at.URL+"/targets", "-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
+		"-kr-targets-url", f.at.URL+"/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
 	if code != 0 || !strings.Contains(stderr, `\"nxt_source\":\"unavailable\"`) {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
@@ -177,7 +177,7 @@ func TestKRWriterTargetsFailureExitsOnce(t *testing.T) {
 	f := newKRFixture(t, `{}`)
 	t.Setenv("FILLWIRE_TEST_TARGETS_TOKEN", "wrong")
 	code, _, stderr := f.run(t, "-kr-writer", "dry",
-		"-targets-url", f.at.URL+"/targets", "-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
+		"-kr-targets-url", f.at.URL+"/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
 	if code != 1 || !strings.Contains(stderr, "status 401") || strings.Contains(stderr, "denied") {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
@@ -202,13 +202,15 @@ func TestKRWriterConfigurationRefusals(t *testing.T) {
 		want string
 	}{
 		{"unknown mode", []string{"-targets", kr, "-kr-writer", "live"}, 2, "usage"},
-		{"targets url without writer", []string{"-targets-url", "https://at.example.invalid/t", "-out", filepath.Join(dir, "o")}, 2, "KR writer only"},
-		{"both target sources", []string{"-targets", kr, "-targets-url", "https://at.example.invalid/t", "-kr-writer", "dry"}, 2, "usage"},
+		{"kr targets url without writer", []string{"-kr-targets-url", "https://at.example.invalid/t", "-out", filepath.Join(dir, "o")}, 2, "KR writer only"},
+		{"both target sources", []string{"-targets", kr, "-kr-targets-url", "https://at.example.invalid/t", "-kr-writer", "dry"}, 2, "usage"},
+		{"with the US targets url", []string{"-targets-url", "https://at.example.invalid/t", "-kr-writer", "dry"}, ExitConfiguration, "-db-writer, -targets-url"},
+		{"with the US writer", []string{"-targets", kr, "-kr-writer", "dry", "-db-writer", "dry"}, ExitConfiguration, "-db-writer, -targets-url"},
 		{"write without dsn", []string{"-targets", kr, "-kr-writer", "write"}, ExitConfiguration, "-kr-writer-dsn-env"},
 		{"dsn env unset", []string{"-targets", kr, "-kr-writer", "write", "-kr-writer-dsn-env", "FILLWIRE_TEST_EMPTY"}, ExitConfiguration, "unset"},
 		{"shadow without out", []string{"-targets", kr, "-kr-writer", "shadow"}, ExitConfiguration, "-kr-writer-out"},
 		{"out without shadow", []string{"-targets", kr, "-kr-writer", "dry", "-kr-writer-out", filepath.Join(dir, "x")}, ExitConfiguration, "only for"},
-		{"plaintext remote targets", []string{"-targets-url", "http://at.example.invalid/t", "-kr-writer", "dry"}, ExitConfiguration, "https"},
+		{"plaintext remote targets", []string{"-kr-targets-url", "http://at.example.invalid/t", "-kr-writer", "dry"}, ExitConfiguration, "https"},
 		{"US target", []string{"-targets", us, "-kr-writer", "dry"}, ExitConfiguration, "KR targets only"},
 		{"with US day market", []string{"-targets", kr, "-kr-writer", "dry", "-us-day-market"}, ExitConfiguration, "us-day-market"},
 		{"NTX file target without eligibility source", []string{"-targets", ntx, "-kr-writer", "dry"}, ExitConfiguration, "nxt_eligible"},

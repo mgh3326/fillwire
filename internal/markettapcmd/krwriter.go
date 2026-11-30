@@ -56,12 +56,12 @@ func validateKRWriterOptions(opts *options, mode krcandles.Mode) error {
 	if opts.krWriterDSNEnv != "" && os.Getenv(opts.krWriterDSNEnv) == "" {
 		return errors.New("the -kr-writer-dsn-env environment variable is unset")
 	}
-	if opts.targetsURL != "" {
-		if err := krcandles.ValidateTargetsURL(opts.targetsURL); err != nil {
+	if opts.krTargetsURL != "" {
+		if err := krcandles.ValidateTargetsURL(opts.krTargetsURL); err != nil {
 			return err
 		}
-		if opts.targetsTokenEnv != "" && os.Getenv(opts.targetsTokenEnv) == "" {
-			return errors.New("the -targets-token-env environment variable is unset")
+		if opts.krTargetsTokenEnv != "" && os.Getenv(opts.krTargetsTokenEnv) == "" {
+			return errors.New("the -kr-targets-token-env environment variable is unset")
 		}
 	}
 	return nil
@@ -70,9 +70,9 @@ func validateKRWriterOptions(opts *options, mode krcandles.Mode) error {
 // newKRWriter builds the writer. A wrong database role is a configuration
 // error (exit 78); a failed connection is a run failure (exit 1).
 func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calendar *marketminute.Calendar) (*krWriter, int, error) {
-	w := &krWriter{mode: mode, targetsURL: opts.targetsURL, targetsHeader: opts.targetsTokenHeader}
-	if opts.targetsTokenEnv != "" {
-		w.targetsToken = os.Getenv(opts.targetsTokenEnv)
+	w := &krWriter{mode: mode, targetsURL: opts.krTargetsURL, targetsHeader: opts.krTargetsTokenHeader}
+	if opts.krTargetsTokenEnv != "" {
+		w.targetsToken = os.Getenv(opts.krTargetsTokenEnv)
 	}
 	if opts.krWriterDSNEnv != "" {
 		pool, err := krcandles.OpenPool(ctx, os.Getenv(opts.krWriterDSNEnv), opts.krWriterRole)

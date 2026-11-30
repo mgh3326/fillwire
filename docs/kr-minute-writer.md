@@ -39,7 +39,7 @@ fillwire 가 `research.kr_candles_1m` 에 직접 씁니다. 기존 auto_trader P
 | `off` (기본) | 아무 것도 만들지 않음 |
 | `dry` | 검사·집계만, 쓰기 없음 |
 | `shadow` | write 모드가 넣을 행(표 열 순서 + `retrieved_at`, `batch_id`)을 JSONL 로 추가 기록 |
-| `write` | Postgres 에 기록. DSN 은 환경변수 이름으로만 받으며, 접속한 `current_user` 가 역할(기본 `at_marketdata_writer`, hk 7488)과 다르면 기동을 거부(exit 78) |
+| `write` | Postgres 에 기록. DSN 은 환경변수 이름으로만 받습니다. 연결마다 `SET ROLE at_marketdata_writer`(hk 7488 의 NOLOGIN 그룹) 후 `current_user` 를 확인하고, 로그인이 그 그룹의 구성원이 아니면 기동을 거부(exit 78) |
 
 DSN·토큰 값은 로그에 남지 않습니다. 오류는 분류어(`refused`, `write_failed`)로만 보고합니다.
 
@@ -47,8 +47,8 @@ DSN·토큰 값은 로그에 남지 않습니다. 오류는 분류어(`refused`,
 
 ```sh
 market-tap -enabled -kr-writer write \
-  -targets-url https://auto-trader.example/trading/api/research-minutes/targets \
-  -targets-token-env RESEARCH_MINUTES_INGEST_TOKEN \
+  -kr-targets-url https://auto-trader.example/trading/api/research-minutes/targets \
+  -kr-targets-token-env RESEARCH_MINUTES_INGEST_TOKEN \
   -kr-writer-dsn-env AT_MARKETDATA_WRITER_DSN \
   -calendar /etc/fillwire/market-tap-calendar.json \
   -token-redis rediss://redis.example.invalid:6380/0
@@ -59,16 +59,19 @@ market-tap -enabled -kr-writer write \
 | `-kr-writer` | `off` | `off`/`dry`/`shadow`/`write` |
 | `-kr-writer-out` | — | shadow JSONL 경로(shadow 에서만, 필수) |
 | `-kr-writer-dsn-env` | — | DSN 환경변수 이름. write 필수, 다른 모드에선 `nxt_eligible` 조회용 |
-| `-kr-writer-role` | `at_marketdata_writer` | DSN 이 접속해야 하는 역할 |
-| `-targets-url` | — | AT `GET …/research-minutes/targets`. 폴마다 `?market=kr` 로 다시 읽음. `-targets` 와 택일 |
-| `-targets-token-env` / `-targets-token-header` | — / `X-Research-Minutes-Ingest-Token` | 대상 토큰 |
+| `-kr-writer-role` | `at_marketdata_writer` | 모든 연결이 `SET ROLE` 로 쓰는 그룹 역할. hk 7488 계약대로 DSN 의 로그인은 이 NOLOGIN 그룹의 구성원이어야 하며, 아니면 기동 거부(exit 78) |
+| `-kr-targets-url` | — | AT `GET …/research-minutes/targets`. 폴마다 `?market=kr` 로 다시 읽음. `-targets` 와 택일 |
+| `-kr-targets-token-env` / `-kr-targets-token-header` | — / `X-Research-Minutes-Ingest-Token` | 대상 토큰 |
 
 - 대상은 AT 응답의 `targeted_symbols` 순서대로 종목마다 KRX, 그리고 `nxt_eligible` 이면 NTX 를 읽습니다
   (Python `collect` 의 계획과 같음). `nxt_eligible` 은 응답에 키가 있으면 그것을, 없으면 DSN 으로
   `public.kr_symbol_universe` 를 조회합니다(hk 7488 역할에 SELECT 권한, ESC 답변 Q1 A). 둘 다 없으면 NTX 를
   읽지 않고 `nxt_source: unavailable` 로 보고합니다.
 - 응답의 `backfill`(장중 신규 종목의 이전 페이지) 은 아직 읽지 않고 `backfill_skipped` 로 셉니다.
-- KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-us-day-market` 을 함께 주면 기동을 거부합니다.
+- KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-db-writer`(US 기록기)·`-targets-url`(US 대상)·`-us-day-market`
+  을 함께 주면 기동을 거부합니다. 한 프로세스는 한 시장만 씁니다.
+- `-targets` 파일의 NTX 대상도 폴마다 `nxt_eligible` 을 DSN 으로 확인해, 해당하지 않으면 NX 를 읽지 않습니다.
+  파일에 NTX 대상이 있는데 `-kr-writer-dsn-env` 가 없으면 기동을 거부합니다.
 - 각 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음).
 - 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
   `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
@@ -96,13 +99,15 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 
 - 시작 KST 09:01–15:18 의 `KRX_REGULAR` 봉만 씁니다. 동시호가 분(08:59–09:00, 15:19–15:30)과 시간외는
   REST 가 씁니다.
-- `value` 는 봉 마지막 체결의 `ACML_TR_PBMN` 에서 사슬 직전 체결의 값을 뺀 값이며, 어느 쪽이든 정수가 아니면
-  `NULL` 입니다.
+- 체결 시각은 레코드의 `BSOP_DATE`(영업일)와 `STCK_CNTG_HOUR` 입니다. 날짜가 없거나 수신 KST 날짜와 다르면
+  (이전 세션 재전송 등) 사슬을 버립니다.
+- `value` 는 봉 마지막 체결의 `ACML_TR_PBMN` 에서 사슬 직전 체결의 값을 뺀 값입니다. 직전 체결을 포함해 봉의
+  어느 체결이라도 값이 정수가 아니거나 앞 체결보다 작아지면 `NULL` 입니다(OHLCV 는 기록).
 - 웹소켓 수신 경로는 막히지 않습니다. 완성된 봉은 크기 4096 의 큐로 가고 가득 차면 버리고 셉니다. 쓰기는
   봉 시작 + 1분 + 10초 이후에 따로 돕니다.
 - 같은 분을 REST 와 웹소켓이 모두 쓰면 먼저 쓴 쪽이 남습니다(`ON CONFLICT DO NOTHING`).
-- 분봉을 시작하지 못하면(역할 불일치, 달력 읽기 실패, DB 접속 실패) 오류 로그를 남기고 분봉만 끈 채
-  기록기는 그대로 돕니다. 모듈이 다시 시작될 때 다시 시도합니다.
+- 분봉 설정이 잘못되었거나 분봉을 시작하지 못하면(키 누락, 역할 불일치, 달력 읽기 실패, DB 접속 실패) 오류
+  로그를 남기고 분봉만 끈 채 기록기와 공유 구독 예산은 그대로 돕니다. 모듈이 다시 시작될 때 다시 시도합니다.
 
 ## 비교: `kr-minute-compare`
 
