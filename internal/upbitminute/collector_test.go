@@ -111,7 +111,7 @@ func TestReconnectRecoversPartialMinuteAndSkipsNoTrade(t *testing.T) {
 	ctx := t.Context()
 	state := marketProgress{next: from}
 	sample := state.collect(&s, "KRW-BTC", until, until.Add(closeMargin))
-	req, ok := nextRESTRequest(map[string]*marketProgress{"KRW-BTC": &state}, []string{"KRW-BTC"}, "", sample)
+	req, ok := nextRESTRequest(map[string]*marketProgress{"KRW-BTC": &state}, []string{"KRW-BTC"}, "", sample, false)
 	if !ok || req.verify {
 		t.Fatal("expected recovery before verification")
 	}
@@ -405,5 +405,54 @@ func TestSocketReceiptUsesMaterializationClock(t *testing.T) {
 	if !hasTrades || first.ReceivedAt.Before(before) || first.ReceivedAt.After(time.Now()) ||
 		first.ReceivedAt != retry.ReceivedAt {
 		t.Fatalf("receipt used stale tick or changed on retry: %s, %s", first.ReceivedAt, retry.ReceivedAt)
+	}
+}
+
+func TestReconnectWithLaggingClockRecoversOpeningMinute(t *testing.T) {
+	from := fixtureMinute
+	s := tradeStream{buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}, "KRW-XRP": {}}}
+	opening := tradeForRESTMinute(t, from)
+	opening.stamp = from.Add(400 * time.Millisecond).UnixMilli()
+	opening.received = from.Add(-600 * time.Millisecond)
+	if err := s.add(opening); err != nil {
+		t.Fatal(err)
+	}
+	proof := from.Add(time.Minute + closeMargin)
+	s.confirmProbe(proof)
+	for _, market := range []string{"KRW-BTC", "KRW-XRP"} {
+		recoverTo, _, hasTrades, awaiting := s.snapshot(market, from, proof)
+		if recoverTo != from.Add(time.Minute) || hasTrades || awaiting {
+			t.Errorf("%s certified its reconnect minute: recover to %s, has trades %v, awaiting %v",
+				market, recoverTo, hasTrades, awaiting)
+		}
+	}
+	// The bound covers only the potentially partial minute.
+	next := from.Add(time.Minute)
+	proof = next.Add(time.Minute + closeMargin)
+	s.confirmProbe(proof)
+	recoverTo, _, hasTrades, awaiting := s.snapshot("KRW-XRP", next, proof)
+	if recoverTo != next || hasTrades || awaiting {
+		t.Fatalf("next quiet minute should be certified by the socket: %s, %v, %v", recoverTo, hasTrades, awaiting)
+	}
+}
+
+func TestRESTSchedulerSamplesDespitePersistentRecoveryGap(t *testing.T) {
+	from := fixtureMinute
+	window := minuteWindow{from, from.Add(time.Minute)}
+	states := map[string]*marketProgress{"KRW-BTC": {gaps: []minuteWindow{window}}}
+	names := []string{"KRW-BTC"}
+	sample := &restRequest{market: "KRW-ETH", window: window, verify: true}
+	first, ok := nextRESTRequest(states, names, "", sample, false)
+	if !ok || first.verify || first.market != "KRW-BTC" {
+		t.Fatalf("expected first turn to recover the gap, got %+v", first)
+	}
+	// The gap failed, so its state and the waiting sample are unchanged.
+	second, ok := nextRESTRequest(states, names, first.market, sample, !first.verify)
+	if !ok || !second.verify || second.market != "KRW-ETH" {
+		t.Fatalf("expected next turn to sample the healthy market, got %+v", second)
+	}
+	third, ok := nextRESTRequest(states, names, first.market, sample, !second.verify)
+	if !ok || third.verify || third.market != "KRW-BTC" {
+		t.Fatalf("verification should yield the next turn to recovery, got %+v", third)
 	}
 }

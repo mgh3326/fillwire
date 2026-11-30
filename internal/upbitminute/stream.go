@@ -22,14 +22,12 @@ type tradeStream struct {
 func (s *tradeStream) add(t trade) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.since.IsZero() {
-		s.since = t.received
-	}
 	stamp := time.UnixMilli(t.stamp).UTC()
 	at := stamp.Truncate(time.Minute)
 	// Allow a small exchange/local skew across a minute boundary. A larger
 	// future skew invalidates this connection's unsettled coverage immediately.
-	if stamp.After(t.received.Add(5 * time.Second)) {
+	latestExchangeTime := t.received.Add(maxExchangeLead)
+	if stamp.After(latestExchangeTime) {
 		s.since, s.confirmedAt = time.Time{}, time.Time{}
 		return errors.New("Upbit trade timestamp is too far ahead of the receive clock")
 	}
@@ -40,6 +38,11 @@ func (s *tradeStream) add(t trade) error {
 	if !ok {
 		return errors.New("Upbit sent a trade for an unsubscribed pair")
 	}
+	if s.since.IsZero() {
+		// The subscription might have begun as late as this bound in
+		// exchange time. Recover any minute it could have joined midway.
+		s.since = latestExchangeTime
+	}
 	b := buckets[at]
 	if b == nil {
 		b = &bucket{}
@@ -49,7 +52,10 @@ func (s *tradeStream) add(t trade) error {
 	return nil
 }
 
-const wsRetention = 5 * time.Minute
+const (
+	wsRetention     = 5 * time.Minute
+	maxExchangeLead = 5 * time.Second
+)
 
 func (s *tradeStream) prune(now time.Time) {
 	s.mu.Lock()

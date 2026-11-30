@@ -82,7 +82,7 @@ func (c collector) run(ctx context.Context) error {
 	selectionClient := *c.public
 	requests, results, stopREST := startREST(ctx, c.public.candles)
 	defer stopREST()
-	var restBusy bool
+	var restBusy, preferVerification bool
 	var lastMarket string
 	var verification *restRequest
 	var nextRefresh time.Time
@@ -149,12 +149,13 @@ func (c collector) run(ctx context.Context) error {
 		}
 		stream.prune(now)
 		if !restBusy {
-			if req, ok := nextRESTRequest(progress, names, lastMarket, verification); ok {
+			if req, ok := nextRESTRequest(progress, names, lastMarket, verification, preferVerification); ok {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case requests <- req:
 					restBusy = true
+					preferVerification = !req.verify
 					if req.verify {
 						verification = nil
 					} else {
@@ -213,7 +214,12 @@ func minuteCeil(t time.Time) time.Time {
 	return at
 }
 
-func nextRESTRequest(states map[string]*marketProgress, names []string, after string, verification *restRequest) (restRequest, bool) {
+func nextRESTRequest(states map[string]*marketProgress, names []string, after string, verification *restRequest, preferVerification bool) (restRequest, bool) {
+	// Give a waiting sample the turn after recovery, even if the last gap
+	// request failed and the same gap remains pending.
+	if preferVerification && verification != nil {
+		return *verification, true
+	}
 	slices.Sort(names)
 	i, found := slices.BinarySearch(names, after)
 	if found {
