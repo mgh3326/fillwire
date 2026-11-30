@@ -21,10 +21,14 @@ type Config struct {
 	Sink    Sink
 	Dial    DialFunc
 	// Retry is how often bars whose write failed are written again.
-	Retry  time.Duration
-	Now    func() time.Time
-	Sleep  func(context.Context, time.Duration) error
-	Logger *slog.Logger
+	Retry time.Duration
+	// DrainTimeout bounds the whole shutdown drain, so a write blocked on a
+	// lock cannot hang shutdown; keep it below the supervisor's stop grace
+	// period so the incomplete-drain error is reported before a kill.
+	DrainTimeout time.Duration
+	Now          func() time.Time
+	Sleep        func(context.Context, time.Duration) error
+	Logger       *slog.Logger
 }
 
 // Stats are cumulative counters of one run.
@@ -69,6 +73,9 @@ func NewRunner(cfg Config) (*Runner, error) {
 	}
 	if cfg.Retry <= 0 {
 		cfg.Retry = 30 * time.Second
+	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 8 * time.Second
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -284,10 +291,15 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
+// ErrIncompleteDrain reports bars still unwritten when shutdown ended.
+var ErrIncompleteDrain = errors.New("binancebars: shutdown left bars unwritten")
+
 // drain runs after the streams have stopped. It writes the held bars (a
 // write cut short by shutdown and a bar a stream could not hand off
-// included) and the bars still queued, in acknowledged chunks, and returns
-// any write error so a failed final write is not reported as success.
+// included) and the bars still queued, in acknowledged chunks, all within
+// one DrainTimeout. Any bar left unwritten (a failed write or the deadline)
+// is reported as ErrIncompleteDrain, so shutdown neither hangs nor reports
+// success with bars lost.
 func (r *Runner) drain(bars chan Bar) error {
 	for {
 		select {
@@ -303,11 +315,14 @@ func (r *Runner) drain(bars chan Bar) error {
 	if len(rest) == 0 {
 		return nil
 	}
-	if err := r.write(context.Background(), rest); err != nil {
-		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", len(r.heldBars()), "err", err)
-		return err
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.DrainTimeout)
+	defer cancel()
+	err := r.write(ctx, rest)
+	if left := len(r.heldBars()); left > 0 {
+		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", left, "err", err)
+		return fmt.Errorf("%w: %d bar(s): %w", ErrIncompleteDrain, left, err)
 	}
-	return nil
+	return err
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

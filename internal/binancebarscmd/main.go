@@ -107,6 +107,7 @@ type writerOptions struct {
 	out       string
 	dsnEnv    string
 	retry     time.Duration
+	drain     time.Duration
 }
 
 func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
@@ -121,6 +122,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	flags.StringVar(&opts.out, "out", "", "shadow JSONL output file (appended)")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", DefaultDSNEnv, "environment variable holding the PostgreSQL DSN")
 	flags.DurationVar(&opts.retry, "retry", 30*time.Second, "how often bars whose write failed are written again")
+	flags.DurationVar(&opts.drain, "drain-timeout", 8*time.Second, "deadline of the final write at shutdown (keep below the supervisor's stop grace)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -141,8 +143,8 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		fmt.Fprintln(stderr, "binance-bars:", err)
 		return 2
 	}
-	if opts.retry < 5*time.Second {
-		fmt.Fprintln(stderr, "binance-bars: -retry must be at least 5s")
+	if opts.retry < 5*time.Second || opts.drain < time.Second {
+		fmt.Fprintln(stderr, "binance-bars: -retry must be at least 5s and -drain-timeout at least 1s")
 		return 2
 	}
 	switch opts.mode {
@@ -260,7 +262,7 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	}
 
 	runner, err := binancebars.NewRunner(binancebars.Config{
-		Symbols: perVenue, Sink: sink, Retry: opts.retry, Logger: logger,
+		Symbols: perVenue, Sink: sink, Retry: opts.retry, DrainTimeout: opts.drain, Logger: logger,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -402,5 +403,47 @@ func TestHeldBacklogIsAcknowledgedChunkByChunk(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("%v written %d times", k, n)
 		}
+	}
+}
+
+// lockedSink blocks every write until its context ends, as an INSERT does
+// behind a transaction that never releases its lock.
+type lockedSink struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (s *lockedSink) Write(ctx context.Context, _ []Bar) (int, error) {
+	s.once.Do(func() { close(s.entered) })
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+// Shutdown never hangs on a blocked write: the drain stops at DrainTimeout
+// and reports the unwritten bars (the two high findings on 098c2d9).
+func TestShutdownDrainIsBounded(t *testing.T) {
+	sink := &lockedSink{entered: make(chan struct{})}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT", "ETHUSDT"}}, Sink: sink,
+		Dial: func(context.Context, string) (Socket, error) {
+			return &chanSocket{frames: fixtureLines(t, "ws_spot_kline.jsonl")}, nil
+		},
+		Retry: time.Hour, DrainTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	<-sink.entered
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrIncompleteDrain) || !strings.Contains(err.Error(), "2 bar(s)") {
+			t.Fatalf("err %v; want ErrIncompleteDrain for the 2 held bars", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown hung on a blocked write")
 	}
 }
