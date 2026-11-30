@@ -1,0 +1,16 @@
+{
+    "dataHeader": {"resultCode": "200", "resultMessage": "성공", "processFlag": "A", "processMessage": "정상적으로 조회가 완료되었습니다.", "processCode": "0024", "processTime": "20261130090415000"},
+    "dataBody": {
+        "msg": "정상적으로 조회가 완료되었습니다.",
+        "chrt_clsf": "B",
+        "inq_clsf": "1",
+        "is_cd": "005930",
+        "out2": [
+            {"cls_prc_p2": "      78900", "hgh_prc_p2": "      78950", "lw_prc_p2": "      78850", "opn_prc_p2": "      78850", "vlm": "980", "dl_tw_amt": "77322000", "dt": "20261130", "tm": "090400", "bdy_cmpr_ccd": "5"},
+            {"cls_prc_p2": "      78850", "hgh_prc_p2": "      78900", "lw_prc_p2": "      78800", "opn_prc_p2": "      78800", "vlm": "1520", "dl_tw_amt": "119852000", "dt": "20261130", "tm": "090300", "bdy_cmpr_ccd": "5"},
+            {"cls_prc_p2": "      78800", "hgh_prc_p2": "      78900", "lw_prc_p2": "      78800", "opn_prc_p2": "      78850", "vlm": "2210", "dl_tw_amt": "174148000", "dt": "20261130", "tm": "090200", "bdy_cmpr_ccd": "5"},
+            {"cls_prc_p2": "      78850", "hgh_prc_p2": "      79000", "lw_prc_p2": "      78800", "opn_prc_p2": "      78900", "vlm": "3105", "dl_tw_amt": "244829250", "dt": "20261130", "tm": "090100", "bdy_cmpr_ccd": "5"},
+            {"cls_prc_p2": "      78900", "hgh_prc_p2": "      79100", "lw_prc_p2": "      78900", "opn_prc_p2": "      79000", "vlm": "45210", "dl_tw_amt": "3567069000", "dt": "20261130", "tm": "090000", "bdy_cmpr_ccd": "5"}
+        ]
+    }
+}

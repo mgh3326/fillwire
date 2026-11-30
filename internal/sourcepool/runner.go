@@ -1,0 +1,348 @@
+package sourcepool
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+)
+
+// Defaults for Runner.
+const (
+	DefaultSlowAfter = 20 * time.Second
+	DefaultMaxWait   = 30 * time.Second
+)
+
+// Failure classes a source is removed from a pass for. They never carry a
+// broker message.
+const (
+	FailError       = "fetch_error"
+	FailSlow        = "slow"
+	FailCircuitOpen = "circuit_open"
+	FailBudget      = "budget_wait"
+	FailWrongBars   = "wrong_bars"
+	FailIncomplete  = "incomplete"
+)
+
+// Runner shards items across the sources the gate admits for a pool.
+type Runner struct {
+	Gate    *Gate
+	Limiter *ratebudget.Limiter
+	Sources []Source
+	Sink    marketminute.Sink
+	// SlowAfter bounds one Fetch. A source that takes longer is cancelled,
+	// its late result is discarded, and the rest of its shard moves on.
+	SlowAfter time.Duration
+	// MaxWait bounds how long one item waits out ratebudget refusals before
+	// its source counts as out of budget for the pass.
+	MaxWait time.Duration
+	// Horizon is the refill horizon of Weight. Zero takes DefaultHorizon.
+	Horizon time.Duration
+	Sleep   func(context.Context, time.Duration) error
+	Logger  *slog.Logger
+}
+
+// RunReport summarises one pass.
+type RunReport struct {
+	Pool  Pool `json:"pool"`
+	Items int  `json:"items"`
+	// Delivered and Bars count items and bars per source that produced them.
+	Delivered map[string]int `json:"delivered"`
+	Bars      map[string]int `json:"bars"`
+	// Reassigned counts items moved off a failed source to another.
+	Reassigned int `json:"reassigned"`
+	// Removed names each source taken out of the pass and why.
+	Removed map[string]string `json:"removed,omitempty"`
+	// Unserved are item keys no admitted source could serve.
+	Unserved []string `json:"unserved,omitempty"`
+}
+
+type delivery struct {
+	index  int
+	source string
+	bars   []marketminute.Bar
+}
+
+type shardResult struct {
+	source    string
+	delivered []delivery
+	orphans   []int
+	failure   string
+}
+
+// Run reads every item of pool once. Each admitted source gets a contiguous
+// share of the items in proportion to its Weight and works through it on its
+// own goroutine. When a source fails, is too slow, or runs out of budget, its
+// unfinished items are shared again among the sources still healthy, until
+// every item is delivered or no source is left. Bars are written to the sink
+// in item order after each wave, so a minute is delivered once, from the one
+// source that served it, and every bar names that source.
+func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, error) {
+	report := RunReport{Pool: pool, Items: len(items), Delivered: map[string]int{}, Bars: map[string]int{}, Removed: map[string]string{}}
+	if r.Gate == nil || r.Limiter == nil || r.Sink == nil {
+		return report, fmt.Errorf("%w: runner needs a gate, a limiter and a sink", ErrConfig)
+	}
+	for _, item := range items {
+		if item.Pool != pool {
+			return report, fmt.Errorf("%w: item %s is not in pool %s", ErrConfig, item.Key(), pool)
+		}
+		if err := item.Validate(); err != nil {
+			return report, err
+		}
+	}
+	if err := refuseOverlaps(items); err != nil {
+		return report, err
+	}
+	healthy := r.admitted(pool)
+	if len(healthy) == 0 {
+		return report, ErrNoSource
+	}
+	pending := make([]int, len(items))
+	for index := range pending {
+		pending[index] = index
+	}
+	for wave := 0; len(pending) > 0 && len(healthy) > 0; wave++ {
+		waveItems := make([]Item, len(pending))
+		for position, index := range pending {
+			waveItems[position] = items[index]
+		}
+		names := make([]string, len(healthy))
+		weights := make(map[string]float64, len(healthy))
+		for position, source := range healthy {
+			names[position] = source.Name()
+			if key, err := source.Key(waveItems[0]); err == nil {
+				weights[source.Name()] = Weight(r.Limiter, key, r.horizon())
+			}
+		}
+		shards := Assign(waveItems, names, weights)
+		// Map each shard back to the original item indexes.
+		indexOf := make(map[string][]int, len(shards))
+		next := 0
+		for _, name := range names {
+			count := len(shards[name])
+			indexOf[name] = pending[next : next+count]
+			next += count
+		}
+
+		results := make(chan shardResult, len(healthy))
+		for _, source := range healthy {
+			go func(source Source, indexes []int) {
+				results <- r.work(ctx, source, items, indexes)
+			}(source, indexOf[source.Name()])
+		}
+		var deliveries []delivery
+		var orphans []int
+		failed := map[string]bool{}
+		for range healthy {
+			result := <-results
+			deliveries = append(deliveries, result.delivered...)
+			if result.failure != "" {
+				failed[result.source] = true
+				report.Removed[result.source] = result.failure
+				orphans = append(orphans, result.orphans...)
+				r.logger().Warn("source pool removed a source for this pass", "pool", pool, "source", result.source, "class", result.failure, "items_moved", len(result.orphans))
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		sort.Slice(deliveries, func(i, j int) bool { return deliveries[i].index < deliveries[j].index })
+		for _, delivered := range deliveries {
+			for _, bar := range delivered.bars {
+				if err := r.Sink.Write(ctx, bar); err != nil {
+					return report, err
+				}
+			}
+			report.Bars[delivered.source] += len(delivered.bars)
+			report.Delivered[delivered.source]++
+		}
+		kept := healthy[:0]
+		for _, source := range healthy {
+			if !failed[source.Name()] {
+				kept = append(kept, source)
+			}
+		}
+		healthy = kept
+		sort.Ints(orphans)
+		if len(orphans) > 0 && len(healthy) > 0 {
+			report.Reassigned += len(orphans)
+		}
+		pending = orphans
+	}
+	for _, index := range pending {
+		report.Unserved = append(report.Unserved, items[index].Key())
+	}
+	return report, nil
+}
+
+// refuseOverlaps rejects two items of one venue and symbol whose windows
+// overlap: each would write the shared minutes, possibly from different
+// sources.
+func refuseOverlaps(items []Item) error {
+	byInstrument := map[string][]Item{}
+	for _, item := range items {
+		key := item.Venue + "|" + item.Symbol
+		for _, other := range byInstrument[key] {
+			if item.From.Before(other.To) && other.From.Before(item.To) {
+				return fmt.Errorf("%w: items %s and %s overlap", ErrConfig, other.Key(), item.Key())
+			}
+		}
+		byInstrument[key] = append(byInstrument[key], item)
+	}
+	return nil
+}
+
+func (r *Runner) admitted(pool Pool) []Source {
+	var out []Source
+	for _, source := range r.Sources {
+		if r.Gate.Admitted(source, pool) {
+			out = append(out, source)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if (out[i].Name() == ReferenceSource) != (out[j].Name() == ReferenceSource) {
+			return out[i].Name() == ReferenceSource
+		}
+		return out[i].Name() < out[j].Name()
+	})
+	return out
+}
+
+// work serves one shard in order. On the first failure it stops and hands
+// back the failed item and every item it did not start.
+func (r *Runner) work(ctx context.Context, source Source, items []Item, indexes []int) shardResult {
+	result := shardResult{source: source.Name()}
+	for position, index := range indexes {
+		bars, failure := r.fetch(ctx, source, items[index])
+		if failure != "" {
+			result.failure = failure
+			result.orphans = append([]int(nil), indexes[position:]...)
+			return result
+		}
+		result.delivered = append(result.delivered, delivery{index: index, source: source.Name(), bars: bars})
+	}
+	return result
+}
+
+// fetch performs one budgeted, time-bounded read and returns its bars or the
+// failure class. A late result after SlowAfter is discarded.
+func (r *Runner) fetch(ctx context.Context, source Source, item Item) ([]marketminute.Bar, string) {
+	bars, failure, _ := fetchBudgeted(ctx, r.Limiter, source, item, r.slowAfter(), r.maxWait(), r.sleep())
+	return bars, failure
+}
+
+// fetchBudgeted is the one read path every caller shares. It takes the first
+// ratebudget slot (waiting out rate refusals up to maxWait) and runs Fetch
+// under a slowAfter deadline on its own goroutine, with a budget handle in
+// its context so every further HTTP request of the read takes and reports
+// its own slot (AcquireRequest, ObserveRequest). It then checks that every
+// bar belongs to the item, drops bars outside the pool's session segments,
+// and stamps the source on each bar.
+//
+// A caller cancellation is never recorded as a broker failure: the held slot
+// is released instead, so cancelled passes cannot open a healthy circuit.
+func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Source, item Item, slowAfter, maxWait time.Duration, sleep func(context.Context, time.Duration) error) ([]marketminute.Bar, string, error) {
+	key, err := source.Key(item)
+	if err != nil {
+		return nil, FailError, err
+	}
+	handle := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep}
+	if err := handle.take(ctx); err != nil {
+		return nil, failureOf(err), err
+	}
+	handle.prepaid = true
+	callCtx, cancel := context.WithTimeout(withBudget(ctx, handle), slowAfter)
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() { done <- source.Fetch(callCtx, item) }()
+	var response Result
+	select {
+	case response = <-done:
+	case <-callCtx.Done():
+		// The source may still answer; that answer is dropped so the item
+		// is served once, by whichever source takes it next.
+		if ctx.Err() != nil {
+			handle.finish(Result{}, true)
+			return nil, FailError, ctx.Err()
+		}
+		handle.slow()
+		return nil, FailSlow, context.DeadlineExceeded
+	}
+	if ctx.Err() != nil {
+		handle.finish(response, true)
+		return nil, FailError, ctx.Err()
+	}
+	handle.finish(response, false)
+	if response.Err != nil {
+		return nil, failureOf(response.Err), response.Err
+	}
+	if response.Incomplete {
+		return nil, FailIncomplete, ErrIncomplete
+	}
+	bars := make([]marketminute.Bar, 0, len(response.Bars))
+	for _, bar := range response.Bars {
+		if bar.Symbol != item.Symbol || bar.Venue != item.Venue || bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) {
+			return nil, FailWrongBars, ErrMalformed
+		}
+		if !item.Pool.AcceptsSegment(bar.SessionSegment) {
+			// An extended-hours or unlabelled minute of a regular-session
+			// venue is not this pool's bar.
+			continue
+		}
+		bar.Source = source.Name()
+		bars = append(bars, bar)
+	}
+	return bars, "", nil
+}
+
+func failureOf(err error) string {
+	switch {
+	case errors.Is(err, ErrCircuitOpen):
+		return FailCircuitOpen
+	case errors.Is(err, ErrBudgetWait):
+		return FailBudget
+	default:
+		return FailError
+	}
+}
+
+func (r *Runner) slowAfter() time.Duration {
+	if r.SlowAfter > 0 {
+		return r.SlowAfter
+	}
+	return DefaultSlowAfter
+}
+
+func (r *Runner) maxWait() time.Duration {
+	if r.MaxWait > 0 {
+		return r.MaxWait
+	}
+	return DefaultMaxWait
+}
+
+func (r *Runner) horizon() time.Duration {
+	if r.Horizon > 0 {
+		return r.Horizon
+	}
+	return DefaultHorizon
+}
+
+func (r *Runner) sleep() func(context.Context, time.Duration) error {
+	if r.Sleep != nil {
+		return r.Sleep
+	}
+	return ctxwait.Sleep
+}
+
+func (r *Runner) logger() *slog.Logger {
+	if r.Logger != nil {
+		return r.Logger
+	}
+	return slog.Default()
+}
