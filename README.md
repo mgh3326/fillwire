@@ -78,6 +78,12 @@ Toss 개인 스트림의 인증 중단은 재시도하지 않습니다. gatewayd
 모듈 상태를 나타냅니다. 시세 신선도와 업스트림 API 가용성은 기존 모듈 로그를 확인합니다.
 모듈이 종료되면 해당 모듈을 1초부터 최대 1분까지 지수 백오프로 다시 시작합니다.
 
+## Upbit KRW minute candles
+
+`fillwire upbit-minute` collects closed OHLCV bars from websocket trades and
+uses REST for recovery. It defaults to off and supports log, shadow JSONL and
+Auto Trader PostgreSQL output. See the [Upbit minute writer runbook](docs/upbit-minute.md).
+
 ## Configuration
 
 [`fillwire.toml`](fillwire.toml) is an example-only configuration. The ingest and KIS credentials are referenced by environment-variable name; their values never appear in the configuration or logs.

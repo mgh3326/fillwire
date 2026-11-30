@@ -80,6 +80,33 @@ jobs:
         if: github.event_name == 'pull_request'
         run: docker buildx build --load --platform linux/amd64 --file Dockerfile.edge --tag "broker-edge:pr-${GITHUB_SHA}" .
 
+  upbit-minute-schema:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'deploy' }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-admin
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go-cached
+      - name: Verify candle inserts against the Auto Trader schema snapshot
+        env:
+          UPBIT_MINUTE_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          UPBIT_MINUTE_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/upbitminute -run 'Test(AutoTraderCandleSchema|PostgresInsertAgainstAutoTraderSnapshot)$'
+      - run: python3 scripts/test-compare-upbit-minute.py
+
   secrets:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'deploy' }}
     runs-on: ubuntu-latest
@@ -158,8 +185,8 @@ jobs:
     # skipped because verify or secrets was cancelled, which is a cancellation.
     # A failed needed job posts failure and fails this job, so a failed main
     # stage cannot trigger the deploy stage.
-    if: ${{ always() && github.event_name != 'pull_request' && (inputs.suite || 'all') != 'deploy' && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || needs.verify.result == 'skipped' || needs.secrets.result == 'skipped' || needs.auto-tag-test.result == 'skipped' || (github.event_name == 'push' && needs.publish.result == 'skipped' && !contains(needs.*.result, 'cancelled'))) }}
-    needs: [verify, secrets, publish, auto-tag-test]
+    if: ${{ always() && github.event_name != 'pull_request' && (inputs.suite || 'all') != 'deploy' && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || needs.verify.result == 'skipped' || needs.secrets.result == 'skipped' || needs.auto-tag-test.result == 'skipped' || needs.upbit-minute-schema.result == 'skipped' || (github.event_name == 'push' && needs.publish.result == 'skipped' && !contains(needs.*.result, 'cancelled'))) }}
+    needs: [verify, secrets, publish, auto-tag-test, upbit-minute-schema]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -174,11 +201,12 @@ jobs:
           SECRETS_RESULT: ${{ needs.secrets.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
           AUTO_TAG_RESULT: ${{ needs.auto-tag-test.result }}
+          UPBIT_SCHEMA_RESULT: ${{ needs.upbit-minute-schema.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           state=success
-          for result in "$VERIFY_RESULT" "$SECRETS_RESULT" "$AUTO_TAG_RESULT"; do
+          for result in "$VERIFY_RESULT" "$SECRETS_RESULT" "$AUTO_TAG_RESULT" "$UPBIT_SCHEMA_RESULT"; do
             [ "$result" = success ] || state=failure
           done
           if [ "$EVENT" = push ]; then
