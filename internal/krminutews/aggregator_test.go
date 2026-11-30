@@ -242,3 +242,31 @@ func TestFullQueueDropsAndCounts(t *testing.T) {
 		t.Fatalf("stats %+v", stats)
 	}
 }
+
+// A bar whose own trades all chain is still dropped when the next minute's
+// first trade does not chain from its last one: a print at the end of the
+// minute may have been missed.
+func TestBarNeedsAChainedSuccessor(t *testing.T) {
+	writer := &captureWriter{}
+	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer})
+	frame := func(hms string, qty, acml int64) []byte {
+		fields := make([]string, 46)
+		for i := range fields {
+			fields[i] = "0"
+		}
+		fields[0], fields[1], fields[2], fields[12], fields[13], fields[14], fields[21] = "005930", hms, "100", fmt.Sprint(qty), fmt.Sprint(acml), "1000", "1"
+		return []byte("0|H0STCNT0|001|" + strings.Join(fields, "^"))
+	}
+	at := func(hms string) time.Time {
+		parsed, _ := time.Parse("150405", hms)
+		return time.Date(2026, 11, 30, parsed.Hour()-9, parsed.Minute(), parsed.Second(), 0, time.UTC)
+	}
+	a.Handle("H0STCNT0", frame("100000", 1, 10), at("100000"))
+	a.Handle("H0STCNT0", frame("100105", 1, 11), at("100105"))
+	a.Handle("H0STCNT0", frame("100150", 1, 12), at("100150"))
+	// 10:02 print skips ACML_VOL 13: the 10:01 bar is not proven complete.
+	a.Handle("H0STCNT0", frame("100210", 1, 14), at("100210"))
+	if stats := a.Stats(); stats.Emitted != 0 || stats.Unproven != 2 {
+		t.Fatalf("stats %+v", stats)
+	}
+}

@@ -306,6 +306,11 @@ func TestValidateReadRefusesVenueAndSessionMixing(t *testing.T) {
 	if err := ValidateRead([]marketminute.Bar{good}); err != nil {
 		t.Fatal(err)
 	}
+	otherSymbol := good
+	otherSymbol.Symbol = "000660"
+	if err := ValidateRead([]marketminute.Bar{good, otherSymbol}); !errors.Is(err, ErrRefused) {
+		t.Fatalf("a read mixing symbols must be refused, got %v", err)
+	}
 	table := newFakeTable()
 	w, _ := NewPGWriter(table, calendar(t), nil)
 	if _, err := w.WriteRead(context.Background(), Read{Bars: []marketminute.Bar{good, other}}, "b"); !errors.Is(err, ErrRefused) || table.began != 0 {
@@ -357,5 +362,25 @@ func TestParseModeDefaultsOff(t *testing.T) {
 	}
 	if _, err := ParseMode("WRITE"); err == nil {
 		t.Fatal("unknown mode accepted")
+	}
+}
+
+// The Python candidate test also checks the venue itself, not only the read.
+func TestRevisionCandidateIsKRXOnly(t *testing.T) {
+	window := AuctionWindow{From: 15*60 + 19, To: 15*60 + 30}
+	observed := kstAt(t, "2026-11-30 15:40:00")
+	krx := bar(t, VenueKRX, "2026-11-30 15:30:00", marketminute.SegmentUnknown, "5")
+	if !revisionCandidate(krx, observed, window) {
+		t.Fatal("KRX auction bar must be a candidate")
+	}
+	ntx := krx
+	ntx.Venue = VenueNTX
+	if revisionCandidate(ntx, observed, window) {
+		t.Fatal("NTX bar must never be a candidate")
+	}
+	otherDay := krx
+	otherDay.SessionDate = otherDay.SessionDate.AddDate(0, 0, -1)
+	if revisionCandidate(otherDay, observed, window) {
+		t.Fatal("a bar of another session date must not be a candidate")
 	}
 }

@@ -91,3 +91,14 @@ func TestDecodeRefusesIncompleteRows(t *testing.T) {
 		t.Fatal("row without times accepted")
 	}
 }
+
+func TestLabelDifferenceBlocks(t *testing.T) {
+	fw := load(t, "testdata/fillwire.jsonl")
+	relabelled := make([]Row, len(fw))
+	copy(relabelled, fw)
+	relabelled[0].SessionSegment = "UNKNOWN"
+	got := Compare(fw, relabelled)
+	if got.Verdict != Block || got.OHLCVMismatch != 1 || got.Sessions[0].Mismatches[0].Fields[0] != "session_segment" {
+		t.Fatalf("%+v", got)
+	}
+}
