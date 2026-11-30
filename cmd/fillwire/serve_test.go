@@ -24,7 +24,8 @@ import (
 func TestCommandHelp(t *testing.T) {
 	for _, command := range []string{
 		"fillwire", "run", "serve", "binance-demo", "upbit", "upbit-fills", "alpaca", "nhplug-ws", "coverage", "bookrec", "edge-canary",
-		"execmock", "execsim", "execupbit", "gatewayd", "kis-mock-edge", "kis-mock-read", "market-tap", "chart-api", "binance-bars",
+		"execmock", "execsim", "execupbit", "gatewayd", "kis-mock-edge", "kis-mock-read", "market-tap", "chart-api",
+		"binance-bars",
 	} {
 		t.Run(command, func(t *testing.T) {
 			child := exec.Command(os.Args[0], "-test.run=^TestDispatchProcess$", "--", command, "--help")

@@ -24,8 +24,9 @@ import (
 )
 
 const usage = `사용법: fillwire <명령> [옵션]
-명령: run (별칭 fillwire), serve, binance-demo, binance-bars, upbit, upbit-fills, alpaca, nhplug-ws, kis-mock-ws, coverage, bookrec, edge-canary,
+명령: run (별칭 fillwire), serve, binance-demo, upbit, upbit-fills, alpaca, nhplug-ws, kis-mock-ws, coverage, bookrec, edge-canary,
       execmock, execsim, execupbit, gatewayd, kis-mock-edge, kis-mock-read, market-tap, chart-api,
+      binance-bars,
       kiwoom-kr, kiwoom-us
 `
 
