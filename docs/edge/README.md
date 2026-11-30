@@ -122,11 +122,17 @@ script execution. Python keeps reading the same Redis keys.
 - Errors never carry a token: `401 unauthenticated`, `403 provider_not_allowed`,
   `404 unknown_provider`, `400 bad_request`, `503 issue_unavailable`
   (body `{"error":"<code>"}`).
-- Without a failed hash, tokens with more than 60 seconds left can be served
-  from memory without a Redis read. A failed-hash report checks Redis for a
-  replacement and can force a reissue under the shared lock. Overlapping
-  reports of the same failed token share one reissue attempt. The response is
-  `503 issue_unavailable` if the rejected token remains current.
+- Without a failed hash, KIS access tokens with more than 60 seconds left
+  and approval keys with more than two hours left can be served from memory
+  without Redis calls. Toss always reads the shared Redis record so it sees
+  rotations from `/ensure` and periodic issuance. A failed hash equal to the
+  current token's hash forces a reissue under the lock. A stale hash gets the
+  current token from Redis if it is still fresh. A token confirmed failed is not served again
+  until a different usable token replaces it; overlapping reports of the same
+  failed token share one reissue attempt. If the token
+  the caller reported as failed is still current after the reissue (contended
+  lock, or the broker returned the same token), the answer is
+  `503 issue_unavailable` — there is no retry loop.
 - Consumer auth applies to `/fetch` only and is off by default (every request is
   `401`). Configure it with `GATEWAYD_FETCH_CONSUMERS`, a JSON array of
   `{"name","credential","providers"}`; credentials are at least 32 characters,
@@ -185,7 +191,7 @@ separate approval.
 
 The `kis_mock` path supports Korean limit orders only. It preserves price and
 quantity strings verbatim, rejects invalid KRX ticks rather than adjusting them,
-and has non-configurable caps of 100 shares and KRW 1,000,000 notional. It
+and has non-configurable caps of 100 shares and KRW 10,000,000 notional. It
 reuses the read path's GET-only cached token loader; it cannot issue or mutate a
 token.
 
@@ -293,7 +299,7 @@ accepts uppercase US symbols (including `BRK.B`, sent as `BRK/B`), positive
 integer shares, and positive decimal prices. It mirrors auto_trader's overseas
 VTS TR IDs: buy `VTTT1002U`, US sell `VTTT1001U`, and cancellation
 `VTTT1004U`; no hashkey is sent. Its immutable limits are 100 shares and USD
-1,000 notional.
+10,000 notional.
 
 UNKNOWN US receipts are resolved only by mock-available overseas daily history:
 GET `/uapi/overseas-stock/v1/trading/inquire-ccnl` with `VTTS3035R`.

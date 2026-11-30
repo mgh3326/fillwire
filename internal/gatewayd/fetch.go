@@ -14,18 +14,17 @@ import (
 	"strings"
 	"sync"
 	"time"
-)
 
-// fetchFreshBuffer is how much life a token must have left to be served from
-// memory. It matches the 60 s margin used by the existing ensure path.
-const fetchFreshBuffer = 60 * time.Second
+	"github.com/mgh3326/fillwire/internal/tokenfetch"
+)
 
 const (
 	fetchSourceMemory = "memory"
 	fetchSourceRedis  = "redis"
 	fetchSourceIssued = "issued"
 
-	fetchBodyLimit = 1024
+	fetchBodyLimit   = 1024
+	fetchBodyTimeout = 5 * time.Second
 )
 
 var (
@@ -123,7 +122,7 @@ func (provider *fetchProvider) join(sha string) (*fetchAttempt, bool) {
 	if attempt, running := provider.attempts[sha]; running {
 		return attempt, false
 	}
-	attempt := &fetchAttempt{done: make(chan struct{})}
+	attempt := &fetchAttempt{done: make(chan struct{}), err: errFetchUnavailable}
 	provider.attempts[sha] = attempt
 	return attempt, true
 }
@@ -149,9 +148,9 @@ type FetchResult struct {
 	Source    string        `json:"source"`
 }
 
-// FetchService hands tokens to authorized local consumers. Assumption: this
-// gatewayd is the sole issuer for each credential, so a token another issuer
-// rotates is noticed only through a consumer's failed_token_sha256 report.
+// FetchService hands tokens to authorized local consumers. Toss reads the
+// shared record on every request because issuing a new token invalidates the
+// previous one. Other providers can reuse a locally cached token.
 type FetchService struct {
 	store     TokenReadStore
 	providers map[TokenProvider]*fetchProvider
@@ -210,6 +209,7 @@ func (service *FetchService) snapshot(ctx context.Context, provider TokenProvide
 	if service.store == nil || key == "" {
 		return nil, errFetchUnavailable
 	}
+	started := service.now()
 	raw, ttl, present, err := service.store.ReadWithTTL(ctx, key)
 	if err != nil {
 		return nil, errFetchUnavailable
@@ -217,16 +217,15 @@ func (service *FetchService) snapshot(ctx context.Context, provider TokenProvide
 	if !present || ttl <= 0 {
 		return nil, nil
 	}
-	now := service.now()
 	token, payloadExpiry, ok := parseCachedToken(provider, raw)
 	if !ok {
 		return nil, nil
 	}
-	expiresAt := now.Add(ttl)
+	expiresAt := started.Add(ttl)
 	if !payloadExpiry.IsZero() && payloadExpiry.Before(expiresAt) {
 		expiresAt = payloadExpiry
 	}
-	if !expiresAt.After(now) {
+	if !expiresAt.After(service.now()) {
 		return nil, nil
 	}
 	return &fetchEntry{token: token, sha256: tokenSHA256(token), expiresAt: expiresAt}, nil
@@ -314,16 +313,27 @@ func (service *FetchService) fetch(ctx context.Context, provider TokenProvider, 
 		}
 	}
 	defer state.finish(replacing, attempt)
-	attempt.result, attempt.err = service.refresh(ctx, provider, state, failedSHA)
+	attempt.result, attempt.err = service.refresh(ctx, provider, state, replacing)
 	return attempt.result, attempt.err
 }
 
 func (service *FetchService) memoryHit(state *fetchProvider, provider TokenProvider) (FetchResult, bool) {
+	// /ensure and the periodic issuer can rotate Toss independently of /fetch.
+	if provider == ProviderToss {
+		return FetchResult{}, false
+	}
 	entry := state.current()
-	if entry.usable(service.now(), fetchFreshBuffer) && entry.sha256 != state.rejectedSHA() {
+	if entry.usable(service.now(), fetchBuffer(provider)) && entry.sha256 != state.rejectedSHA() {
 		return entry.result(provider, fetchSourceMemory), true
 	}
 	return FetchResult{}, false
+}
+
+func fetchBuffer(provider TokenProvider) time.Duration {
+	if isApprovalProvider(provider) {
+		return tokenfetch.MaxApprovalRefreshMargin
+	}
+	return tokenExpiryBuffer
 }
 
 // refresh is the miss path, run by one request at a time per provider.
@@ -356,7 +366,7 @@ func (service *FetchService) refresh(ctx context.Context, provider TokenProvider
 			if current.sha256 == failedSHA || current.sha256 == rejected {
 				force, currentSHA = true, current.sha256
 				state.reject(currentSHA)
-			} else if current.usable(service.now(), fetchFreshBuffer) {
+			} else if current.usable(service.now(), fetchBuffer(provider)) {
 				state.remember(current)
 				return current.result(provider, fetchSourceRedis), nil
 			}
@@ -380,7 +390,8 @@ func (service *FetchService) refresh(ctx context.Context, provider TokenProvider
 	// A token the consumer rejected is still current: reissue did not replace it
 	// (contended lock, or the broker returned the same token). Report that
 	// instead of looping, and never hand it out.
-	if (failedSHA != "" && current.sha256 == failedSHA) || current.sha256 == state.rejectedSHA() {
+	if current.sha256 == failedSHA || current.sha256 == state.rejectedSHA() {
+		state.reject(current.sha256)
 		return FetchResult{}, errFetchUnavailable
 	}
 	state.remember(current)
@@ -458,28 +469,35 @@ func (service *FetchService) registerFetch(mux *http.ServeMux, logger EventLogge
 // decodeFetchBody accepts exactly one JSON object whose only field is an
 // optional failed_token_sha256 of 64 lowercase hex characters.
 func decodeFetchBody(writer http.ResponseWriter, request *http.Request) (string, bool) {
+	controller := http.NewResponseController(writer)
+	deadlineErr := controller.SetReadDeadline(time.Now().Add(fetchBodyTimeout))
+	if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+		return "", false
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, fetchBodyLimit))
-	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
+	if err != nil {
+		// Keep any cleanup reads bounded and prevent reuse of an HTTP/1.x connection with an unread body.
+		if request.ProtoMajor == 1 {
+			writer.Header().Set("Connection", "close")
+		}
 		return "", false
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	var body struct {
-		Failed *string `json:"failed_token_sha256"`
+	if deadlineErr == nil {
+		_ = controller.SetReadDeadline(time.Time{})
 	}
-	if decoder.Decode(&body) != nil {
+	fields, valid := strictJSONFields(string(raw))
+	if !valid {
 		return "", false
 	}
-	if _, tokenErr := decoder.Token(); tokenErr != io.EOF {
-		return "", false
-	}
-	if body.Failed == nil {
+	if len(fields) == 0 {
 		return "", true
 	}
-	if !failedHashPattern.MatchString(*body.Failed) {
+	var digest string
+	if len(fields) != 1 || json.Unmarshal(fields["failed_token_sha256"], &digest) != nil ||
+		!failedHashPattern.MatchString(digest) {
 		return "", false
 	}
-	return *body.Failed, true
+	return digest, true
 }
 
 func writeFetchError(writer http.ResponseWriter, status int, code string) {

@@ -11,7 +11,8 @@ redirect Python traffic, or modify `auto_trader`.
 The receiver exposes `POST /v1/commands`,
 `POST /v1/commands/{command_id}/cancel`, the bounded
 `POST /v1/commands/{command_id}/resolve`, and the read-only
-`GET /v1/price-band`, and binds to `127.0.0.1:8080` by
+`GET /v1/price-band` and `GET /v1/cancel-carryover?scope=<scope>&placed_from=<RFC3339>&placed_before=<RFC3339>&command_prefix=<prefix>`,
+and binds to `127.0.0.1:8080` by
 default. `BROKER_EDGE_LISTEN_ADDR` may select another loopback address (for
 example `127.0.0.1:0` in tests), but cannot expose the unauthenticated receiver
 on a non-loopback interface. Authentication and authorization remain a later,
@@ -84,9 +85,10 @@ routing. It does not introduce a live KIS authority or credential path.
 `kis-mock-edge resolve` is the only later conclusion path. It queries the
 already allowlisted, GET-only VTS domestic daily-order history endpoint
 (`VTTC8001R`) and appends a resolution record; it does not alter the original
-receipt. A single order matching side, stock, quantity, price, and the pending
-send timestamp within its fixed five-minute match window yields `ACCEPTED` and
-the broker order number. A successful complete query with no corresponding
+receipt. Side, stock, quantity, price, and the five-minute send window
+identify candidates only. A matching candidate leaves the receipt `UNKNOWN`
+and cannot authorize cancellation. Historical KIS resolution rows also cannot
+authorize cancellation. A successful complete query with no corresponding
 order may yield `NOT_CREATED/resolved_absent` only after a ten-minute grace
 period. Query failure, ambiguous matches, and an unexpired grace period remain
 `UNKNOWN` without a resolution record. Legacy receipt rows that predate stored
@@ -102,7 +104,7 @@ decide to cancel. The answer is a `CommandCheckV1` (`command-check/v1`):
 `evidence_read` reports `completed`, `not_needed` (the stored disposition was
 already conclusive), or `unavailable` (no evidence source can address the
 command), and `orders_seen`/`matched` carry counts only. Matching is by the
-command's own stored facts — a same-symbol foreign order never satisfies it —
+command's own stored facts — a foreign order with identical facts can appear in the count —
 and the only possible write is the same additive `command_resolutions` row the
 scheduled resolver appends. An unknown command answers `404`, an invalid ID
 `400`, a store failure `500`, and an evidence-read failure `502` with the
@@ -134,7 +136,9 @@ When disabled, no configuration load, Redis access, or broker transport call
 is attempted and the receipt is `NOT_CREATED/place_disabled`.
 
 For `kis_mock`, immutable process constants cap a command at 100 shares and KRW
-1,000,000 notional. There is no environment override that can raise either cap.
+10,000,000 notional (raised from 1,000,000 by operator decision
+`decision/2026-11-02/mock-trading-all-venues-no-caps`, see also
+`decision/2026-11-30/at-all-markets-strategy-stack`). There is no environment override that can raise either cap.
 The only KIS broker URL is the pinned HTTPS VTS authority
 `openapivts.koreainvestment.com:29443`; redirects are refused and the final URL
 is rechecked inside the transport.
@@ -173,9 +177,21 @@ and again inside the RoundTripper immediately before any transport call.
 - No modification, market order, or other mutation endpoint is exposed.
 - `POST /v1/commands/{command_id}/cancel` may cancel only a durably
   `ACCEPTED` command with a broker order id. It persists one closed result:
-  `CANCELLED`, `NOT_FOUND` (`cancel_not_found`), or `UNKNOWN`; duplicate POSTs
-  replay that result and never resend the broker request.
-- No retry or replay path can issue a second broker POST for a command ID.
+  `CANCELLED`, `NOT_FOUND` (`cancel_not_found`), `UNKNOWN`, or
+  `REJECTED_THROTTLED`. Each cancel send is one `cancel_attempts` row keyed by
+  command and attempt number, and the row is committed as a pending `UNKNOWN`
+  marker before the send. Duplicate POSTs replay the latest stored result.
+- Only a KIS mock HTTP 500 with `rt_cd` 1 and `msg_cd` `EGW00201` is recorded as
+  `REJECTED_THROTTLED`: the broker did not process the cancel. Only that state
+  may be re-sent, paced at least 1.1 s after the previous attempt and capped at
+  three attempts per command including the first. Every other answer (any other
+  error, timeout, or unreadable reply) stays `UNKNOWN` and is never re-sent.
+- Placement is never re-sent.
+- `GET /v1/cancel-carryover` is read-only. It lists accepted commands on one
+  KIS mock scope, with a required command-ID prefix and a placement window, whose
+  latest cancel is absent, `UNKNOWN`, or `REJECTED_THROTTLED`. Commands never
+  sent come first, and each carries `actionable`, true only when a cancel can reach the broker. An empty prefix, unknown scope, unparsable window, or
+  extra parameter is refused.
 - No account, order, or token values are emitted as metrics or response data.
 - This repository's tests use fake transports only; they do not execute a real
   KIS VTS or Alpaca paper placement.

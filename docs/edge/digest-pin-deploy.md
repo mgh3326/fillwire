@@ -58,6 +58,25 @@ On a failed gate, the script restores both state files to their pre-deploy
 contents, restarts the previous digest, and gates it again. A failure of that
 recovery gate is reported explicitly for operator intervention.
 
+## First deployment with the existing SQLite store
+
+Fillwire migrates the original `cancel_attempts` table in a single SQLite
+transaction on startup. Each legacy receipt becomes attempt 1 with its
+original state, error and timestamp. An existing `UNKNOWN` marker still
+prevents a second broker cancel.
+
+Pause the canary timer and other order callers before the first cutover.
+With the old edge stopped, take a consistent SQLite backup of the configured
+store (on the Pi, `broker-edge.sqlite3`) and record the old digest. Keep
+callers paused until the Fillwire edge and its compatible canary are in place.
+The image rollback script restores pins only. A pre-Fillwire image cannot
+write cancels against the migrated table, even if its metrics gate passes.
+If reverting to the old image during the paused cutover, stop the unit and
+restore the pre-migration backup before allowing order traffic again. Once
+Fillwire has accepted new writes, preserve the migrated database and use a
+schema-compatible digest for rollback, so new order and cancellation markers
+survive.
+
 ## Roll back
 
 To return immediately to the recorded prior digest:
