@@ -1,0 +1,12 @@
+{
+  "return_code": 0,
+  "return_msg": "정상적으로 처리되었습니다",
+  "stk_cd": "005930",
+  "stk_min_pole_chart_qry": [
+    {"cur_prc": "-78900", "trde_qty": "980", "cntr_tm": "20261130090400", "open_pric": "-78850", "high_pric": "-78950", "low_pric": "-78850", "acc_trde_qty": "14947571", "pred_pre": "-500", "pred_pre_sig": "5"},
+    {"cur_prc": "-78850", "trde_qty": "1520", "cntr_tm": "20261130090300", "open_pric": "-78800", "high_pric": "-78900", "low_pric": "-78800", "acc_trde_qty": "14946591", "pred_pre": "-550", "pred_pre_sig": "5"},
+    {"cur_prc": "-78800", "trde_qty": "2210", "cntr_tm": "20261130090200", "open_pric": "-78850", "high_pric": "-78900", "low_pric": "-78800", "acc_trde_qty": "14945071", "pred_pre": "-600", "pred_pre_sig": "5"},
+    {"cur_prc": "+78850", "trde_qty": "3105", "cntr_tm": "20261130090100", "open_pric": "+78900", "high_pric": "+79000", "low_pric": "-78800", "acc_trde_qty": "14942861", "pred_pre": "-550", "pred_pre_sig": "5"},
+    {"cur_prc": "+78900", "trde_qty": "45210", "cntr_tm": "20261130090000", "open_pric": "+79000", "high_pric": "+79100", "low_pric": "+78900", "acc_trde_qty": "14939756", "pred_pre": "-500", "pred_pre_sig": "5"}
+  ]
+}

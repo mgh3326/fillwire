@@ -4,16 +4,29 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
 
+// tossRESTFiles are the production files outside gatewayd that may name the
+// Toss REST host (operator decision decision/2026-11-30/fillwire-toss-rest-
+// allowed). Adding a file is a reviewed change to this list.
+var tossRESTFiles = []string{"internal/sourcepool/tosschart/tosschart.go"}
+
+// tossRESTPaths is the allowlist of Toss REST paths fillwire may call: GET
+// market-data reads only. No token issuance, account or order path is ever
+// added here.
+var tossRESTPaths = []string{"/api/v1/candles"}
+
 // TestNoFillwireCodeCanReachTheTossTokenEndpoint scans every non-test Go
 // file in the module. fillwire is a read-only consumer of the cached Toss
 // token: Toss allows one valid token per client, so a fillwire issue or
-// refresh would invalidate the token auto_trader orders with. The only Toss
-// address in the code is the websocket Endpoint, which Dial pins; the REST
-// host, the OAuth path, and the credential grant never appear.
+// refresh would invalidate the token auto_trader orders with. Outside gatewayd
+// (the issuer) no file holds a token path or a credential grant; the Toss REST
+// host appears only in tossRESTFiles, which call only GET tossRESTPaths with
+// a token from the token manager; the websocket Endpoint stays pinned in Dial.
 func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -43,7 +56,16 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 		t.Fatalf("Kiwoom mock token issuer file %s not found", kiwoomIssuer)
 	}
 	forbidden := []string{"oauth2", "/oauth", "client_secret", "client_credentials", "grant_type", "openapi.tossinvest.com", "toss_api_client"}
+	restFiles := map[string]bool{}
+	for _, rel := range tossRESTFiles {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if info, err := os.Stat(path); err != nil || info.IsDir() {
+			t.Fatalf("Toss REST file %s not found", path)
+		}
+		restFiles[path] = true
+	}
 	tossHosts := 0
+	restHosts := 0
 	scanned := 0
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -82,6 +104,17 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 					t.Errorf("%s contains Toss-specific marker %q", path, needle)
 				}
 			}
+		} else if restFiles[path] {
+			// The REST host is allowed here; everything else stays forbidden.
+			for _, needle := range forbidden {
+				if needle != "openapi.tossinvest.com" && strings.Contains(text, needle) {
+					t.Errorf("%s contains %q", path, needle)
+				}
+			}
+			for _, violation := range tossRESTViolations(text) {
+				t.Errorf("%s: %s", path, violation)
+			}
+			restHosts += strings.Count(text, "openapi.tossinvest.com")
 		} else {
 			for _, needle := range forbidden {
 				if strings.Contains(text, needle) {
@@ -98,8 +131,58 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	if scanned < 10 {
 		t.Fatalf("scanned only %d files", scanned)
 	}
-	if tossHosts != 1 || !strings.Contains(Endpoint, "openapi-ws.tossinvest.com") {
-		t.Fatalf("tossinvest.com appears %d times in production code; want exactly the websocket Endpoint", tossHosts)
+	if tossHosts-restHosts != 1 || !strings.Contains(Endpoint, "openapi-ws.tossinvest.com") {
+		t.Fatalf("tossinvest.com appears %d times outside the Toss REST files; want exactly the websocket Endpoint", tossHosts-restHosts)
+	}
+	if restHosts != len(tossRESTFiles) {
+		t.Fatalf("the Toss REST host appears %d times in %d REST files; want one pinned host per file", restHosts, len(tossRESTFiles))
+	}
+}
+
+var (
+	tossPathLiteral = regexp.MustCompile(`"(/[a-z0-9_.-][a-z0-9_/.-]*)"`)
+	nonGETMethod    = regexp.MustCompile(`method(post|put|patch|delete)|"(post|put|patch|delete)"`)
+	// accountOrOrder marks account, order and credential vocabulary that a
+	// market-data reader never needs.
+	accountOrOrder = regexp.MustCompile(`/(oauth|token|account|accounts|order|orders|trading|trade|balance|balances|assets|holdings|positions)\b|client_id|client_secret|appsecret`)
+)
+
+// tossRESTViolations checks one lower-cased Toss REST file: every path
+// literal is an allowlisted GET market-data path, no non-GET method is named,
+// and no token, account or order vocabulary appears.
+func tossRESTViolations(text string) []string {
+	var violations []string
+	for _, match := range tossPathLiteral.FindAllStringSubmatch(text, -1) {
+		if !slices.Contains(tossRESTPaths, match[1]) {
+			violations = append(violations, "path "+match[1]+" is not an allowlisted Toss market-data path")
+		}
+	}
+	if nonGETMethod.MatchString(text) {
+		violations = append(violations, "names a non-GET HTTP method")
+	}
+	if found := accountOrOrder.FindString(text); found != "" {
+		violations = append(violations, "contains token, account or order vocabulary "+found)
+	}
+	return violations
+}
+
+func TestTossRESTViolationsCatchesForbiddenCalls(t *testing.T) {
+	allowed := `const host = "https://openapi.tossinvest.com"; const p = "/api/v1/candles"; getjson(ctx, host+p)`
+	if got := tossRESTViolations(allowed); len(got) != 0 {
+		t.Fatalf("allowed reader flagged: %v", got)
+	}
+	for name, code := range map[string]string{
+		"token path":      `const p = "/oauth2/token"`,
+		"account path":    `const p = "/api/v1/accounts"`,
+		"order path":      `const p = "/api/v1/orders"`,
+		"other read path": `const p = "/api/v1/quotes"`,
+		"post method":     `http.newrequestwithcontext(ctx, http.methodpost, url, nil)`,
+		"post literal":    `req.method = "post"`,
+		"client secret":   `form.set("client_secret", s)`,
+	} {
+		if got := tossRESTViolations(strings.ToLower(code)); len(got) == 0 {
+			t.Errorf("%s: not flagged", name)
+		}
 	}
 }
 
