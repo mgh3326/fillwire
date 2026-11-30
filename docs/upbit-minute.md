@@ -28,7 +28,9 @@ writer has observed an exchange trade timestamp beyond that margin. REST only
 accepts a recovery window when Upbit’s HTTPS Date, minus the request round trip,
 places the request after the same margin. REST recovers incomplete minutes,
 including the minute interrupted by a reconnect, while websocket publication
-continues for subsequent covered minutes. A removed target drains its staged
+continues. A pending recovery can still be settled by late websocket proof
+while the trades are retained. The collector delivers each minute through
+whichever source settles it first. A removed target drains its staged
 bars and recovers up to the end of the minute in which it was removed. The default startup
 lookback is five minutes. Use `-startup-lookback` to select a longer recovery
 window when restarting after an extended outage. Recovery cursors are

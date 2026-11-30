@@ -181,8 +181,8 @@ func (c collector) run(ctx context.Context) error {
 				}
 			} else if req.verify {
 				verifyMinute(c.logger, req, result.rows)
-			} else {
-				progress[req.market].recovered(req.window, result.rows)
+			} else if state := progress[req.market]; state != nil {
+				state.recovered(req.window, result.rows)
 			}
 		}
 	}
@@ -272,6 +272,23 @@ func (p *marketProgress) flush(ctx context.Context, write candleSink) error {
 
 // collect records coverage without waiting for historical gaps to be fetched.
 func (p *marketProgress) collect(stream *tradeStream, market string, until, now time.Time) *restRequest {
+	var sample *restRequest
+	// A local timeout starts a REST request but does not discard the pending
+	// websocket minute. Either source can still settle it while retained.
+	p.resolveGaps(minuteWindow{minuteCeil(now.Add(-wsRetention)), p.next}, func(at time.Time) bool {
+		if len(p.pending) >= pageSize {
+			return false
+		}
+		coveredFrom, bar, hasTrades, awaiting := stream.snapshot(market, at, now)
+		if awaiting || coveredFrom != at {
+			return false
+		}
+		if hasTrades {
+			p.pending = append(p.pending, bar)
+		}
+		sample = &restRequest{market, minuteWindow{at, at.Add(time.Minute)}, true, bar, hasTrades}
+		return true
+	})
 	if !p.stopAt.IsZero() && p.stopAt.Before(until) {
 		until = p.stopAt
 	}
@@ -306,19 +323,48 @@ func (p *marketProgress) collect(stream *tradeStream, market string, until, now 
 			return &restRequest{market, minuteWindow{from, p.next}, true, bar, hasTrades}
 		}
 	}
-	return nil
+	return sample
 }
 
 func (p *marketProgress) recovered(window minuteWindow, rows map[time.Time]Bar) {
-	for at := window.from; at.Before(window.until); at = at.Add(time.Minute) {
+	p.resolveGaps(window, func(at time.Time) bool {
 		if bar, exists := rows[at]; exists {
 			p.pending = append(p.pending, bar)
 		}
+		return true
+	})
+}
+
+// Resolve only minutes still in the gap list. An in-flight REST page can
+// overlap a gap already settled by the socket, including quiet minutes.
+func (p *marketProgress) resolveGaps(window minuteWindow, settle func(time.Time) bool) {
+	if len(p.gaps) == 0 || !window.from.Before(window.until) ||
+		!p.gaps[0].from.Before(window.until) || !window.from.Before(p.gaps[len(p.gaps)-1].until) {
+		return
 	}
-	p.gaps[0].from = window.until
-	if p.gaps[0].from == p.gaps[0].until {
-		p.gaps = p.gaps[1:]
+	remaining := make([]minuteWindow, 0, len(p.gaps))
+	for _, gap := range p.gaps {
+		from, until := window.from, window.until
+		if gap.from.After(from) {
+			from = gap.from
+		}
+		if gap.until.Before(until) {
+			until = gap.until
+		}
+		for at := from; at.Before(until); at = at.Add(time.Minute) {
+			if !settle(at) {
+				continue
+			}
+			if gap.from.Before(at) {
+				remaining = append(remaining, minuteWindow{gap.from, at})
+			}
+			gap.from = at.Add(time.Minute)
+		}
+		if gap.from.Before(gap.until) {
+			remaining = append(remaining, gap)
+		}
 	}
+	p.gaps = remaining
 }
 
 func verifyMinute(logger *slog.Logger, req restRequest, rows map[time.Time]Bar) {

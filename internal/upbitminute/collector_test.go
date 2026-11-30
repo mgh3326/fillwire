@@ -535,3 +535,63 @@ func TestRESTDoesNotCertifyQuietMinuteBeforeExchangeClose(t *testing.T) {
 		})
 	}
 }
+
+func TestLateSocketProofSettlesGapBeforeREST(t *testing.T) {
+	from := fixtureMinute
+	until := from.Add(time.Minute)
+	early := until.Add(closeMargin + 2*time.Second)
+	older := from.Add(-time.Minute)
+	stream := tradeStream{
+		since: from, buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+	}
+	if err := stream.add(tradeForRESTMinute(t, from)); err != nil {
+		t.Fatal(err)
+	}
+	state := marketProgress{next: from, gaps: []minuteWindow{{older, from}}}
+	state.collect(&stream, "KRW-BTC", until, early)
+	request, ok := nextRESTRequest(map[string]*marketProgress{"KRW-BTC": &state}, []string{"KRW-BTC"}, "", nil, false)
+	if !ok || request.window != (minuteWindow{older, until}) {
+		t.Fatalf("expected a REST request for both unsettled minutes, got %+v", request)
+	}
+
+	// REST remains in flight while an exchange witness finally arrives.
+	witness := tradeForRESTMinute(t, until)
+	witness.stamp = until.Add(closeMargin).UnixMilli()
+	witness.received = until.Add(closeMargin + 4*time.Second)
+	if err := stream.add(witness); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.probe(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	state.collect(&stream, "KRW-BTC", until, witness.received)
+	if len(state.pending) != 1 || state.pending[0].Source != SourceWS ||
+		!slices.Equal(state.gaps, []minuteWindow{{older, from}}) {
+		t.Fatalf("late exchange proof did not settle the websocket minute with REST pending: %+v", state)
+	}
+
+	// The same REST response must still recover the older minute exactly once.
+	state.recovered(request.window, map[time.Time]Bar{
+		older: {Time: older, Source: SourceREST},
+		from:  {Time: from, Source: SourceREST},
+	})
+	if len(state.gaps) != 0 || len(state.pending) != 2 ||
+		state.pending[0].Time != from || state.pending[1].Time != older {
+		t.Fatalf("overlapping REST response settled the wrong minutes: %+v", state)
+	}
+}
+
+func TestLateSocketProofDoesNotReplaceSuccessfulREST(t *testing.T) {
+	from := fixtureMinute
+	until := from.Add(time.Minute)
+	state := marketProgress{next: from}
+	s := tradeStream{since: from, buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}}}
+	s.add(tradeForRESTMinute(t, from))
+	state.collect(&s, "KRW-BTC", until, until.Add(closeMargin+2*time.Second))
+	state.recovered(minuteWindow{from, until}, map[time.Time]Bar{from: {Time: from, Source: SourceREST}})
+	s.confirmProbe(until.Add(closeMargin))
+	state.collect(&s, "KRW-BTC", until, until.Add(closeMargin+3*time.Second))
+	if len(state.pending) != 1 || state.pending[0].Source != SourceREST || len(state.gaps) != 0 {
+		t.Fatalf("successful REST settlement was replaced: %+v", state)
+	}
+}
