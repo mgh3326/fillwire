@@ -32,13 +32,16 @@ type krFixture struct {
 
 	mu       sync.Mutex
 	requests []string
+	// open is the open price the fake KIS serves; "0" makes every bar one
+	// the writer refuses.
+	open string
 }
 
 // newKRFixture serves a fake KIS domestic minute chart (two closed bars and
 // the forming minute, for both J and NX) and a fake auto_trader targets GET.
 func newKRFixture(t *testing.T, targetsBody string) *krFixture {
 	t.Helper()
-	f := &krFixture{dir: t.TempDir()}
+	f := &krFixture{dir: t.TempDir(), open: "100"}
 	now := time.Now().In(kst.Zone).Truncate(time.Minute)
 	f.kis = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -46,8 +49,11 @@ func newKRFixture(t *testing.T, targetsBody string) *krFixture {
 		f.mu.Unlock()
 		var rows []string
 		for i, at := range []time.Time{now, now.Add(-2 * time.Minute), now.Add(-3 * time.Minute)} {
-			rows = append(rows, fmt.Sprintf(`{"stck_bsop_date":%q,"stck_cntg_hour":%q,"stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_prpr":"100","cntg_vol":"5","acml_tr_pbmn":"%d"}`,
-				at.Format("20060102"), at.Format("150405"), 3000-i*500))
+			f.mu.Lock()
+			open := f.open
+			f.mu.Unlock()
+			rows = append(rows, fmt.Sprintf(`{"stck_bsop_date":%q,"stck_cntg_hour":%q,"stck_oprc":%q,"stck_hgpr":"101","stck_lwpr":"99","stck_prpr":"100","cntg_vol":"5","acml_tr_pbmn":"%d"}`,
+				at.Format("20060102"), at.Format("150405"), open, 3000-i*500))
 		}
 		fmt.Fprintf(w, `{"rt_cd":"0","output2":[%s]}`, strings.Join(rows, ","))
 	}))
@@ -276,4 +282,24 @@ func mustLimiter(t *testing.T) *ratebudget.Limiter {
 		t.Fatal(err)
 	}
 	return limiter
+}
+
+// A one-shot run whose reads were all refused (or rolled back) must not exit 0.
+func TestKRWriterOnceFailsWhenReadsWereNotWritten(t *testing.T) {
+	f := newKRFixture(t, `{}`)
+	targets := filepath.Join(f.dir, "targets.json")
+	writeFile(t, targets, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
+	f.mu.Lock()
+	f.open = "0"
+	f.mu.Unlock()
+	code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets)
+	if code != 1 || !strings.Contains(stderr, "1 KR reads were not written") || !strings.Contains(stderr, `\"failed_reads\":1`) {
+		t.Fatalf("exit %d stderr %q", code, stderr)
+	}
+	f.mu.Lock()
+	f.open = "100"
+	f.mu.Unlock()
+	if code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets); code != 0 {
+		t.Fatalf("clean run: exit %d stderr %q", code, stderr)
+	}
 }

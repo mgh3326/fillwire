@@ -42,6 +42,8 @@ auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Pytho
 | `shadow` | write 모드가 넣을 행(표 열 순서 + `retrieved_at`, `batch_id`)을 JSONL 로 추가 기록 |
 | `write` | Postgres 에 기록. DSN 은 환경변수 이름으로만 받습니다. 연결마다 `SET ROLE at_marketdata_writer`(hk 7488 의 NOLOGIN 그룹) 후 `current_user` 를 확인하고, 로그인이 그 그룹의 구성원이 아니면 기동을 거부(exit 78) |
 
+모든 DB 호출에는 클라이언트 쪽 기한이 있습니다(읽기 하나의 트랜잭션 20초, 롤백 5초, 기동 접속 15초,
+`nxt_eligible` 조회 10초). 응답을 멈춘 연결은 그 읽기만 실패시키고, 폴 패스나 웹소켓 쓰기 큐를 붙잡지 않습니다.
 DSN·토큰 값은 로그에 남지 않습니다. 오류는 분류어(`refused`, `write_failed`)로만 보고합니다.
 
 ## REST: `market-tap -kr-writer`
@@ -77,7 +79,8 @@ market-tap -enabled -kr-writer write \
 - 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
   `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
 - 대상 GET 이 실패하면 그 폴을 건너뜁니다(`-once` 면 exit 1). 쓰기 실패는 해당 종목×venue 의 오류로만
-  남고 폴은 계속됩니다(Python 과 같음).
+  남고 폴은 계속되며, JSONL/Redis 출력은 그대로 나갑니다. `-once` 실행에서 쓰지 못한 읽기가 하나라도 있으면
+  exit 1 입니다(로그의 `failed_reads`).
 
 ## 웹소켓: `[kis_book_tape] minute_bars`
 
@@ -102,11 +105,13 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
   REST 가 씁니다.
 - 체결 시각은 레코드의 `BSOP_DATE`(영업일)와 `STCK_CNTG_HOUR` 입니다. 날짜가 없거나 수신 KST 날짜와 다르면
   (이전 세션 재전송 등) 사슬을 버립니다.
-- `value` 는 봉 마지막 체결의 `ACML_TR_PBMN` 에서 사슬 직전 체결의 값을 뺀 값입니다. 직전 체결을 포함해 봉의
-  어느 체결이라도 값이 정수가 아니거나 앞 체결보다 작아지면 `NULL` 입니다(OHLCV 는 기록).
+- `value` 는 봉 마지막 체결의 `ACML_TR_PBMN` 에서 사슬 직전 체결의 값을 뺀 값입니다. 봉의 모든 체결이
+  누적 거래대금을 정확히 `체결가 × 체결량` 만큼 올렸을 때만 기록하고, 직전 체결의 값이 없거나, 값이 정수가
+  아니거나, 오르는 폭이 체결과 다르면 `NULL` 입니다(OHLCV 는 기록).
 - 웹소켓 수신 경로는 막히지 않습니다. 완성된 봉은 크기 4096 의 큐로 가고 가득 차면 버리고 셉니다. 쓰기는
   봉 시작 + 1분 + 10초 이후에 따로 돕니다.
 - 같은 분을 REST 와 웹소켓이 모두 쓰면 먼저 쓴 쪽이 남습니다(`ON CONFLICT DO NOTHING`).
+- `minute_bars_*` 키는 기록기 키와 따로 해석하므로, 타입이 틀린 값(예: `minute_bars = true`)도 분봉만 끕니다.
 - 분봉 설정이 잘못되었거나 분봉을 시작하지 못하면(키 누락, 역할 불일치, 달력 읽기 실패, DB 접속 실패) 오류
   로그를 남기고 분봉만 끈 채 기록기와 공유 구독 예산은 그대로 돕니다. 모듈이 다시 시작될 때 다시 시도합니다.
 
@@ -122,7 +127,11 @@ kr-minute-compare -from 2026-12-01 -calendar /etc/fillwire/market-tap-calendar.j
 ```
 
 - **커버리지**(`-calendar`): venue·세션 라벨별로 그날 라벨이 붙는 분(기대 봉) 대비 행 수와 비율, 세션마다 끝내
-  채워지지 않은 기대 분(`*_missing_expected`). 체결이 없는 분은 어느 원천에도 없을 수 있으므로 비율은 참고값입니다.
+  채워지지 않은 기대 분(`*_missing_expected`). 기대 세션은 `-from`~`-to` 의 모든 거래일에 대해 만듭니다.
+  `-symbols` 와 `-venues` 를 둘 다 주면 그 곱이 범위이고(`coverage_scope: requested`), 아니면 기간 중 어느 날이든
+  한쪽에 나타난 (종목, venue) 쌍입니다(`observed_pairs`: 기간 내내 아무 쪽에도 없던 쌍은 빠진 것으로 보이지
+  않으므로, 확인할 때는 범위를 명시하세요). 양쪽 모두 통째로 없는 세션은 `missing: both` 입니다. 체결이 없는
+  분은 어느 원천에도 없을 수 있으므로 비율은 참고값입니다.
 - **마감 후 지연**: 분마다 가장 이른 `retrieved_at` 기준 `retrieved_at - (time_utc + 1분)` 의 p50/p95/max 와,
   맞춘 분의 fillwire − 기준 차이. REST shadow 파일은 다시 읽은 분을 폴마다 다시 적으므로 첫 줄만 셉니다
   (`*_duplicates`).

@@ -116,7 +116,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return ExitUsage
 	}
-	compareOptions := krcompare.Options{LateAfter: opts.lateAfter}
+	compareOptions := krcompare.Options{LateAfter: opts.lateAfter, From: opts.from, To: opts.to}
 	if opts.calendar != "" {
 		data, err := os.ReadFile(opts.calendar)
 		if err != nil {
@@ -138,12 +138,16 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			symbolList = append(symbolList, symbol)
 		}
 	}
+	compareOptions.Symbols = symbolList
 
 	venues := map[string]bool{}
 	for _, venue := range strings.Split(opts.venues, ",") {
 		switch venue = strings.TrimSpace(venue); venue {
 		case "":
 		case "KRX", "NTX":
+			if !venues[venue] {
+				compareOptions.Venues = append(compareOptions.Venues, venue)
+			}
 			venues[venue] = true
 		default:
 			fmt.Fprint(stderr, usage)

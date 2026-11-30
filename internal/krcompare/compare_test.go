@@ -78,7 +78,7 @@ func TestOneSidedSessionIsReported(t *testing.T) {
 		}
 	}
 	got := Compare(fw, krxOnly, Options{})
-	if got.Verdict != Reported || !strings.Contains(strings.Join(got.Reasons, ","), "one_sided_sessions=1") {
+	if got.Verdict != Reported || !strings.Contains(strings.Join(got.Reasons, ","), "missing_sessions=1") {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -202,5 +202,49 @@ func TestLateReceiptsCountRecoveredGaps(t *testing.T) {
 	}
 	if got := Compare(fw, load(t, "testdata/python.jsonl"), Options{LateAfter: 30 * time.Minute}); got.FillwireLateReceipts != 0 {
 		t.Fatalf("threshold ignored: %+v", got)
+	}
+}
+
+// The reviewer's case: 005930/KRX over two open days, both sides have rows
+// only on the first. The second day's 630 expected minutes must be in the
+// denominator and missing on both sides, with or without an explicit scope.
+func TestCoverageCountsADayBothSidesLost(t *testing.T) {
+	calendar, _ := marketminute.LoadCalendar([]byte(`{}`))
+	fw := Filter(load(t, "testdata/fillwire.jsonl"), "2026-11-27", "2026-11-27", nil, map[string]bool{"KRX": true})
+	py := Filter(load(t, "testdata/python.jsonl"), "2026-11-27", "2026-11-27", nil, map[string]bool{"KRX": true})
+	// 2026-11-27 is a Friday and 2026-11-30 a Monday; the weekend expects nothing.
+	for name, options := range map[string]Options{
+		"requested": {Calendar: calendar, From: "2026-11-27", To: "2026-11-30", Symbols: []string{"005930"}, Venues: []string{"KRX"}},
+		"observed":  {Calendar: calendar, From: "2026-11-27", To: "2026-11-30"},
+	} {
+		got := Compare(fw, py, options)
+		if got.CoverageScope != map[string]string{"requested": "requested", "observed": "observed_pairs"}[name] {
+			t.Fatalf("%s: scope %q", name, got.CoverageScope)
+		}
+		var lost *Session
+		for i := range got.Sessions {
+			if got.Sessions[i].SessionDate == "2026-11-30" {
+				lost = &got.Sessions[i]
+			}
+		}
+		if lost == nil || lost.Missing != "both" || lost.Expected != 630 || lost.FillwireMissingExpected != 630 || lost.PythonMissingExpected != 630 {
+			t.Fatalf("%s: lost day %+v", name, lost)
+		}
+		var expected, have int
+		for _, c := range got.Coverage {
+			expected += c.Expected
+			have += c.Fillwire
+		}
+		if expected != 1260 || have != 6 || len(got.Sessions) != 2 {
+			t.Fatalf("%s: expected %d have %d sessions %d", name, expected, have, len(got.Sessions))
+		}
+		if !strings.Contains(strings.Join(got.Reasons, ","), "missing_sessions=1") {
+			t.Fatalf("%s: reasons %v", name, got.Reasons)
+		}
+	}
+	// A requested symbol with no rows at all is seen only with the explicit scope.
+	got := Compare(fw, py, Options{Calendar: calendar, From: "2026-11-27", To: "2026-11-27", Symbols: []string{"005930", "000660"}, Venues: []string{"KRX"}})
+	if len(got.Sessions) != 2 || got.Sessions[0].Symbol != "000660" || got.Sessions[0].FillwireMissingExpected != 630 {
+		t.Fatalf("requested symbol without rows: %+v", got.Sessions)
 	}
 }

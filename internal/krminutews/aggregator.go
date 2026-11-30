@@ -20,9 +20,9 @@
 // the REST poller, whose rows the hk 6757 revision rule applies to.
 //
 // The value of a bar is ACML_TR_PBMN of its last trade minus that of the
-// chain predecessor, only when every trade's ACML_TR_PBMN, the predecessor's
-// included, parses and never falls from one trade to the next; otherwise
-// NULL (the REST rule: a value only when provable). The exchange time of a
+// chain predecessor, only when the predecessor's ACML_TR_PBMN parses and every
+// trade of the bar raises it by exactly price x CNTG_VOL; otherwise NULL (the
+// REST rule: a value only when provable). The exchange time of a
 // trade is its BSOP_DATE plus STCK_CNTG_HOUR; a trade dated another KST day
 // than its receipt drops the chain.
 //
@@ -230,7 +230,15 @@ func (a *Aggregator) trade(trade book.TradeRecord, received time.Time) {
 		state.current = nil
 	}
 	value := parseValue(trade.AcmlValue)
-	valueStep := value != nil && state.lastValue != nil && value.Cmp(state.lastValue) >= 0
+	// The value counter must rise by exactly this trade's price x quantity:
+	// then the bar's value is provably the sum of its trades. Anything else
+	// (a missing, unreadable, falling or inconsistent counter) leaves the
+	// bar's value NULL; the OHLCV is still proven by the volume chain.
+	valueStep := false
+	if value != nil && state.lastValue != nil {
+		step := new(big.Int).Mul(big.NewInt(trade.Price), big.NewInt(trade.Qty))
+		valueStep = new(big.Int).Sub(value, state.lastValue).Cmp(step) == 0
+	}
 	if state.current == nil {
 		state.current = &building{start: start, open: trade.Price, high: trade.Price, low: trade.Price, proven: chained, valueBroken: !valueStep}
 		if chained {

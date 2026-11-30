@@ -60,9 +60,19 @@ const DefaultLateAfter = 10 * time.Minute
 
 // Options tune a comparison. A nil Calendar skips coverage and the expected
 // minutes; LateAfter zero takes DefaultLateAfter.
+//
+// With a calendar, From and To (KST dates, inclusive) and the scope seed the
+// expected sessions, so a day that both sides lost entirely still counts its
+// expected minutes as missing. The scope is Symbols x Venues when both are
+// given; otherwise every (symbol, venue) pair seen on either side on any day
+// of the range (CoverageScope "observed_pairs": a pair absent on every day of
+// the range cannot be seen as missing).
 type Options struct {
 	Calendar  *marketminute.Calendar
 	LateAfter time.Duration
+	From, To  string
+	Symbols   []string
+	Venues    []string
 }
 
 // Coverage is rows against the expected labelled minutes of one venue and
@@ -153,11 +163,14 @@ type Report struct {
 	FillwireDuplicates int `json:"fillwire_duplicates"`
 	PythonDuplicates   int `json:"python_duplicates"`
 	// Coverage per venue and segment; empty without a calendar.
-	Coverage             []Coverage `json:"coverage,omitempty"`
-	FillwireLateReceipts int        `json:"fillwire_late_receipts"`
-	PythonLateReceipts   int        `json:"python_late_receipts"`
-	OHLCVMismatch        int        `json:"ohlcv_mismatch"`
-	ValueMismatch        int        `json:"value_mismatch"`
+	Coverage []Coverage `json:"coverage,omitempty"`
+	// CoverageScope says which sessions coverage expected: "requested"
+	// (symbols x venues given) or "observed_pairs" (pairs seen in the range).
+	CoverageScope        string `json:"coverage_scope,omitempty"`
+	FillwireLateReceipts int    `json:"fillwire_late_receipts"`
+	PythonLateReceipts   int    `json:"python_late_receipts"`
+	OHLCVMismatch        int    `json:"ohlcv_mismatch"`
+	ValueMismatch        int    `json:"value_mismatch"`
 }
 
 type sessionKey struct{ symbol, venue, date string }
@@ -215,6 +228,9 @@ func Compare(fillwire, python []Row, options Options) Report {
 		s := sides[keyOf(r)]
 		s[1] = append(s[1], r)
 		sides[keyOf(r)] = s
+	}
+	if options.Calendar != nil {
+		report.CoverageScope = seedSessions(sides, options)
 	}
 	keys := make([]sessionKey, 0, len(sides))
 	for k := range sides {
@@ -316,13 +332,55 @@ func Compare(fillwire, python []Row, options Options) Report {
 			report.Reasons = append(report.Reasons, fmt.Sprintf("value_mismatch=%d", report.ValueMismatch))
 		}
 		if missingSessions > 0 {
-			report.Reasons = append(report.Reasons, fmt.Sprintf("one_sided_sessions=%d", missingSessions))
+			report.Reasons = append(report.Reasons, fmt.Sprintf("missing_sessions=%d", missingSessions))
 		}
 		if report.FillwireLateReceipts > 0 {
 			report.Reasons = append(report.Reasons, fmt.Sprintf("fillwire_late_receipts=%d", report.FillwireLateReceipts))
 		}
 	}
 	return report
+}
+
+// seedSessions adds an empty session for every requested date and scope pair
+// that has expected minutes, and returns the scope it used.
+func seedSessions(sides map[sessionKey][2][]Row, options Options) string {
+	type pair struct{ symbol, venue string }
+	var pairs []pair
+	scope := "requested"
+	if len(options.Symbols) > 0 && len(options.Venues) > 0 {
+		for _, symbol := range options.Symbols {
+			for _, venue := range options.Venues {
+				pairs = append(pairs, pair{symbol, venue})
+			}
+		}
+	} else {
+		scope = "observed_pairs"
+		seen := map[pair]bool{}
+		for k := range sides {
+			if p := (pair{k.symbol, k.venue}); !seen[p] {
+				seen[p] = true
+				pairs = append(pairs, p)
+			}
+		}
+	}
+	from, errFrom := time.Parse("2006-01-02", options.From)
+	to, errTo := time.Parse("2006-01-02", options.To)
+	if errFrom != nil || errTo != nil {
+		return scope
+	}
+	for day := from; !day.After(to); day = day.AddDate(0, 0, 1) {
+		date := day.Format("2006-01-02")
+		for _, p := range pairs {
+			k := sessionKey{p.symbol, p.venue, date}
+			if _, ok := sides[k]; ok {
+				continue
+			}
+			if len(expectedMinutes(options.Calendar, p.venue, date)) > 0 {
+				sides[k] = [2][]Row{}
+			}
+		}
+	}
+	return scope
 }
 
 // expectedMinutes maps every minute start (Unix seconds) of the KST date
@@ -365,6 +423,8 @@ func late(rows []Row, after time.Duration) int {
 func compareSession(k sessionKey, fw, py []Row, delta *[]float64) Session {
 	session := Session{Symbol: k.symbol, Venue: k.venue, SessionDate: k.date, FillwireRows: len(fw), PythonRows: len(py)}
 	switch {
+	case len(fw) == 0 && len(py) == 0:
+		session.Missing = "both"
 	case len(fw) == 0:
 		session.Missing = "fillwire"
 	case len(py) == 0:

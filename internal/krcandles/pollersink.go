@@ -42,6 +42,7 @@ type PollerSink struct {
 	mu     sync.Mutex
 	batch  string
 	result Result
+	failed int
 }
 
 // NewPollerSink wraps writer.
@@ -55,6 +56,7 @@ func (s *PollerSink) StartBatch(now time.Time) string {
 	defer s.mu.Unlock()
 	s.batch = NewBatchID(BatchPrefixREST, now)
 	s.result = Result{}
+	s.failed = 0
 	return s.batch
 }
 
@@ -65,10 +67,20 @@ func (s *PollerSink) Result() Result {
 	return s.result
 }
 
+// Failures counts reads since StartBatch whose write failed or was refused.
+func (s *PollerSink) Failures() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failed
+}
+
 // WriteRead implements marketminute.ReadSink. A non-KR target is refused:
 // this sink feeds research.kr_candles_1m only.
 func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
 	if target.Market != "kr" {
+		s.mu.Lock()
+		s.failed++
+		s.mu.Unlock()
 		return classify(ErrRefused)
 	}
 	s.mu.Lock()
@@ -80,6 +92,9 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 	s.mu.Unlock()
 	result, err := s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: bars, Revise: target.Venue == VenueKRX}, batch)
 	if err != nil {
+		s.mu.Lock()
+		s.failed++
+		s.mu.Unlock()
 		return classify(err)
 	}
 	s.mu.Lock()
