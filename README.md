@@ -48,7 +48,7 @@ pi 배포 사본과 전환 순서는 [serve 전환 런북](docs/serve-cutover.md
 | `[kis_fills]` | KIS 체결 기록과 ingest. `[kis]`, `[redis]`, `[stream]`, `[ingest]`, `[channel]`, `[retry]`를 사용합니다. |
 | `[kis_quotes]` 또는 `[books]` | KIS 승격 종목 체결·호가 또는 고정 종목 호가. `[recording]`을 활성화하면 고정 종목 KIS 호가도 JSONL로 기록합니다. `fillwire bookrec`는 표준 입력 기록과 파일 재생을 제공합니다. |
 | `[kis_futures]` | KIS 지수선물 웹소켓 분봉. live 세션에서만 동작합니다. |
-| `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. |
+| `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. 부가 기능으로 KRX 분봉(`minute_bars`, [docs/kr-minute-writer.md](docs/kr-minute-writer.md))과 동시호가 예상체결(`auction`, `research.kr_auction_observations`, [docs/kr-auction-writer.md](docs/kr-auction-writer.md))을 기록합니다(기본 꺼짐). |
 | `[upbit]` | Upbit 공개 호가·체결 웹소켓 기록. |
 | `[toss_ws]` | Toss `personal:order` 그림자 기록. |
 | `[upbit_fills]` | Upbit 개인 체결 그림자 기록. |

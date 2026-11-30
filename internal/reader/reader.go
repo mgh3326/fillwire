@@ -41,6 +41,15 @@ const (
 	trTapeOverseasTrade = "HDFSCNT0"
 )
 
+// The domestic expected-execution transactions the reader also routes to
+// OnTape: the auction writer on the recorder (internal/krauction, hk 7544)
+// subscribes them during the KRX auctions. Without the route they would fall
+// into the fills channel.
+const (
+	trTapeAuctionKRX = "H0STANC0"
+	trTapeAuctionNXT = "H0NXANC0"
+)
+
 // ErrEventsClosed reports that KIS stopped the event stream without a caller
 // initiated shutdown. Treating this as success would leave the process alive
 // after the feed has died.
@@ -69,8 +78,10 @@ type Config struct {
 	// block the fills reader.
 	OnFutures func(ws.Event)
 	// OnTape, if set, receives the overseas book and trade frames
-	// (HDFSASP0, HDFSCNT0) the book and trade recorder subscribes; they never
-	// reach the fills channel. It must not block the fills reader.
+	// (HDFSASP0, HDFSCNT0) the book and trade recorder subscribes and the
+	// domestic expected-execution frames (H0STANC0, H0NXANC0) its auction
+	// writer subscribes; they never reach the fills channel. It must not
+	// block the fills reader.
 	OnTape func(ws.Event)
 	// OnSubscribed runs once after the initial fills subscription is active.
 	// OnReconnected runs after each successful reconnect. Both run on the
@@ -312,7 +323,7 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 					r.cfg.OnFutures(event)
 					continue
 				}
-			case trTapeOverseasBook, trTapeOverseasTrade:
+			case trTapeOverseasBook, trTapeOverseasTrade, trTapeAuctionKRX, trTapeAuctionNXT:
 				if r.cfg.OnTape != nil {
 					r.cfg.OnTape(event)
 					continue

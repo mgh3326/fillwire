@@ -1,0 +1,314 @@
+package krauction
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/go-kis/kis/ws"
+)
+
+type fakeSession struct {
+	mu        sync.Mutex
+	calls     []string
+	failOn    map[string]bool // "tr:key" whose Subscribe fails
+	unsubFail bool
+}
+
+func (s *fakeSession) record(call string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, call)
+}
+
+func (s *fakeSession) Subscribe(_ context.Context, tr, key string) error {
+	s.record("sub " + tr + ":" + key)
+	if s.failOn[tr+":"+key] {
+		return errors.New("subscribe refused")
+	}
+	return nil
+}
+
+func (s *fakeSession) Unsubscribe(_ context.Context, tr, key string) error {
+	s.record("unsub " + tr + ":" + key)
+	if s.unsubFail {
+		return errors.New("unsubscribe failed")
+	}
+	return nil
+}
+
+func (s *fakeSession) UnsubscribeUnheld(_ context.Context, tr, key string) error {
+	s.record("rollback " + tr + ":" + key)
+	return nil
+}
+
+func (s *fakeSession) Calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.calls)
+}
+
+type fakeUniverse struct {
+	rows []UniverseRow
+	err  error
+}
+
+func (u fakeUniverse) Lookup(context.Context, []string) ([]UniverseRow, error) { return u.rows, u.err }
+
+// clock is a fake wall clock that Sleep advances; at runs hooks once the
+// clock reaches their instant, and stop ends Run when the clock passes it.
+type clock struct {
+	mu    sync.Mutex
+	now   time.Time
+	stop  time.Time
+	hooks []hook
+}
+
+type hook struct {
+	at  time.Time
+	run func()
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *clock) Sleep(ctx context.Context, until time.Time) error {
+	stopped := !until.Before(c.stop)
+	if stopped {
+		until = c.stop
+	}
+	c.mu.Lock()
+	if until.After(c.now) {
+		c.now = until
+	}
+	var due []func()
+	rest := c.hooks[:0]
+	for _, h := range c.hooks {
+		if !h.at.After(c.now) {
+			due = append(due, h.run)
+		} else {
+			rest = append(rest, h)
+		}
+	}
+	c.hooks = rest
+	c.mu.Unlock()
+	for _, run := range due {
+		run()
+	}
+	if stopped {
+		return context.Canceled
+	}
+	return ctx.Err()
+}
+
+func frameEvent(t *testing.T, name string, at time.Time) ws.Event {
+	t.Helper()
+	raw := fixture(t, name)
+	tr := strings.SplitN(string(raw), "|", 3)[1]
+	return ws.Event{TR: tr, Raw: raw, ReceivedAt: at}
+}
+
+type harness struct {
+	collector *Collector
+	session   *fakeSession
+	slots     *ratebudget.Slots
+	shadow    *bytes.Buffer
+	clock     *clock
+}
+
+func newHarness(t *testing.T, capacity, limit int, uni Universe) *harness {
+	t.Helper()
+	slots, err := ratebudget.NewSlots(capacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fills registration is a fixed reservation that is never demoted.
+	if _, err := slots.Reserve("fills", 0); err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{session: &fakeSession{}, slots: slots, shadow: &bytes.Buffer{},
+		clock: &clock{now: kstAt(8, 0, 0, 0), stop: kstAt(9, 5, 0, 0)}}
+	h.collector, err = New(Config{
+		Targets: []string{"005930"}, Universe: uni, Slots: slots, Limit: limit,
+		Calendar: testCalendar(t), Writer: NewShadowWriter(h.shadow),
+		Now: h.clock.Now, Sleep: h.clock.Sleep,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func (h *harness) at(at time.Time, run func()) {
+	h.clock.hooks = append(h.clock.hooks, hook{at: at, run: run})
+}
+
+func (h *harness) run(t *testing.T) {
+	t.Helper()
+	if err := h.collector.Run(context.Background(), h.session); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *harness) rows(t *testing.T) []Observation {
+	t.Helper()
+	var out []Observation
+	for _, line := range strings.Split(strings.TrimSpace(h.shadow.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var obs Observation
+		if err := json.Unmarshal([]byte(line), &obs); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, obs)
+	}
+	return out
+}
+
+// One opening window end to end in shadow mode: plan with the preferred
+// share, admit inside the shared budget, record only subscribed feeds,
+// then remove every registration and release its slot.
+func TestCollectorOpeningWindowShadow(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{
+		{Symbol: "005930", Name: "삼성전자", NXTEligible: true},
+		{Symbol: "005935", Name: "삼성전자우", NXTEligible: true},
+	}}
+	// Capacity 3 with fills reserved leaves two slots; the limit plans three
+	// (NXT 005935 is capped), so the budget refuses NXT 005930.
+	h := newHarness(t, 3, 3, uni)
+	received := kstAt(8, 59, 58, 0)
+	h.at(kstAt(8, 59, 58, 0), func() {
+		// Before routing is set up for 005930 NXT: counted, not stored.
+		h.collector.Handle(frameEvent(t, "h0stanc0_two.txt", received))
+		h.collector.Handle(frameEvent(t, "h0nxanc0_one.txt", received))
+		// Other transactions and system frames are ignored.
+		h.collector.Handle(ws.Event{TR: "H0STCNT0", Raw: []byte("0|H0STCNT0|001|005930^090000")})
+		h.collector.Handle(ws.Event{TR: TRKRX, Raw: []byte(`{"header":{"tr_id":"H0STANC0"}}`)})
+	})
+	h.at(kstAt(9, 1, 0, 0), func() {
+		// After the window the registration is gone.
+		h.collector.Handle(frameEvent(t, "h0stanc0_one.txt", kstAt(9, 1, 0, 0)))
+	})
+	h.run(t)
+
+	wantCalls := []string{"sub H0STANC0:005930", "sub H0STANC0:005935", "unsub H0STANC0:005930", "unsub H0STANC0:005935"}
+	calls := h.session.Calls()
+	if len(calls) != 4 || !slices.Equal(calls[:2], wantCalls[:2]) || !slices.Contains(calls[2:], wantCalls[2]) || !slices.Contains(calls[2:], wantCalls[3]) {
+		t.Fatalf("session calls %v", calls)
+	}
+	if held := h.slots.Held(); len(held) != 1 || held[0].ID != "fills" {
+		t.Fatalf("slots after the window %+v", held)
+	}
+	rows := h.rows(t)
+	if len(rows) != 2 || rows[0].Symbol != "005930" || rows[1].Symbol != "005935" {
+		t.Fatalf("rows %+v", rows)
+	}
+	for _, obs := range rows {
+		if obs.Phase != PhaseOpen || obs.TRID != TRKRX || !obs.FirstReceivedAt.Equal(received) ||
+			!strings.HasPrefix(obs.BatchID, "fillwire-auction-kr-20261129T2330Z-") || obs.Record == "" {
+			t.Fatalf("row %+v", obs.Row)
+		}
+	}
+	stats := h.collector.Stats()
+	if stats.Planned != 3 || stats.Preferred != 1 || stats.Capped != 1 || stats.Admitted != 2 || stats.Refused != 1 ||
+		stats.Records != 4 || stats.Unsubscribed != 2 || stats.WouldWrite != 2 || stats.Dropped != 0 || stats.WriteFailed != 0 {
+		t.Fatalf("stats %+v", stats)
+	}
+}
+
+// A failed subscribe is rolled back and its slot released; a failed
+// universe read plans the KRX target only.
+func TestCollectorSubscribeFailureAndUniverseOutage(t *testing.T) {
+	h := newHarness(t, 10, 10, fakeUniverse{err: errors.New("down")})
+	h.session.failOn = map[string]bool{"H0STANC0:005930": true}
+	h.run(t)
+	calls := h.session.Calls()
+	if !slices.Equal(calls, []string{"sub H0STANC0:005930", "rollback H0STANC0:005930"}) {
+		t.Fatalf("calls %v", calls)
+	}
+	if held := h.slots.Held(); len(held) != 1 {
+		t.Fatalf("slots %+v", held)
+	}
+	if stats := h.collector.Stats(); stats.Failed != 1 || stats.Planned != 1 {
+		t.Fatalf("stats %+v", stats)
+	}
+}
+
+// A registration whose slot another lane demoted is removed at the next
+// reconcile, before the window ends; a failed unsubscribe at the end keeps
+// the slot charged.
+func TestCollectorDemotionAndStuckUnsubscribe(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{
+		{Symbol: "005930", Name: "삼성전자"}, {Symbol: "005935", Name: "삼성전자우"},
+	}}
+	h := newHarness(t, 10, 10, uni)
+	h.at(kstAt(8, 40, 0, 0), func() { h.slots.Release("auction-H0STANC0-005935") })
+	h.at(kstAt(8, 50, 0, 0), func() { h.session.unsubFail = true })
+	h.run(t)
+	calls := h.session.Calls()
+	if len(calls) != 4 || calls[2] != "unsub H0STANC0:005935" || calls[3] != "unsub H0STANC0:005930" {
+		t.Fatalf("calls %v", calls)
+	}
+	held := h.slots.Held()
+	if len(held) != 2 || !slices.ContainsFunc(held, func(x ratebudget.Held) bool { return x.ID == "auction-H0STANC0-005930" }) {
+		t.Fatalf("a stuck registration must keep its slot: %+v", held)
+	}
+}
+
+// The handler never blocks the session reader: a full queue drops and
+// counts.
+func TestHandleDropsWhenQueueIsFull(t *testing.T) {
+	h := newHarness(t, 10, 10, nil)
+	h.collector.cfg.Buffer = 1
+	h.collector.queue = make(chan Observation, 1)
+	h.collector.active[Registration{TR: TRKRX, Symbol: "005930"}] = true
+	h.collector.active[Registration{TR: TRKRX, Symbol: "005935"}] = true
+	h.collector.batchID = testBatch
+	done := make(chan struct{})
+	go func() {
+		h.collector.Handle(frameEvent(t, "h0stanc0_two.txt", kstAt(8, 59, 58, 0)))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle blocked on a full queue")
+	}
+	if stats := h.collector.Stats(); stats.Dropped != 1 || len(h.collector.queue) != 1 {
+		t.Fatalf("stats %+v queued %d", stats, len(h.collector.queue))
+	}
+}
+
+func TestNewRefusesBadConfig(t *testing.T) {
+	slots, _ := ratebudget.NewSlots(1)
+	good := Config{Targets: []string{"005930"}, Slots: slots, Limit: 1, Calendar: testCalendar(t), Writer: DryWriter{}}
+	if _, err := New(good); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"no targets":  func(c *Config) { c.Targets = nil },
+		"bad target":  func(c *Config) { c.Targets = []string{"5930"} },
+		"no budget":   func(c *Config) { c.Slots = nil },
+		"zero limit":  func(c *Config) { c.Limit = 0 },
+		"over limit":  func(c *Config) { c.Limit = 41 },
+		"no calendar": func(c *Config) { c.Calendar = nil },
+		"no writer":   func(c *Config) { c.Writer = nil },
+	} {
+		cfg := good
+		mutate(&cfg)
+		if _, err := New(cfg); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}

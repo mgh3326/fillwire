@@ -873,6 +873,44 @@ func TestFuturesTradesNeverReachTheFillsChannel(t *testing.T) {
 	}
 }
 
+// Expected-execution frames (hk 7544) go to OnTape on the fills connection
+// and never to the fills channel.
+func TestAuctionFramesNeverReachTheFillsChannel(t *testing.T) {
+	transport := newFakeTransport(func(tr *fakeTransport, raw []byte) {
+		successfulSubscribe(tr, raw)
+		if bytes.Contains(raw, []byte(ws.TRExecutionLive)) {
+			tr.push("0|H0STANC0|001|005930^085959^71000")
+			tr.push("0|H0NXANC0|001|005930^085959^71000")
+			tr.push(kisExecutionFrame)
+		}
+	})
+	cfg := readerConfig(transport, &fakeApproval{})
+	tape := make(chan ws.Event, 2)
+	cfg.OnTape = func(ev ws.Event) { tape <- ev }
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out := make(chan ws.Event, 3)
+	done := make(chan error, 1)
+	go func() { done <- fillreader.New(cfg).Run(ctx, out) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case ev := <-out:
+		if ev.TR != ws.TRExecutionLive {
+			t.Fatalf("fills path received %q", ev.TR)
+		}
+	case <-ctx.Done():
+		t.Fatal("fills not delivered")
+	}
+	if len(tape) != 2 || (<-tape).TR != "H0STANC0" || (<-tape).TR != "H0NXANC0" {
+		t.Fatal("expected-execution frames not routed to OnTape")
+	}
+}
+
 // A promoted quote lane adds its subscriptions on the fills connection: one
 // dial, and fills keep flowing to out while H0STCNT0 frames go to OnQuote.
 func TestPromotedQuoteSubscriptionsShareExecutionSession(t *testing.T) {

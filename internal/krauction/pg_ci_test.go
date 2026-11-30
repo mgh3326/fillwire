@@ -1,0 +1,160 @@
+package krauction
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/mgh3326/fillwire/internal/krcandles"
+)
+
+// migrationChecks are the CHECK constraints of auto_trader alembic
+// 20261130_hk7543_auction_obs (commit 72c1072); the snapshot carries only
+// columns and keys. The reason checks are built from OPTIONAL_FIELDS the same
+// way the migration builds them.
+func migrationChecks() []string {
+	checks := []string{
+		`CHECK (symbol ~ '^[0-9A-Z]{6}$')`,
+		`CHECK (phase IN ('open_auction', 'close_auction', 'other'))`,
+		`CHECK (venue IN ('KRX', 'NXT'))`,
+		`CHECK (source = 'KIS')`,
+		`CHECK (frame_sha256 ~ '^[0-9a-f]{64}$')`,
+		`CHECK (batch_id ~ '^[A-Za-z0-9._:-]{1,100}$')`,
+		`CHECK (jsonb_typeof(field_reasons) = 'object')`,
+		`CHECK ((tr_id = 'H0STANC0' AND venue = 'KRX') OR (tr_id = 'H0NXANC0' AND venue = 'NXT'))`,
+		`CHECK (provider_time_utc IS NULL OR provider_time_raw IS NOT NULL)`,
+	}
+	for _, field := range OptionalColumns {
+		checks = append(checks, fmt.Sprintf(
+			`CHECK (%s IS NOT NULL OR COALESCE(jsonb_typeof(field_reasons->'%s') = 'string' AND field_reasons->>'%s' <> '', false))`,
+			field, field, field))
+	}
+	return checks
+}
+
+// The fixture runs only in the CI job with a fresh PostgreSQL service (see
+// .github/workflows/ci.yml); no database is needed for local tests. Role
+// creation is idempotent because the job's Upbit test creates the same
+// roles first.
+func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
+	adminDSN, writerDSN := os.Getenv("KR_AUCTION_CI_ADMIN_DSN"), os.Getenv("KR_AUCTION_CI_WRITER_DSN")
+	if adminDSN == "" || writerDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(context.Background())
+	table := auctionSnapshot(t)
+	definitions := make([]string, 0, len(Columns))
+	for _, name := range Columns {
+		column := table.Columns[name]
+		definition := fmt.Sprintf("%q %s", name, column.Type)
+		if !column.Nullable {
+			definition += " NOT NULL"
+		}
+		definitions = append(definitions, definition)
+	}
+	for _, key := range table.Keys {
+		if key.Kind != "primary_key" {
+			t.Fatalf("unexpected key %q", key.Kind)
+		}
+		definitions = append(definitions, "PRIMARY KEY ("+strings.Join(key.Columns, ",")+")")
+	}
+	definitions = append(definitions, migrationChecks()...)
+	for _, stmt := range []string{
+		`DO $$ BEGIN
+			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'at_marketdata_writer') THEN CREATE ROLE at_marketdata_writer NOLOGIN; END IF;
+			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fillwire_ci') THEN CREATE ROLE fillwire_ci LOGIN PASSWORD 'fillwire-ci'; END IF;
+		END $$`,
+		"GRANT at_marketdata_writer TO fillwire_ci",
+		"CREATE SCHEMA IF NOT EXISTS research",
+		"DROP TABLE IF EXISTS research.kr_auction_observations",
+		"CREATE TABLE research.kr_auction_observations (" + strings.Join(definitions, ",") + ")",
+		`CREATE OR REPLACE FUNCTION research.kr_auction_observations_reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION '% is insert-only', TG_TABLE_NAME USING ERRCODE = 'restrict_violation'; END; $$`,
+		`CREATE TRIGGER trg_kr_auction_observations_insert_only BEFORE UPDATE OR DELETE OR TRUNCATE
+		ON research.kr_auction_observations FOR EACH STATEMENT EXECUTE FUNCTION research.kr_auction_observations_reject_mutation()`,
+		"GRANT USAGE ON SCHEMA research TO at_marketdata_writer",
+		"GRANT SELECT, INSERT ON research.kr_auction_observations TO at_marketdata_writer",
+		"DROP TABLE IF EXISTS public.kr_symbol_universe",
+		"CREATE TABLE public.kr_symbol_universe (symbol varchar(6) PRIMARY KEY, name varchar(100) NOT NULL, exchange varchar(10) NOT NULL, nxt_eligible boolean NOT NULL DEFAULT false, is_active boolean NOT NULL DEFAULT true)",
+		`INSERT INTO public.kr_symbol_universe VALUES
+			('005930', '삼성전자', 'KOSPI', true, true), ('005935', '삼성전자우', 'KOSPI', false, true),
+			('005380', '현대차', 'KOSPI', true, true), ('005385', '현대차우', 'KOSPI', false, true),
+			('005387', '현대차2우B', 'KOSPI', false, true), ('005389', '현대차3우B', 'KOSPI', false, false)`,
+		"GRANT USAGE ON SCHEMA public TO at_marketdata_writer",
+		"GRANT SELECT ON public.kr_symbol_universe TO at_marketdata_writer",
+	} {
+		if _, err := admin.Exec(ctx, stmt); err != nil {
+			t.Fatalf("fixture %.60q: %v", stmt, err)
+		}
+	}
+
+	pool, err := krcandles.OpenPool(ctx, writerDSN, krcandles.DefaultRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	rows, err := PoolUniverse{Pool: pool}.Lookup(ctx, Prefixes([]string{"005930", "005380"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan([]string{"005930", "005380"}, rows, true, 40)
+	var planned []string
+	for _, reg := range plan.Registrations {
+		planned = append(planned, reg.TR+":"+reg.Symbol)
+	}
+	want := []string{"H0STANC0:005930", "H0STANC0:005935", "H0STANC0:005380", "H0STANC0:005385", "H0STANC0:005387",
+		"H0NXANC0:005930", "H0NXANC0:005380"}
+	if !slices.Equal(planned, want) {
+		t.Fatalf("plan %v, want %v", planned, want)
+	}
+
+	writer, err := NewPGWriter(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := observations(t, kstAt(8, 59, 58, 0), testBatch)
+	result, err := writer.Write(ctx, first)
+	if err != nil || result.Inserted != len(first) {
+		t.Fatalf("insert %+v err %v", result, err)
+	}
+	replay := observations(t, kstAt(8, 59, 59, 0), "fillwire-auction-kr-20261129T2330Z-ffffffff")
+	result, err = writer.Write(ctx, replay)
+	if err != nil || result.Inserted != 0 || result.AlreadyPresent != len(replay) {
+		t.Fatalf("replay %+v err %v", result, err)
+	}
+	var price, reasons, batch string
+	var received time.Time
+	var qty, providerUTC *string
+	if err := admin.QueryRow(ctx, `SELECT expected_price::text, expected_qty::text, provider_time_utc::text,
+		field_reasons::text, batch_id, first_received_at FROM research.kr_auction_observations
+		WHERE symbol = '005935' AND tr_id = 'H0STANC0'`).Scan(&price, &qty, &providerUTC, &reasons, &batch, &received); err != nil {
+		t.Fatal(err)
+	}
+	if price != "58900" || qty != nil || providerUTC == nil || batch != testBatch ||
+		!received.Equal(kstAt(8, 59, 58, 0)) || !strings.Contains(reasons, `"expected_qty": "unverified_semantics"`) {
+		t.Fatalf("stored price %s qty %v provider %v reasons %s batch %s received %v", price, qty, providerUTC, reasons, batch, received)
+	}
+	// The writer role cannot mutate what it wrote.
+	conn, err := pgx.Connect(ctx, writerDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "SET ROLE at_marketdata_writer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, "UPDATE research.kr_auction_observations SET batch_id = 'x'"); err == nil {
+		t.Fatal("the writer role updated an observation")
+	}
+}
