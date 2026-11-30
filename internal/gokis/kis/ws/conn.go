@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -29,7 +30,8 @@ var (
 	errEndpointRequired = errors.New("ws: endpoint is required")
 	errDialerRequired   = errors.New("ws: dialer is required")
 	errApprovalRequired = errors.New("ws: approval provider or client is required")
-	errConnClosed       = errors.New("ws: connection is closed")
+	errConnClosed       = fmt.Errorf("ws: connection is closed: %w", ErrNotConnected)
+	errNoSocket         = fmt.Errorf("ws: no socket while reconnecting: %w", ErrNotConnected)
 )
 
 // Config configures Dial.
@@ -61,8 +63,14 @@ type Config struct {
 type ReconnectInfo struct {
 	// Attempt counts reconnect attempts since the connection opened.
 	Attempt int
-	// Subscriptions is the number of subscriptions restored on the new socket.
+	// Subscriptions is the number of subscriptions restored on the new socket:
+	// sent and acknowledged with success.
 	Subscriptions int
+	// Unrestored is the number of subscriptions the restore sent but could
+	// not confirm: refused (the pair is dropped from the restore list, as a
+	// refused Subscribe is), timed out, or failed to write. A caller that
+	// needs those streams should subscribe them again.
+	Unrestored int
 	// Stopped reports that the reconnect loop has given up; Events is closed
 	// and no further reconnect will occur.
 	Stopped bool
@@ -107,10 +115,12 @@ type Stats struct {
 // reconnect restores the same order.
 type subscription struct{ tr, key string }
 
-// pendingAck is one outstanding request waiting for its ACK.
+// pendingAck is one outstanding request waiting for its ACK. Every auction
+// or quote pair of one stream shares its tr, so an ACK is matched by tr and
+// key together; see takePending.
 type pendingAck struct {
-	tr string
-	ch chan error
+	tr, key string
+	ch      chan error
 }
 
 // Conn is a KIS realtime WebSocket connection. It reconnects and resubscribes
@@ -126,8 +136,11 @@ type Conn struct {
 	events  chan Event
 	done    chan struct{}
 	stopped chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
+	// closeDone is closed once Close has closed the socket, so a request that
+	// finds the Conn closing reports ErrNotConnected only after that is true.
+	closeDone chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	writeMu sync.Mutex
 
@@ -198,6 +211,7 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		events:      make(chan Event, buffer),
 		done:        make(chan struct{}),
 		stopped:     make(chan struct{}),
+		closeDone:   make(chan struct{}),
 		transport:   transport,
 		key:         key,
 		material:    map[string]aesMaterial{},
@@ -234,7 +248,10 @@ func (c *Conn) Subscribe(ctx context.Context, tr, key string) error {
 }
 
 // Unsubscribe cancels tr/key with a tr_type "2" frame and stops it from being
-// restored on reconnect.
+// restored on reconnect. The pair leaves the restore list before the frame is
+// sent, whatever the outcome, and no restore that is already running brings
+// it back. ErrNotConnected means the pair is gone: the socket that held it is
+// closed.
 func (c *Conn) Unsubscribe(ctx context.Context, tr, key string) error {
 	return c.request(ctx, trTypeUnsubscribe, tr, key)
 }
@@ -243,41 +260,109 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return errConnClosed
+		return c.closedErr()
 	}
-	transport, approvalKey := c.transport, c.key
 	if trType == trTypeSubscribe {
 		c.addSubscription(tr, key)
 	} else {
 		c.removeSubscription(tr, key)
 	}
-	wait := &pendingAck{tr: tr, ch: make(chan error, 1)}
-	c.pending = append(c.pending, wait)
 	c.mu.Unlock()
 
-	if err := c.write(ctx, transport, requestFrame(approvalKey, trType, tr, key)); err != nil {
-		// The request never reached the server, so no ACK will ever match it.
-		c.forget(wait)
-		c.dropSubscriptionOnFailure(trType, tr, key)
-		return err
+	// The waiter is registered under writeMu, immediately before the write,
+	// so the pending queue is in wire order: an ACK without tr_key, matched
+	// oldest-first, answers the frame the server actually saw first.
+	c.writeMu.Lock()
+	c.mu.Lock()
+	transport, approvalKey, generation := c.transport, c.key, c.generation
+	var wait *pendingAck
+	if transport != nil {
+		wait = c.expect(tr, key)
 	}
+	c.mu.Unlock()
+	err := error(errNoSocket)
+	if transport != nil {
+		err = transport.Write(ctx, requestFrame(approvalKey, trType, tr, key))
+	}
+	c.writeMu.Unlock()
+	if err != nil {
+		// The request never reached the server, so no ACK will ever match it.
+		if wait != nil {
+			c.forget(wait)
+		}
+		c.dropSubscriptionOnFailure(trType, tr, key)
+		return c.notConnected(generation, err)
+	}
+	err = c.await(ctx, wait)
+	if trType == trTypeSubscribe && isRefusal(err) {
+		c.dropSubscriptionOnFailure(trType, tr, key)
+	}
+	return err
+}
 
+// expect registers a waiter for the ACK of tr/key. It runs under writeMu and
+// c.mu, in the critical section that captured the transport for the write.
+func (c *Conn) expect(tr, key string) *pendingAck {
+	wait := &pendingAck{tr: tr, key: key, ch: make(chan error, 1)}
+	c.pending = append(c.pending, wait)
+	return wait
+}
+
+// await waits for the ACK of a frame already written, the caller's deadline,
+// or the connection's end.
+//
+// A caller that gives up leaves its waiter queued: the frame is on the wire,
+// so its late ACK must be consumed by this waiter and never resolve a later
+// request for the same pair. The socket's retirement clears it.
+func (c *Conn) await(ctx context.Context, wait *pendingAck) error {
 	select {
 	case err := <-wait.ch:
-		if err != nil {
-			var rejected *SubscribeError
-			if errors.As(err, &rejected) {
-				c.dropSubscriptionOnFailure(trType, tr, key)
-			}
-		}
 		return err
 	case <-ctx.Done():
-		c.forget(wait)
 		return ctx.Err()
 	case <-c.stopped:
 		c.forget(wait)
+		if c.isClosed() {
+			return c.closedErr()
+		}
 		return errConnClosed
 	}
+}
+
+// closedErr waits until Close has closed the socket and reports the Conn
+// closed. Callers must not hold writeMu or c.mu.
+func (c *Conn) closedErr() error {
+	<-c.closeDone
+	return errConnClosed
+}
+
+// notConnected marks a failed write as ErrNotConnected when the socket it went
+// to, identified by the generation captured with it, is no longer the
+// connection's socket: that socket has been closed, so nothing it held
+// survives. A failure on the socket still in use (a write deadline, say) says
+// nothing about the server's state and is returned as is. Sockets are told
+// apart by generation, never by comparing Transport values, which an injected
+// Transport need not support.
+func (c *Conn) notConnected(generation int, err error) error {
+	if errors.Is(err, ErrNotConnected) {
+		return err
+	}
+	c.mu.Lock()
+	closing := c.closed
+	gone := closing || c.transport == nil || c.generation != generation
+	c.mu.Unlock()
+	if closing {
+		<-c.closeDone
+	}
+	if gone {
+		return fmt.Errorf("%w: %w", ErrNotConnected, err)
+	}
+	return err
+}
+
+func isRefusal(err error) bool {
+	var rejected *SubscribeError
+	return errors.As(err, &rejected)
 }
 
 // dropSubscriptionOnFailure removes a subscription the server refused, so a
@@ -307,7 +392,7 @@ func requestFrame(approvalKey, trType, tr, key string) []byte {
 // write serialises all socket writes, including PINGPONG replies.
 func (c *Conn) write(ctx context.Context, transport Transport, data []byte) error {
 	if transport == nil {
-		return errConnClosed
+		return errNoSocket
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -316,12 +401,15 @@ func (c *Conn) write(ctx context.Context, transport Transport, data []byte) erro
 
 // addSubscription runs under c.mu and keeps subscribe order.
 func (c *Conn) addSubscription(tr, key string) {
-	for _, s := range c.subs {
-		if s.tr == tr && s.key == key {
-			return
-		}
+	if c.hasSubscription(tr, key) {
+		return
 	}
 	c.subs = append(c.subs, subscription{tr: tr, key: key})
+}
+
+// hasSubscription runs under c.mu.
+func (c *Conn) hasSubscription(tr, key string) bool {
+	return slices.Contains(c.subs, subscription{tr: tr, key: key})
 }
 
 // removeSubscription runs under c.mu.
@@ -361,6 +449,7 @@ func (c *Conn) Close() error {
 		if transport != nil {
 			_ = transport.Close()
 		}
+		close(c.closeDone)
 	})
 	<-c.stopped
 	return nil

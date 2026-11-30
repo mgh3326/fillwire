@@ -3,6 +3,7 @@ package ws
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -11,7 +12,8 @@ import (
 // and PINGPONG.
 type ackMessage struct {
 	Header struct {
-		TRID string `json:"tr_id"`
+		TRID  string `json:"tr_id"`
+		TRKey string `json:"tr_key"`
 	} `json:"header"`
 	Body struct {
 		RTCD   string `json:"rt_cd"`
@@ -72,20 +74,47 @@ func (c *Conn) run() {
 // readLoop reads one socket to exhaustion. It returns the transport error that
 // ended it, or the protocol verdict that made the socket unusable.
 func (c *Conn) readLoop() error {
-	transport := c.currentTransport()
+	c.mu.Lock()
+	transport, generation := c.transport, c.generation
+	c.mu.Unlock()
 	if transport == nil {
 		return errConnClosed
 	}
 	for {
 		raw, err := transport.Read(c.ctx)
 		if err != nil {
-			c.failPending(err)
+			c.retire(generation, fmt.Errorf("%w: %w", ErrNotConnected, err))
 			return err
 		}
 		if fatal := c.handle(raw); fatal != nil {
-			c.failPending(fatal)
+			verdict := fatal
+			if !errors.Is(fatal, ErrSessionOccupied) && !errors.Is(fatal, ErrApprovalRejected) {
+				verdict = fmt.Errorf("%w: %w", ErrNotConnected, fatal)
+			}
+			c.retire(generation, verdict)
 			return fatal
 		}
+	}
+}
+
+// retire takes the socket of generation out of service in one step: it is
+// detached (so no new request can register against it), closed, and only
+// then are its waiters failed with err. A caller told ErrNotConnected can
+// therefore rely on the socket that held its pair being closed.
+func (c *Conn) retire(generation int, err error) {
+	c.mu.Lock()
+	var transport Transport
+	if c.generation == generation {
+		transport, c.transport = c.transport, nil
+	}
+	waiters := c.pending
+	c.pending = nil
+	c.mu.Unlock()
+	if transport != nil {
+		_ = transport.Close()
+	}
+	for _, wait := range waiters {
+		c.resolve(wait, err)
 	}
 }
 
@@ -124,7 +153,7 @@ func (c *Conn) pong(raw []byte) error {
 // waiting for it.
 func (c *Conn) applyAck(message ackMessage) error {
 	tr := message.Header.TRID
-	waiter := c.takePending(tr)
+	waiter := c.takePending(tr, message.Header.TRKey)
 	if tr == "" && waiter != nil {
 		// No tr_id on the ACK: it belongs to the oldest outstanding request.
 		tr = waiter.tr

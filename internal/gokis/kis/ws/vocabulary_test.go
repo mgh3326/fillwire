@@ -18,7 +18,7 @@ import (
 // breaking change for every consumer's switch, so it is asserted here rather
 // than left to review.
 func TestErrorVocabularyIsClosed(t *testing.T) {
-	want := []string{"ErrApprovalRejected", "ErrSessionOccupied", "ErrSubscribeFailed", "SubscribeError"}
+	want := []string{"ErrApprovalRejected", "ErrNotConnected", "ErrSessionOccupied", "ErrSubscribeFailed", "SubscribeError"}
 
 	var found []string
 	files, err := filepath.Glob("*.go")
