@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
@@ -149,20 +150,48 @@ func revisionArgs(bar marketminute.Bar, observedBefore, revised time.Time) []any
 	}
 }
 
-// DefaultRole is the market-data writer role auto_trader creates (hk 7488):
-// SELECT and INSERT on market-data tables, no UPDATE or DELETE.
+// DefaultRole is the market-data writer group auto_trader creates (hk 7488,
+// NOLOGIN): SELECT and INSERT on market-data tables, no UPDATE or DELETE. The
+// DSN's login must be a member; every connection runs SET ROLE to it.
 const DefaultRole = "at_marketdata_writer"
 
-// ErrRole marks a connection whose current_user is not the expected writer
-// role: a configuration error, not a transient failure.
+// ErrRole marks a connection that cannot run as the expected writer role
+// (not a member, or still another role after SET ROLE): a configuration
+// error, not a transient failure.
 var ErrRole = errors.New("krcandles: wrong database role")
 
 // Pool is a pgx pool behind the DB interface.
 type Pool struct{ pool *pgxpool.Pool }
 
-// OpenPool connects with dsn and refuses a session whose current_user is not
-// role, so a broad application role can never be used by mistake. The DSN is
-// never echoed: a parse or connect error is reported by class only.
+// roleConn is the part of *pgx.Conn assumeRole uses.
+type roleConn interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// assumeRole switches one physical connection to role and proves it. The hk
+// 7488 contract provisions a dedicated login that inherits the NOLOGIN group
+// at_marketdata_writer; current_user is that login until SET ROLE. After SET
+// ROLE the session holds only the group's privileges, so a login that also
+// carries other grants cannot use them here. A login that is not a member
+// fails SET ROLE: ErrRole.
+func assumeRole(ctx context.Context, conn roleConn, role string) error {
+	if _, err := conn.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+		return fmt.Errorf("%w: SET ROLE %q refused", ErrRole, role)
+	}
+	var current string
+	if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
+		return errors.New("krcandles: database connection failed")
+	}
+	if current != role {
+		return fmt.Errorf("%w: session runs as role %q, want %q", ErrRole, current, role)
+	}
+	return nil
+}
+
+// OpenPool connects with dsn and runs every physical connection as role (see
+// assumeRole), so a broad application role can never be used by mistake. The
+// DSN is never echoed: a parse or connect error is reported by class only.
 func OpenPool(ctx context.Context, dsn, role string) (*Pool, error) {
 	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -172,18 +201,21 @@ func OpenPool(ctx context.Context, dsn, role string) (*Pool, error) {
 	config.ConnConfig.ConnectTimeout = 10 * time.Second
 	config.ConnConfig.RuntimeParams["application_name"] = "fillwire-kr-minutes"
 	config.ConnConfig.RuntimeParams["statement_timeout"] = "8000"
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return assumeRole(ctx, conn, role)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, errors.New("krcandles: database pool could not be built")
 	}
-	var current string
-	if err := pool.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
+	// Open one connection now so a wrong role or an unreachable database is
+	// reported at start, not at the first write.
+	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
+		if errors.Is(err, ErrRole) {
+			return nil, err
+		}
 		return nil, errors.New("krcandles: database connection failed")
-	}
-	if current != role {
-		pool.Close()
-		return nil, fmt.Errorf("%w: connected as role %q, want %q", ErrRole, current, role)
 	}
 	return &Pool{pool: pool}, nil
 }

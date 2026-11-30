@@ -146,6 +146,7 @@ func TestReplayEmitsOnlyProvenBars(t *testing.T) {
 }
 
 func TestHolidayAndNonTradeFramesEmitNothing(t *testing.T) {
+	bsopDate := "20261225"
 	writer := &captureWriter{}
 	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer})
 	received := time.Date(2026, 12, 25, 0, 2, 0, 0, time.UTC) // 09:02 KST on a closed day
@@ -155,6 +156,7 @@ func TestHolidayAndNonTradeFramesEmitNothing(t *testing.T) {
 			fields[i] = "0"
 		}
 		fields[0], fields[1], fields[2], fields[12], fields[13], fields[14], fields[21] = "005930", hms, "100", fmt.Sprint(qty), fmt.Sprint(acml), "1000", "1"
+		fields[33] = bsopDate
 		return []byte("0|H0STCNT0|001|" + strings.Join(fields, "^"))
 	}
 	a.Handle("H0STCNT0", frame("090000", 1, 1), received.Add(-2*time.Minute))
@@ -168,6 +170,7 @@ func TestHolidayAndNonTradeFramesEmitNothing(t *testing.T) {
 }
 
 func TestMisstampedTradeDropsTheChain(t *testing.T) {
+	bsopDate := "20261130"
 	writer := &captureWriter{}
 	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer})
 	frame := func(hms string, qty, acml int64) []byte {
@@ -176,6 +179,7 @@ func TestMisstampedTradeDropsTheChain(t *testing.T) {
 			fields[i] = "0"
 		}
 		fields[0], fields[1], fields[2], fields[12], fields[13], fields[21] = "005930", hms, "100", fmt.Sprint(qty), fmt.Sprint(acml), "1"
+		fields[33] = bsopDate
 		return []byte("0|H0STCNT0|001|" + strings.Join(fields, "^"))
 	}
 	base := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC) // 10:00 KST
@@ -247,6 +251,7 @@ func TestFullQueueDropsAndCounts(t *testing.T) {
 // first trade does not chain from its last one: a print at the end of the
 // minute may have been missed.
 func TestBarNeedsAChainedSuccessor(t *testing.T) {
+	bsopDate := "20261130"
 	writer := &captureWriter{}
 	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer})
 	frame := func(hms string, qty, acml int64) []byte {
@@ -255,6 +260,7 @@ func TestBarNeedsAChainedSuccessor(t *testing.T) {
 			fields[i] = "0"
 		}
 		fields[0], fields[1], fields[2], fields[12], fields[13], fields[14], fields[21] = "005930", hms, "100", fmt.Sprint(qty), fmt.Sprint(acml), "1000", "1"
+		fields[33] = bsopDate
 		return []byte("0|H0STCNT0|001|" + strings.Join(fields, "^"))
 	}
 	at := func(hms string) time.Time {
@@ -268,5 +274,82 @@ func TestBarNeedsAChainedSuccessor(t *testing.T) {
 	a.Handle("H0STCNT0", frame("100210", 1, 14), at("100210"))
 	if stats := a.Stats(); stats.Emitted != 0 || stats.Unproven != 2 {
 		t.Fatalf("stats %+v", stats)
+	}
+}
+
+// tradeFrame builds one H0STCNT0 record with the fields the aggregator reads.
+func tradeFrame(symbol, hms string, qty, acml int64, value, bsop string) []byte {
+	fields := make([]string, 46)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[0], fields[1], fields[2], fields[12], fields[13], fields[14], fields[21], fields[33] = symbol, hms, "100", fmt.Sprint(qty), fmt.Sprint(acml), value, "1", bsop
+	return []byte("0|H0STCNT0|001|" + strings.Join(fields, "^"))
+}
+
+func kstClock(hms string) time.Time {
+	parsed, _ := time.Parse("150405", hms)
+	return time.Date(2026, 11, 30, parsed.Hour()-9, parsed.Minute(), parsed.Second(), 0, time.UTC)
+}
+
+// An older session's prints replayed at the same clock times on a later day
+// carry their own BSOP_DATE: they drop the chain instead of becoming the
+// later day's bars.
+func TestStaleBusinessDateDropsTheChain(t *testing.T) {
+	writer := &captureWriter{}
+	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer})
+	for i, hms := range []string{"090000", "090100", "090200"} {
+		a.Handle("H0STCNT0", tradeFrame("005930", hms, 1, int64(i+1), "1000", "20261127"), kstClock(hms))
+	}
+	if stats := a.Stats(); stats.Emitted != 0 || stats.ChainResets != 3 {
+		t.Fatalf("stats %+v", stats)
+	}
+	a.Handle("H0STCNT0", tradeFrame("005930", "090300", 1, 4, "1000", "2026113"), kstClock("090300"))
+	a.Handle("H0STCNT0", tradeFrame("005930", "090301", 1, 5, "1000", ""), kstClock("090301"))
+	if stats := a.Stats(); stats.Emitted != 0 || stats.ChainResets != 5 {
+		t.Fatalf("invalid dates must drop the chain: %+v", stats)
+	}
+}
+
+// A cumulative value that falls inside a bar makes the value unproven, even
+// when it recovers above the predecessor; OHLCV is still written.
+func TestValueDecreaseInsideABarIsNull(t *testing.T) {
+	cases := map[string][]string{
+		"fall then recover":     {"900", "1100"},
+		"fall below then equal": {"1000", "950", "1000"},
+		"unreadable inside":     {"1050", "x", "1100"},
+	}
+	for name, values := range cases {
+		t.Run(name, func(t *testing.T) {
+			writer := &captureWriter{}
+			a, _ := New(Config{Calendar: testCalendar(t), Writer: writer, Clock: func() time.Time { return kstClock("120000") }})
+			a.Handle("H0STCNT0", tradeFrame("005930", "100000", 1, 1, "1000", "20261130"), kstClock("100000"))
+			acml := int64(1)
+			for i, value := range values {
+				acml++
+				a.Handle("H0STCNT0", tradeFrame("005930", fmt.Sprintf("1001%02d", i), 1, acml, value, "20261130"), kstClock(fmt.Sprintf("1001%02d", i)))
+			}
+			acml++
+			a.Handle("H0STCNT0", tradeFrame("005930", "100200", 1, acml, "2000", "20261130"), kstClock("100200"))
+			drain(t, a)
+			if len(writer.reads) != 1 {
+				t.Fatalf("reads %d", len(writer.reads))
+			}
+			bar := writer.reads[0].Bars[0]
+			if bar.Value != nil || bar.Volume != fmt.Sprint(len(values)) {
+				t.Fatalf("bar %s", describe(bar))
+			}
+		})
+	}
+	// Control: a monotone counter still gives the difference.
+	writer := &captureWriter{}
+	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer, Clock: func() time.Time { return kstClock("120000") }})
+	a.Handle("H0STCNT0", tradeFrame("005930", "100000", 1, 1, "1000", "20261130"), kstClock("100000"))
+	a.Handle("H0STCNT0", tradeFrame("005930", "100100", 1, 2, "1100", "20261130"), kstClock("100100"))
+	a.Handle("H0STCNT0", tradeFrame("005930", "100130", 1, 3, "1250", "20261130"), kstClock("100130"))
+	a.Handle("H0STCNT0", tradeFrame("005930", "100200", 1, 4, "1300", "20261130"), kstClock("100200"))
+	drain(t, a)
+	if len(writer.reads) != 1 || writer.reads[0].Bars[0].Value == nil || *writer.reads[0].Bars[0].Value != "250" {
+		t.Fatalf("monotone value: %+v", writer.reads)
 	}
 }

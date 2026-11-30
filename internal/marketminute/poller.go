@@ -238,7 +238,9 @@ func NewPoller(config Config) (*Poller, error) {
 
 // SetTargets replaces the target list between runs (a refreshed auto_trader
 // target set). The list is validated as in NewPoller; on error the previous
-// list stays. Watermarks of targets that remain are kept.
+// list stays. Every watermark is kept, also for targets that leave the list:
+// a target that comes back must not repeat the minutes the JSONL and Redis
+// sinks already received. The map is bounded by the symbol universe.
 func (p *Poller) SetTargets(targets []Target) error {
 	var dayTargets []Target
 	for _, target := range targets {
@@ -260,17 +262,6 @@ func (p *Poller) SetTargets(targets []Target) error {
 				return err
 			}
 			endpoints[target.Venue] = name
-		}
-	}
-	listed := make(map[string]bool, len(targets)+len(dayTargets))
-	for _, list := range [][]Target{targets, dayTargets} {
-		for _, target := range list {
-			listed[targetKey(target)] = true
-		}
-	}
-	for key := range p.written {
-		if !listed[key] {
-			delete(p.written, key)
 		}
 	}
 	p.config.Targets = targets
@@ -377,8 +368,10 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			// The ReadSink and the Sink are independent: a database failure
+			// is recorded for this target, and the read still reaches the
+			// JSONL/Redis sink (whose rows a later re-read cannot restore).
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
-			continue
 		}
 		fresh := p.freshBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)

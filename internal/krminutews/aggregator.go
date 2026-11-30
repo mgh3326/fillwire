@@ -20,8 +20,11 @@
 // the REST poller, whose rows the hk 6757 revision rule applies to.
 //
 // The value of a bar is ACML_TR_PBMN of its last trade minus that of the
-// chain predecessor, when both parse and the difference is not negative;
-// otherwise NULL (the REST rule: a value only when provable).
+// chain predecessor, only when every trade's ACML_TR_PBMN, the predecessor's
+// included, parses and never falls from one trade to the next; otherwise
+// NULL (the REST rule: a value only when provable). The exchange time of a
+// trade is its BSOP_DATE plus STCK_CNTG_HOUR; a trade dated another KST day
+// than its receipt drops the chain.
 //
 // Handle runs on the websocket reader's goroutine and never blocks: finished
 // bars go to a bounded queue (a full queue drops and counts) and Run writes
@@ -98,6 +101,10 @@ type building struct {
 	volume                 int64
 	proven                 bool
 	prevValue, lastValue   *big.Int
+	// valueBroken is set when any trade of the bar carried no readable
+	// cumulative value or one below the previous trade's: the endpoint
+	// difference would then not be this minute's value.
+	valueBroken bool
 }
 
 type symbolState struct {
@@ -184,15 +191,26 @@ func (a *Aggregator) Stats() Stats {
 }
 
 func (a *Aggregator) trade(trade book.TradeRecord, received time.Time) {
-	local := received.In(kst.Zone)
-	day := local.Format("2006-01-02")
+	// The exchange time is the record's own business date (BSOP_DATE) and
+	// clock. A record without a valid date, or dated another KST day than
+	// its receipt (an older session replayed), drops the chain.
+	business, err := time.ParseInLocation("20060102", trade.BsopDate, kst.Zone)
+	day := business.Format("2006-01-02")
+	state := a.symbols[trade.Symbol]
+	if err != nil || day != received.In(kst.Zone).Format("2006-01-02") {
+		if state != nil {
+			a.reset(state)
+		} else {
+			a.stats.ChainResets++
+		}
+		return
+	}
 	hour, _ := strconv.Atoi(trade.Hour[0:2])
 	minute, _ := strconv.Atoi(trade.Hour[2:4])
 	second, _ := strconv.Atoi(trade.Hour[4:6])
-	at := time.Date(local.Year(), local.Month(), local.Day(), hour, minute, second, 0, kst.Zone)
+	at := time.Date(business.Year(), business.Month(), business.Day(), hour, minute, second, 0, kst.Zone)
 	start := at.Truncate(time.Minute).UTC()
 
-	state := a.symbols[trade.Symbol]
 	if state == nil || state.day != day {
 		state = &symbolState{day: day}
 		a.symbols[trade.Symbol] = state
@@ -212,12 +230,14 @@ func (a *Aggregator) trade(trade book.TradeRecord, received time.Time) {
 		state.current = nil
 	}
 	value := parseValue(trade.AcmlValue)
+	valueStep := value != nil && state.lastValue != nil && value.Cmp(state.lastValue) >= 0
 	if state.current == nil {
-		state.current = &building{start: start, open: trade.Price, high: trade.Price, low: trade.Price, proven: chained}
+		state.current = &building{start: start, open: trade.Price, high: trade.Price, low: trade.Price, proven: chained, valueBroken: !valueStep}
 		if chained {
 			state.current.prevValue = state.lastValue
 		}
 	} else {
+		state.current.valueBroken = state.current.valueBroken || !valueStep
 		state.current.proven = state.current.proven && chained
 		state.current.high = max(state.current.high, trade.Price)
 		state.current.low = min(state.current.low, trade.Price)
@@ -245,7 +265,7 @@ func (a *Aggregator) emit(symbol string, b *building) {
 		return
 	}
 	var value *string
-	if b.prevValue != nil && b.lastValue != nil {
+	if !b.valueBroken && b.prevValue != nil && b.lastValue != nil {
 		if diff := new(big.Int).Sub(b.lastValue, b.prevValue); diff.Sign() >= 0 {
 			text := diff.String()
 			value = &text

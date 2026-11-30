@@ -133,3 +133,15 @@ func TestVenueFilter(t *testing.T) {
 		t.Fatalf("%d rows", len(krx))
 	}
 }
+
+func TestVolumeAndValueDifferenceCountsInBoth(t *testing.T) {
+	fw := load(t, "testdata/fillwire.jsonl")
+	other := make([]Row, len(fw))
+	copy(other, fw)
+	other[0].Volume = "999"
+	other[0].Value = nil
+	got := Compare(fw, other)
+	if got.OHLCVMismatch != 1 || got.ValueMismatch != 1 || len(got.Sessions[0].Mismatches[0].Fields) != 2 {
+		t.Fatalf("%+v", got)
+	}
+}

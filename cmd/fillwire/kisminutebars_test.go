@@ -47,12 +47,28 @@ func TestMinuteBarsSettings(t *testing.T) {
 	}
 	for _, tc := range cases {
 		settings := resolveKisTapeSettings(minuteBarsConfig(t, "/tmp/targets.json", tc.extra))
-		switch {
-		case tc.want == "" && settings.err != nil:
-			t.Fatalf("%q refused: %v", tc.extra, settings.err)
-		case tc.want != "" && (settings.err == nil || !strings.Contains(settings.err.Error(), tc.want)):
-			t.Fatalf("%q: err %v, want %q", tc.extra, settings.err, tc.want)
+		// A minute-writer error never rejects the recorder's own settings.
+		if settings.err != nil || !settings.enabled || settings.limit != 40 {
+			t.Fatalf("%q: tape settings rejected: %+v", tc.extra, settings)
 		}
+		switch {
+		case tc.want == "" && settings.minuteBarsErr != nil:
+			t.Fatalf("%q refused: %v", tc.extra, settings.minuteBarsErr)
+		case tc.want != "" && (settings.minuteBarsErr == nil || !strings.Contains(settings.minuteBarsErr.Error(), tc.want)):
+			t.Fatalf("%q: err %v, want %q", tc.extra, settings.minuteBarsErr, tc.want)
+		case tc.want != "" && settings.minuteBars.mode != krcandles.ModeOff:
+			t.Fatalf("%q: a rejected minute writer must stay off", tc.extra)
+		}
+	}
+	// The shared budget is still built for a tape whose minute writer is
+	// misconfigured.
+	targets := filepath.Join(t.TempDir(), "targets.json")
+	if err := os.WriteFile(targets, []byte(tapeTestTargets), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	budget := sharedSessionBudget(minuteBarsConfig(t, targets, "minute_bars = \"write\"\n"), true, false, false, "live")
+	if budget == nil || budget.slotsOrNil() == nil {
+		t.Fatal("a misconfigured minute writer must not drop the shared budget")
 	}
 }
 

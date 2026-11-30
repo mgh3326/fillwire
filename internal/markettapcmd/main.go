@@ -194,6 +194,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, "market-tap: the KR writer takes KR targets only")
 				return ExitConfiguration
 			}
+			// An NX read needs the nxt_eligible check, which reads the
+			// symbol universe through the writer DSN.
+			if target.Venue == "NTX" && opts.krWriterDSNEnv == "" {
+				fmt.Fprintln(stderr, "market-tap: NTX targets in -targets need -kr-writer-dsn-env for the nxt_eligible check")
+				return ExitConfiguration
+			}
 		}
 	}
 	calendarData, err := os.ReadFile(opts.calendar)
@@ -257,6 +263,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return code
 		}
 		defer built.close()
+		built.static = targets
 		kr, reads = built, built.sink
 	}
 	poller, err := marketminute.NewPoller(marketminute.Config{

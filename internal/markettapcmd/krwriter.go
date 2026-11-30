@@ -24,6 +24,9 @@ type krWriter struct {
 	targetsURL    string
 	targetsHeader string
 	targetsToken  string
+	// static is the -targets file list. Its NTX entries are checked against
+	// nxt_eligible before every poll, like the URL list.
+	static []marketminute.Target
 }
 
 // krTargetsReport says where this poll's KR targets came from.
@@ -151,8 +154,51 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 			return report, err
 		}
 	}
+	if w.targetsURL == "" {
+		var err error
+		report, err = w.checkStaticNTX(ctx, poller)
+		if err != nil {
+			return report, err
+		}
+	}
 	w.sink.StartBatch(now)
 	return report, nil
+}
+
+// checkStaticNTX keeps a file-backed list's NTX targets only for symbols the
+// database marks nxt_eligible, so a stale file never sends an NX request for
+// an ineligible symbol. Without an answer no NTX target is read.
+func (w *krWriter) checkStaticNTX(ctx context.Context, poller *marketminute.Poller) (*krTargetsReport, error) {
+	var ntx []string
+	for _, target := range w.static {
+		if target.Venue == krcandles.VenueNTX {
+			ntx = append(ntx, target.Symbol)
+		}
+	}
+	if len(ntx) == 0 {
+		return nil, nil
+	}
+	report := &krTargetsReport{NXTSource: "unavailable"}
+	eligible := map[string]bool{}
+	if w.pool != nil {
+		if found, err := w.pool.NXTEligible(ctx, ntx); err == nil {
+			report.NXTSource, eligible = "database", found
+		}
+	}
+	kept := make([]marketminute.Target, 0, len(w.static))
+	symbols := map[string]bool{}
+	for _, target := range w.static {
+		symbols[target.Symbol] = true
+		if target.Venue == krcandles.VenueNTX && !eligible[target.Symbol] {
+			continue
+		}
+		if target.Venue == krcandles.VenueNTX {
+			report.NXT++
+		}
+		kept = append(kept, target)
+	}
+	report.Symbols, report.Targets = len(symbols), len(kept)
+	return report, poller.SetTargets(kept)
 }
 
 func (w *krWriter) flush() error {

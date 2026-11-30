@@ -69,6 +69,9 @@ type kisTapeSettings struct {
 	maxLen       int64
 	buffer       int
 	minuteBars   minuteBarSettings
+	// minuteBarsErr rejects only the optional minute writer: the recorder
+	// and the shared budget keep running, and the writer stays off.
+	minuteBarsErr error
 }
 
 // resolveKisTapeSettings never fails the other lanes' configuration.
@@ -155,9 +158,11 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	}
 	minuteBars, err := resolveMinuteBarSettings(f)
 	if err != nil {
-		return reject(err.Error())
+		settings.minuteBarsErr = errors.New("kis_book_tape: " + err.Error())
+		settings.minuteBars = minuteBarSettings{mode: krcandles.ModeOff}
+	} else {
+		settings.minuteBars = minuteBars
 	}
-	settings.minuteBars = minuteBars
 	return settings
 }
 
@@ -362,6 +367,9 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	defer lane.Close()
 	handle, reconnected := lane.Handle, lane.Reconnected
 	var bars *krminutews.Aggregator
+	if settings.minuteBarsErr != nil {
+		logger.Error("KR 웹소켓 분봉 설정이 잘못되어 끈 채로 기록기를 계속합니다", "error", settings.minuteBarsErr.Error())
+	}
 	if settings.minuteBars.mode != krcandles.ModeOff {
 		built, closeBars, err := newMinuteBars(ctx, settings.minuteBars, targets, logger)
 		if err != nil {

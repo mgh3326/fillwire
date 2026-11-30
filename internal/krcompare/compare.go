@@ -71,8 +71,9 @@ type Session struct {
 	PythonRows   int `json:"python_rows"`
 	Matched      int `json:"matched"`
 	// OHLCVMismatch counts matched minutes whose open/high/low/close/volume
-	// or session_segment differ. ValueMismatch counts value differences,
-	// NULL against a number included.
+	// or session_segment differ. ValueMismatch counts matched minutes whose
+	// value differs, NULL against a number included. A minute with both
+	// counts in both.
 	OHLCVMismatch int        `json:"ohlcv_mismatch"`
 	ValueMismatch int        `json:"value_mismatch"`
 	Mismatches    []Mismatch `json:"mismatches,omitempty"`
@@ -261,13 +262,14 @@ func compareSession(k sessionKey, fw, py []Row, delta *[]float64) Session {
 		case inFW && inPY:
 			session.Matched++
 			*delta = append(*delta, a.RetrievedAt.Sub(b.RetrievedAt).Seconds())
-			fields, ohlcv := differ(a, b)
+			fields, ohlcv, value := differ(a, b)
 			if len(fields) == 0 {
 				continue
 			}
 			if ohlcv {
 				session.OHLCVMismatch++
-			} else {
+			}
+			if value {
 				session.ValueMismatch++
 			}
 			if len(session.Mismatches) < maxListed {
@@ -290,11 +292,12 @@ func compareSession(k sessionKey, fw, py []Row, delta *[]float64) Session {
 	return session
 }
 
-// differ lists the differing fields and whether any is an OHLCV or label
-// field (blocking as OHLCV) rather than value alone.
-func differ(a, b Row) ([]string, bool) {
+// differ lists the differing fields, whether any is an OHLCV or label field,
+// and whether value differs. The two are counted independently: one minute
+// can count in both totals.
+func differ(a, b Row) ([]string, bool, bool) {
 	var fields []string
-	ohlcv := false
+	ohlcv, valueDiffers := false, false
 	pairs := []struct {
 		name string
 		x, y string
@@ -313,8 +316,9 @@ func differ(a, b Row) ([]string, bool) {
 	case a.Value == nil && b.Value == nil:
 	case a.Value == nil || b.Value == nil || !decimalEqual(*a.Value, *b.Value):
 		fields = append(fields, "value")
+		valueDiffers = true
 	}
-	return fields, ohlcv
+	return fields, ohlcv, valueDiffers
 }
 
 func decimalEqual(x, y string) bool {

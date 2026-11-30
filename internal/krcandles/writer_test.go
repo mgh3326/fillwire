@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
@@ -382,5 +384,60 @@ func TestRevisionCandidateIsKRXOnly(t *testing.T) {
 	otherDay.SessionDate = otherDay.SessionDate.AddDate(0, 0, -1)
 	if revisionCandidate(otherDay, observed, window) {
 		t.Fatal("a bar of another session date must not be a candidate")
+	}
+}
+
+// fakeRoleConn models a login that is a member of some roles: SET ROLE to a
+// member role changes current_user, anything else is refused.
+type fakeRoleConn struct {
+	login   string
+	member  map[string]bool
+	current string
+	execs   []string
+}
+
+func (c *fakeRoleConn) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	c.execs = append(c.execs, sql)
+	role := strings.Trim(strings.TrimPrefix(sql, "SET ROLE "), `"`)
+	if !c.member[role] {
+		return pgconn.CommandTag{}, errors.New("permission denied to set role")
+	}
+	c.current = role
+	return pgconn.NewCommandTag("SET"), nil
+}
+
+func (c *fakeRoleConn) QueryRow(context.Context, string, ...any) pgx.Row {
+	current := c.current
+	if current == "" {
+		current = c.login
+	}
+	return fakeRow{current}
+}
+
+type fakeRow struct{ value string }
+
+func (r fakeRow) Scan(dest ...any) error {
+	*(dest[0].(*string)) = r.value
+	return nil
+}
+
+// The hk 7488 contract: a dedicated login inheriting the NOLOGIN group.
+// current_user is the login until SET ROLE; the writer must accept it.
+func TestAssumeRoleForAGroupMemberLogin(t *testing.T) {
+	conn := &fakeRoleConn{login: "fillwire_marketdata", member: map[string]bool{DefaultRole: true}}
+	if err := assumeRole(context.Background(), conn, DefaultRole); err != nil {
+		t.Fatalf("member login refused: %v", err)
+	}
+	if len(conn.execs) != 1 || conn.execs[0] != `SET ROLE "at_marketdata_writer"` {
+		t.Fatalf("statements %q", conn.execs)
+	}
+	outsider := &fakeRoleConn{login: "at_app", member: map[string]bool{}}
+	if err := assumeRole(context.Background(), outsider, DefaultRole); !errors.Is(err, ErrRole) {
+		t.Fatalf("non-member login must be refused with ErrRole, got %v", err)
+	}
+	quoted := &fakeRoleConn{login: "x", member: map[string]bool{}}
+	_ = assumeRole(context.Background(), quoted, `a"; DROP TABLE t; --`)
+	if quoted.execs[0] != `SET ROLE "a""; DROP TABLE t; --"` {
+		t.Fatalf("role is not quoted as an identifier: %q", quoted.execs[0])
 	}
 }

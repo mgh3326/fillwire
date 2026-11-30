@@ -36,8 +36,8 @@ func TestParseTradeFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []TradeRecord{
-		{Symbol: "005930", Hour: "090001", Price: 71100, Qty: 7, AcmlVol: 1007, AcmlValue: "0", Side: "sell"},
-		{Symbol: "005930", Hour: "090001", Price: 71200, Qty: 3, AcmlVol: 1010, AcmlValue: "0", Side: "buy"},
+		{Symbol: "005930", Hour: "090001", Price: 71100, Qty: 7, AcmlVol: 1007, AcmlValue: "0", BsopDate: "0", Side: "sell"},
+		{Symbol: "005930", Hour: "090001", Price: 71200, Qty: 3, AcmlVol: 1010, AcmlValue: "0", BsopDate: "0", Side: "buy"},
 	}
 	for i := range want {
 		got := f.Trades[i]

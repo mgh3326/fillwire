@@ -2,6 +2,7 @@ package markettapcmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,7 +17,10 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/mgh3326/fillwire/internal/kisread"
+	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 type krFixture struct {
@@ -184,9 +188,11 @@ func TestKRWriterConfigurationRefusals(t *testing.T) {
 	calendar := filepath.Join(dir, "calendar.json")
 	kr := filepath.Join(dir, "kr.json")
 	us := filepath.Join(dir, "us.json")
+	ntx := filepath.Join(dir, "ntx.json")
 	writeFile(t, calendar, `{}`)
 	writeFile(t, kr, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
 	writeFile(t, us, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},{"market":"us","symbol":"NVDA","venue":"NASD"}]}`)
+	writeFile(t, ntx, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},{"market":"kr","symbol":"005930","venue":"NTX"}]}`)
 	t.Setenv("FILLWIRE_TEST_EMPTY", "")
 	base := []string{"-enabled", "-once", "-calendar", calendar}
 	cases := []struct {
@@ -205,6 +211,7 @@ func TestKRWriterConfigurationRefusals(t *testing.T) {
 		{"plaintext remote targets", []string{"-targets-url", "http://at.example.invalid/t", "-kr-writer", "dry"}, ExitConfiguration, "https"},
 		{"US target", []string{"-targets", us, "-kr-writer", "dry"}, ExitConfiguration, "KR targets only"},
 		{"with US day market", []string{"-targets", kr, "-kr-writer", "dry", "-us-day-market"}, ExitConfiguration, "us-day-market"},
+		{"NTX file target without eligibility source", []string{"-targets", ntx, "-kr-writer", "dry"}, ExitConfiguration, "nxt_eligible"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -215,7 +222,56 @@ func TestKRWriterConfigurationRefusals(t *testing.T) {
 			}
 		})
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
+	if entries, _ := os.ReadDir(dir); len(entries) != 4 {
 		t.Fatalf("a refused configuration created files: %v", entries)
 	}
+}
+
+// With an eligibility source that cannot answer, a file-backed NTX target is
+// dropped before any NX request (exercised without a database: pool nil).
+func TestStaticNTXTargetsNeedEligibility(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newKRFixture(t, `{}`)
+	static := []marketminute.Target{
+		{Market: "kr", Symbol: "005930", Venue: "KRX"},
+		{Market: "kr", Symbol: "005930", Venue: "NTX"},
+	}
+	w := &krWriter{sink: krcandles.NewPollerSink(krcandles.DryWriter{}), static: static}
+	poller, err := marketminute.NewPoller(marketminute.Config{
+		Targets: static, Reader: &marketminute.Client{Host: f.kis.URL, AppKey: "k", AppSecret: "s",
+			Token: func(context.Context) (string, error) { return "t", nil }},
+		Limiter: mustLimiter(t), Reads: w.sink, Calendar: calendar, Provider: "kis", AccountRef: "live",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := w.prepare(context.Background(), poller, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report == nil || report.NXTSource != "unavailable" || report.Targets != 1 || report.NXT != 0 {
+		t.Fatalf("report %+v", report)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, request := range f.requests {
+		if strings.Contains(request, " NX ") {
+			t.Fatalf("NX request without eligibility: %q", f.requests)
+		}
+	}
+}
+
+func mustLimiter(t *testing.T) *ratebudget.Limiter {
+	t.Helper()
+	limiter, err := newLimiter(&options{provider: "kis", accountRef: "live", rate: 100, burst: 100, endpointRate: 100, endpointBurst: 100, researchShare: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return limiter
 }

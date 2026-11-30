@@ -101,7 +101,8 @@ func TestReadSinkFailureIsOneTargetError(t *testing.T) {
 		{Market: "kr", Symbol: "000660", Venue: "KRX"},
 		{Market: "kr", Symbol: "035420", Venue: "KRX"},
 	}
-	poller := newReadsPoller(t, reader, nil, reads, clock, targets)
+	sink := &recordSink{}
+	poller := newReadsPoller(t, reader, sink, reads, clock, targets)
 	report, err := poller.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +112,18 @@ func TestReadSinkFailureIsOneTargetError(t *testing.T) {
 	}
 	if len(reads.calls) != 1 || reads.calls[0].target.Symbol != "035420" {
 		t.Fatalf("the run must continue past a failed write: %+v", reads.calls)
+	}
+	// The JSONL/Redis sink is independent of the read sink: all three reads
+	// reach it, and a second poll does not repeat them.
+	if len(sink.bars) != 3 || report.Rows != 3 {
+		t.Fatalf("sink got %d bars (rows %d), want 3", len(sink.bars), report.Rows)
+	}
+	clock.advance(5 * time.Minute)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.bars) != 3 {
+		t.Fatalf("watermark not advanced after a read-sink failure: %d bars", len(sink.bars))
 	}
 }
 
@@ -190,5 +203,27 @@ func TestReadSinkWritesEachReadWhenItReturns(t *testing.T) {
 		if lag != 10*time.Second {
 			t.Fatalf("read %d written %v after its observation, want 10s (one fetch)", i, lag)
 		}
+	}
+}
+
+// A target that leaves the list and comes back keeps its watermark, so the
+// JSONL/Redis sink does not receive its minutes twice.
+func TestSetTargetsKeepsWatermarksOfTargetsThatReturn(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}, "000660": {Rows: oneBar("000660")}}}
+	sink := &recordSink{}
+	a := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	b := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newReadsPoller(t, reader, sink, &recordReads{}, clock, []Target{a})
+	for _, list := range [][]Target{{a}, {b}, {a}} {
+		if err := poller.SetTargets(list); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := poller.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sink.bars) != 2 {
+		t.Fatalf("sink got %d bars, want 2 (005930 once, 000660 once)", len(sink.bars))
 	}
 }

@@ -44,6 +44,7 @@ const (
 	tradeQty      = 12
 	tradeAcmlVol  = 13
 	tradeAcmlVal  = 14 // ACML_TR_PBMN
+	tradeBsopDate = 33 // BSOP_DATE, YYYYMMDD (KIS open-trading-api ccnl_krx columns @ b0a0d33)
 	tradeSideCode = 21
 	tradeMinWidth = tradeSideCode + 1
 )
@@ -89,8 +90,12 @@ type TradeRecord struct {
 	// this trade, verbatim. It is not validated here: book and trade
 	// recording never read it, and a malformed value must not drop a trade.
 	AcmlValue string
-	Side      string // "buy", "sell" or "auction" (CCLD_DVSN 1, 5, 3)
-	text      string
+	// BsopDate is BSOP_DATE, the exchange business date YYYYMMDD, verbatim
+	// and unvalidated for the same reason; empty when the record is too
+	// short to carry it.
+	BsopDate string
+	Side     string // "buy", "sell" or "auction" (CCLD_DVSN 1, 5, 3)
+	text     string
 }
 
 // Frame is one parsed realtime frame. Exactly one of Books and Trades is set.
@@ -187,6 +192,9 @@ func parseTrade(f []string) (TradeRecord, error) {
 		text:    strings.Join(f, "^"),
 
 		AcmlValue: f[tradeAcmlVal],
+	}
+	if len(f) > tradeBsopDate {
+		r.BsopDate = f[tradeBsopDate]
 	}
 	switch code := f[tradeSideCode]; code {
 	case "1":
