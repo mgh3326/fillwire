@@ -184,12 +184,19 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 			res, err := r.cfg.REST[venue].Klines(ctx, symbol, from, to)
 			r.noTrade.Add(int64(res.NoTrade))
 			r.malformed.Add(int64(res.Invalid))
-			got := make(map[time.Time]bool, len(res.Bars))
+			// A minute is empty only when REST answered for it without a
+			// row. A malformed row's minute, or every minute of a call that
+			// had an untimed row, stays unmarked so the frontier stops there
+			// and a later sweep asks for it again.
+			got := make(map[time.Time]bool, len(res.Bars)+len(res.Retry))
 			for _, b := range res.Bars {
 				got[b.OpenTime] = true
 			}
+			for _, m := range res.Retry {
+				got[m] = true
+			}
 			r.mu.Lock()
-			for m := from; m.Before(res.Reached); m = m.Add(time.Minute) {
+			for m := from; !res.Uncertain && m.Before(res.Reached); m = m.Add(time.Minute) {
 				if !got[m] && r.state[Key{venue, symbol, m}] == 0 {
 					r.state[Key{venue, symbol, m}] = stateEmpty
 				}
@@ -264,7 +271,8 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 }
 
 // Run streams and fills until ctx ends. Sink errors are logged and the bars
-// are refilled later; start-up errors and ErrSinkFatal are returned.
+// are refilled later; start-up errors and ErrSinkFatal (also from the final
+// drain) are returned.
 func (r *Runner) Run(ctx context.Context) error {
 	if err := r.init(ctx); err != nil {
 		return err
@@ -310,8 +318,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			cancel()
 			wg.Wait()
-			r.drain(bars)
-			return nil
+			return r.drain(bars)
 		case <-sweep.C:
 			for _, t := range triggers {
 				select {
@@ -374,8 +381,9 @@ func (r *Runner) fillLoop(ctx context.Context, venue Venue, trigger <-chan struc
 	}
 }
 
-// drain writes bars still buffered at shutdown under a short deadline.
-func (r *Runner) drain(bars chan Bar) {
+// drain writes bars still buffered at shutdown under a short deadline. It
+// returns ErrSinkFatal so a failed final capture is not reported as success.
+func (r *Runner) drain(bars chan Bar) error {
 	var rest []Bar
 	for {
 		select {
@@ -387,11 +395,15 @@ func (r *Runner) drain(bars chan Bar) {
 		break
 	}
 	if len(rest) == 0 {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := r.write(ctx, rest); err != nil {
 		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", len(rest), "err", err)
+		if errors.Is(err, ErrSinkFatal) {
+			return err
+		}
 	}
+	return nil
 }

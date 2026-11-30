@@ -206,3 +206,11 @@ func TestClosedStreamKlineWithoutTradesIsAbsent(t *testing.T) {
 		t.Fatalf("ok %v err %v", ok, err)
 	}
 }
+
+func TestRESTRowsWithoutAUsableTimeMakeThePageUncertain(t *testing.T) {
+	raw := []byte(`[["x"],[1796012280000,"1","1","1","1","1",1796012339999,"1",1,"0","0","0"]]`)
+	page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || page.Untimed != 1 || len(page.Bars) != 1 || len(page.InvalidAt) != 0 {
+		t.Fatalf("%+v %v", page, err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -188,5 +189,28 @@ func TestBinaryLinksNoOrderPath(t *testing.T) {
 		if strings.HasPrefix(d, "github.com/mgh3326/go-kis") {
 			t.Errorf("binance-bars links %s", d)
 		}
+	}
+}
+
+// A second writer on the same -out is refused before it reads or cuts the
+// tail, so it cannot truncate rows the first writer appended.
+func TestShadowOutputHasOneWriter(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "s.jsonl")
+	if err := os.WriteFile(out, []byte("{\"torn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.OpenFile(out, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out, "-once"}, &stdout, &stderr, noEnv)
+	got, _ := os.ReadFile(out)
+	if code != ExitConfiguration || !strings.Contains(stderr.String(), "in use") || string(got) != "{\"torn" {
+		t.Fatalf("code %d stderr %s file %q", code, stderr.String(), got)
 	}
 }

@@ -177,6 +177,12 @@ type RESTPage struct {
 	Forming int
 	NoTrade int
 	Invalid int
+	// InvalidAt lists the minutes of closed rows that failed to decode or
+	// validate. They are not "empty": the runner keeps them for a retry.
+	InvalidAt []time.Time
+	// Untimed counts rows without a usable open time; no minute of the page
+	// can then be called empty.
+	Untimed int
 	// Next is the minute after the last closed raw row (zero if none).
 	Next time.Time
 }
@@ -196,6 +202,7 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 		var start int64
 		if len(row) == 0 || json.Unmarshal(row[0], &start) != nil {
 			page.Invalid++
+			page.Untimed++
 			continue
 		}
 		open := time.UnixMilli(start).UTC()
@@ -216,6 +223,7 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 		}
 		if !decoded {
 			page.Invalid++
+			page.InvalidAt = append(page.InvalidAt, open)
 			continue
 		}
 		if trades == 0 {
@@ -229,6 +237,7 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 		}
 		if bar.Validate() != nil {
 			page.Invalid++
+			page.InvalidAt = append(page.InvalidAt, open)
 			continue
 		}
 		page.Bars = append(page.Bars, bar)

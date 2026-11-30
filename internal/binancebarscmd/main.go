@@ -214,6 +214,13 @@ func runWriter(args []string, stdout, stderr io.Writer, getenv func(string) stri
 			return ExitConfiguration
 		}
 		defer f.Close()
+		// One writer per file: tail repair and appends from a second
+		// process could otherwise truncate rows the first one wrote. The
+		// lock is held until the file closes.
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			fmt.Fprintln(stderr, "binance-bars: -out is in use by another writer")
+			return ExitConfiguration
+		}
 		// A crash or full disk can leave a torn last line; cut it so new
 		// rows start at a record boundary.
 		if cut, err := binancebars.RepairShadowTail(f); err != nil {

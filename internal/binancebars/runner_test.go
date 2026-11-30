@@ -335,3 +335,50 @@ func TestRunStopsOnAFatalSink(t *testing.T) {
 		t.Fatal("Run kept going after a fatal sink error")
 	}
 }
+
+// A malformed REST row is not an empty minute: the frontier stops there and
+// the next sweep asks again, while later valid minutes are still written.
+func TestMalformedRESTMinuteIsRetriedNotMarkedEmpty(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 5, 30, 0, time.UTC)
+	bad := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	srv := &klineServer{invalid: map[int64]bool{bad.UnixMilli(): true}}
+	sink := &memSink{}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink,
+		REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, srv, fixedClock(now))},
+		Backfill: 5*time.Minute + 30*time.Second, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(sink.snapshot()); n != 4 { // 12:01..12:04
+		t.Fatalf("first pass wrote %d", n)
+	}
+	srv.mu.Lock()
+	srv.invalid = nil // Binance now serves a valid 12:00 row
+	srv.mu.Unlock()
+	bars, err := r.fill(t.Context(), Spot, 0)
+	if err != nil || len(bars) == 0 || !bars[0].OpenTime.Equal(bad) {
+		t.Fatalf("retry read %d bars from %v, err %v; want 12:00 again", len(bars), bars, err)
+	}
+}
+
+// A shutdown drain that hits a fatal sink is reported, not swallowed.
+func TestDrainReportsAFatalSink(t *testing.T) {
+	spot, _ := recordedBars(t)
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: fatalSink{},
+		REST: map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{}, time.Now)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan Bar, 2)
+	ch <- spot[0]
+	if err := r.drain(ch); !errors.Is(err, ErrSinkFatal) {
+		t.Fatalf("drain err %v", err)
+	}
+}

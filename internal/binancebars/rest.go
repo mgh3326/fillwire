@@ -98,6 +98,10 @@ type KlinesResult struct {
 	Reached time.Time
 	NoTrade int
 	Invalid int
+	// Retry lists minutes read but not usable (malformed rows); Uncertain is
+	// set when a row had no usable time, so no unread minute is "empty".
+	Retry     []time.Time
+	Uncertain bool
 }
 
 // Klines returns the closed, traded bars of symbol whose open lies in
@@ -128,6 +132,8 @@ func (c *RESTClient) Klines(ctx context.Context, symbol string, from, to time.Ti
 		res.Bars = append(res.Bars, p.Bars...)
 		res.NoTrade += p.NoTrade
 		res.Invalid += p.Invalid
+		res.Retry = append(res.Retry, p.InvalidAt...)
+		res.Uncertain = res.Uncertain || p.Untimed > 0
 		if p.Forming > 0 {
 			// The rest of the range is not closed yet.
 			if p.Next.After(cursor) {

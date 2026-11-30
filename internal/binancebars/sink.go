@@ -74,9 +74,10 @@ func (s *JSONLSink) Write(_ context.Context, bars []Bar) (int, error) {
 	return len(bars), nil
 }
 
-// RepairShadowTail truncates a torn last record (bytes after the final
-// newline) so appending resumes at a record boundary. It returns how many
-// bytes were cut.
+// RepairShadowTail makes the file end at a record boundary. A last record
+// that is complete but lacks its newline (a short write that stopped after
+// the closing brace) is kept and terminated; only an incomplete suffix is
+// truncated. It returns how many bytes were cut.
 func RepairShadowTail(f *os.File) (int64, error) {
 	info, err := f.Stat()
 	if err != nil {
@@ -101,6 +102,17 @@ func RepairShadowTail(f *os.File) (int64, error) {
 	}
 	if end == size {
 		return 0, nil
+	}
+	suffix := make([]byte, size-end)
+	if _, err := f.ReadAt(suffix, end); err != nil {
+		return 0, err
+	}
+	var row ShadowRow
+	if json.Unmarshal(suffix, &row) == nil {
+		if _, err := row.Bar(); err == nil {
+			_, err := f.Write([]byte{'\n'})
+			return 0, err
+		}
 	}
 	return size - end, f.Truncate(end)
 }
