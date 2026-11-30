@@ -265,9 +265,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	for {
+		refreshFailed, pending := false, 0
 		if opts.targetsURL != "" {
 			if err := writer.refreshTargets(ctx, poller); err != nil {
 				// The previous list stays; a first failure polls nothing.
+				refreshFailed = true
 				logger.Warn("market-tap targets refresh failed", "error", err.Error())
 			}
 		}
@@ -290,6 +292,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			}
 			encoded, _ := json.Marshal(written)
 			logger.Info("market-tap us_candles_1m", "report", string(encoded))
+			pending = written.RetryPending
+		}
+		if opts.once {
+			if reason := onceFailure(refreshFailed, pending); reason != "" {
+				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				return 1
+			}
 		}
 		if opts.once || errors.Is(err, context.Canceled) {
 			return 0

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -143,12 +145,19 @@ func FromBar(bar marketminute.Bar, received time.Time, batchID string) (Row, err
 	if bar.Source != SourceKIS {
 		return refuse("source %q is not KIS", bar.Source)
 	}
-	if bar.Symbol == "" {
+	// The key uses the DB dot form (normalize_symbol / to_db_symbol), so a
+	// static target spelled BRK/B or brk-b lands on the same BRK.B key that
+	// auto_trader and the targets API use.
+	symbol := DBSymbol(strings.ToUpper(strings.TrimSpace(bar.Symbol)))
+	if symbol == "" {
 		return refuse("empty symbol")
 	}
 	start := bar.TimeUTC.UTC()
 	if start.IsZero() || !start.Equal(start.Truncate(time.Minute)) {
 		return refuse("start is not a whole minute")
+	}
+	if start.Before(minBarStart) {
+		return refuse("start before %s", minBarStart.Format("2006-01-02"))
 	}
 	if received.IsZero() || start.Add(closeGrace).After(received) {
 		return refuse("bar is not closed at its receipt")
@@ -178,13 +187,51 @@ func FromBar(bar marketminute.Bar, received time.Time, batchID string) (Row, err
 			return refuse("empty numeric field")
 		}
 	}
+	if venue == VenueKISDay {
+		// auto_trader has no KIS day reader; its rule for KIS_DAY bars is
+		// minute_ingest.decide_bar, which refuses these before any insert.
+		if reason := dayMarketOHLCV(bar); reason != "" {
+			return refuse("%s", reason)
+		}
+	}
 	value := *bar.Value
 	return Row{
-		TimeUTC: start, SessionDate: date, Symbol: bar.Symbol, Venue: venue,
+		TimeUTC: start, SessionDate: date, Symbol: symbol, Venue: venue,
 		SessionSegment: bar.SessionSegment, Source: SourceKIS,
 		Open: bar.Open, High: bar.High, Low: bar.Low, Close: bar.Close, Volume: bar.Volume,
 		Value: &value, RetrievedAt: received.UTC(), BatchID: batchID,
 	}, nil
+}
+
+// minBarStart is minute_ingest.MIN_BAR_START (also in the hk 7488 contract).
+var minBarStart = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// dayMarketOHLCV is decide_bar's _check_ohlcv plus its value rule: positive
+// prices, high at least every other price, low at most open and close, and a
+// non-negative volume and value. It returns the refusal reason or "".
+func dayMarketOHLCV(bar marketminute.Bar) string {
+	parse := func(raw string) *big.Rat {
+		value, ok := new(big.Rat).SetString(strings.TrimSpace(raw))
+		if !ok {
+			return nil
+		}
+		return value
+	}
+	open, high, low, closeAt := parse(bar.Open), parse(bar.High), parse(bar.Low), parse(bar.Close)
+	if open == nil || high == nil || low == nil || closeAt == nil ||
+		open.Sign() <= 0 || high.Sign() <= 0 || low.Sign() <= 0 || closeAt.Sign() <= 0 {
+		return "invalid_price"
+	}
+	if high.Cmp(open) < 0 || high.Cmp(closeAt) < 0 || high.Cmp(low) < 0 || low.Cmp(open) > 0 || low.Cmp(closeAt) > 0 {
+		return "inconsistent_ohlc"
+	}
+	if volume := parse(bar.Volume); volume == nil || volume.Sign() < 0 {
+		return "invalid_volume"
+	}
+	if value := parse(*bar.Value); value == nil || value.Sign() < 0 {
+		return "invalid_value"
+	}
+	return ""
 }
 
 // SessionDate is us_session_date: the ET date, rolled to the next day at or

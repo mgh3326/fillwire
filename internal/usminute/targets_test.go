@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,5 +101,28 @@ func TestUniverseQueryIsActiveOnlyAndReadOnly(t *testing.T) {
 	}
 	if !strings.HasPrefix(strings.TrimSpace(selectSQL), "SELECT ") || strings.Contains(strings.ToUpper(selectSQL), "UPDATE") {
 		t.Fatalf("compare SQL: %s", selectSQL)
+	}
+}
+
+// The cleartext loopback request carries the ingest token and must not go
+// through a configured proxy.
+func TestCleartextTargetsRequestBypassesTheProxy(t *testing.T) {
+	var proxied bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		proxied = true
+		writer.Write([]byte(targetsAnswer))
+	}))
+	defer proxy.Close()
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Write([]byte(targetsAnswer))
+	}))
+	defer target.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	if _, err := FetchUSSymbols(context.Background(), client, target.URL, DefaultTargetsTokenHeader, "fixture-token"); err != nil {
+		t.Fatal(err)
+	}
+	if proxied {
+		t.Fatal("the token-bearing cleartext request went through the proxy")
 	}
 }

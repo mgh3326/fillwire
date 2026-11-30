@@ -130,16 +130,49 @@ func ParseDSN(dsn string) (*pgxpool.Config, error) {
 	return config, nil
 }
 
-// ErrWrongRole reports a connection that is not the expected writer role.
-var ErrWrongRole = errors.New("usminute: database role is not the market-data writer")
+// ErrWrongRole reports a connection that cannot act as the writer group.
+var ErrWrongRole = errors.New("usminute: database session cannot act as the market-data writer group")
 
-// OpenPGStore connects, checks that the session runs as role (so a broader
-// application credential is never used to write), and returns the store and
-// its pool.
+// roleSession is the part of a pgx connection assumeRole uses.
+type roleSession interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// assumeRole makes the connection act as role and proves it. auto_trader's
+// writer contract (hk 7488) provisions a dedicated LOGIN that inherits the
+// NOLOGIN group at_marketdata_writer, so current_user is the login until the
+// session sets the group. SET ROLE succeeds only for a member of the group,
+// and afterwards the session holds exactly the group's privileges, not
+// anything else the login could reach. An empty role skips both steps.
+func assumeRole(ctx context.Context, session roleSession, role string) error {
+	if role == "" {
+		return nil
+	}
+	if _, err := session.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+		return fmt.Errorf("%w: SET ROLE %s refused (%s)", ErrWrongRole, role, ErrorClass(err))
+	}
+	var current string
+	if err := session.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
+		return fmt.Errorf("%w: role check failed (%s)", ErrWrongRole, ErrorClass(err))
+	}
+	if current != role {
+		return fmt.Errorf("%w: session acts as %q, want %q", ErrWrongRole, current, role)
+	}
+	return nil
+}
+
+// OpenPGStore connects through a login that is a member of role (normally
+// the dedicated writer login), assumes role on every physical connection of
+// the pool, and returns the store and its pool. The first connection is made
+// here so a refused role fails at start-up, not at the first insert.
 func OpenPGStore(ctx context.Context, dsn, role string) (*PGStore, *pgxpool.Pool, error) {
 	config, err := ParseDSN(dsn)
 	if err != nil {
 		return nil, nil, err
+	}
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return assumeRole(ctx, conn, role)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -148,11 +181,10 @@ func OpenPGStore(ctx context.Context, dsn, role string) (*PGStore, *pgxpool.Pool
 	var current string
 	if err := pool.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
 		pool.Close()
+		if errors.Is(err, ErrWrongRole) {
+			return nil, nil, err
+		}
 		return nil, nil, fmt.Errorf("usminute: database connect failed (%s)", ErrorClass(err))
-	}
-	if role != "" && current != role {
-		pool.Close()
-		return nil, nil, fmt.Errorf("%w: connected as %q, want %q", ErrWrongRole, current, role)
 	}
 	return &PGStore{db: pool}, pool, nil
 }

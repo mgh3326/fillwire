@@ -73,6 +73,13 @@ func FetchUSSymbols(ctx context.Context, client *http.Client, base, header, toke
 		clone := *client
 		client = &clone
 	}
+	if parsed.Scheme == "http" {
+		// The cleartext request is allowed only to loopback, and it carries
+		// the ingest token: it must never reach an HTTP_PROXY. Go's proxy
+		// bypass covers only literal localhost and loopback IPs, not names
+		// such as "localhost." that IsLoopbackHost accepts.
+		client.Transport = directTransport(client.Transport)
+	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	callCtx, cancel := context.WithTimeout(ctx, targetsTimeout)
 	defer cancel()
@@ -106,6 +113,17 @@ func FetchUSSymbols(ctx context.Context, client *http.Client, base, header, toke
 		return nil, fmt.Errorf("usminute: targets response is for market %q", payload.Market)
 	}
 	return NormalizeSymbols(payload.TargetedSymbols), nil
+}
+
+// directTransport is base (or the default transport) with no proxy.
+func directTransport(base http.RoundTripper) http.RoundTripper {
+	transport, ok := base.(*http.Transport)
+	if !ok || transport == nil {
+		transport, _ = http.DefaultTransport.(*http.Transport)
+	}
+	direct := transport.Clone()
+	direct.Proxy = nil
+	return direct
 }
 
 // NormalizeSymbols is normalize_symbol("us", ...) over a list: trimmed, upper

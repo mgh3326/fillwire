@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -137,5 +138,62 @@ func TestErrorClassNeverCarriesTheMessage(t *testing.T) {
 		if got := ErrorClass(err); got != want {
 			t.Errorf("%v: %s, want %s", err, got, want)
 		}
+	}
+}
+
+type fakeRoleSession struct {
+	execs   []string
+	execErr error
+	current string
+}
+
+func (s *fakeRoleSession) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	s.execs = append(s.execs, sql)
+	if s.execErr != nil {
+		return pgconn.CommandTag{}, s.execErr
+	}
+	return pgconn.NewCommandTag("SET"), nil
+}
+
+func (s *fakeRoleSession) QueryRow(context.Context, string, ...any) pgx.Row {
+	return fakeRow{s.current}
+}
+
+type fakeRow struct{ value string }
+
+func (r fakeRow) Scan(dest ...any) error {
+	*dest[0].(*string) = r.value
+	return nil
+}
+
+// hk 7488 provisions a LOGIN that inherits the NOLOGIN group, so the session
+// must SET ROLE to the group and prove it acts as the group.
+func TestAssumeRoleSetsAndVerifiesTheWriterGroup(t *testing.T) {
+	session := &fakeRoleSession{current: DefaultRole}
+	if err := assumeRole(context.Background(), session, DefaultRole); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.execs) != 1 || session.execs[0] != `SET ROLE "at_marketdata_writer"` {
+		t.Fatalf("execs = %q", session.execs)
+	}
+	// Not a member: SET ROLE is refused.
+	refused := &fakeRoleSession{execErr: &pgconn.PgError{Code: "42501", Message: "permission denied to set role"}}
+	if err := assumeRole(context.Background(), refused, DefaultRole); !errors.Is(err, ErrWrongRole) || strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("err = %v", err)
+	}
+	// The session does not act as the group afterwards.
+	other := &fakeRoleSession{current: "fillwire_login"}
+	if err := assumeRole(context.Background(), other, DefaultRole); !errors.Is(err, ErrWrongRole) {
+		t.Fatalf("err = %v", err)
+	}
+	// A quoted identifier, never string-built SQL.
+	odd := &fakeRoleSession{current: `we"ird`}
+	if err := assumeRole(context.Background(), odd, `we"ird`); err != nil || odd.execs[0] != `SET ROLE "we""ird"` {
+		t.Fatalf("execs = %q err = %v", odd.execs, err)
+	}
+	// An empty role (compare against any DSN) skips the step.
+	none := &fakeRoleSession{}
+	if err := assumeRole(context.Background(), none, ""); err != nil || len(none.execs) != 0 {
+		t.Fatalf("execs = %q err = %v", none.execs, err)
 	}
 }

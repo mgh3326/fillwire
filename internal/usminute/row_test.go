@@ -136,3 +136,54 @@ func TestNewBatchIDFitsTheIngestPattern(t *testing.T) {
 		t.Fatalf("batch id %q", id)
 	}
 }
+
+// decide_bar's _check_ohlcv and value rule for KIS_DAY: a bad first row
+// would be kept for good by DO NOTHING.
+func TestKISDayBarFailsTheIngestOHLCVChecks(t *testing.T) {
+	received := start.Add(closeGrace)
+	mutate := map[string]func(*marketminute.Bar){
+		"zero open":         func(b *marketminute.Bar) { b.Open = "0" },
+		"negative low":      func(b *marketminute.Bar) { b.Low = "-1" },
+		"close above high":  func(b *marketminute.Bar) { b.Close = "11.5" },
+		"low above close":   func(b *marketminute.Bar) { b.Low = "10.8" },
+		"high below open":   func(b *marketminute.Bar) { b.High = "10.4"; b.Close = "10.3" },
+		"negative volume":   func(b *marketminute.Bar) { b.Volume = "-1" },
+		"negative value":    func(b *marketminute.Bar) { v := "-5"; b.Value = &v },
+		"unparseable price": func(b *marketminute.Bar) { b.High = "NaN" },
+	}
+	for name, change := range mutate {
+		bar := usBar("BAQ", SegmentDay, start)
+		change(&bar)
+		if _, err := FromBar(bar, received, "b"); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: err = %v, want ErrRefused", name, err)
+		}
+	}
+	// Zero volume and value are allowed, as in decide_bar.
+	bar := usBar("BAQ", SegmentDay, start)
+	bar.Volume, bar.Value = "0", new("0")
+	if _, err := FromBar(bar, received, "b"); err != nil {
+		t.Fatalf("zero volume: %v", err)
+	}
+	// The regular collector path has no such check; parity keeps it that way.
+	regular := usBar("NASD", SegmentRegular, start)
+	regular.Open = "0"
+	if _, err := FromBar(regular, received, "b"); err != nil {
+		t.Fatalf("regular bar: %v", err)
+	}
+}
+
+// Every target source writes the DB dot form, the key auto_trader reads.
+func TestFromBarWritesTheDBSymbol(t *testing.T) {
+	for _, raw := range []string{"BRK/B", "brk-b", " BRK.B "} {
+		bar := usBar("NYSE", SegmentRegular, start)
+		bar.Symbol = raw
+		row, err := FromBar(bar, start.Add(closeGrace), "b")
+		if err != nil || row.Symbol != "BRK.B" {
+			t.Fatalf("%q: row %q err %v", raw, row.Symbol, err)
+		}
+	}
+	old := usBar("NASD", SegmentRegular, time.Date(1999, 12, 31, 15, 0, 0, 0, time.UTC))
+	if _, err := FromBar(old, old.TimeUTC.Add(closeGrace), "b"); !errors.Is(err, ErrRefused) {
+		t.Fatalf("pre-2000 start: %v", err)
+	}
+}

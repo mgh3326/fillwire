@@ -129,6 +129,21 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 	return runtime, closeAll, nil
 }
 
+// onceFailure is why a one-shot run must not exit 0, or "". The writer's
+// retry queue lives in memory, so rows still pending when the process exits
+// were never committed; a failed targets refresh means the poll did not cover
+// the target list. A continuous run keeps both for its next poll instead.
+func onceFailure(refreshFailed bool, pending int) string {
+	switch {
+	case pending > 0:
+		return fmt.Sprintf("%d rows were not written to %s", pending, usminute.Table)
+	case refreshFailed:
+		return "the targets refresh failed; the one-shot poll did not cover the target list"
+	default:
+		return ""
+	}
+}
+
 // refreshTargets reads auto_trader's US targets and replaces the poller's
 // list. A failure keeps the previous list.
 func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute.Poller) error {
@@ -194,6 +209,13 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "market-tap compare: the shadow file has no rows")
 		return 1
 	}
+	// Resolved once and used for both the query and the comparison; an empty
+	// or reversed window would compare nothing and report ok.
+	from, to, err = usminute.Window(fillwire, from, to)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
+		return 2
+	}
 	var python []Row
 	if *pythonFile != "" {
 		python, err = readRowsFile(*pythonFile)
@@ -215,17 +237,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 			return ExitConfiguration
 		}
 		defer pool.Close()
-		lo, hi := from, to
-		if lo.IsZero() || hi.IsZero() {
-			first, last := rowSpan(fillwire)
-			if lo.IsZero() {
-				lo = first
-			}
-			if hi.IsZero() {
-				hi = last.Add(time.Minute)
-			}
-		}
-		stored, pythonRows, other, err := usminute.LoadStoredRows(ctx, pool, rowSymbols(fillwire), lo, hi)
+		stored, pythonRows, other, err := usminute.LoadStoredRows(ctx, pool, rowSymbols(fillwire), from, to)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 			return 1
@@ -258,19 +270,6 @@ func readRowsFile(path string) ([]Row, error) {
 	}
 	defer file.Close()
 	return usminute.ReadRows(file)
-}
-
-func rowSpan(rows []Row) (time.Time, time.Time) {
-	var lo, hi time.Time
-	for index, row := range rows {
-		if index == 0 || row.TimeUTC.Before(lo) {
-			lo = row.TimeUTC
-		}
-		if index == 0 || row.TimeUTC.After(hi) {
-			hi = row.TimeUTC
-		}
-	}
-	return lo, hi
 }
 
 func rowSymbols(rows []Row) []string {

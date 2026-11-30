@@ -174,3 +174,48 @@ func TestCompareCommand(t *testing.T) {
 		t.Fatalf("compare without a Python side: exit %d", code)
 	}
 }
+
+func TestOneShotFailsWithUnwrittenRowsOrAFailedRefresh(t *testing.T) {
+	if onceFailure(false, 0) != "" {
+		t.Fatal("a clean run failed")
+	}
+	if !strings.Contains(onceFailure(false, 3), "3 rows were not written") || onceFailure(true, 0) == "" {
+		t.Fatal("pending rows or a failed refresh exit 0")
+	}
+}
+
+// A -once run whose targets refresh fails polls nothing and must not exit 0.
+func TestOneShotWithAFailedTargetsRefreshExitsNonZero(t *testing.T) {
+	at := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(at.Close)
+	mini := miniredis.RunT(t)
+	dir := t.TempDir()
+	calendar := filepath.Join(dir, "calendar.json")
+	venues := filepath.Join(dir, "venues.json")
+	writeFile(t, calendar, `{}`)
+	writeFile(t, venues, `{"NVDA":"NASD"}`)
+	t.Setenv("FILLWIRE_TEST_APP_KEY", "k")
+	t.Setenv("FILLWIRE_TEST_APP_SECRET", "s")
+	t.Setenv("FILLWIRE_TEST_TARGETS_TOKEN", "t")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{
+		"-enabled", "-once", "-calendar", calendar, "-db-writer", "dry",
+		"-targets-url", at.URL, "-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN", "-us-venues", venues,
+		"-host", "http://127.0.0.1:1", "-token-redis", "redis://" + mini.Addr(),
+		"-app-key-env", "FILLWIRE_TEST_APP_KEY", "-app-secret-env", "FILLWIRE_TEST_APP_SECRET",
+	}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "targets refresh failed") {
+		t.Fatalf("exit %d stderr %q", code, stderr.String())
+	}
+}
+
+func TestCompareRefusesAnEmptyWindow(t *testing.T) {
+	python := filepath.Join("..", "usminute", "testdata", "python_rows.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"compare", "-shadow", python, "-python", python, "-from", "2026-11-30T00:00:00Z", "-to", "2026-11-29T00:00:00Z"}, &stdout, &stderr)
+	if code != 2 || stdout.Len() != 0 {
+		t.Fatalf("exit %d stdout %q", code, stdout.String())
+	}
+}

@@ -85,8 +85,10 @@ type VenueCompare struct {
 }
 
 // CrossSource compares fillwire KIS_DAY bars to Python TOSS_INTEGRATED bars of
-// the same minute and symbol. The feeds differ, so this is a report, not an
-// equality check.
+// the same minute and symbol, both labelled US_DAY: Toss also writes its
+// pre/regular/post windows and a KIS_DAY bar outside the window is UNKNOWN,
+// and neither is day-market data. The feeds differ, so this is a report, not
+// an equality check.
 type CrossSource struct {
 	KISDayRows     int    `json:"kis_day_rows"`
 	TossRows       int    `json:"toss_integrated_rows"`
@@ -124,14 +126,10 @@ type CompareReport struct {
 	OK bool `json:"ok"`
 }
 
-// Compare compares fillwire's rows to Python's. Only symbols fillwire wrote
-// are compared, inside the time window. Rows are de-duplicated by key, the
-// earliest receipt winning (that is what the table keeps).
-func Compare(fillwire, python []Row, options CompareOptions) CompareReport {
-	if options.Examples <= 0 {
-		options.Examples = 20
-	}
-	from, to := options.From, options.To
+// Window resolves the comparison window: a zero bound takes the span of the
+// fillwire rows (To one minute past the last). It refuses a window that is
+// empty or reversed, which would compare zero keys and still report ok.
+func Window(fillwire []Row, from, to time.Time) (time.Time, time.Time, error) {
 	if from.IsZero() || to.IsZero() {
 		lo, hi := span(fillwire)
 		if from.IsZero() {
@@ -140,6 +138,24 @@ func Compare(fillwire, python []Row, options CompareOptions) CompareReport {
 		if to.IsZero() {
 			to = hi.Add(time.Minute)
 		}
+	}
+	if from.IsZero() || !from.Before(to) {
+		return time.Time{}, time.Time{}, fmt.Errorf("usminute: comparison window %s to %s is empty", from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+	}
+	return from.UTC(), to.UTC(), nil
+}
+
+// Compare compares fillwire's rows to Python's. Only symbols fillwire wrote
+// are compared, inside the time window. Rows are de-duplicated by key, the
+// earliest receipt winning (that is what the table keeps).
+func Compare(fillwire, python []Row, options CompareOptions) CompareReport {
+	if options.Examples <= 0 {
+		options.Examples = 20
+	}
+	from, to, err := Window(fillwire, options.From, options.To)
+	if err != nil {
+		// An empty window proves nothing: never report it as a match.
+		return CompareReport{From: options.From.UTC().Format(time.RFC3339), To: options.To.UTC().Format(time.RFC3339)}
 	}
 	symbols := map[string]bool{}
 	for _, row := range fillwire {
@@ -364,7 +380,7 @@ func crossSource(ours, theirs map[Key]Row) CrossSource {
 	result := CrossSource{MaxCloseDiff: "0"}
 	toss := map[Key]Row{}
 	for key, row := range theirs {
-		if key.Venue == VenueTossIntegrated {
+		if key.Venue == VenueTossIntegrated && row.SessionSegment == SegmentDay {
 			result.TossRows++
 			toss[Key{TimeUTC: key.TimeUTC, Symbol: key.Symbol}] = row
 		}
@@ -372,11 +388,11 @@ func crossSource(ours, theirs map[Key]Row) CrossSource {
 	maxDiff := new(big.Rat)
 	matchedToss := map[Key]bool{}
 	for _, key := range sortedRowKeys(ours) {
-		if key.Venue != VenueKISDay {
+		mine := ours[key]
+		if key.Venue != VenueKISDay || mine.SessionSegment != SegmentDay {
 			continue
 		}
 		result.KISDayRows++
-		mine := ours[key]
 		bare := Key{TimeUTC: key.TimeUTC, Symbol: key.Symbol}
 		other, ok := toss[bare]
 		if !ok {

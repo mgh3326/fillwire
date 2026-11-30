@@ -60,16 +60,22 @@ func TestCompareFindsMismatchesGapsAndLatency(t *testing.T) {
 }
 
 func TestCompareReportsDayMarketAcrossSources(t *testing.T) {
-	ours := []Row{
+	dayRows := func(rows []Row) []Row {
+		for index := range rows {
+			rows[index].SessionSegment = SegmentDay
+		}
+		return rows
+	}
+	ours := dayRows([]Row{
 		cmpRow(VenueKISDay, "NVDA", 0, "10.5", "100", 0, "fillwire-minutes-us-a"),
 		cmpRow(VenueKISDay, "NVDA", 1, "10.6", "100", 0, "fillwire-minutes-us-a"),
 		cmpRow(VenueKISDay, "NVDA", 2, "10.7", "100", 0, "fillwire-minutes-us-a"),
-	}
-	python := []Row{
+	})
+	python := dayRows([]Row{
 		cmpRow(VenueTossIntegrated, "NVDA", 0, "10.5", "", 0, "session-minutes-us-x"),
 		cmpRow(VenueTossIntegrated, "NVDA", 1, "10.65", "", 0, "session-minutes-us-x"),
 		cmpRow(VenueTossIntegrated, "NVDA", 3, "10.8", "", 0, "session-minutes-us-x"),
-	}
+	})
 	report := Compare(ours, python, CompareOptions{To: start.Add(10 * time.Minute)})
 	cross := report.CrossSource
 	if cross.KISDayRows != 3 || cross.TossRows != 3 || cross.SameMinute != 2 || cross.CloseEqual != 1 || cross.OHLCEqual != 1 ||
@@ -92,5 +98,40 @@ func TestBatchPrefixes(t *testing.T) {
 		if IsFillwireBatch(id) != want[0] || IsPythonBatch(id) != want[1] {
 			t.Errorf("%s", id)
 		}
+	}
+}
+
+// Toss writes pre/regular/post windows too, and a KIS_DAY bar outside the
+// window is UNKNOWN: neither is day-market data.
+func TestCrossSourceCountsOnlyDayMarketBars(t *testing.T) {
+	day := func(row Row, segment string) Row { row.SessionSegment = segment; return row }
+	ours := []Row{
+		day(cmpRow(VenueKISDay, "NVDA", 0, "10.5", "100", 0, "fillwire-minutes-us-a"), SegmentDay),
+		day(cmpRow(VenueKISDay, "NVDA", 1, "10.5", "100", 0, "fillwire-minutes-us-a"), SegmentUnknown),
+	}
+	python := []Row{
+		day(cmpRow(VenueTossIntegrated, "NVDA", 0, "10.5", "", 0, "session-minutes-us-x"), SegmentDay),
+		day(cmpRow(VenueTossIntegrated, "NVDA", 1, "10.5", "", 0, "session-minutes-us-x"), SegmentRegular),
+		day(cmpRow(VenueTossIntegrated, "NVDA", 2, "10.5", "", 0, "session-minutes-us-x"), SegmentPre),
+	}
+	cross := Compare(ours, python, CompareOptions{To: start.Add(10 * time.Minute)}).CrossSource
+	if cross.KISDayRows != 1 || cross.TossRows != 1 || cross.SameMinute != 1 || cross.OnlyKISDay != 0 || cross.OnlyToss != 0 {
+		t.Fatalf("cross = %+v", cross)
+	}
+}
+
+func TestEmptyWindowIsNeverAMatch(t *testing.T) {
+	rows := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	for _, window := range [][2]time.Time{{start.Add(time.Hour), start}, {start, start}} {
+		if _, _, err := Window(rows, window[0], window[1]); err == nil {
+			t.Fatalf("window %v accepted", window)
+		}
+		if report := Compare(rows, rows, CompareOptions{From: window[0], To: window[1]}); report.OK || len(report.Venues) != 0 {
+			t.Fatalf("empty window reported %+v", report)
+		}
+	}
+	from, to, err := Window(rows, time.Time{}, time.Time{})
+	if err != nil || !from.Equal(start) || !to.Equal(start.Add(time.Minute)) {
+		t.Fatalf("implicit window %v %v %v", from, to, err)
 	}
 }
