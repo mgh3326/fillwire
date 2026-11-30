@@ -214,3 +214,13 @@ func TestRESTRowsWithoutAUsableTimeMakeThePageUncertain(t *testing.T) {
 		t.Fatalf("%+v %v", page, err)
 	}
 }
+
+func TestRESTRowsWithNullZeroOrOffMinuteOpensAreUntimed(t *testing.T) {
+	raw := []byte(`[[null,"1","1","1","1","1",59999,"1",1,"0","0","0"],` +
+		`[0,"1","1","1","1","1",59999,"1",1,"0","0","0"],` +
+		`[1796012280001,"1","1","1","1","1",1796012340000,"1",1,"0","0","0"]]`)
+	page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || page.Untimed != 3 || len(page.InvalidAt) != 0 || len(page.Bars) != 0 || !page.Next.IsZero() {
+		t.Fatalf("%+v %v", page, err)
+	}
+}

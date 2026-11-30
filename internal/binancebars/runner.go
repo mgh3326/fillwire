@@ -192,10 +192,15 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 			for _, b := range res.Bars {
 				got[b.OpenTime] = true
 			}
+			r.mu.Lock()
 			for _, m := range res.Retry {
 				got[m] = true
+				// REST now has a row here, so an earlier "empty" answer is
+				// stale; a written minute is left as it is.
+				if r.state[Key{venue, symbol, m}] == stateEmpty {
+					delete(r.state, Key{venue, symbol, m})
+				}
 			}
-			r.mu.Lock()
 			for m := from; !res.Uncertain && m.Before(res.Reached); m = m.Add(time.Minute) {
 				if !got[m] && r.state[Key{venue, symbol, m}] == 0 {
 					r.state[Key{venue, symbol, m}] = stateEmpty
@@ -204,6 +209,10 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 			r.mu.Unlock()
 			r.restBars.Add(int64(len(res.Bars)))
 			out = append(out, res.Bars...)
+			if err == nil && (len(res.Retry) > 0 || res.Uncertain) {
+				errs = append(errs, fmt.Errorf("%s %s: %w: %d malformed minute(s), untimed rows %v",
+					venue, symbol, ErrIncompleteFill, len(res.Retry), res.Uncertain))
+			}
 			if err != nil {
 				r.fillErrors.Add(1)
 				errs = append(errs, fmt.Errorf("%s %s: %w", venue, symbol, err))
@@ -251,20 +260,34 @@ func (r *Runner) write(ctx context.Context, bars []Bar) error {
 	return nil
 }
 
+// ErrIncompleteFill marks a fill that left minutes unresolved (malformed or
+// untimed REST rows); a later fill asks for them again.
+var ErrIncompleteFill = errors.New("binancebars: fill left minutes unresolved")
+
+// onceAttempts bounds how often RunOnce re-reads unresolved minutes.
+const onceAttempts = 2
+
 // RunOnce fills every series from REST up to the newest closed bar and
-// writes the result, without opening a websocket.
+// writes the result, without opening a websocket. Unresolved minutes are
+// read again once; if any remain, the error says so instead of nil.
 func (r *Runner) RunOnce(ctx context.Context) error {
 	if err := r.init(ctx); err != nil {
 		return err
 	}
 	var errs []error
-	for _, venue := range r.venues() {
-		bars, err := r.fill(ctx, venue, 0)
-		if err != nil {
-			errs = append(errs, err)
+	for attempt := 0; attempt < onceAttempts; attempt++ {
+		errs = errs[:0]
+		for _, venue := range r.venues() {
+			bars, err := r.fill(ctx, venue, 0)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if err := r.write(ctx, bars); err != nil {
+				errs = append(errs, err)
+			}
 		}
-		if err := r.write(ctx, bars); err != nil {
-			errs = append(errs, err)
+		if err := errors.Join(errs...); err == nil || !errors.Is(err, ErrIncompleteFill) {
+			return err
 		}
 	}
 	return errors.Join(errs...)
@@ -382,7 +405,7 @@ func (r *Runner) fillLoop(ctx context.Context, venue Venue, trigger <-chan struc
 }
 
 // drain writes bars still buffered at shutdown under a short deadline. It
-// returns ErrSinkFatal so a failed final capture is not reported as success.
+// returns any write error so a failed final write is not reported as success.
 func (r *Runner) drain(bars chan Bar) error {
 	var rest []Bar
 	for {
@@ -401,9 +424,7 @@ func (r *Runner) drain(bars chan Bar) error {
 	defer cancel()
 	if err := r.write(ctx, rest); err != nil {
 		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", len(rest), "err", err)
-		if errors.Is(err, ErrSinkFatal) {
-			return err
-		}
+		return err
 	}
 	return nil
 }

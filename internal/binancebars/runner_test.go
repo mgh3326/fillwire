@@ -351,8 +351,9 @@ func TestMalformedRESTMinuteIsRetriedNotMarkedEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.RunOnce(t.Context()); err != nil {
-		t.Fatal(err)
+	// -once retries the malformed minute, then reports it instead of nil.
+	if err := r.RunOnce(t.Context()); !errors.Is(err, ErrIncompleteFill) {
+		t.Fatalf("RunOnce err %v, want ErrIncompleteFill", err)
 	}
 	if n := len(sink.snapshot()); n != 4 { // 12:01..12:04
 		t.Fatalf("first pass wrote %d", n)
@@ -380,5 +381,49 @@ func TestDrainReportsAFatalSink(t *testing.T) {
 	ch <- spot[0]
 	if err := r.drain(ch); !errors.Is(err, ErrSinkFatal) {
 		t.Fatalf("drain err %v", err)
+	}
+}
+
+// A minute REST once answered without a row, and later returns as a
+// malformed row, loses its stale "empty" mark so it is asked for again.
+func TestRetriedMinuteClearsAStaleEmptyMark(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 5, 30, 0, time.UTC)
+	m := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	srv := &klineServer{invalid: map[int64]bool{m.UnixMilli(): true}}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: &memSink{},
+		// The window starts at 11:59, still unresolved, as in the finding.
+		REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, srv, fixedClock(now))},
+		Backfill: 6*time.Minute + 30*time.Second, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.state[Key{Spot, "BTCUSDT", m}] = stateEmpty // an earlier sweep saw no row
+	if _, err := r.fill(t.Context(), Spot, 0); !errors.Is(err, ErrIncompleteFill) {
+		t.Fatalf("fill err %v", err)
+	}
+	if st := r.state[Key{Spot, "BTCUSDT", m}]; st != 0 {
+		t.Fatalf("12:00 state %d, want cleared for retry", st)
+	}
+}
+
+// Any final-drain write error is returned, not only a fatal shadow sink.
+func TestDrainReportsAnyWriteError(t *testing.T) {
+	spot, _ := recordedBars(t)
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: &memSink{fail: 1},
+		REST: map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{}, time.Now)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan Bar, 1)
+	ch <- spot[0]
+	if err := r.drain(ch); err == nil {
+		t.Fatal("drain swallowed a database write error")
 	}
 }

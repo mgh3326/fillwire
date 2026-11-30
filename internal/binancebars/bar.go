@@ -199,8 +199,11 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 	}
 	page := RESTPage{Rows: len(rows)}
 	for _, row := range rows {
+		// A null, non-numeric, non-positive or off-minute open time cannot
+		// be placed on the minute grid: the row makes the page uncertain.
 		var start int64
-		if len(row) == 0 || json.Unmarshal(row[0], &start) != nil {
+		if len(row) == 0 || string(row[0]) == "null" || json.Unmarshal(row[0], &start) != nil ||
+			start <= 0 || start%time.Minute.Milliseconds() != 0 {
 			page.Invalid++
 			page.Untimed++
 			continue
