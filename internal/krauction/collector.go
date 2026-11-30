@@ -125,7 +125,7 @@ type Collector struct {
 	// them. The value says whether the pair's slot is still charged: true
 	// for a window close, false for a pair whose slot a higher-priority lane
 	// took (it is never charged again). go-kis has already dropped these
-	// pairs from its restore list, and since go-kis#5 (hk 7577) a restore never
+	// pairs from its restore list, and since hk 7577 (internal/gokis) a restore never
 	// brings a removed pair back, so the next reconnect proves them gone.
 	unconfirmed map[Registration]removal
 	batchID     string
