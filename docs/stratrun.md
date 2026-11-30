@@ -29,8 +29,8 @@ With `-redis URL`, the runner subscribes to the KIS watchlist's
 `minute:kis:<venue>:<symbol>` and KRX `book:kis:<symbol>` streams using XREAD
 from their startup tails. Upbit and Binance recorder inputs use stdin.
 Crypto bars close on the first trade in a later minute. The runner ignores
-Upbit trade snapshots and resets the forming bar and breakout baseline on an
-Upbit disconnect or reconnect marker. A minute without trades generates no bar.
+Upbit trade snapshots. After an Upbit disconnect or reconnect marker, it resets
+the breakout baseline and discards trades through the marker’s minute. A minute without trades generates no bar.
 
 To add a strategy, implement the Go `Strategy` interface in
 `internal/stratruncmd` and select it when constructing the runner. It receives
@@ -62,8 +62,9 @@ events up to `-max-age` old. Use a separate intent UUID for each approved
 run. The gateway applies its own mandate checks.
 
 The runner reserves one child per mandate, with key `<intent UUID>:1`, before
-sending it. The reservation is durable across restarts and a failed or
-uncertain POST consumes it. Preserve the journal when restarting or moving
+sending it. The journal records definitive outcomes. If an outcome is absent
+or unresolved, startup reports that the gateway needs reconciliation. A
+failed or uncertain POST consumes the reservation. Preserve the journal when restarting or moving
 the runner. Resolve an uncertain child at the gateway before issuing a new
 mandate.
 

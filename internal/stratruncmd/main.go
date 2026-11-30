@@ -90,9 +90,10 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	r := runner{
 		strategy: strategy, watch: watch, forming: make(map[Instrument]*formingBar),
 		lastBar: make(map[Instrument]time.Time), lastBook: make(map[Instrument]time.Time),
-		reset: func(i Instrument) { delete(strategy.previous, i) },
+		skipThrough: make(map[Instrument]time.Time),
+		reset:       func(i Instrument) { delete(strategy.previous, i) },
 	}
-	r.emit = func(i Instrument, at time.Time, d Desired) error {
+	r.emit = func(i Instrument, at time.Time, d Desired, policy watchEntry) error {
 		if gateway == nil {
 			return json.NewEncoder(output).Encode(dryDecision{true, strategyName, i, at, d})
 		}
@@ -108,7 +109,8 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 				return err
 			}
 			var ok bool
-			d, ok = current[i].clamp(d)
+			policy = current[i]
+			d, ok = policy.clamp(d)
 			if !ok {
 				return nil
 			}
@@ -120,7 +122,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		if now.Sub(at) > opts.maxAge {
 			return nil
 		}
-		return gateway.emit(i, d, now, output)
+		return gateway.emit(i, d, policy, now, output)
 	}
 	if opts.redisURL != "" {
 		err = readRedis(ctx, opts.redisURL, watch, r.handle)
@@ -146,20 +148,28 @@ type runner struct {
 	watch             watchlist
 	forming           map[Instrument]*formingBar
 	lastBar, lastBook map[Instrument]time.Time
+	skipThrough       map[Instrument]time.Time
 	reset             func(Instrument)
-	emit              func(Instrument, time.Time, Desired) error
+	emit              func(Instrument, time.Time, Desired, watchEntry) error
 }
 
 func (r *runner) handle(event feedEvent) error {
 	if event.reset != nil {
-		i := *event.reset
+		i := event.reset.Instrument
+		if _, ok := r.watch[i]; !ok {
+			return nil
+		}
+		minute := event.reset.at.Truncate(time.Minute)
+		if minute.After(r.skipThrough[i]) {
+			r.skipThrough[i] = minute
+		}
 		delete(r.forming, i)
 		r.reset(i)
 		return nil
 	}
 	if event.trade != nil {
 		i := event.trade.Instrument
-		if _, ok := r.watch[i]; !ok {
+		if _, ok := r.watch[i]; !ok || !event.trade.at.Truncate(time.Minute).After(r.skipThrough[i]) {
 			return nil
 		}
 		if r.forming[i] == nil {
@@ -183,17 +193,22 @@ func (r *runner) handle(event feedEvent) error {
 	case event.book != nil:
 		book := *event.book
 		i, at = book.Instrument, book.At
-		if _, ok := r.watch[i]; !ok || !at.After(r.lastBook[i]) {
+		orderedAt := event.bookReceived
+		if orderedAt.IsZero() {
+			orderedAt = at
+		}
+		if _, ok := r.watch[i]; !ok || !orderedAt.After(r.lastBook[i]) {
 			return nil
 		}
-		r.lastBook[i] = at
+		r.lastBook[i] = orderedAt
 		wanted = r.strategy.OnBook(book)
 	}
 	if wanted == nil {
 		return nil
 	}
-	if clamped, ok := r.watch[i].clamp(*wanted); ok {
-		return r.emit(i, at, clamped)
+	policy := r.watch[i]
+	if clamped, ok := policy.clamp(*wanted); ok {
+		return r.emit(i, at, clamped, policy)
 	}
 	return nil
 }

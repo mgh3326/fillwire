@@ -55,9 +55,11 @@ func loadWatchlist(ctx context.Context, endpoint, fixture, token string) (watchl
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		client := &http.Client{
+			Transport:     directTransport(),
 			Timeout:       5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
+		defer client.CloseIdleConnections()
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, errors.New("registry GET failed")
@@ -131,4 +133,12 @@ func stepPrecision(step string) int {
 		}
 	}
 	return 0
+}
+
+// Both credential-bearing clients connect directly. In particular, Go's
+// environment proxy bypass and netpolicy do not normalize localhost alike.
+func directTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return transport
 }

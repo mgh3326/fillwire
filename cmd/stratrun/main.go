@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,8 +13,14 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	closeInput := context.AfterFunc(ctx, func() { os.Stdin.Close() })
-	code := stratruncmd.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	input, writer := io.Pipe()
+	// The process can exit even when an inherited stdin pipe has an idle writer.
+	go func() {
+		_, err := io.Copy(writer, os.Stdin)
+		writer.CloseWithError(err)
+	}()
+	closeInput := context.AfterFunc(ctx, func() { input.CloseWithError(ctx.Err()) })
+	code := stratruncmd.Run(ctx, os.Args[1:], input, os.Stdout, os.Stderr)
 	closeInput()
 	stop()
 	os.Exit(code)

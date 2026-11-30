@@ -118,6 +118,15 @@ func TestCryptoTradeBars(t *testing.T) {
 }
 
 func TestE1MockDoesNotResendUncertainChild(t *testing.T) {
+	testMockRun(t, false)
+}
+
+func TestE1MockPersistsOutcomeAndPreservesQuantityStep(t *testing.T) {
+	testMockRun(t, true)
+}
+
+func testMockRun(t *testing.T, definitive bool) {
+	t.Helper()
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
@@ -130,6 +139,10 @@ func TestE1MockDoesNotResendUncertainChild(t *testing.T) {
 			req.Header.Get(e1.DefaultTokenHeader) != "fixture-token" || child.Price != 70300 || child.Qty != 2 {
 			t.Errorf("unexpected E1 request: %+v", child)
 		}
+		if definitive {
+			io.WriteString(w, `{"status":"accepted","broker_order_id":"123","outcome_not_recorded":false}`)
+			return
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
@@ -141,6 +154,9 @@ func TestE1MockDoesNotResendUncertainChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	mandate.ExpiresAt, mandate.Strategy = now.Add(time.Hour), strategyName
+	if definitive {
+		mandate.MaxQuantity = 3
+	}
 	mandateData, err = json.Marshal(mandate)
 	if err != nil {
 		t.Fatal(err)
@@ -155,19 +171,46 @@ func TestE1MockDoesNotResendUncertainChild(t *testing.T) {
 		"2026-11-24T00:00:00Z", start.Format(time.RFC3339),
 		"2026-11-24T00:01:00Z", start.Add(time.Minute).Format(time.RFC3339),
 	).Replace(string(fixture(t, "testdata/breakout.jsonl")))
-	args := []string{"-mode", "mock", "-watchlist-fixture", "testdata/watchlist.json",
-		"-qty", "10", "-gateway-url", server.URL + "/execution-intents/children",
+	watchPath := "testdata/watchlist.json"
+	if definitive {
+		watchPath = filepath.Join(dir, "watch.json")
+		watch := strings.NewReplacer(`"budget":"140600"`, `"budget":"281200"`,
+			`"quantity_step":"1"`, `"quantity_step":"2"`).Replace(string(fixture(t, "testdata/watchlist.json")))
+		if err := os.WriteFile(watchPath, []byte(watch), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gatewayURL := server.URL
+	if os.Getenv("STRATRUN_TEST_ENDPOINT") != "" {
+		gatewayURL = strings.Replace(gatewayURL, "127.0.0.1", "localhost.", 1)
+	}
+	args := []string{"-mode", "mock", "-watchlist-fixture", watchPath,
+		"-qty", "10", "-gateway-url", gatewayURL + "/execution-intents/children",
 		"-gateway-token-env", "STRATRUN_TEST_TOKEN", "-mandate", path, "-journal-dir", dir}
 	var stderr bytes.Buffer
-	if code := Run(t.Context(), args, strings.NewReader(input), io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "uncertain") {
+	wantCode := 1
+	if definitive {
+		wantCode = 0
+	}
+	if code := Run(t.Context(), args, strings.NewReader(input), io.Discard, &stderr); code != wantCode || (!definitive && !strings.Contains(stderr.String(), "uncertain")) {
 		t.Fatalf("first exit %d: %s", code, &stderr)
 	}
 	reservation := fixture(t, filepath.Join(dir, mandate.IntentID+".json"))
 	if !bytes.Contains(reservation, []byte(mandate.IntentID+":1")) {
 		t.Fatalf("reservation = %s", reservation)
 	}
-	if code := Run(t.Context(), args, strings.NewReader(input), io.Discard, &stderr); code != 0 {
+	if definitive && !bytes.Contains(reservation, []byte(`"status":"accepted"`)) {
+		t.Fatalf("outcome missing from reservation: %s", reservation)
+	}
+	stderr.Reset()
+	if code := Run(t.Context(), args, strings.NewReader(""), io.Discard, &stderr); code != wantCode ||
+		(!definitive && !strings.Contains(stderr.String(), "requires gateway reconciliation")) {
 		t.Fatalf("restart exit %d: %s", code, &stderr)
+	}
+	if definitive {
+		if code := Run(t.Context(), args, strings.NewReader(input), io.Discard, &stderr); code != 0 {
+			t.Fatalf("replay exit %d: %s", code, &stderr)
+		}
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("gateway called %d times", calls.Load())
