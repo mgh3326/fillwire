@@ -10,8 +10,8 @@ import (
 	"sync"
 
 	"github.com/mgh3326/fillwire/internal/exitcode"
-	"github.com/mgh3326/go-kis/kis"
-	"github.com/mgh3326/go-kis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/gokis/kis"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 )
 
 // ExitCodeSessionOccupied is reserved for KIS OPSP8996. A supervisor can use

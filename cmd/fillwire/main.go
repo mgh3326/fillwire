@@ -14,6 +14,8 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/alert"
 	"github.com/mgh3326/fillwire/internal/decode"
+	"github.com/mgh3326/fillwire/internal/gokis/kis"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -21,8 +23,6 @@ import (
 	"github.com/mgh3326/fillwire/internal/sink"
 	"github.com/mgh3326/fillwire/internal/stream"
 	"github.com/mgh3326/fillwire/internal/tokenfetch"
-	"github.com/mgh3326/go-kis/kis"
-	"github.com/mgh3326/go-kis/kis/ws"
 	"github.com/redis/go-redis/v9"
 )
 

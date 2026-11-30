@@ -2,11 +2,12 @@
 
 Fillwire listens to broker execution feeds, persists decoded fills to Redis Streams, and delivers them through independent consumer groups.
 
-Protocol code lives in libraries such as `go-kis`. The copied read-only Toss
-Open API client and its notes are in [`internal/tossapi`](internal/tossapi/README.md);
-the existing Toss REST readers (`internal/dailycandle` and
-`internal/sourcepool/tosschart`) and websocket code (`internal/tossws` and
-`internal/quote`) remain separate. The `fillwire run` and
+The KIS protocol code is go-kis, folded into this repository as
+[`internal/gokis`](internal/gokis/PROVENANCE.md) (hk 7577; the go-kis repository
+is archived). The copied read-only Toss Open API client and its notes are in
+[`internal/tossapi`](internal/tossapi/README.md). Existing Toss REST readers
+(`internal/dailycandle`, `internal/sourcepool/tosschart`) and websocket code
+(`internal/tossws`, `internal/quote`) remain separate. The `fillwire run` and
 `fillwire serve` runtimes listen, persist, and deliver. The operator command
 [`fillwire execmock`](docs/e3a-mock-runbook.md) can send approved KIS mock
 intents, with sending off by default.
@@ -18,7 +19,7 @@ PR1 implements the KIS execution reader, validation and normalization, a bounded
 The pipeline is deliberately single-consumer at the sink:
 
 ```text
-go-kis kis/ws
+internal/gokis/kis/ws
   -> reader drains Events()
   -> decode and normalize
   -> bounded channel (backpressure)
@@ -217,17 +218,17 @@ first connect (see failure handling below). The call goes to the same
   already holds; either answer is adopted. This covers every key reported
   through the websocket client's `Reissue` callback: that key is never presented
   again, and its hash stays pending across a failed or timed-out request.
-  **Limitation:** the pinned go-kis client calls `Reissue` once per rejection
+  **Limitation:** the go-kis client (`internal/gokis`) calls `Reissue` once per rejection
   code until a request is acknowledged. If KIS rejects key A with `OPSP0011`,
   gatewayd supplies B, and KIS rejects B with the same code before any
-  acknowledgement, go-kis does not call `Reissue` again and fillwire has no
+  acknowledgement, the client does not call `Reissue` again and fillwire has no
   signal for B. It keeps presenting B from memory while B has more than the
   margin left, so the fills stream stays disconnected and retrying until B
   nears expiry or the process restarts. A restart does not help by itself: its
   empty memory fetches without a hash, and gatewayd may return the same B.
   Treat repeated `OPSP0011` after a gatewayd-supplied key as an operator case
   (reissue at gatewayd). The first rejection at startup, before any
-  acknowledgement, is handled by the same go-kis rule and is not changed here.
+  acknowledgement, follows the same reissue rule.
 - **Failure.** A non-forced refresh failure (a timeout included) while the held key still has life
   keeps the stream, raises the transient alert and retries on the next connect.
   With no live key — and on every failed reissue, a timeout included — the failure is terminal
@@ -932,7 +933,7 @@ wired into the `fillwire` binary.
 ```go
 f, _ := book.OpenEvidence("005930-20261102.evidence.jsonl") // append-only
 rec, _ := book.NewRecorder(f, book.DefaultStaleAfter, time.Now())
-rec.Frame(event.Raw, event.ReceivedAt) // each go-kis ws.Event
+rec.Frame(event.Raw, event.ReceivedAt) // each KIS WebSocket event
 rec.Reconnect(info.At, info.Attempt)   // from ws.Config.OnReconnect
 rec.Tick(time.Now())                   // every 500 ms
 ```
@@ -1100,7 +1101,7 @@ PR1 exposes a named in-process counter snapshot for validation drops, duplicate 
 
 ## broker-edge now lives here
 
-The `broker-edge` repository (`mgh3326/broker-edge` @ `0bdec8e`) was imported into this repository with its history (hk 5872). Its commands are `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`; the packages are under `internal/{canary,gatewayd,kislive,kismockedge,kismockread}` plus `execution_contracts/`. Behaviour and flags are unchanged. `Dockerfile.edge` builds the same four-binary image that `broker-edge` published, until the deploy cut-over (hk 5874).
+The `broker-edge` repository (`mgh3326/broker-edge` @ `0bdec8e`) was imported into this repository with its history (hk 5872). Its commands are `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`; the packages are under `internal/{canary,gatewayd,kislive,kismockedge,kismockread}` plus `execution_contracts/`. `Dockerfile.edge` builds the four standalone binaries used by the legacy edge image. The [digest-pinned deployment runbook](docs/edge/digest-pin-deploy.md) covers building and installing the image from Fillwire.
 
 Its documents moved:
 
@@ -1181,7 +1182,7 @@ KIS·키움·KB·NH·Toss를 함께 1분봉 출처로 쓰는 라이브러리 계
 
 ## broker-edge 통합
 
-`broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
+`broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있습니다. `Dockerfile.edge`는 기존 edge 이미지의 독립 실행 바이너리 4개를 빌드합니다. Fillwire에서 이미지를 빌드하고 설치하는 절차는 [다이제스트 고정 배포 문서](docs/edge/digest-pin-deploy.md)를 참고하세요. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
 
 ## Strategy runner
 

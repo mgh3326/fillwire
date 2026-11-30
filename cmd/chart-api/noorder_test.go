@@ -11,7 +11,7 @@ import (
 // issuance path into the chart API. It reads public quotation REST and the
 // market-data tables only.
 var forbiddenImports = []string{
-	"github.com/mgh3326/go-kis",
+	"github.com/mgh3326/fillwire/internal/gokis",
 	"github.com/mgh3326/fillwire/internal/exec",
 	"github.com/mgh3326/fillwire/internal/kislive",
 	"github.com/mgh3326/fillwire/internal/kismockedge",

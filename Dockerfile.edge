@@ -1,7 +1,6 @@
 # syntax=docker/dockerfile:1
-# broker-edge image, kept alongside the fillwire Dockerfile until hk 5874.
-# Same four binaries and CMD as broker-edge @ 0bdec8e. The Go base follows this
-# module's go.mod (1.27); sources are copied by directory instead of COPY . .
+# Fillwire image for the standalone broker-edge systemd units.
+# The Go base follows go.mod, and only the source directories enter the build.
 
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS build
 

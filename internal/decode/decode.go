@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kst"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 var kstZone = kst.Zone

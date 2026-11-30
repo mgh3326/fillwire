@@ -12,10 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kismockws"
 	"github.com/mgh3326/fillwire/internal/reader"
-	"github.com/mgh3326/go-kis/kis"
-	"github.com/mgh3326/go-kis/kis/ws"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/redis/go-redis/v9"
 )

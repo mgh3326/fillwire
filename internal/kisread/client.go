@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/ctxwait"
-	"github.com/mgh3326/go-kis/kis"
+	"github.com/mgh3326/fillwire/internal/gokis/kis"
 )
 
 // Client allows exactly two GET paths. go-kis's pinned Read allowlist lacks

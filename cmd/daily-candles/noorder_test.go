@@ -14,9 +14,9 @@ import (
 // HTTP client kisread already uses; its order packages and everything under
 // fillwire that places orders or issues tokens are refused.
 var forbiddenImports = []string{
-	"github.com/mgh3326/go-kis/kis/domestic",
-	"github.com/mgh3326/go-kis/kis/overseas",
-	"github.com/mgh3326/go-kis/kis/ws",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/domestic",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/overseas",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws",
 	"github.com/mgh3326/fillwire/internal/exec",
 	"github.com/mgh3326/fillwire/internal/kislive",
 	"github.com/mgh3326/fillwire/internal/kismockedge",
@@ -96,7 +96,7 @@ func TestBinaryHasNoOrderCode(t *testing.T) {
 }
 
 func TestOrderScannersCatchOrderCode(t *testing.T) {
-	nm := "  4a1f20 T github.com/mgh3326/go-kis/kis/domestic.PlaceOrder\n  4a2000 T main.run\n  4a3000 T example.com/broker.(*OrderClient).Do\n"
+	nm := "  4a1f20 T github.com/mgh3326/fillwire/internal/gokis/kis/domestic.PlaceOrder\n  4a2000 T main.run\n  4a3000 T example.com/broker.(*OrderClient).Do\n"
 	if got := orderSymbols(nm); len(got) != 2 {
 		t.Fatalf("orderSymbols = %v, want PlaceOrder and OrderClient", got)
 	}
