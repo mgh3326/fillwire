@@ -84,7 +84,11 @@ func IsExecution(tr string) bool {
 
 // parseExecution maps a decrypted record onto Execution. A record shorter than
 // the highest index simply leaves the missing members at their zero value; the
-// caller still receives every field it did contain, plus Event.Raw.
+// caller still receives every field it did contain, plus Event.Raw. A live
+// H0STCNI0 record is wider than the indices read here (26 fields in the KIS
+// sample); trailing fields never move them, so any width is interpreted. Do
+// not require an exact width: go-kis 916b7e2 did, and every live fill came
+// back with Execution nil (hk 7577).
 func parseExecution(fields []string) *Execution {
 	return &Execution{
 		OrderNo:  field(fields, idxOrderNo),

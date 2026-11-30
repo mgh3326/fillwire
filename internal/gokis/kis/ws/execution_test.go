@@ -171,6 +171,43 @@ func TestShortExecutionRecordIsTolerated(t *testing.T) {
 	}
 }
 
+// A live H0STCNI0 record is 26 fields wide (KIS sample columns: CUST_ID,
+// ACNT_NO, ODER_NO, OODER_NO, SELN_BYOV_CLS, RCTF_CLS, ODER_KIND, ODER_COND,
+// STCK_SHRN_ISCD, CNTG_QTY, CNTG_UNPR, STCK_CNTG_HOUR, RFUS_YN, CNTG_YN,
+// ACPT_YN, BRNC_NO, ODER_QTY, ACNT_NAME, ORD_COND_PRC, ORD_EXG_GB, POPUP_YN,
+// FILLER, CRDT_CLS, CRDT_LOAN_DATE, CNTG_ISNM40, ODER_PRC). It is interpreted
+// with the positions of the documented prefix, on live and mock alike
+// (hk 7577: an exact 14-field contract dropped every live fill).
+func TestRealWidthExecutionRecordIsInterpreted(t *testing.T) {
+	server := newServer()
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server})
+	for _, tr := range []string{ws.TRExecutionLive, ws.TRExecutionVTS} {
+		if err := conn.Subscribe(context.Background(), tr, "USERID01"); err != nil {
+			t.Fatalf("Subscribe %s: %v", tr, err)
+		}
+	}
+	fields := []string{
+		"USERID01", "1234567801", "0000012345", "0000000000", "02", "0", "00", "0",
+		"005930", "10", "71000", "093015", "0", "2", "2", "00000", "10", "EXAMPLE",
+		"0", "1", "Y", "", "10", "", "SAMSUNG", "71500",
+	}
+	if len(fields) != 26 {
+		t.Fatalf("fixture has %d fields, want 26", len(fields))
+	}
+	want := ws.Execution{OrderNo: "0000012345", Symbol: "005930", Side: ws.SideBuy, Qty: "10", Price: "71000", FilledAt: "093015", Filled: "2"}
+	for _, tr := range []string{ws.TRExecutionLive, ws.TRExecutionVTS} {
+		frame := "0|" + tr + "|001|" + strings.Join(fields, "^")
+		server.conn(t, 0).push(frame)
+		event := waitEvent(t, conn)
+		if event.Execution == nil || *event.Execution != want {
+			t.Fatalf("%s: Execution = %+v, want %+v", tr, event.Execution, want)
+		}
+		if len(event.Fields) != 26 || string(event.Raw) != frame {
+			t.Fatalf("%s: event keeps %d fields, want all 26 and the original Raw", tr, len(event.Fields))
+		}
+	}
+}
+
 // Side codes map to the documented directions and unknown codes stay unknown.
 func TestSideCodes(t *testing.T) {
 	server := newServer()
