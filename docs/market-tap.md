@@ -2,8 +2,9 @@
 
 hk 6344 / 설계 `docs/design/6321-go-quote-collector.md` §3.1·§8. `market-tap` 은 KIS 국내
 (`FHKST03010200`, 시장 `J`=KRX·`NX`=NTX)와 해외(`HHDFS76950200`) **분봉 GET 만** 호출하는
-shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream 에만 쓰며 research 표에 ingest 하지
-않습니다(단계 0). 주문·정정·취소·원장 경로와 KIS 토큰 발급 경로를 링크하지 않습니다.
+shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream 에 쓰고, `-db-writer` 를 켤 때만 US 봉을
+`research.us_candles_1m` 에 씁니다([아래](#research-us_candles_1m-writer-기본-off), 기본 off).
+주문·정정·취소·원장 경로와 KIS 토큰 발급 경로를 링크하지 않습니다.
 
 기본값은 **비활성화** 입니다. `-enabled` 없이 실행하면 아무 요청도 보내지 않고 0으로
 끝납니다.
@@ -145,8 +146,8 @@ KIS 공식 샘플 저장소 `koreainvestment/open-trading-api`, 커밋
   Stream(`minute:kis:BAQ:<symbol>`)을 공유하지 않습니다.
 - `time_utc` 는 `kymd`·`khms`(KST)에서, `session_date` 는 기존 20:00 ET 롤오버 규칙으로
   정합니다. 창 안에서 시작한 봉은 `US_DAY`, 밖은 `UNKNOWN` 입니다.
-- auto_trader 의 분봉 ingest 와 `research.us_candles_1m` 은 이 venue 를 아직 받지
-  않습니다. shadow 출력 전용입니다.
+- JSONL·Redis 출력의 venue 는 위 코드 그대로입니다. `research.us_candles_1m` 에는
+  [US 분봉 writer](#research-us_candles_1m-writer-기본-off) 가 `KIS_DAY` 로 바꿔 씁니다(auto_trader hk 7037).
 
 ### 한도와 실패
 
@@ -166,6 +167,116 @@ endpoint 버킷과 회로는 따로(`HHDFS76950200.US_DAY|…`)이며 `Isolated`
 
 끄려면 `-us-day-market` 을 뺍니다. `us_day_market` 키를 모르는 이전 이미지는 그 키가 있는
 달력을 거부하므로(exit 78), 이미지를 되돌릴 때는 달력의 키도 지웁니다.
+
+## research.us_candles_1m writer (기본 off)
+
+hk 7493 / 결정 `decision/2026-11-30/at-market-data-to-fillwire`. `-db-writer` 를 켜면 이
+폴러의 **US 봉만** auto_trader 의 `research.us_candles_1m` 형태로 만듭니다. KR 봉은 이
+writer 로 가지 않습니다(`other_market` 로 셈). 코드는 `internal/usminute` 입니다.
+
+| 모드 | 동작 |
+|---|---|
+| `off` (기본) | 아무 것도 하지 않음 |
+| `dry` | 행을 만들고 수만 보고(`would_write`) |
+| `shadow` | `-db-shadow-out` JSONL 에 넣을 행을 추가 기록. DB 연결 없음 |
+| `write` | DSN 으로 직접 `INSERT`. `-db-shadow-out` 을 주면 같은 행을 JSONL 에도 기록 |
+
+```sh
+FILLWIRE_MARKETDATA_DSN='postgres://fillwire_marketdata:…@db…/at?sslmode=verify-full' \
+market-tap -enabled -us-day-market \
+  -targets-url https://auto-trader…/trading/api/research-minutes/targets \
+  -targets-token-env RESEARCH_MINUTES_INGEST_TOKEN -us-venues-db \
+  -calendar /etc/fillwire/market-tap-calendar.json \
+  -db-writer shadow -db-shadow-out /var/lib/fillwire/market-tap/us_candles_1m.jsonl \
+  -token-redis rediss://…
+```
+
+| 플래그 | 기본값 | 의미 |
+|---|---|---|
+| `-db-writer` | `off` | `off`/`dry`/`shadow`/`write` |
+| `-db-shadow-out` | — | shadow 필수, write 선택. `dry`·`off` 에서 주면 거부 |
+| `-db-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | DSN 을 담은 환경변수 이름. 값은 로그에 남지 않음 |
+| `-db-role` | `at_marketdata_writer` | 풀의 연결마다 `SET ROLE` 로 이 그룹 권한으로 바꾸고 `current_user` 를 확인. 실패하면 기동 거부(exit 78) |
+| `-targets-url` | — | auto_trader `GET …/research-minutes/targets?market=us` 를 폴마다 읽음(`-targets` 와 둘 중 하나) |
+| `-targets-token-env` / `-targets-token-header` | — / `X-Research-Minutes-Ingest-Token` | targets API 의 machine token |
+| `-us-venues` | — | `{"NVDA":"NASD","BRK.B":"NYSE"}` (us_symbol_universe 추출) |
+| `-us-venues-db` | off | `us_symbol_universe` 의 활성 행에서 거래소를 읽음. 역할에 그 표 SELECT 가 필요 |
+
+targets API 는 종목만 주므로 거래소는 `-us-venues` 또는 `-us-venues-db` 중 정확히 하나로
+정합니다(Python `resolve_us_exchanges` 와 같은 표, `is_active` 행만, NASD/NYSE/AMEX 만).
+거래소를 모르는 종목은 경고로 보고하고 읽지 않습니다. targets 읽기에 실패하면 직전 목록을
+유지합니다.
+
+DSN 의 사용자는 auto_trader hk 7488 계약대로 NOLOGIN 그룹 `at_marketdata_writer` 를 상속하는
+전용 LOGIN(위 예의 `fillwire_marketdata`)입니다. writer 는 연결마다 `SET ROLE
+at_marketdata_writer` 를 실행해 그 그룹의 권한만으로 동작합니다. 그룹 구성원이 아니면
+`SET ROLE` 이 거부되어 기동하지 않습니다. `compare` 는 `-db-role ''` 로 이 단계를 건너뛸 수
+있습니다.
+
+`-once` 실행은 targets 읽기가 실패했거나 마지막 flush 뒤에도 쓰지 못한 행(`retry_pending`)이
+남으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
+이어야 합니다.
+
+### 행 규칙 (auto_trader Python writer 와 동일)
+
+hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/main `e6f8cd27b` 의
+`session_minutes_collector` US 경로를 그대로 따릅니다
+(`internal/usminute/testdata/at_schema_us_candles_1m.json`).
+
+- 열: `time_utc, session_date, symbol, venue, session_segment, source, open, high, low,
+  close, volume, value, retrieved_at, batch_id`. `INSERT … ON CONFLICT (time_utc, symbol,
+  venue) DO NOTHING` 만 씁니다(UPDATE/DELETE 없음). 그래서 `retrieved_at` 은 최초 수신입니다.
+- `retrieved_at` 은 그 봉을 담은 KIS 응답을 받은 시각, `batch_id` 는 폴마다
+  `fillwire-minutes-us-YYYYMMDDTHHMMSSZ-<8hex>` (Python 은 `session-minutes-us-…`).
+- 마감 봉만: `time_utc + 1분 + 10초 <= 요청 직전 시각`(폴러), 그리고 writer 가
+  수신 시각으로 다시 확인합니다.
+- `session_date` 는 20:00 ET 롤오버, `session_segment` 는 위 행 규칙의 값입니다.
+- venue: 정규 `NASD`/`NYSE`/`AMEX`. KIS 주간거래(`BAQ`/`BAY`/`BAA`)는 **`KIS_DAY`**,
+  `source=KIS`, `value` 는 KIS `eamt`, 달력 주간거래 창 안이면 `US_DAY` 밖이면 `UNKNOWN`
+  (auto_trader hk 7037·`minute_ingest.decide_bar`). `TOSS_INTEGRATED` 는 Python 의 Toss
+  피드(`source=TOSS`, `value` NULL) 전용이라 이 writer 는 쓰지 않습니다. 키가 겹치면 한
+  출처의 행이 DO NOTHING 으로 사라지기 때문입니다.
+- 정규 venue 에 `US_DAY`, `KIS_DAY` 에 정규 라벨, 다른 출처, 값 없는 봉, 날짜 불일치,
+  2000-01-01 이전 시작은 거부하고 `refused` 로 셉니다. `KIS_DAY` 봉은 `decide_bar` 처럼 가격이
+  양수가 아니거나 OHLC 가 맞지 않거나 거래량·거래대금이 음수이면 거부합니다.
+- 종목은 DB 점 표기(`BRK/B`·`brk-b` → `BRK.B`)로 씁니다. 정적 `-targets` 의 표기와 무관하게
+  auto_trader 와 같은 키가 됩니다.
+- 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
+  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러 워터마크
+  때문에 같은 봉을 다시 읽지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
+
+폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
+`refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.
+
+Python 수집기와의 차이(비교 도구에 gap 으로 나타남):
+
+- 새로 승격된 mover 의 이전 페이지 backfill(hk 6510 `keyb` 페이징)은 하지 않습니다. 한
+  폴은 대상마다 최신 한 페이지(120개)만 읽습니다.
+- Python 은 `eamt` 를 `int()` 로 읽어 소수가 있는 페이지 전체를 실패로 버립니다. 이
+  writer 는 그 값을 그대로 씁니다.
+- Python 의 가격은 float 를 거친 `Decimal` 이라 `231.15`, 이 writer 는 KIS 문자열
+  `231.1500` 을 그대로 넘깁니다. NUMERIC 값으로는 같습니다.
+
+### 비교 도구
+
+```sh
+market-tap compare -shadow us_candles_1m.jsonl -db-dsn-env FILLWIRE_MARKETDATA_DSN \
+  [-from 2026-12-01T09:00:00Z -to 2026-12-02T01:00:00Z]
+```
+
+shadow JSONL(과 표에 이미 있는 `fillwire-minutes-us-` 행)을 같은 종목·시간 창의 Python
+행(`session-minutes-us-`·`minutes-ingest-us-`)과 비교해 JSON 으로 출력합니다. 창을 안 주면
+fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 거부합니다(exit 2). `-python FILE` 로 DB 대신 JSONL 을 줄 수 있습니다.
+
+- venue 별: 같은 키의 `equal`/`mismatched`(OHLCV·value 는 수치 비교, 라벨·날짜·출처는
+  문자열), `only_fillwire`/`only_python` 과 예시, 수신 지연(`retrieved_at − (time_utc+1분)`)
+  p50/p90/p99/max, fillwire 가 먼저 받은 키 수
+- `cross_source_day_market`: 둘 다 `US_DAY` 인 fillwire `KIS_DAY` 와 Python `TOSS_INTEGRATED`
+  의 같은 분 대조(다른 피드라 판정하지 않음)
+- `internal_gaps`: 각 writer 의 종목·venue·세션일 안에서 빠진 분 수(체결 없는 분 포함, 정보용)
+
+종료 코드 `0` 일치, `3` 같은 키에 다른 값, `2` 사용법, `78` 설정 거부. 표에 두 writer 가
+같은 키를 쓰면 먼저 쓴 쪽만 남으므로, 값 비교는 fillwire 를 `shadow` 로 돌리는 동안 합니다.
 
 ## 행 규칙 (Python 과 동일)
 
@@ -202,10 +313,14 @@ limiter 는 두지 않습니다. 주간거래 대상의 `circuit_open` 은 재�
 ## 검증
 
 ```sh
-go test ./internal/marketminute ./internal/markettapcmd ./internal/ratebudget ./cmd/market-tap
+go test ./internal/marketminute ./internal/markettapcmd ./internal/ratebudget ./internal/usminute ./cmd/market-tap
 ```
 
 `cmd/market-tap/noorder_test.go` 는 링크된 패키지(`go-kis` 주문 패키지, `internal/exec*`,
 `internal/kislive`, `internal/kismockedge`, `internal/gatewayd`, `internal/reader`)와
-바이너리의 주문 심볼·주문 경로/TR 을 검사합니다. `internal/marketminute` 골든 테스트는
+바이너리의 주문 심볼·주문 경로/TR 을 검사합니다. `internal/usminute` 의 픽스처 테스트는
+KIS 응답 모양의 픽스처를 실제 client·poller·writer 로 돌린 행을, 같은 픽스처를 auto_trader
+의 `KISClient.inquire_overseas_minute_chart` → `bars_from_frame`(정규)과
+`minute_ingest.decide_bar`(KIS_DAY)에 넣어 만든 `testdata/python_rows.jsonl` 과 열 단위로
+비교합니다(`testdata/generate_python_rows.py`). `internal/marketminute` 골든 테스트는
 Python 함수가 만든 행과 세션 라벨을 바이트 단위로 비교합니다.

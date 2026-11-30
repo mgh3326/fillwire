@@ -41,6 +41,10 @@ type Bar struct {
 	Close          string    `json:"close"`
 	Volume         string    `json:"volume"`
 	Value          *string   `json:"value"`
+	// ReceivedAt is when the page that carried the bar was received. It is not
+	// part of the shadow row; the research writer stores it as the first
+	// receipt (retrieved_at). Zero when the bar did not come from a poll.
+	ReceivedAt time.Time `json:"-"`
 }
 
 // FrameResult is what one page produced.

@@ -1,0 +1,45 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// forbiddenImports could carry an order, ledger, broker-credential or token
+// issuance path into the chart API. It reads public quotation REST and the
+// market-data tables only.
+var forbiddenImports = []string{
+	"github.com/mgh3326/go-kis",
+	"github.com/mgh3326/fillwire/internal/exec",
+	"github.com/mgh3326/fillwire/internal/kislive",
+	"github.com/mgh3326/fillwire/internal/kismockedge",
+	"github.com/mgh3326/fillwire/internal/gatewayd",
+	"github.com/mgh3326/fillwire/internal/reader",
+	"github.com/mgh3326/fillwire/internal/upbitpriv",
+	"github.com/mgh3326/fillwire/internal/tokenfetch",
+}
+
+func TestBinaryLinksNoOrderOrCredentialPackage(t *testing.T) {
+	command := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", ".")
+	command.Env = append(os.Environ(), "CGO_ENABLED=0")
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
+	}
+	linked := map[string]bool{}
+	for _, dependency := range strings.Fields(string(output)) {
+		linked[dependency] = true
+	}
+	if !linked["github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"] {
+		t.Fatal("the scan lacks the chart packages; the check would pass vacuously")
+	}
+	for _, forbidden := range forbiddenImports {
+		for dependency := range linked {
+			if dependency == forbidden || strings.HasPrefix(dependency, forbidden+"/") {
+				t.Errorf("chart-api links %s", dependency)
+			}
+		}
+	}
+}
