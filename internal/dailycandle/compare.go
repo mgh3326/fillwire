@@ -13,7 +13,7 @@ import (
 // Calendar is the operator-supplied exchange calendar (the market-tap file:
 // kr_closed, us_closed, us_early_close), as marketminute.Calendar exposes it.
 type Calendar interface {
-	KRTradingDay(date string) bool
+	KRTradingDay(at time.Time) bool
 	USRegularClose(date string) (time.Time, bool)
 }
 
@@ -40,7 +40,9 @@ func (s Sessions) Validate() error {
 func (s Sessions) TradingDay(date string) bool {
 	switch s.Market {
 	case MarketKR:
-		return s.Calendar != nil && s.Calendar.KRTradingDay(date)
+		day, err := time.Parse("2006-01-02", date)
+		return err == nil && s.Calendar != nil &&
+			s.Calendar.KRTradingDay(time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, kst.Zone))
 	case MarketUS:
 		if s.Calendar == nil {
 			return false

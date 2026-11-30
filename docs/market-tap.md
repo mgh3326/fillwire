@@ -4,6 +4,8 @@ hk 6344 / 설계 `docs/design/6321-go-quote-collector.md` §3.1·§8. `market-ta
 (`FHKST03010200`, 시장 `J`=KRX·`NX`=NTX)와 해외(`HHDFS76950200`) **분봉 GET 만** 호출하는
 shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream 에 쓰고, `-db-writer` 를 켤 때만 US 봉을
 `research.us_candles_1m` 에 씁니다([아래](#research-us_candles_1m-writer-기본-off), 기본 off).
+KR 분봉을 `research.kr_candles_1m` 에 쓰는 기록기(`-kr-writer`, 기본 off)는
+[kr-minute-writer.md](kr-minute-writer.md) 를 보세요. 한 프로세스는 한 시장의 기록기만 돌립니다.
 주문·정정·취소·원장 경로와 KIS 토큰 발급 경로를 링크하지 않습니다.
 
 기본값은 **비활성화** 입니다. `-enabled` 없이 실행하면 아무 요청도 보내지 않고 0으로
@@ -41,6 +43,7 @@ market-tap \
 | `-token-redis` | — | JSONL 만 쓸 때 토큰을 읽을 Redis URL. 비우면 `-redis` 를 씀 |
 | `-gatewayd-url` / `-gatewayd-token-env` / `-gatewayd-provider` | — | `gatewayd-fetch` 설정. provider는 `kis-live`/`kis-mock` |
 | `-app-key-env` / `-app-secret-env` | `KIS_APP_KEY` / `KIS_APP_SECRET` | KIS REST 헤더에 쓸 자격증명의 환경변수 이름. 값은 로그에 남지 않음 |
+| `-kr-writer` 외 | `off` | KR 분봉 DB 기록기. `-kr-writer` 를 켜면 `-out`/`-redis` 없이도 실행되고 `-kr-targets-url` 을 쓸 수 있음. `-db-writer`·`-targets-url`·`-us-day-market` 과 함께 쓰지 않음. [kr-minute-writer.md](kr-minute-writer.md) |
 
 종료 코드: `0` 정상, `1` 실행 실패, `2` 명령줄 오류, `78` 설정 거부. KIS 자격증명
 환경변수가 비어 있으면 기동을 거부합니다.
