@@ -2,7 +2,10 @@
 
 Fillwire listens to broker execution feeds, persists decoded fills to Redis Streams, and delivers them through independent consumer groups.
 
-Protocol code lives in libraries such as `go-kis`. The `fillwire run` and
+Protocol code lives in libraries such as `go-kis`. The copied read-only Toss
+Open API client and its notes are in [`internal/tossapi`](internal/tossapi/README.md);
+the existing Toss REST candle client (`internal/dailycandle`) and websocket
+reader (`internal/tossws`) remain separate. The `fillwire run` and
 `fillwire serve` runtimes listen, persist, and deliver. The operator command
 [`fillwire execmock`](docs/e3a-mock-runbook.md) can send approved KIS mock
 intents, with sending off by default.
