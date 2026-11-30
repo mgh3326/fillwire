@@ -554,3 +554,46 @@ func TestTossOriginIsPinned(t *testing.T) {
 		t.Fatalf("requests %v, want only %s%s", asked, TossHost, tossCandles)
 	}
 }
+
+// In redis token mode fillwire only reads the cached token: after KIS rejects
+// it, the single retry waits for the owner's replacement and presents that,
+// never the rejected token again; with no replacement in time it gives up
+// without a second request.
+func TestAwaitReplacementNeverRepresentsTheRejectedToken(t *testing.T) {
+	expired := []byte(`{"rt_cd":"1","msg_cd":"EGW00123","msg1":"expired"}`)
+	reads := 0
+	replacedAfter := 3 // the owner replaces the key on the third read
+	source := func(context.Context) (string, error) {
+		reads++
+		if reads >= replacedAfter {
+			return "new", nil
+		}
+		return "old", nil
+	}
+	noSleep := func(context.Context, time.Duration) error { return nil }
+	target := Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}
+
+	server, log := serve(t, expired, fixture(t, "kis_us_daily_aapl.json"))
+	client := kisClient(server.URL)
+	client.Token = source
+	client.Reject = AwaitReplacement(source, 10*time.Second, 250*time.Millisecond, noSleep)
+	bars, err := client.USDaily(context.Background(), target, 10)
+	if err != nil || len(bars) != 10 || len(log.requests) != 2 {
+		t.Fatalf("bars %d err %v requests %d", len(bars), err, len(log.requests))
+	}
+	if first, second := log.requests[0].Header.Get("authorization"), log.requests[1].Header.Get("authorization"); first != "Bearer old" || second != "Bearer new" {
+		t.Fatalf("presented %q then %q; the retry must use the replacement", first, second)
+	}
+
+	reads, replacedAfter = 0, 1<<30 // never replaced
+	stuck, stuckLog := serve(t, expired)
+	client = kisClient(stuck.URL)
+	client.Token = source
+	client.Reject = AwaitReplacement(source, time.Second, 250*time.Millisecond, noSleep)
+	if _, err := client.USDaily(context.Background(), target, 10); ErrorClass(err) != "token_unavailable" || len(stuckLog.requests) != 1 {
+		t.Fatalf("err %v after %d requests; the rejected token must not be sent again", err, len(stuckLog.requests))
+	}
+	if reads != 1+5 { // the request's read, then one read per poll over 1s at 250ms
+		t.Fatalf("cache read %d times", reads)
+	}
+}

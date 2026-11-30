@@ -55,6 +55,10 @@ const (
 	ExitConfiguration = 78
 	exitFailed        = 1
 	exitAttention     = 3
+	// kisReplacementWait bounds how long a redis-mode retry waits for the
+	// key's owner to replace a token KIS rejected.
+	kisReplacementWait = 10 * time.Second
+	kisReplacementPoll = 250 * time.Millisecond
 	// DefaultDSNEnv names the at_marketdata_writer DSN.
 	DefaultDSNEnv = "FILLWIRE_MARKETDATA_DSN"
 )
@@ -440,6 +444,10 @@ func newKIS(opts *syncOptions) (*dailycandle.KISClient, func(), error) {
 			}
 			return token, nil
 		}
+		// The key's owner replaces a token KIS rejected; fillwire only reads,
+		// so the single retry waits for that replacement instead of
+		// presenting the rejected token again.
+		client.Reject = dailycandle.AwaitReplacement(client.Token, kisReplacementWait, kisReplacementPoll, nil)
 		return client, func() { rc.Close() }, nil
 	case "gatewayd-fetch":
 		fetcher, err := gatewayd(opts)

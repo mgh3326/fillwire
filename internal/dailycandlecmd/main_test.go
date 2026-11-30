@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/mgh3326/fillwire/internal/dailycandle"
 )
 
@@ -429,5 +430,25 @@ func TestTossHostCannotBeConfigured(t *testing.T) {
 		"-toss-token-source", "gatewayd-fetch", "-toss-host", "https://attacker.example")
 	if code != 2 || !strings.Contains(stderr, "toss-host") {
 		t.Fatalf("-toss-host accepted: exit %d %s", code, stderr)
+	}
+}
+
+// redis token mode wires the read-only replacement wait as the KIS Reject, so
+// a rejected cached token is never presented again on the retry.
+func TestRedisTokenModeWaitsForAReplacement(t *testing.T) {
+	server := miniredis.RunT(t)
+	t.Setenv("DAILY_TEST_REDIS", "redis://"+server.Addr())
+	t.Setenv("DAILY_TEST_KEY", "key")
+	t.Setenv("DAILY_TEST_SECRET", "secret")
+	client, closeClient, err := newKIS(&syncOptions{
+		appKey: "DAILY_TEST_KEY", appSec: "DAILY_TEST_SECRET", kisHost: dailycandle.KISLiveHost, kisRate: 10,
+		kisToken: "redis", kisTokenKey: "kis:access_token", redisURLEnv: "DAILY_TEST_REDIS",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClient()
+	if client.Reject == nil {
+		t.Fatal("redis token mode has no Reject: the retry would present the rejected token again")
 	}
 }
