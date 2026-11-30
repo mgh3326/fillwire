@@ -15,6 +15,10 @@ import (
 // allowed). Adding a file is a reviewed change to this list.
 var tossRESTFiles = []string{"internal/sourcepool/tosschart/tosschart.go"}
 
+// The daily candle writer's US Toss lane (hk 7495) is the second Toss REST
+// file; it pins the same origin and path allowlist.
+func init() { tossRESTFiles = append(tossRESTFiles, "internal/dailycandle/toss.go") }
+
 // tossRESTPaths is the allowlist of Toss REST paths fillwire may call: GET
 // market-data reads only. No token issuance, account or order path is ever
 // added here.
