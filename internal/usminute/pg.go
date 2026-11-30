@@ -1,0 +1,215 @@
+package usminute
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/mgh3326/fillwire/internal/netpolicy"
+)
+
+// DefaultRole is the auto_trader market-data writer role (decision §3): SELECT
+// and INSERT on the market-data tables only.
+const DefaultRole = "at_marketdata_writer"
+
+// insertSQL is the Python collector's _US_INSERT as one statement per group:
+// the rows travel as parallel text arrays so every decimal stays the exact
+// string KIS sent, and ON CONFLICT keeps the first receipt.
+var insertSQL = `INSERT INTO ` + Table + ` (` + strings.Join(Columns, ", ") + `)
+SELECT u.time_utc, u.session_date::date, u.symbol, u.venue, u.session_segment, u.source,
+       u.open::numeric, u.high::numeric, u.low::numeric, u.close::numeric,
+       u.volume::numeric, u.value::numeric, u.retrieved_at, u.batch_id
+FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[],
+            $13::timestamptz[], $14::text[])
+     AS u(` + strings.Join(Columns, ", ") + `)
+ON CONFLICT (` + strings.Join(ConflictKey, ", ") + `) DO NOTHING`
+
+// insertArgs builds the fourteen array parameters of insertSQL.
+func insertArgs(rows []Row) []any {
+	times := make([]time.Time, len(rows))
+	retrieved := make([]time.Time, len(rows))
+	text := make([][]string, 11)
+	for column := range text {
+		text[column] = make([]string, len(rows))
+	}
+	values := make([]*string, len(rows))
+	for index, row := range rows {
+		times[index] = row.TimeUTC.UTC()
+		retrieved[index] = row.RetrievedAt.UTC()
+		for column, field := range []string{row.SessionDate, row.Symbol, row.Venue, row.SessionSegment, row.Source,
+			row.Open, row.High, row.Low, row.Close, row.Volume, row.BatchID} {
+			text[column][index] = field
+		}
+		values[index] = row.Value
+	}
+	return []any{times, text[0], text[1], text[2], text[3], text[4],
+		text[5], text[6], text[7], text[8], text[9], values, retrieved, text[10]}
+}
+
+// execer is the part of a pgx transaction the store uses.
+type execer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// beginner opens a transaction.
+type beginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// PGStore inserts through a pgx pool.
+type PGStore struct {
+	db beginner
+}
+
+// Insert implements Store: one transaction per group, committed or rolled
+// back as a whole, like SqlMinuteWriter.insert.
+func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	inserted, err := insertGroup(ctx, tx, rows)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return inserted, nil
+}
+
+func insertGroup(ctx context.Context, db execer, rows []Row) (int, error) {
+	tag, err := db.Exec(ctx, insertSQL, insertArgs(rows)...)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// ErrDSN marks a DSN the writer refuses before connecting.
+var ErrDSN = errors.New("usminute: database DSN refused")
+
+// ParseDSN parses a libpq DSN or URL and refuses one that would send the
+// password in cleartext to a remote host: off loopback, TLS is required
+// (sslmode require, verify-ca or verify-full). The DSN text never appears in
+// an error.
+func ParseDSN(dsn string) (*pgxpool.Config, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("%w: empty", ErrDSN)
+	}
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%w: not a valid DSN", ErrDSN)
+	}
+	// pgx expresses sslmode as the primary config plus fallbacks: disable has
+	// no TLS, and prefer/allow (prefer is the default) add a plaintext
+	// fallback. Every attempt to a remote host must carry TLS.
+	conn := config.ConnConfig
+	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
+	attempts = append(attempts, conn.Fallbacks...)
+	for _, attempt := range attempts {
+		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
+			continue
+		}
+		if attempt.TLSConfig == nil {
+			return nil, fmt.Errorf("%w: a remote host needs sslmode=require, verify-ca or verify-full", ErrDSN)
+		}
+	}
+	config.MaxConns = 2
+	return config, nil
+}
+
+// ErrWrongRole reports a connection that cannot act as the writer group.
+var ErrWrongRole = errors.New("usminute: database session cannot act as the market-data writer group")
+
+// roleSession is the part of a pgx connection assumeRole uses.
+type roleSession interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// assumeRole makes the connection act as role and proves it. auto_trader's
+// writer contract (hk 7488) provisions a dedicated LOGIN that inherits the
+// NOLOGIN group at_marketdata_writer, so current_user is the login until the
+// session sets the group. SET ROLE succeeds only for a member of the group,
+// and afterwards the session holds exactly the group's privileges, not
+// anything else the login could reach. An empty role skips both steps.
+func assumeRole(ctx context.Context, session roleSession, role string) error {
+	if role == "" {
+		return nil
+	}
+	if _, err := session.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+		return fmt.Errorf("%w: SET ROLE %s refused (%s)", ErrWrongRole, role, ErrorClass(err))
+	}
+	var current string
+	if err := session.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
+		return fmt.Errorf("%w: role check failed (%s)", ErrWrongRole, ErrorClass(err))
+	}
+	if current != role {
+		return fmt.Errorf("%w: session acts as %q, want %q", ErrWrongRole, current, role)
+	}
+	return nil
+}
+
+// OpenPGStore connects through a login that is a member of role (normally
+// the dedicated writer login), assumes role on every physical connection of
+// the pool, and returns the store and its pool. The first connection is made
+// here so a refused role fails at start-up, not at the first insert.
+func OpenPGStore(ctx context.Context, dsn, role string) (*PGStore, *pgxpool.Pool, error) {
+	config, err := ParseDSN(dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return assumeRole(ctx, conn, role)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, nil, fmt.Errorf("usminute: database connect failed (%s)", ErrorClass(err))
+	}
+	var current string
+	if err := pool.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
+		pool.Close()
+		if errors.Is(err, ErrWrongRole) {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("usminute: database connect failed (%s)", ErrorClass(err))
+	}
+	return &PGStore{db: pool}, pool, nil
+}
+
+// ErrorClass maps a database error to a closed word. The SQLSTATE class is
+// kept (it names the rule, never a value); everything else is "db_error".
+func ErrorClass(err error) string {
+	var pgError *pgconn.PgError
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout"
+	case errors.As(err, &pgError):
+		switch pgError.Code {
+		case "23514":
+			return "check_violation"
+		case "42501":
+			return "insufficient_privilege"
+		case "23502":
+			return "not_null_violation"
+		default:
+			return "sqlstate_" + pgError.Code
+		}
+	default:
+		return "db_error"
+	}
+}

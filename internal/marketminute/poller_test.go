@@ -282,3 +282,42 @@ func mustEndpoint(t *testing.T) string {
 	}
 	return name
 }
+
+func TestSetTargetsKeepsWatermarksAndRefusesABadList(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 24, 0, 5, 0, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}, "000660": {Rows: oneBar("000660")}}}
+	sink := &recordSink{}
+	poller := newTestPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.SetTargets([]Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}, {Market: "kr", Symbol: "000660", Venue: "KRX"}}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Targets != 2 || report.Rows != 1 || report.Duplicates != 1 || len(sink.bars) != 2 || sink.bars[1].Symbol != "000660" {
+		t.Fatalf("report = %+v bars = %+v", report, sink.bars)
+	}
+	if err := poller.SetTargets([]Target{{Market: "us", Symbol: "NVDA", Venue: "BAQ"}}); err == nil {
+		t.Fatal("a listed day-market venue was accepted")
+	}
+	if report, _ := poller.Run(context.Background()); report.Targets != 2 {
+		t.Fatalf("a refused list replaced the targets: %+v", report)
+	}
+}
+
+func TestBarsCarryTheirReceipt(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 24, 0, 5, 0, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}}}
+	sink := &recordSink{}
+	poller := newTestPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.bars) != 1 || !sink.bars[0].ReceivedAt.Equal(clock.Now()) {
+		t.Fatalf("bars = %+v", sink.bars)
+	}
+}

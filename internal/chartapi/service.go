@@ -1,0 +1,500 @@
+package chartapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+)
+
+// Defaults for Config zero values.
+const (
+	DefaultMaxWait            = 3 * time.Second
+	DefaultFillTimeout        = 20 * time.Second
+	DefaultMaxConcurrentFills = 8
+)
+
+// ErrInvalid marks a request the caller must fix (HTTP 400).
+var ErrInvalid = errors.New("chartapi: invalid request")
+
+// ErrStore marks a database read failure (HTTP 503). The caller's fallback is
+// its own database read, so the service does not guess around it.
+var ErrStore = errors.New("chartapi: store unavailable")
+
+// Config wires a Service.
+type Config struct {
+	Registry *Registry
+	// Store is read first. Nil means nothing is stored (a dry smoke run).
+	Store Store
+	// Writer records filled bars. Nil writes nothing (dry).
+	Writer Writer
+	// Writes, when set, says which series the Writer may write; the others
+	// are dry. Nil lets the Writer write every series. A route stays dry while
+	// another writer that the fills would interfere with still owns it (the
+	// Python Upbit 1m collector, until its cutover).
+	Writes func(Series) bool
+	// Now is the clock; nil is time.Now.
+	Now func() time.Time
+	// MaxWait bounds how long one request waits for a fill before it answers
+	// with what exists and not_collected for the rest.
+	MaxWait time.Duration
+	// FillTimeout bounds one fill, which keeps running (and writing) after a
+	// request stopped waiting for it, so the next request finds the bars.
+	FillTimeout time.Duration
+	// MaxConcurrentFills caps fills in flight across all series; a fill over
+	// the cap is answered busy at once instead of queueing.
+	MaxConcurrentFills int
+	Logger             *slog.Logger
+}
+
+// Service answers chart requests.
+type Service struct {
+	registry    *Registry
+	store       Store
+	writer      Writer
+	writes      func(Series) bool
+	now         func() time.Time
+	maxWait     time.Duration
+	fillTimeout time.Duration
+	fillSlots   chan struct{}
+	logger      *slog.Logger
+	group       ratebudget.Group
+	// onFillStart, when set (tests), runs as a request asks for a fill.
+	onFillStart func()
+}
+
+// New validates cfg and builds a Service.
+func New(cfg Config) (*Service, error) {
+	if cfg.Registry == nil {
+		return nil, errors.New("chartapi: registry is required")
+	}
+	s := &Service{
+		registry:    cfg.Registry,
+		store:       cfg.Store,
+		writer:      cfg.Writer,
+		writes:      cfg.Writes,
+		now:         cfg.Now,
+		maxWait:     cfg.MaxWait,
+		fillTimeout: cfg.FillTimeout,
+		logger:      cfg.Logger,
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.maxWait <= 0 {
+		s.maxWait = DefaultMaxWait
+	}
+	if s.fillTimeout <= 0 {
+		s.fillTimeout = DefaultFillTimeout
+	}
+	if s.fillTimeout < s.maxWait {
+		return nil, fmt.Errorf("chartapi: fill timeout %s is shorter than max wait %s", s.fillTimeout, s.maxWait)
+	}
+	n := cfg.MaxConcurrentFills
+	if n <= 0 {
+		n = DefaultMaxConcurrentFills
+	}
+	s.fillSlots = make(chan struct{}, n)
+	if s.logger == nil {
+		s.logger = slog.New(slog.DiscardHandler)
+	}
+	return s, nil
+}
+
+// WriteMode reports the writer's mode (dry without a writer).
+func (s *Service) WriteMode() WriteMode {
+	if s.writer == nil {
+		return WriteDry
+	}
+	return s.writer.Mode()
+}
+
+// writerFor returns the writer for a series, or nil when the series is dry.
+func (s *Service) writerFor(series Series) Writer {
+	if s.writer == nil || (s.writes != nil && !s.writes(series)) {
+		return nil
+	}
+	return s.writer
+}
+
+func (s *Service) modeFor(series Series) WriteMode {
+	if w := s.writerFor(series); w != nil {
+		return w.Mode()
+	}
+	return WriteDry
+}
+
+// Query is one chart request. To may be zero for "up to now".
+type Query struct {
+	Market   string
+	Venue    string
+	Symbol   string
+	Interval Interval
+	From     time.Time
+	To       time.Time
+}
+
+// BarStatus is one expected bar and its answer. Bar is nil when there are no
+// values (no_trade, not_collected, a forming slot the upstream had no bar
+// for).
+type BarStatus struct {
+	Time   time.Time
+	Status Status
+	Bar    *Bar
+	// Stored is true when the values come from the database.
+	Stored bool
+}
+
+// FillState is the closed set of fill outcomes in a response.
+type FillState string
+
+const (
+	FillNone        FillState = "none"         // nothing was missing
+	FillOK          FillState = "ok"           // the upstream answered the whole missing span
+	FillPartial     FillState = "partial"      // the upstream answered part of it (page cap)
+	FillTimeout     FillState = "timeout"      // the request stopped waiting; the fill continues
+	FillRateLimited FillState = "rate_limited" // the source's rate budget refused within the bound
+	FillBusy        FillState = "busy"         // too many fills in flight
+	FillError       FillState = "error"        // the upstream failed
+	FillUnavailable FillState = "unavailable"  // no fetcher serves this series
+)
+
+// FillReport describes the fill behind a response.
+type FillReport struct {
+	State  FillState
+	Source string
+	// Span is the range the fill asked the upstream for.
+	Span *Range
+	// Inserted is how many bars this fill inserted (write mode only).
+	Inserted int
+	Error    string
+	// WriteError is set when the fetched bars could not be written.
+	WriteError string
+}
+
+// Response answers one Query.
+type Response struct {
+	Series    Series
+	From      time.Time
+	To        time.Time
+	AsOf      time.Time
+	WriteMode WriteMode
+	Fill      FillReport
+	Bars      []BarStatus
+}
+
+type fillResult struct {
+	fetched  Fetched
+	fetchErr error
+	busy     bool
+	inserted int
+	writeErr error
+	reread   *StoredRead
+}
+
+// Bars answers q: stored bars first, then a bounded, coalesced fill of the
+// missing ones.
+func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
+	adapter, err := s.registry.Lookup(q.Market, q.Venue, q.Interval)
+	if err != nil {
+		return nil, err
+	}
+	symbol, err := adapter.Symbol(q.Symbol)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if q.From.IsZero() {
+		return nil, fmt.Errorf("%w: from is required", ErrInvalid)
+	}
+	now := s.now().UTC()
+	sched := adapter.Schedule
+	to := q.To.UTC()
+	// Bars that have not opened yet are not expected.
+	if started := sched.Next(now); to.IsZero() || to.After(started) {
+		to = started
+	}
+	from := q.From.UTC()
+	if !q.To.IsZero() && !from.Before(q.To) {
+		return nil, fmt.Errorf("%w: from must be before to", ErrInvalid)
+	}
+	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval}
+	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: s.modeFor(series)}
+	if !from.Before(to) {
+		resp.To = from
+		resp.Fill.State = FillNone
+		return resp, nil
+	}
+	window := Range{From: from, Until: to}
+	slots, ok := sched.Slots(window, adapter.MaxBars)
+	if !ok {
+		return nil, fmt.Errorf("%w: range holds more than %d %s bars", ErrInvalid, adapter.MaxBars, adapter.Interval)
+	}
+
+	waitBound := time.Now().Add(s.maxWait)
+	waitCtx, cancel := context.WithDeadline(ctx, waitBound)
+	defer cancel()
+	var stored StoredRead
+	if s.store != nil {
+		stored, err = s.store.Read(waitCtx, series, window)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStore, err)
+		}
+	}
+	storedAt := indexBars(stored.Bars)
+
+	var missing []time.Time
+	for _, slot := range slots {
+		if _, ok := storedAt[slot.UnixNano()]; ok {
+			continue
+		}
+		if inRanges(stored.NoTrade, slot) {
+			continue
+		}
+		missing = append(missing, slot)
+	}
+
+	var fill *fillResult
+	switch {
+	case len(missing) == 0:
+		resp.Fill.State = FillNone
+	case adapter.Fetcher == nil:
+		resp.Fill.State = FillUnavailable
+	default:
+		span := Range{From: missing[0], Until: sched.Next(missing[len(missing)-1])}
+		resp.Fill.Source = adapter.Fetcher.Source()
+		resp.Fill.Span = &span
+		select {
+		case result := <-s.startFill(adapter, series, span, missing, waitBound):
+			fill = &result
+			resp.Fill.State, resp.Fill.Error = fillState(result, span)
+			resp.Fill.Inserted = result.inserted
+			if result.writeErr != nil {
+				resp.Fill.WriteError = result.writeErr.Error()
+			}
+		case <-waitCtx.Done():
+			resp.Fill.State = FillTimeout
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	resp.Bars = s.assemble(adapter, slots, stored, storedAt, fill, now)
+	return resp, nil
+}
+
+func fillState(r fillResult, span Range) (FillState, string) {
+	if r.busy {
+		return FillBusy, ""
+	}
+	if r.fetchErr != nil {
+		msg := r.fetchErr.Error()
+		var refusal *ratebudget.Refusal
+		var upstream RateLimitError
+		switch {
+		case errors.As(r.fetchErr, &refusal):
+			return FillRateLimited, msg
+		case errors.As(r.fetchErr, &upstream) && upstream.RateLimited():
+			return FillRateLimited, msg
+		case errors.Is(r.fetchErr, context.DeadlineExceeded):
+			return FillTimeout, msg
+		}
+		return FillError, msg
+	}
+	if !coversRange(r.fetched.Covered, span) {
+		return FillPartial, ""
+	}
+	return FillOK, ""
+}
+
+// startFill runs one fill per (series, span) at a time: identical in-flight
+// requests share it. The fill runs on its own deadline, detached from the
+// request, so a request that stops waiting does not cancel the writes.
+func (s *Service) startFill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) <-chan fillResult {
+	out := make(chan fillResult, 1)
+	key := series.Key() + "|" + span.From.Format(time.RFC3339) + "|" + span.Until.Format(time.RFC3339)
+	if s.onFillStart != nil {
+		s.onFillStart()
+	}
+	go func() {
+		value, _ := s.group.Do(key, func() (any, error) {
+			return s.fill(adapter, series, span, missing, waitBound), nil
+		})
+		result, ok := value.(fillResult)
+		if !ok {
+			result = fillResult{fetchErr: errors.New("chartapi: fill ended without a result")}
+		}
+		out <- result
+	}()
+	return out
+}
+
+func (s *Service) fill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) (result fillResult) {
+	select {
+	case s.fillSlots <- struct{}{}:
+		defer func() { <-s.fillSlots }()
+	default:
+		return fillResult{busy: true}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("chart fill panicked", "series", series.Key(), "panic", fmt.Sprint(r))
+			result = fillResult{fetchErr: fmt.Errorf("chartapi: fill panicked: %v", r)}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), s.fillTimeout)
+	defer cancel()
+	// The leader's caller stops waiting at waitBound; a rate-limit cooldown
+	// past it is reported, not slept through.
+	ctx = WithWaitBound(ctx, waitBound)
+
+	fetched, err := adapter.Fetcher.Fetch(ctx, series, span)
+	result = fillResult{fetched: fetched, fetchErr: err}
+
+	want := make(map[int64]struct{}, len(missing))
+	for _, t := range missing {
+		want[t.UnixNano()] = struct{}{}
+	}
+	var final []Bar
+	for _, bar := range fetched.Bars {
+		if _, ok := want[bar.Time.UnixNano()]; !ok {
+			continue
+		}
+		if adapter.Schedule.FinalAt(bar.Time).After(fetched.AsOf) {
+			continue
+		}
+		final = append(final, bar)
+	}
+	writer := s.writerFor(series)
+	if recorder, ok := writer.(AttemptRecorder); ok {
+		finalAt := make(map[int64]bool, len(final))
+		for _, b := range final {
+			finalAt[b.Time.UnixNano()] = true
+		}
+		var attempted []time.Time
+		for _, t := range missing {
+			certain := !adapter.Schedule.FinalAt(t).After(fetched.AsOf) && inRanges(fetched.Covered, t)
+			if certain || finalAt[t.UnixNano()] {
+				attempted = append(attempted, t)
+			}
+		}
+		if len(attempted) > 0 {
+			if err := recorder.RecordAttempt(ctx, series, attempted); err != nil {
+				result.writeErr = err
+			}
+		}
+	}
+	if writer != nil && len(final) > 0 && result.writeErr == nil {
+		result.inserted, result.writeErr = writer.Write(ctx, series, final)
+		if result.writeErr == nil && writer.Mode() == WriteDB && s.store != nil {
+			// Another writer may hold some of these bars already (ON CONFLICT
+			// DO NOTHING kept its row), so answer from what is stored.
+			if again, err := s.store.Read(ctx, series, span); err == nil {
+				result.reread = &again
+			}
+		}
+	}
+	s.logger.Info("chart fill",
+		"series", series.Key(),
+		"span_from", span.From, "span_until", span.Until,
+		"fetched", len(fetched.Bars), "final", len(final), "inserted", result.inserted,
+		"mode", s.modeFor(series), "fetch_error", errString(err), "write_error", errString(result.writeErr))
+	return result
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt map[int64]Bar, fill *fillResult, now time.Time) []BarStatus {
+	var fetchedAt, rereadAt map[int64]Bar
+	if fill != nil {
+		fetchedAt = indexBars(fill.fetched.Bars)
+		if fill.reread != nil {
+			rereadAt = indexBars(fill.reread.Bars)
+		}
+	}
+	sched := adapter.Schedule
+	out := make([]BarStatus, 0, len(slots))
+	for _, slot := range slots {
+		key := slot.UnixNano()
+		if bar, ok := storedAt[key]; ok {
+			out = append(out, storedStatus(slot, bar))
+			continue
+		}
+		if inRanges(stored.NoTrade, slot) {
+			out = append(out, BarStatus{Time: slot, Status: StatusNoTrade})
+			continue
+		}
+		if bar, ok := rereadAt[key]; ok {
+			out = append(out, storedStatus(slot, bar))
+			continue
+		}
+		if bar, ok := fetchedAt[key]; ok {
+			status := StatusConfirmed
+			if sched.FinalAt(slot).After(fill.fetched.AsOf) {
+				status = StatusForming
+			}
+			b := bar
+			out = append(out, BarStatus{Time: slot, Status: status, Bar: &b})
+			continue
+		}
+		if fill != nil && adapter.OmitsNoTrade && inRanges(fill.fetched.Covered, slot) && !sched.FinalAt(slot).After(fill.fetched.AsOf) {
+			out = append(out, BarStatus{Time: slot, Status: StatusNoTrade})
+			continue
+		}
+		if sched.FinalAt(slot).After(now) {
+			out = append(out, BarStatus{Time: slot, Status: StatusForming})
+			continue
+		}
+		out = append(out, BarStatus{Time: slot, Status: StatusNotCollected})
+	}
+	return out
+}
+
+func storedStatus(slot time.Time, bar Bar) BarStatus {
+	status := StatusConfirmed
+	if !bar.Closed {
+		status = StatusForming
+	}
+	b := bar
+	return BarStatus{Time: slot, Status: status, Bar: &b, Stored: true}
+}
+
+func indexBars(bars []Bar) map[int64]Bar {
+	out := make(map[int64]Bar, len(bars))
+	for _, b := range bars {
+		out[b.Time.UnixNano()] = b
+	}
+	return out
+}
+
+func inRanges(ranges []Range, t time.Time) bool {
+	for _, r := range ranges {
+		if r.Contains(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// coversRange reports whether the union of ranges contains all of want.
+func coversRange(ranges []Range, want Range) bool {
+	cursor := want.From
+	for progressed := true; progressed && cursor.Before(want.Until); {
+		progressed = false
+		for _, r := range ranges {
+			if r.Contains(cursor) && r.Until.After(cursor) {
+				cursor = r.Until
+				progressed = true
+			}
+		}
+	}
+	return !cursor.Before(want.Until)
+}
