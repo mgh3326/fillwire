@@ -16,7 +16,6 @@
 //     assigned lane) and yahoo_fallback.
 //   - Crypto: Upbit day candles, closed buckets only (a KST 09:00 boundary),
 //     source "upbit", is_closed TRUE, keyed by crypto_instruments.id.
-//
 //   - Binance USD-M (hk 7644): the rows auto_trader's
 //     scripts/collect_binance_usdm_daily.py writes (hk 7584): klines from the
 //     Futures Demo public data host, closed days only (UTC 00:00), source
