@@ -1,0 +1,43 @@
+{
+ "result": {
+  "candles": [
+   {
+    "timestamp": "2026-11-30T00:00:00.000+09:00",
+    "openPrice": "71200",
+    "highPrice": "71600",
+    "lowPrice": "70900",
+    "closePrice": "71300",
+    "volume": "1000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-27T00:00:00.000+09:00",
+    "openPrice": "71100",
+    "highPrice": "71500",
+    "lowPrice": "70800",
+    "closePrice": "71200",
+    "volume": "12345678",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-26T00:00:00.000+09:00",
+    "openPrice": "70800",
+    "highPrice": "71200",
+    "lowPrice": "70500",
+    "closePrice": "70900",
+    "volume": "11000000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-25T00:00:00.000+09:00",
+    "openPrice": "70500",
+    "highPrice": "70900",
+    "lowPrice": "70200",
+    "closePrice": "70600",
+    "volume": "10500000",
+    "currency": "KRW"
+   }
+  ],
+  "nextBefore": "2026-11-25T00:00:00.000+09:00"
+ }
+}
