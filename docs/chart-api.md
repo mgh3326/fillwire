@@ -24,6 +24,7 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | 시세 DB DSN 환경변수(역할 `at_marketdata_writer`, hk 7488) |
 | `-no-db` | off | DB 없이 실행(dry·shadow 만). 모든 봉을 REST 로 읽음. 점검용 |
 | `-write-mode` | `dry` | `dry`(쓰지 않음), `shadow`(`-shadow-out` JSONL 추가), `write`(DB INSERT) |
+| `-write-minutes` | off | write 모드에서 Upbit 1분봉도 INSERT. auto_trader Python Upbit 1m 수집기를 끈 뒤에만 켭니다([아래](#upbit-1분봉-쓰기는-전환-뒤에만)). 끄면 write 모드에서도 1분봉은 dry |
 | `-shadow-out` | — | shadow 모드 JSONL 경로 |
 | `-max-wait` | 3s | 요청이 채우기를 기다리는 최대 시간. 넘으면 있는 봉 + `not_collected` 로 응답 |
 | `-fill-timeout` | 20s | 채우기 하나의 최대 시간. 요청이 먼저 끝나도 채우기는 계속 돌며 기록함 |
@@ -86,16 +87,34 @@ hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader
   `statement_timestamp()`. Python 의 변경 이력(revision) 문장은 UPDATE 라서 쓰기 역할이
   하지 않습니다: 이미 있는 봉은 그대로 둡니다. KRW-/USDT- 마켓.
 - **종목 행**: `crypto_instruments (venue 'upbit', product 'spot')`. 없는 KRW- 종목은 Python
-  과 같이 `ON CONFLICT DO NOTHING` 로 시드하고, 그 외(USDT-)는 일봉 repository 처럼 거부합니다.
+  과 같이 `ON CONFLICT DO NOTHING` 로 시드하고(hk 7488 `f7c8d749d` 가 이 역할에
+  `crypto_instruments` INSERT 와 시퀀스 USAGE 를 줌), 그 외(USDT-)는 일봉 repository 처럼 거부합니다.
+- **한 스냅샷 읽기**: 1분봉 행과 `upbit_minute_collection_coverage` 는 읽기 전용 REPEATABLE READ
+  트랜잭션 하나에서 읽습니다. Python 수집기는 봉과 커버리지 영수증을 한 트랜잭션으로 커밋하므로,
+  두 스냅샷으로 읽으면 그 사이 커밋이 봉 없는 영수증을 보여 체결된 분을 `no_trade` 로 답할 수
+  있습니다. 이 역할에 커버리지 SELECT 가 없으면(hk 7488 은 주지 않음) 커버리지 없음으로 읽고
+  그 분들은 REST 로 채웁니다.
 - **출처 값**: 1m 채우기는 `upbit_rest_recovery_1m` 입니다. Python 1m 수집기는 자기 출처
   `upbit_rest_1m` 의 `max(time)` 에서 이어 읽으므로, 병행 운영 중 같은 출처로 쓰면 그
   체크포인트가 아직 걷지 않은 빈 구간을 건너뜁니다. 그래서 fillwire Upbit 1m writer(hk 7489)의
   REST 복구 출처와 같은 이름을 씁니다. 1d 는 체크포인트가 없어 Python 과 같은 `upbit` 입니다.
 - 한 시리즈는 한 venue·한 간격입니다. 어댑터는 다른 시장·venue·간격을 받지 않습니다.
 - 같은 (시리즈, 빠진 구간) 채우기는 동시에 하나만 돕니다(`ratebudget.Group`). 출처별 요청
-  예산은 `internal/ratebudget` 의 provider 버킷이고, 거절 대기 시간이 남은 응답 시간보다
-  길면 기다리지 않고 `rate_limited` 로 답합니다. 429 는 endpoint 를 닫고, 418(Upbit IP 차단)도
-  한도 응답으로 봅니다.
+  예산은 `internal/ratebudget` 의 provider 버킷이고, 거절 대기 시간이 요청의 남은 응답 시간
+  (`-max-wait`)보다 길면 기다리지 않고 `rate_limited` 로 답합니다(채우기 자체의 `-fill-timeout`
+  이 더 길어도). 429 는 endpoint 를 닫고, 418(Upbit IP 차단)도 한도 응답으로 봅니다. 그 응답을
+  직접 받은 요청도 `rate_limited` 입니다.
+- 응답 본문이 JSON 배열 하나가 아니면(`null`, 뒤에 붙은 자료) 잘못된 페이지로 거부하고 그 구간을
+  다 읽은 것으로 보지 않습니다.
+
+### Upbit 1분봉 쓰기는 전환 뒤에만
+
+Python Upbit 1m 수집기는 자기 출처 `upbit_rest_1m` 의 `MAX(time)` 에서 이어 읽고 같은 키
+`(instrument_id, time)` 에 `ON CONFLICT DO NOTHING` 으로 씁니다. 이 API 가 다른 출처로 먼저 쓴
+분은 그 체크포인트를 밀어 올리지 못하므로, 수집기가 1,600분(8쪽) 뒤처지면 같은 차 있는 창을
+계속 다시 읽고 그 뒤 분을 수집하지 못할 수 있습니다(같은 출처로 쓰면 반대로 체크포인트가 빈
+구간을 건너뜀). 그래서 write 모드도 기본은 일봉만 쓰고 1분봉은 dry 입니다. 결정 §4 순서대로
+병행 비교(shadow)를 마치고 Python 수집기를 끈 뒤 `-write-minutes` 를 켭니다.
 
 ## shadow 비교
 
@@ -107,6 +126,10 @@ shadow JSONL 의 봉마다 같은 시각의 Python 행(1m `upbit_rest_1m`, 1d `u
 수치로 비교합니다(`81769000.00000000` = `81769000`). 시리즈별로 일치 수, 불일치 필드, 양쪽
 빈 구간(`shadow_only`·`reference_only`), 봉 마감 뒤 최초 수신까지의 지연(p50/p95/max 초)을
 JSON 으로 냅니다. 종료 코드 `0` 일치, `3` 차이 있음, `1` 실행 실패.
+
+shadow 모드는 DB 에 없던 봉만 채우므로, 채우기마다 `{"kind":"attempt",...,"slots":[...]}` 줄로
+거래소가 확실히 답한 확정 슬롯(봉 또는 커버된 무체결)을 함께 남깁니다. `reference_only` 는 이
+슬롯에서만 셉니다: 이미 저장돼 있던 봉이나 채우기가 닿지 않은 슬롯은 shadow 의 빈 구간이 아닙니다.
 
 ## 검증
 

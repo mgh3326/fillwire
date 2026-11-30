@@ -76,6 +76,7 @@ type serveOptions struct {
 	dsnEnv       string
 	noDB         bool
 	writeMode    string
+	writeMinutes bool
 	shadowOut    string
 	maxWait      time.Duration
 	fillTimeout  time.Duration
@@ -95,6 +96,7 @@ func parseServe(args []string, stderr io.Writer) (*serveOptions, error) {
 	fs.StringVar(&o.dsnEnv, "dsn-env", defaultDSNEnv, "environment variable holding the market-data Postgres DSN (role at_marketdata_writer)")
 	fs.BoolVar(&o.noDB, "no-db", false, "run without a database (dry or shadow only): every bar is fetched")
 	fs.StringVar(&o.writeMode, "write-mode", string(chartapi.WriteDry), "dry, shadow (append -shadow-out JSONL) or write (insert)")
+	fs.BoolVar(&o.writeMinutes, "write-minutes", false, "in write mode also insert Upbit 1m bars; only after auto_trader's Python Upbit 1m collector is stopped (its upbit_rest_1m checkpoint stalls behind rows another source holds)")
 	fs.StringVar(&o.shadowOut, "shadow-out", "", "JSONL path for -write-mode shadow")
 	fs.DurationVar(&o.maxWait, "max-wait", chartapi.DefaultMaxWait, "longest a request waits for a fill before answering not_collected")
 	fs.DurationVar(&o.fillTimeout, "fill-timeout", chartapi.DefaultFillTimeout, "longest one fill runs (it keeps writing after the request stops waiting)")
@@ -202,6 +204,9 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 	if mode != chartapi.WriteShadow && o.shadowOut != "" {
 		return nil, nil, configf("-shadow-out is only for -write-mode shadow")
 	}
+	if o.writeMinutes && mode != chartapi.WriteDB {
+		return nil, nil, configf("-write-minutes is only for -write-mode write")
+	}
 	if o.noDB && mode == chartapi.WriteDB {
 		return nil, nil, configf("-write-mode write needs the database; drop -no-db")
 	}
@@ -257,6 +262,7 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 		cfg.Store = pg
 		if mode == chartapi.WriteDB {
 			cfg.Writer = chartstore.DBWriter{PG: pg}
+			cfg.Writes = dbWrites(o.writeMinutes)
 		}
 	}
 	if mode == chartapi.WriteShadow {
@@ -280,6 +286,21 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 		IdleTimeout:       60 * time.Second,
 	}
 	return srv, cleanup, nil
+}
+
+// dbWrites is the write-mode route filter. Upbit 1m bars stay dry unless
+// -write-minutes: auto_trader's Python collector resumes from MAX(time) of its
+// own upbit_rest_1m rows and inserts ON CONFLICT DO NOTHING, so minutes this
+// API stored first under another source never advance that checkpoint, and it
+// can replay the same occupied window forever. Shadow mode writes no table, so
+// it records every route.
+func dbWrites(writeMinutes bool) func(chartapi.Series) bool {
+	return func(s chartapi.Series) bool {
+		if s.Market == "crypto" && s.Venue == "upbit" && s.Interval == chartapi.Interval1m {
+			return writeMinutes
+		}
+		return true
+	}
 }
 
 // steps maps an interval to the bar width compare measures latency from.
@@ -360,13 +381,16 @@ func compareAll(ctx context.Context, store chartapi.Store, rows []chartstore.Sha
 		if !ok {
 			return nil, fmt.Errorf("shadow series %s has an unknown interval", s.Key())
 		}
-		bars := grouped[s]
-		span := chartapi.Range{From: bars[0].Time, Until: bars[len(bars)-1].Time.Add(step)}
+		group := grouped[s]
+		span, ok := group.Span(step)
+		if !ok {
+			continue
+		}
 		stored, err := store.Read(ctx, s, span)
 		if err != nil {
 			return nil, err
 		}
-		reports = append(reports, chartstore.Compare(s, bars, stored.Bars, step))
+		reports = append(reports, chartstore.Compare(s, group, stored.Bars, step))
 	}
 	return reports, nil
 }

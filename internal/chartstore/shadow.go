@@ -14,22 +14,29 @@ import (
 	"github.com/mgh3326/fillwire/internal/chartapi"
 )
 
-// ShadowRow is one line of the shadow JSONL: the row write mode would insert.
+// KindAttempt marks a shadow line that lists the slots one fill answered for
+// certain (see chartapi.AttemptRecorder). Bar lines have no kind.
+const KindAttempt = "attempt"
+
+// ShadowRow is one line of the shadow JSONL: the row write mode would insert,
+// or (Kind "attempt") the slots a fill answered for certain.
 type ShadowRow struct {
-	Market          string  `json:"market"`
-	Venue           string  `json:"venue"`
-	Symbol          string  `json:"symbol"`
-	Interval        string  `json:"interval"`
-	Time            string  `json:"time"`
-	Open            string  `json:"open"`
-	High            string  `json:"high"`
-	Low             string  `json:"low"`
-	Close           string  `json:"close"`
-	Volume          string  `json:"volume"`
-	Value           *string `json:"value"`
-	Source          string  `json:"source"`
-	FirstReceivedAt string  `json:"first_received_at"`
-	RecordedAt      string  `json:"recorded_at"`
+	Kind            string   `json:"kind,omitempty"`
+	Slots           []string `json:"slots,omitempty"`
+	Market          string   `json:"market"`
+	Venue           string   `json:"venue"`
+	Symbol          string   `json:"symbol"`
+	Interval        string   `json:"interval"`
+	Time            string   `json:"time"`
+	Open            string   `json:"open"`
+	High            string   `json:"high"`
+	Low             string   `json:"low"`
+	Close           string   `json:"close"`
+	Volume          string   `json:"volume"`
+	Value           *string  `json:"value"`
+	Source          string   `json:"source"`
+	FirstReceivedAt string   `json:"first_received_at"`
+	RecordedAt      string   `json:"recorded_at"`
 }
 
 // ShadowWriter appends the rows it would insert to a JSONL file (shadow
@@ -87,6 +94,39 @@ func (w *ShadowWriter) Write(_ context.Context, s chartapi.Series, bars []charta
 		return 0, fmt.Errorf("chartstore: append shadow rows: %w", err)
 	}
 	return 0, nil
+}
+
+type attemptLine struct {
+	Kind       string   `json:"kind"`
+	Market     string   `json:"market"`
+	Venue      string   `json:"venue"`
+	Symbol     string   `json:"symbol"`
+	Interval   string   `json:"interval"`
+	Slots      []string `json:"slots"`
+	RecordedAt string   `json:"recorded_at"`
+}
+
+// RecordAttempt appends one attempt line: the final slots the fill answered
+// for certain, with or without a bar. compare reads reference rows only at
+// these slots as gaps of the shadow run.
+func (w *ShadowWriter) RecordAttempt(_ context.Context, s chartapi.Series, slots []time.Time) error {
+	line := attemptLine{
+		Kind: KindAttempt, Market: s.Market, Venue: s.Venue, Symbol: s.Symbol, Interval: string(s.Interval),
+		RecordedAt: w.now().UTC().Format(time.RFC3339Nano),
+	}
+	for _, t := range slots {
+		line.Slots = append(line.Slots, t.UTC().Format(time.RFC3339))
+	}
+	raw, err := json.Marshal(line)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, err := w.f.Write(append(raw, '\n')); err != nil {
+		return fmt.Errorf("chartstore: append shadow attempt: %w", err)
+	}
+	return nil
 }
 
 // Close closes the file.

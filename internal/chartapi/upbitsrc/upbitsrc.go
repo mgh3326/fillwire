@@ -21,6 +21,7 @@
 package upbitsrc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -188,6 +189,12 @@ type HTTPError struct {
 	Path   string
 }
 
+// RateLimited reports Upbit's rate-limit answers: 429, and 418 (the
+// temporary IP block after repeated 429s).
+func (e *HTTPError) RateLimited() bool {
+	return e.Status == http.StatusTooManyRequests || e.Status == http.StatusTeapot
+}
+
 func (e *HTTPError) Error() string {
 	return fmt.Sprintf("upbit %s: HTTP %d", e.Path, e.Status)
 }
@@ -329,11 +336,20 @@ func retryAfter(raw string) time.Duration {
 }
 
 func (f *fetcher) decode(market string, body []byte) ([]chartapi.Bar, error) {
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	// Exactly one top-level JSON array: null or trailing data is malformed, not
+	// an empty page (an empty page certifies the rest of the range as no-trade).
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, fmt.Errorf("upbit %s: candles response must be a JSON list", f.kind.path)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	var rows []candleWire
 	if err := dec.Decode(&rows); err != nil {
 		return nil, fmt.Errorf("upbit %s: candles response must be a JSON list", f.kind.path)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("upbit %s: candles response has data after the list", f.kind.path)
 	}
 	bars := make([]chartapi.Bar, 0, len(rows))
 	for _, row := range rows {

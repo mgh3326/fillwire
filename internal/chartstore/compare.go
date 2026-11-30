@@ -40,7 +40,10 @@ type CompareReport struct {
 	From   string `json:"from"`
 	Until  string `json:"until"`
 
-	ShadowRows      int `json:"shadow_rows"`
+	ShadowRows int `json:"shadow_rows"`
+	// AttemptedSlots are the final slots the shadow fills answered for
+	// certain; reference_only counts only those.
+	AttemptedSlots  int `json:"attempted_slots"`
 	ReferenceRows   int `json:"reference_rows"`
 	OtherSourceRows int `json:"other_source_rows"`
 	Matched         int `json:"matched"`
@@ -48,7 +51,8 @@ type CompareReport struct {
 	MismatchCount int        `json:"mismatch_count"`
 	Mismatches    []Mismatch `json:"mismatches"`
 	// ShadowOnly are bars the shadow run has and the reference lacks (a
-	// reference gap); ReferenceOnly the reverse.
+	// reference gap); ReferenceOnly are reference rows at attempted slots the
+	// shadow run answered without a bar.
 	ShadowOnlyCount    int      `json:"shadow_only_count"`
 	ShadowOnly         []string `json:"shadow_only"`
 	ReferenceOnlyCount int      `json:"reference_only_count"`
@@ -68,13 +72,39 @@ func SeriesOf(row ShadowRow) chartapi.Series {
 	return chartapi.Series{Market: row.Market, Venue: row.Venue, Symbol: row.Symbol, Interval: chartapi.Interval(row.Interval)}
 }
 
-// GroupShadow groups rows by series and parses them into bars, keeping the
-// first row per bar time (a bar filled twice keeps its first receipt).
-func GroupShadow(rows []ShadowRow) (map[chartapi.Series][]chartapi.Bar, error) {
-	out := make(map[chartapi.Series][]chartapi.Bar)
-	seen := make(map[chartapi.Series]map[int64]bool)
+// ShadowSeries is one series of a shadow file.
+type ShadowSeries struct {
+	// Bars are the shadow bars, ascending, first receipt kept per time.
+	Bars []chartapi.Bar
+	// Attempted are the slots the shadow fills answered for certain.
+	Attempted map[int64]time.Time
+}
+
+// GroupShadow groups rows by series: bars (keeping the first row per bar
+// time, so a bar filled twice keeps its first receipt) and attempted slots.
+func GroupShadow(rows []ShadowRow) (map[chartapi.Series]*ShadowSeries, error) {
+	out := make(map[chartapi.Series]*ShadowSeries)
 	for i, row := range rows {
 		s := SeriesOf(row)
+		group := out[s]
+		if group == nil {
+			group = &ShadowSeries{Attempted: make(map[int64]time.Time)}
+			out[s] = group
+		}
+		switch row.Kind {
+		case KindAttempt:
+			for _, raw := range row.Slots {
+				t, err := time.Parse(time.RFC3339, raw)
+				if err != nil {
+					return nil, fmt.Errorf("shadow row %d: slot %q", i+1, raw)
+				}
+				group.Attempted[t.UnixNano()] = t.UTC()
+			}
+			continue
+		case "":
+		default:
+			return nil, fmt.Errorf("shadow row %d: unknown kind %q", i+1, row.Kind)
+		}
 		t, err := time.Parse(time.RFC3339, row.Time)
 		if err != nil {
 			return nil, fmt.Errorf("shadow row %d: time %q", i+1, row.Time)
@@ -83,37 +113,70 @@ func GroupShadow(rows []ShadowRow) (map[chartapi.Series][]chartapi.Bar, error) {
 		if err != nil {
 			return nil, fmt.Errorf("shadow row %d: first_received_at %q", i+1, row.FirstReceivedAt)
 		}
-		if seen[s] == nil {
-			seen[s] = make(map[int64]bool)
-		}
-		if seen[s][t.UnixNano()] {
+		if containsTime(group.Bars, t) {
 			continue
 		}
-		seen[s][t.UnixNano()] = true
 		bar := chartapi.Bar{Time: t.UTC(), Open: row.Open, High: row.High, Low: row.Low, Close: row.Close, Volume: row.Volume, Source: row.Source, FirstReceivedAt: received.UTC(), Closed: true}
 		if row.Value != nil {
 			bar.Value = *row.Value
 		}
-		out[s] = append(out[s], bar)
+		group.Bars = append(group.Bars, bar)
 	}
-	for s := range out {
-		sort.Slice(out[s], func(i, j int) bool { return out[s][i].Time.Before(out[s][j].Time) })
+	for _, group := range out {
+		sort.Slice(group.Bars, func(i, j int) bool { return group.Bars[i].Time.Before(group.Bars[j].Time) })
 	}
 	return out, nil
 }
 
-// Compare builds the report for one series. shadow is sorted ascending and
-// non-empty; stored is what the store holds for [shadow[0].Time, span end);
-// step is the bar width (latency is measured from the bar close).
-func Compare(s chartapi.Series, shadow []chartapi.Bar, stored []chartapi.Bar, step time.Duration) CompareReport {
+func containsTime(bars []chartapi.Bar, t time.Time) bool {
+	for _, b := range bars {
+		if b.Time.Equal(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// Span is the range a series' shadow data touches: its bars and attempted
+// slots, through the end of the last bar. ok is false when it holds nothing.
+func (g *ShadowSeries) Span(step time.Duration) (chartapi.Range, bool) {
+	var first, last time.Time
+	add := func(t time.Time) {
+		if first.IsZero() || t.Before(first) {
+			first = t
+		}
+		if last.IsZero() || t.After(last) {
+			last = t
+		}
+	}
+	for _, b := range g.Bars {
+		add(b.Time)
+	}
+	for _, t := range g.Attempted {
+		add(t)
+	}
+	if first.IsZero() {
+		return chartapi.Range{}, false
+	}
+	return chartapi.Range{From: first, Until: last.Add(step)}, true
+}
+
+// Compare builds the report for one series. stored is what the store holds
+// for the series' Span; step is the bar width (latency is measured from the
+// bar close). A reference row is a shadow gap (reference_only) only at a slot
+// a shadow fill attempted: a slot that was already stored, or that no fill
+// reached, was never the shadow run's to record.
+func Compare(s chartapi.Series, g *ShadowSeries, stored []chartapi.Bar, step time.Duration) CompareReport {
 	refSources := make(map[string]bool)
 	for _, src := range ReferenceSources[s.Market+"|"+s.Venue+"|"+string(s.Interval)] {
 		refSources[src] = true
 	}
+	span, _ := g.Span(step)
+	shadow := g.Bars
 	report := CompareReport{
 		Series:     s.Key(),
-		From:       shadow[0].Time.Format(time.RFC3339),
-		Until:      shadow[len(shadow)-1].Time.Add(step).Format(time.RFC3339),
+		From:       span.From.Format(time.RFC3339),
+		Until:      span.Until.Format(time.RFC3339),
 		ShadowRows: len(shadow),
 	}
 	reference := make(map[int64]chartapi.Bar)
@@ -152,9 +215,10 @@ func Compare(s chartapi.Series, shadow []chartapi.Bar, stored []chartapi.Bar, st
 			refLat = append(refLat, rb.FirstReceivedAt.Sub(closeAt).Seconds())
 		}
 	}
+	report.AttemptedSlots = len(g.Attempted)
 	var refOnly []time.Time
 	for key, rb := range reference {
-		if !shadowAt[key] {
+		if _, attempted := g.Attempted[key]; attempted && !shadowAt[key] {
 			refOnly = append(refOnly, rb.Time)
 		}
 	}

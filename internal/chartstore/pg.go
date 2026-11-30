@@ -41,9 +41,22 @@ import (
 
 // Querier is the subset of pgxpool.Pool the store uses.
 type Querier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	queryer
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
 }
+
+// queryer runs a statement on the pool or inside a transaction.
+type queryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// snapshotRead is the transaction a 1m read runs in: the candles and the
+// coverage receipts must come from one snapshot. The Python collector commits a
+// walk's candles and its coverage receipt together; read in two snapshots, a
+// commit between them shows the receipt without its candles, and traded minutes
+// would read as no_trade.
+var snapshotRead = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 
 // table describes one market-data table the store serves.
 type table struct {
@@ -119,17 +132,42 @@ FROM public.upbit_minute_collection_coverage
 WHERE market = $1 AND covered_until > $2 AND covered_from < $3`
 
 // Read returns the stored bars in r and, for 1m, the certified no-trade
-// ranges.
+// ranges, both from one snapshot.
 func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (chartapi.StoredRead, error) {
 	t, err := lookup(s)
 	if err != nil {
 		return chartapi.StoredRead{}, err
 	}
-	rows, err := p.db.Query(ctx, readSQL(t), s.Symbol, r.From, r.Until)
-	if err != nil {
-		return chartapi.StoredRead{}, fmt.Errorf("chartstore: read %s: %w", t.name, err)
+	if !t.coverage || p.coverageOff.Load() {
+		bars, err := readBars(ctx, p.db, t, s.Symbol, r)
+		return chartapi.StoredRead{Bars: bars}, err
 	}
-	var out chartapi.StoredRead
+	tx, err := p.db.BeginTx(ctx, snapshotRead)
+	if err != nil {
+		return chartapi.StoredRead{}, fmt.Errorf("chartstore: begin read: %w", err)
+	}
+	// Read-only: nothing to commit.
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	bars, err := readBars(ctx, tx, t, s.Symbol, r)
+	if err != nil {
+		return chartapi.StoredRead{}, err
+	}
+	// Coverage is read last, in the same snapshot as the candles. A refused
+	// grant aborts the transaction, but the candles were already read.
+	ranges, err := p.coverage(ctx, tx, s.Symbol, r)
+	if err != nil {
+		return chartapi.StoredRead{}, err
+	}
+	return chartapi.StoredRead{Bars: bars, NoTrade: ranges}, nil
+}
+
+func readBars(ctx context.Context, q queryer, t table, symbol string, r chartapi.Range) ([]chartapi.Bar, error) {
+	rows, err := q.Query(ctx, readSQL(t), symbol, r.From, r.Until)
+	if err != nil {
+		return nil, fmt.Errorf("chartstore: read %s: %w", t.name, err)
+	}
+	defer rows.Close()
+	var out []chartapi.Bar
 	for rows.Next() {
 		var (
 			bar      chartapi.Bar
@@ -137,8 +175,7 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 			received *time.Time
 		)
 		if err := rows.Scan(&bar.Time, &bar.Open, &bar.High, &bar.Low, &bar.Close, &bar.Volume, &value, &bar.Source, &received, &bar.Closed); err != nil {
-			rows.Close()
-			return chartapi.StoredRead{}, fmt.Errorf("chartstore: scan %s: %w", t.name, err)
+			return nil, fmt.Errorf("chartstore: scan %s: %w", t.name, err)
 		}
 		bar.Time = bar.Time.UTC()
 		if value != nil {
@@ -147,29 +184,19 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 		if received != nil {
 			bar.FirstReceivedAt = received.UTC()
 		}
-		out.Bars = append(out.Bars, bar)
+		out = append(out, bar)
 	}
 	if err := rows.Err(); err != nil {
-		return chartapi.StoredRead{}, fmt.Errorf("chartstore: read %s: %w", t.name, err)
-	}
-	if t.coverage {
-		ranges, err := p.coverage(ctx, s.Symbol, r)
-		if err != nil {
-			return chartapi.StoredRead{}, err
-		}
-		out.NoTrade = ranges
+		return nil, fmt.Errorf("chartstore: read %s: %w", t.name, err)
 	}
 	return out, nil
 }
 
 // coverage reads the Python collector's certified ranges. A role without
-// SELECT on that table (the hk 7488 grant may leave it out) or a schema without
+// SELECT on that table (the hk 7488 grant leaves it out) or a schema without
 // it reads as "no coverage": the API then fetches those minutes itself.
-func (p *PG) coverage(ctx context.Context, market string, r chartapi.Range) ([]chartapi.Range, error) {
-	if p.coverageOff.Load() {
-		return nil, nil
-	}
-	rows, err := p.db.Query(ctx, coverageSQL, market, r.From, r.Until)
+func (p *PG) coverage(ctx context.Context, q queryer, market string, r chartapi.Range) ([]chartapi.Range, error) {
+	rows, err := q.Query(ctx, coverageSQL, market, r.From, r.Until)
 	if err == nil {
 		defer rows.Close()
 		var out []chartapi.Range

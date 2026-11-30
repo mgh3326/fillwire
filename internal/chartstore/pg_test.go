@@ -19,27 +19,43 @@ type fakeDB struct {
 	t        *testing.T
 	handlers []handler
 	calls    []call
+	// version is the committed state; a transaction reads the version it
+	// began at (a REPEATABLE READ snapshot), a bare statement the latest.
+	version int
+	// afterQuery, when set, runs after each statement (another session's
+	// commit landing between two statements).
+	afterQuery func(sql string)
+	txs        []pgx.TxOptions
 }
 
 type handler struct {
 	contains string
-	rows     func(args []any) ([][]any, error)
+	// rows answers a statement; version is the committed state it sees.
+	rows func(args []any, version int) ([][]any, error)
 }
 
 type call struct {
 	sql  string
 	args []any
+	inTx bool
 }
 
-func (f *fakeDB) on(contains string, rows func(args []any) ([][]any, error)) {
+func (f *fakeDB) on(contains string, rows func(args []any, _ int) ([][]any, error)) {
 	f.handlers = append(f.handlers, handler{contains, rows})
 }
 
 func (f *fakeDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
-	f.calls = append(f.calls, call{sql, args})
+	return f.query(sql, args, f.version, false)
+}
+
+func (f *fakeDB) query(sql string, args []any, version int, inTx bool) (pgx.Rows, error) {
+	f.calls = append(f.calls, call{sql: sql, args: args, inTx: inTx})
+	if f.afterQuery != nil {
+		defer f.afterQuery(sql)
+	}
 	for _, h := range f.handlers {
 		if strings.Contains(sql, h.contains) {
-			data, err := h.rows(args)
+			data, err := h.rows(args, version)
 			if err != nil {
 				return nil, err
 			}
@@ -49,6 +65,24 @@ func (f *fakeDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, er
 	f.t.Fatalf("unexpected statement: %s", sql)
 	return nil, nil
 }
+
+func (f *fakeDB) BeginTx(_ context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	f.txs = append(f.txs, opts)
+	return &fakeTx{db: f, version: f.version}, nil
+}
+
+// fakeTx reads the snapshot taken at BeginTx. Unused pgx.Tx methods panic
+// through the nil embedded interface.
+type fakeTx struct {
+	pgx.Tx
+	db      *fakeDB
+	version int
+}
+
+func (t *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return t.db.query(sql, args, t.version, true)
+}
+func (t *fakeTx) Rollback(context.Context) error { return nil }
 
 func (f *fakeDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	rows, err := f.Query(ctx, sql, args...)
@@ -147,7 +181,7 @@ var (
 func TestReadMinuteBarsAndCoverage(t *testing.T) {
 	db := &fakeDB{t: t}
 	received := t0.Add(63 * time.Second)
-	db.on("FROM public.crypto_candles_1m", func(args []any) ([][]any, error) {
+	db.on("FROM public.crypto_candles_1m", func(args []any, _ int) ([][]any, error) {
 		if args[0] != "KRW-BTC" {
 			t.Errorf("symbol arg = %v", args[0])
 		}
@@ -156,7 +190,7 @@ func TestReadMinuteBarsAndCoverage(t *testing.T) {
 			{t0.Add(time.Minute), "1", "1", "1", "1", "0", nil, "upbit_ws_1m", nil, false},
 		}, nil
 	})
-	db.on("upbit_minute_collection_coverage", func([]any) ([][]any, error) {
+	db.on("upbit_minute_collection_coverage", func([]any, int) ([][]any, error) {
 		return [][]any{{t0.Add(2 * time.Minute), t0.Add(5 * time.Minute)}}, nil
 	})
 	pg := NewPG(db, nil)
@@ -178,10 +212,57 @@ func TestReadMinuteBarsAndCoverage(t *testing.T) {
 	}
 }
 
+// The Python collector commits a walk's candles and its coverage receipt in
+// one transaction. A commit landing between the candle and coverage statements
+// must not show the receipt without its candles: the minute would read as a
+// no_trade minute instead of a missing (fetched) one.
+func TestCandlesAndCoverageComeFromOneSnapshot(t *testing.T) {
+	traded := t0.Add(3 * time.Minute)
+	db := &fakeDB{t: t}
+	db.on("FROM public.crypto_candles_1m", func(_ []any, version int) ([][]any, error) {
+		if version == 0 {
+			return nil, nil
+		}
+		return [][]any{{traded, "1", "1", "1", "1", "1", "1", "upbit_rest_1m", traded.Add(time.Minute), true}}, nil
+	})
+	db.on("upbit_minute_collection_coverage", func(_ []any, version int) ([][]any, error) {
+		if version == 0 {
+			return nil, nil
+		}
+		return [][]any{{t0, t0.Add(10 * time.Minute)}}, nil
+	})
+	db.afterQuery = func(sql string) {
+		if strings.Contains(sql, "FROM public.crypto_candles_1m") {
+			db.version = 1 // the Python walk commits now
+		}
+	}
+	got, err := NewPG(db, nil).Read(context.Background(), minuteSeries, chartapi.Range{From: t0, Until: t0.Add(10 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := map[int64]bool{}
+	for _, b := range got.Bars {
+		stored[b.Time.UnixNano()] = true
+	}
+	for _, r := range got.NoTrade {
+		if r.Contains(traded) && !stored[traded.UnixNano()] {
+			t.Fatalf("coverage %v certifies %s as no-trade but its candle is not in the same read", r, traded)
+		}
+	}
+	if len(db.txs) != 1 || db.txs[0].IsoLevel != pgx.RepeatableRead || db.txs[0].AccessMode != pgx.ReadOnly {
+		t.Fatalf("transactions = %+v, want one read-only REPEATABLE READ", db.txs)
+	}
+	for _, c := range db.calls {
+		if !c.inTx {
+			t.Fatalf("%s ran outside the snapshot", c.sql)
+		}
+	}
+}
+
 func TestCoverageWithoutGrantReadsAsNone(t *testing.T) {
 	db := &fakeDB{t: t}
-	db.on("FROM public.crypto_candles_1m", func([]any) ([][]any, error) { return nil, nil })
-	db.on("upbit_minute_collection_coverage", func([]any) ([][]any, error) {
+	db.on("FROM public.crypto_candles_1m", func([]any, int) ([][]any, error) { return nil, nil })
+	db.on("upbit_minute_collection_coverage", func([]any, int) ([][]any, error) {
 		return nil, &pgconn.PgError{Code: "42501", Message: "permission denied"}
 	})
 	pg := NewPG(db, nil)
@@ -196,8 +277,8 @@ func TestCoverageWithoutGrantReadsAsNone(t *testing.T) {
 	}
 
 	broken := &fakeDB{t: t}
-	broken.on("FROM public.crypto_candles_1m", func([]any) ([][]any, error) { return nil, nil })
-	broken.on("upbit_minute_collection_coverage", func([]any) ([][]any, error) { return nil, errors.New("connection reset") })
+	broken.on("FROM public.crypto_candles_1m", func([]any, int) ([][]any, error) { return nil, nil })
+	broken.on("upbit_minute_collection_coverage", func([]any, int) ([][]any, error) { return nil, errors.New("connection reset") })
 	if _, err := NewPG(broken, nil).Read(context.Background(), minuteSeries, r); err == nil {
 		t.Fatal("any other coverage failure is a read failure")
 	}
@@ -205,7 +286,7 @@ func TestCoverageWithoutGrantReadsAsNone(t *testing.T) {
 
 func TestReadDayUsesFirstReceivedAt(t *testing.T) {
 	db := &fakeDB{t: t}
-	db.on("FROM public.crypto_candles_1d", func([]any) ([][]any, error) { return nil, nil })
+	db.on("FROM public.crypto_candles_1d", func([]any, int) ([][]any, error) { return nil, nil })
 	if _, err := NewPG(db, nil).Read(context.Background(), daySeries, chartapi.Range{From: t0, Until: t0.Add(48 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
@@ -221,20 +302,20 @@ func closedBar(at time.Time, v string) chartapi.Bar {
 func TestWriteSeedsAKRWInstrumentAndCountsInserts(t *testing.T) {
 	db := &fakeDB{t: t}
 	selects := 0
-	db.on("SELECT id FROM public.crypto_instruments", func([]any) ([][]any, error) {
+	db.on("SELECT id FROM public.crypto_instruments", func([]any, int) ([][]any, error) {
 		selects++
 		if selects == 1 {
 			return nil, nil
 		}
 		return [][]any{{int64(42)}}, nil
 	})
-	db.on("INSERT INTO public.crypto_instruments", func(args []any) ([][]any, error) {
+	db.on("INSERT INTO public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
 		if args[0] != "KRW-BTC" || args[1] != "BTC" {
 			t.Errorf("seed args = %v", args)
 		}
 		return nil, nil
 	})
-	db.on("INSERT INTO public.crypto_candles_1m", func(args []any) ([][]any, error) {
+	db.on("INSERT INTO public.crypto_candles_1m", func(args []any, _ int) ([][]any, error) {
 		return [][]any{{t0}}, nil // one of two inserted; the other existed
 	})
 	w := DBWriter{PG: NewPG(db, nil)}
@@ -260,7 +341,7 @@ func TestWriteSeedsAKRWInstrumentAndCountsInserts(t *testing.T) {
 
 func TestWriteFailsClosedForAMissingNonKRWInstrument(t *testing.T) {
 	db := &fakeDB{t: t}
-	db.on("SELECT id FROM public.crypto_instruments", func([]any) ([][]any, error) { return nil, nil })
+	db.on("SELECT id FROM public.crypto_instruments", func([]any, int) ([][]any, error) { return nil, nil })
 	b := closedBar(time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), "1")
 	b.Source = "upbit"
 	_, err := DBWriter{PG: NewPG(db, nil)}.Write(context.Background(), daySeries, []chartapi.Bar{b})

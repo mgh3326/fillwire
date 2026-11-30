@@ -122,6 +122,14 @@ type Fetched struct {
 	AsOf time.Time
 }
 
+// RateLimitError is implemented by an upstream error that may be the
+// upstream's own rate-limit answer (HTTP 429, Upbit's 418 block); the fill
+// then reports rate_limited, as for a local budget refusal.
+type RateLimitError interface {
+	error
+	RateLimited() bool
+}
+
 // Fetcher reads bars from one upstream. Implementations pace themselves with
 // the shared Budget and stop at the context deadline, returning what they read
 // so far together with the error.
@@ -171,6 +179,15 @@ func ParseWriteMode(raw string) (WriteMode, error) {
 type Writer interface {
 	Mode() WriteMode
 	Write(ctx context.Context, s Series, bars []Bar) (int, error)
+}
+
+// AttemptRecorder is an optional Writer extension. After each fill the
+// service hands it the final slots the upstream answered for certain (a bar,
+// or no trade in a covered range), so a shadow comparison knows which stored
+// reference rows the shadow run could have seen: slots that were already
+// stored, or that the fill did not reach, are not compared as gaps.
+type AttemptRecorder interface {
+	RecordAttempt(ctx context.Context, s Series, slots []time.Time) error
 }
 
 // Adapter serves one (market, venue, interval). It is the plug-in point for

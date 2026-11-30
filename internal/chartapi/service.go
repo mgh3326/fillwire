@@ -31,6 +31,11 @@ type Config struct {
 	Store Store
 	// Writer records filled bars. Nil writes nothing (dry).
 	Writer Writer
+	// Writes, when set, says which series the Writer may write; the others
+	// are dry. Nil lets the Writer write every series. A route stays dry while
+	// another writer that the fills would interfere with still owns it (the
+	// Python Upbit 1m collector, until its cutover).
+	Writes func(Series) bool
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 	// MaxWait bounds how long one request waits for a fill before it answers
@@ -50,6 +55,7 @@ type Service struct {
 	registry    *Registry
 	store       Store
 	writer      Writer
+	writes      func(Series) bool
 	now         func() time.Time
 	maxWait     time.Duration
 	fillTimeout time.Duration
@@ -69,6 +75,7 @@ func New(cfg Config) (*Service, error) {
 		registry:    cfg.Registry,
 		store:       cfg.Store,
 		writer:      cfg.Writer,
+		writes:      cfg.Writes,
 		now:         cfg.Now,
 		maxWait:     cfg.MaxWait,
 		fillTimeout: cfg.FillTimeout,
@@ -103,6 +110,21 @@ func (s *Service) WriteMode() WriteMode {
 		return WriteDry
 	}
 	return s.writer.Mode()
+}
+
+// writerFor returns the writer for a series, or nil when the series is dry.
+func (s *Service) writerFor(series Series) Writer {
+	if s.writer == nil || (s.writes != nil && !s.writes(series)) {
+		return nil
+	}
+	return s.writer
+}
+
+func (s *Service) modeFor(series Series) WriteMode {
+	if w := s.writerFor(series); w != nil {
+		return w.Mode()
+	}
+	return WriteDry
 }
 
 // Query is one chart request. To may be zero for "up to now".
@@ -199,7 +221,7 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 		return nil, fmt.Errorf("%w: from must be before to", ErrInvalid)
 	}
 	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval}
-	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: s.WriteMode()}
+	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: s.modeFor(series)}
 	if !from.Before(to) {
 		resp.To = from
 		resp.Fill.State = FillNone
@@ -211,7 +233,8 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 		return nil, fmt.Errorf("%w: range holds more than %d %s bars", ErrInvalid, adapter.MaxBars, adapter.Interval)
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, s.maxWait)
+	waitBound := time.Now().Add(s.maxWait)
+	waitCtx, cancel := context.WithDeadline(ctx, waitBound)
 	defer cancel()
 	var stored StoredRead
 	if s.store != nil {
@@ -244,7 +267,7 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 		resp.Fill.Source = adapter.Fetcher.Source()
 		resp.Fill.Span = &span
 		select {
-		case result := <-s.startFill(adapter, series, span, missing):
+		case result := <-s.startFill(adapter, series, span, missing, waitBound):
 			fill = &result
 			resp.Fill.State, resp.Fill.Error = fillState(result, span)
 			resp.Fill.Inserted = result.inserted
@@ -270,8 +293,11 @@ func fillState(r fillResult, span Range) (FillState, string) {
 	if r.fetchErr != nil {
 		msg := r.fetchErr.Error()
 		var refusal *ratebudget.Refusal
+		var upstream RateLimitError
 		switch {
 		case errors.As(r.fetchErr, &refusal):
+			return FillRateLimited, msg
+		case errors.As(r.fetchErr, &upstream) && upstream.RateLimited():
 			return FillRateLimited, msg
 		case errors.Is(r.fetchErr, context.DeadlineExceeded):
 			return FillTimeout, msg
@@ -287,7 +313,7 @@ func fillState(r fillResult, span Range) (FillState, string) {
 // startFill runs one fill per (series, span) at a time: identical in-flight
 // requests share it. The fill runs on its own deadline, detached from the
 // request, so a request that stops waiting does not cancel the writes.
-func (s *Service) startFill(adapter Adapter, series Series, span Range, missing []time.Time) <-chan fillResult {
+func (s *Service) startFill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) <-chan fillResult {
 	out := make(chan fillResult, 1)
 	key := series.Key() + "|" + span.From.Format(time.RFC3339) + "|" + span.Until.Format(time.RFC3339)
 	if s.onFillStart != nil {
@@ -295,7 +321,7 @@ func (s *Service) startFill(adapter Adapter, series Series, span Range, missing 
 	}
 	go func() {
 		value, _ := s.group.Do(key, func() (any, error) {
-			return s.fill(adapter, series, span, missing), nil
+			return s.fill(adapter, series, span, missing, waitBound), nil
 		})
 		result, ok := value.(fillResult)
 		if !ok {
@@ -306,7 +332,7 @@ func (s *Service) startFill(adapter Adapter, series Series, span Range, missing 
 	return out
 }
 
-func (s *Service) fill(adapter Adapter, series Series, span Range, missing []time.Time) (result fillResult) {
+func (s *Service) fill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) (result fillResult) {
 	select {
 	case s.fillSlots <- struct{}{}:
 		defer func() { <-s.fillSlots }()
@@ -321,6 +347,9 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), s.fillTimeout)
 	defer cancel()
+	// The leader's caller stops waiting at waitBound; a rate-limit cooldown
+	// past it is reported, not slept through.
+	ctx = WithWaitBound(ctx, waitBound)
 
 	fetched, err := adapter.Fetcher.Fetch(ctx, series, span)
 	result = fillResult{fetched: fetched, fetchErr: err}
@@ -339,9 +368,28 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 		}
 		final = append(final, bar)
 	}
-	if s.writer != nil && len(final) > 0 {
-		result.inserted, result.writeErr = s.writer.Write(ctx, series, final)
-		if result.writeErr == nil && s.writer.Mode() == WriteDB && s.store != nil {
+	writer := s.writerFor(series)
+	if recorder, ok := writer.(AttemptRecorder); ok {
+		finalAt := make(map[int64]bool, len(final))
+		for _, b := range final {
+			finalAt[b.Time.UnixNano()] = true
+		}
+		var attempted []time.Time
+		for _, t := range missing {
+			certain := !adapter.Schedule.FinalAt(t).After(fetched.AsOf) && inRanges(fetched.Covered, t)
+			if certain || finalAt[t.UnixNano()] {
+				attempted = append(attempted, t)
+			}
+		}
+		if len(attempted) > 0 {
+			if err := recorder.RecordAttempt(ctx, series, attempted); err != nil {
+				result.writeErr = err
+			}
+		}
+	}
+	if writer != nil && len(final) > 0 && result.writeErr == nil {
+		result.inserted, result.writeErr = writer.Write(ctx, series, final)
+		if result.writeErr == nil && writer.Mode() == WriteDB && s.store != nil {
 			// Another writer may hold some of these bars already (ON CONFLICT
 			// DO NOTHING kept its row), so answer from what is stored.
 			if again, err := s.store.Read(ctx, series, span); err == nil {
@@ -353,7 +401,7 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 		"series", series.Key(),
 		"span_from", span.From, "span_until", span.Until,
 		"fetched", len(fetched.Bars), "final", len(final), "inserted", result.inserted,
-		"mode", s.WriteMode(), "fetch_error", errString(err), "write_error", errString(result.writeErr))
+		"mode", s.modeFor(series), "fetch_error", errString(err), "write_error", errString(result.writeErr))
 	return result
 }
 

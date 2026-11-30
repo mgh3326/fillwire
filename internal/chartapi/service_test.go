@@ -3,6 +3,7 @@ package chartapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -524,5 +525,119 @@ func TestCoversRange(t *testing.T) {
 	}
 	if coversRange([]Range{{minute(0), minute(4)}, {minute(5), minute(10)}}, want) {
 		t.Fatal("a hole at minute 4 is not covered")
+	}
+}
+
+// A series the Writes filter excludes stays dry in write mode: nothing is
+// written and the response says dry.
+func TestWritesFilterKeepsASeriesDry(t *testing.T) {
+	now := minute(10)
+	store := &fakeStore{}
+	fetcher := &fakeFetcher{result: Fetched{AsOf: now, Bars: []Bar{bar(minute(0), "1", "up")}, Covered: []Range{{From: minute(0), Until: minute(1)}}}}
+	writer := &fakeWriter{mode: WriteDB, store: store}
+	svc := newService(t, Config{Store: store, Writer: writer, Writes: func(s Series) bool { return s.Interval != Interval1m }, Now: func() time.Time { return now }}, testAdapter(fetcher))
+	resp, err := svc.Bars(context.Background(), query(minute(0), minute(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.bars()) != 0 || resp.WriteMode != WriteDry || resp.Fill.Inserted != 0 {
+		t.Fatalf("written %v, mode %s; a filtered series is dry", writer.bars(), resp.WriteMode)
+	}
+	if resp.Bars[0].Status != StatusConfirmed || resp.Bars[0].Stored {
+		t.Fatalf("bar = %+v", resp.Bars[0])
+	}
+}
+
+// waitingFetcher spends one budget token per call through a real limiter.
+type waitingFetcher struct {
+	budget *Budget
+	key    ratebudget.Key
+}
+
+func (f *waitingFetcher) Source() string { return "budgeted" }
+func (f *waitingFetcher) Fetch(ctx context.Context, _ Series, r Range) (Fetched, error) {
+	if err := f.budget.Wait(ctx, f.key); err != nil {
+		return Fetched{AsOf: minute(10)}, err
+	}
+	return Fetched{AsOf: minute(10), Covered: []Range{r}}, nil
+}
+
+// A cooldown longer than the response bound but inside the fill deadline is
+// reported as rate_limited at once, not slept through into a timeout.
+func TestCooldownPastTheResponseBoundIsRateLimited(t *testing.T) {
+	limiter, err := ratebudget.New(ratebudget.Config{ResearchShare: 1, Providers: []ratebudget.Provider{{
+		Name: "p", AccountRef: "a", Limit: ratebudget.Limit{Rate: 0.1, Burst: 1},
+		Endpoints: []ratebudget.Endpoint{{Name: "e|/x", Limit: ratebudget.Limit{Rate: 0.1, Burst: 1}}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := ratebudget.Key{Provider: "p", AccountRef: "a", Endpoint: "e|/x"}
+	if err := limiter.Acquire(key); err != nil { // the only token; the next is 10s away
+		t.Fatal(err)
+	}
+	fetcher := &waitingFetcher{budget: &Budget{Limiter: limiter}, key: key}
+	svc := newService(t, Config{Store: &fakeStore{}, Now: func() time.Time { return minute(10) }, MaxWait: 300 * time.Millisecond, FillTimeout: 30 * time.Second}, testAdapter(fetcher))
+	start := time.Now()
+	resp, err := svc.Bars(context.Background(), query(minute(0), minute(2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Fill.State != FillRateLimited || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("fill = %+v after %s; want rate_limited without waiting", resp.Fill, time.Since(start))
+	}
+}
+
+type upstreamLimit struct{}
+
+func (upstreamLimit) Error() string     { return "upstream HTTP 429" }
+func (upstreamLimit) RateLimited() bool { return true }
+
+func TestUpstreamRateLimitAnswerIsRateLimited(t *testing.T) {
+	fetcher := &fakeFetcher{err: fmt.Errorf("page: %w", upstreamLimit{}), result: Fetched{AsOf: minute(10)}}
+	svc := newService(t, Config{Store: &fakeStore{}, Now: func() time.Time { return minute(10) }}, testAdapter(fetcher))
+	resp, err := svc.Bars(context.Background(), query(minute(0), minute(2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Fill.State != FillRateLimited {
+		t.Fatalf("fill = %+v", resp.Fill)
+	}
+}
+
+type recordingWriter struct {
+	fakeWriter
+	attempts []time.Time
+}
+
+func (w *recordingWriter) RecordAttempt(_ context.Context, _ Series, slots []time.Time) error {
+	w.attempts = append(w.attempts, slots...)
+	return nil
+}
+
+// The attempt record holds the final missing slots the upstream answered for
+// certain: bars and covered no-trade slots, not stored, uncovered or forming
+// ones.
+func TestFillRecordsAttemptedSlots(t *testing.T) {
+	now := minute(5).Add(30 * time.Second)
+	store := &fakeStore{read: StoredRead{Bars: []Bar{bar(minute(2), "2", "db")}}}
+	fetcher := &fakeFetcher{result: Fetched{
+		AsOf:    now,
+		Bars:    []Bar{bar(minute(1), "1", "up"), bar(minute(5), "5", "up")},
+		Covered: []Range{{From: minute(1), Until: minute(6)}},
+	}}
+	w := &recordingWriter{fakeWriter: fakeWriter{mode: WriteShadow}}
+	svc := newService(t, Config{Store: store, Writer: w, Now: func() time.Time { return now }}, testAdapter(fetcher))
+	if _, err := svc.Bars(context.Background(), query(minute(0), minute(6))); err != nil {
+		t.Fatal(err)
+	}
+	want := []time.Time{minute(1), minute(3), minute(4)} // 0 uncovered, 2 stored, 5 forming
+	if len(w.attempts) != len(want) {
+		t.Fatalf("attempts = %v, want %v", w.attempts, want)
+	}
+	for i := range want {
+		if !w.attempts[i].Equal(want[i]) {
+			t.Fatalf("attempts = %v, want %v", w.attempts, want)
+		}
 	}
 }

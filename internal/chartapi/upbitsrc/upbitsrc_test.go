@@ -289,6 +289,9 @@ func TestTooManyRequestsClosesTheEndpoint(t *testing.T) {
 func TestMalformedPagesAreRefused(t *testing.T) {
 	cases := map[string]string{
 		"not a list":  `{"error":"x"}`,
+		"null":        `null`,
+		"trailing":    `[]garbage`,
+		"two lists":   `[] []`,
 		"other mkt":   `[{"market":"KRW-ETH","candle_date_time_utc":"2026-11-30T02:59:00","unit":1,"opening_price":1,"high_price":1,"low_price":1,"trade_price":1,"candle_acc_trade_volume":1,"candle_acc_trade_price":1}]`,
 		"off minute":  `[{"market":"KRW-BTC","candle_date_time_utc":"2026-11-30T02:59:30","unit":1,"opening_price":1,"high_price":1,"low_price":1,"trade_price":1,"candle_acc_trade_volume":1,"candle_acc_trade_price":1}]`,
 		"wrong unit":  `[{"market":"KRW-BTC","candle_date_time_utc":"2026-11-30T02:59:00","unit":3,"opening_price":1,"high_price":1,"low_price":1,"trade_price":1,"candle_acc_trade_volume":1,"candle_acc_trade_price":1}]`,
@@ -321,6 +324,23 @@ func TestValidateBaseURL(t *testing.T) {
 	} {
 		if err := ValidateBaseURL(raw); (err == nil) != ok {
 			t.Errorf("%s: %v", raw, err)
+		}
+	}
+}
+
+// The request that itself receives Upbit's rate-limit answer reports
+// rate_limited, not a generic error.
+func TestFirstRateLimitAnswerIsRateLimited(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusTeapot} {
+		c, _ := newClient(t, []recorded{{path: "/v1/candles/minutes/1", market: "KRW-BTC", file: "minutes_unknown_market.json", status: status}}, utc("2026-11-30T03:05:00Z"))
+		reg, _ := chartapi.NewRegistry(c.Adapters()...)
+		svc, _ := chartapi.New(chartapi.Config{Registry: reg, Now: func() time.Time { return utc("2026-11-30T03:05:00Z") }})
+		resp, err := svc.Bars(context.Background(), chartapi.Query{Market: "crypto", Venue: "upbit", Symbol: "KRW-BTC", Interval: chartapi.Interval1m, From: utc("2026-11-30T02:00:00Z"), To: utc("2026-11-30T03:00:00Z")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Fill.State != chartapi.FillRateLimited {
+			t.Fatalf("HTTP %d: fill = %+v, want rate_limited", status, resp.Fill)
 		}
 	}
 }

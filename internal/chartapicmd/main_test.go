@@ -51,6 +51,7 @@ func TestServeRefusesUnsafeConfiguration(t *testing.T) {
 		"shadow without file":   {[]string{"-enabled", "-no-db", "-write-mode", "shadow"}, good},
 		"file without shadow":   {[]string{"-enabled", "-no-db", "-shadow-out", shadow}, good},
 		"write without db":      {[]string{"-enabled", "-no-db", "-write-mode", "write"}, good},
+		"minutes outside write": {[]string{"-enabled", "-no-db", "-write-mode", "shadow", "-shadow-out", shadow, "-write-minutes"}, good},
 		"no dsn":                {[]string{"-enabled"}, good},
 		"plaintext upbit":       {[]string{"-enabled", "-no-db", "-upbit-base-url", "http://api.upbit.com"}, good},
 		"wait over fill":        {[]string{"-enabled", "-no-db", "-max-wait", "30s", "-fill-timeout", "10s"}, good},
@@ -167,5 +168,19 @@ func TestCompareAllGroupsBySeries(t *testing.T) {
 	}
 	if reports[0].OK() || !reports[1].OK() {
 		t.Fatalf("day differs, minute matches: %+v", reports)
+	}
+}
+
+// Write mode keeps Upbit 1m dry unless -write-minutes: the Python collector's
+// upbit_rest_1m checkpoint cannot advance through minutes another source
+// stored first.
+func TestWriteModeKeepsUpbitMinutesDryByDefault(t *testing.T) {
+	minute := chartapi.Series{Market: "crypto", Venue: "upbit", Symbol: "KRW-BTC", Interval: chartapi.Interval1m}
+	day := chartapi.Series{Market: "crypto", Venue: "upbit", Symbol: "KRW-BTC", Interval: chartapi.Interval1d}
+	if writes := dbWrites(false); writes(minute) || !writes(day) {
+		t.Fatal("default write mode writes day bars only")
+	}
+	if writes := dbWrites(true); !writes(minute) || !writes(day) {
+		t.Fatal("-write-minutes writes both")
 	}
 }

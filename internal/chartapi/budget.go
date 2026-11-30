@@ -17,10 +17,29 @@ type Budget struct {
 	Sleep func(ctx context.Context, d time.Duration) error
 }
 
+type waitBoundKey struct{}
+
+// WithWaitBound marks ctx with the instant a caller stops waiting for the
+// answer. A fill runs on its own longer deadline (so its writes finish), but
+// Budget.Wait does not sleep on a refusal past this bound: the request then
+// reports rate_limited instead of timing out behind a cooldown.
+func WithWaitBound(ctx context.Context, bound time.Time) context.Context {
+	return context.WithValue(ctx, waitBoundKey{}, bound)
+}
+
+// waitDeadline is the earlier of ctx's deadline and its wait bound.
+func waitDeadline(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Deadline()
+	if bound, has := ctx.Value(waitBoundKey{}).(time.Time); has && (!ok || bound.Before(deadline)) {
+		return bound, true
+	}
+	return deadline, ok
+}
+
 // Wait takes one request slot for key. A refusal waits for its RetryAfter and
-// tries again, unless the wait would pass the context deadline: then it
-// returns the refusal at once, so a request answers not_collected instead of
-// sleeping past its latency bound.
+// tries again, unless the wait would pass the context deadline or its wait
+// bound (WithWaitBound): then it returns the refusal at once, so a request
+// answers rate_limited instead of sleeping past its latency bound.
 func (b *Budget) Wait(ctx context.Context, key ratebudget.Key) error {
 	for {
 		err := b.Limiter.Acquire(key)
@@ -35,7 +54,7 @@ func (b *Budget) Wait(ctx context.Context, key ratebudget.Key) error {
 		if wait <= 0 {
 			wait = 10 * time.Millisecond
 		}
-		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
+		if deadline, ok := waitDeadline(ctx); ok && time.Until(deadline) < wait {
 			return err
 		}
 		if err := b.sleep(ctx, wait); err != nil {
