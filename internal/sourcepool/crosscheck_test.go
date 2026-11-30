@@ -38,9 +38,9 @@ func TestCrossCheckRotatesAndDemotesAfterRepeatedMismatches(t *testing.T) {
 			sampled = append(sampled, sample.Item.Symbol+"/"+sample.Candidate)
 		}
 	}
-	// The sample walks the item list and alternates candidates (KB sorts
-	// before KIWOOM in neither list: candidates keep configured order).
-	if !strings.HasPrefix(strings.Join(sampled, " "), "000001/KIWOOM 000002/KB 000003/KIWOOM 000004/KB") {
+	// Candidates alternate in configured order and each walks the items on
+	// its own cursor.
+	if !strings.HasPrefix(strings.Join(sampled, " "), "000001/KIWOOM 000001/KB 000002/KIWOOM 000002/KB") {
 		t.Fatalf("sample order %v does not rotate items and candidates", sampled)
 	}
 	if gate.Admitted(bad, PoolKRXRegular) {

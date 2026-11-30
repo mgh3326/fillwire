@@ -8,6 +8,7 @@ package kissource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -42,9 +43,36 @@ var _ sourcepool.Source = (*Source)(nil)
 // Name implements sourcepool.Source.
 func (s *Source) Name() string { return sourcepool.SourceKIS }
 
-// Host implements sourcepool.Source. The reference reads the live host only:
-// a paper-host KIS reader must not judge other sources or serve a pool.
-func (s *Source) Host() sourcepool.Host { return sourcepool.HostLive }
+// HostReporter is a Reader that knows the KIS host it sends to. A
+// *marketminute.Client is read directly; any other Reader must implement
+// this to count as live.
+type HostReporter interface {
+	KISHost() string
+}
+
+// ErrNotLive reports a KIS reader that is not pinned to the live host.
+var ErrNotLive = errors.New("kissource: the KIS reader is not pinned to the live host")
+
+// Host implements sourcepool.Source from the reader's effective destination:
+// live only when it is marketminute.DefaultHost. A paper-host reader, a
+// loopback test host, or a reader that cannot say where it sends is mock,
+// so the gate neither admits it nor accepts it as the reference.
+func (s *Source) Host() sourcepool.Host {
+	host := ""
+	switch reader := s.Reader.(type) {
+	case *marketminute.Client:
+		host = reader.Host
+		if host == "" {
+			host = marketminute.DefaultHost
+		}
+	case HostReporter:
+		host = reader.KISHost()
+	}
+	if host == marketminute.DefaultHost {
+		return sourcepool.HostLive
+	}
+	return sourcepool.HostMock
+}
 
 // Pools implements sourcepool.Source: KIS serves every pool.
 func (s *Source) Pools() []sourcepool.Pool { return sourcepool.Pools() }
@@ -101,23 +129,25 @@ const (
 	overseasPage = 120
 )
 
-// incomplete reports a KIS read that cannot cover the item: the domestic TR
-// reads today only, and a full trailing page whose oldest row starts after
-// From was cut short.
+// incomplete reports a KIS read that cannot establish it covered the item.
+// The reader only ever fetches the latest trailing page, so coverage is
+// proven one of two ways: the page reaches back to From, or the page is
+// short (KIS had nothing older) and the window lies in the session the page
+// was read in. The domestic TR reads today only, so a KR window from an
+// earlier day is never covered. Every other case, a historical window in
+// particular, is incomplete and goes to another source.
 func incomplete(item sourcepool.Item, rows []marketminute.FrameRow, observedBefore time.Time) bool {
-	page := overseasPage
-	if item.Pool.Market() == "kr" {
-		page = domesticPage
-		today := observedBefore.In(kst.Zone)
-		if item.From.Before(time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, kst.Zone)) {
-			return true
-		}
+	market := item.Pool.Market()
+	sameSession := marketminute.SessionDate(market, item.From).Equal(marketminute.SessionDate(market, observedBefore))
+	if market == "kr" && !sameSession {
+		return true
 	}
-	if len(rows) < page {
-		return false
+	page := overseasPage
+	if market == "kr" {
+		page = domesticPage
 	}
 	local := kst.Zone
-	if item.Pool.Market() == "us" && item.Pool != sourcepool.PoolUSDay {
+	if market == "us" && item.Pool != sourcepool.PoolUSDay {
 		local = marketminute.Eastern
 	}
 	var oldest time.Time
@@ -130,7 +160,10 @@ func incomplete(item sourcepool.Item, rows []marketminute.FrameRow, observedBefo
 			oldest = start
 		}
 	}
-	return !oldest.IsZero() && oldest.After(item.From)
+	if !oldest.IsZero() && !oldest.After(item.From) {
+		return false
+	}
+	return !(len(rows) < page && sameSession)
 }
 
 // Fetch implements sourcepool.Source. KIS returns its trailing page (today
@@ -139,6 +172,9 @@ func incomplete(item sourcepool.Item, rows []marketminute.FrameRow, observedBefo
 func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
 	if s.Reader == nil || s.Calendar == nil {
 		return sourcepool.Result{Err: fmt.Errorf("%w: KIS source needs a reader and a calendar", sourcepool.ErrConfig), Local: true}
+	}
+	if s.Host() != sourcepool.HostLive {
+		return sourcepool.Result{Err: ErrNotLive, Local: true}
 	}
 	clock := s.Clock
 	if clock == nil {

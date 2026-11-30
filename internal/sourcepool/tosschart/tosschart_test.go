@@ -109,3 +109,27 @@ func TestRefusedSymbolsAndDisabledSourceSendNothing(t *testing.T) {
 		t.Fatal("a refused read took a token")
 	}
 }
+
+func TestAWindowEndingInsideAMinuteStillReadsThatMinutesBar(t *testing.T) {
+	var befores []string
+	source, _ := New(Source{Enabled: true, Calendar: calendar(t), MaxPages: 1, Token: func(context.Context) (string, error) { return "t", nil },
+		Clock: func() time.Time { return time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC) },
+		HTTP: &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
+			befores = append(befores, request.URL.Query().Get("before"))
+			body := `{"result":{"candles":[{"timestamp":"2026-11-30T20:01:00Z","openPrice":"1","highPrice":"1","lowPrice":"1","closePrice":"1","volume":"1","currency":"USD"}],"nextBefore":null}}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader([]byte(body))), Request: request}, nil
+		})}})
+	// The bar starting 20:00 UTC (15:00 ET) belongs to a window ending 20:00:30.
+	item := sourcepool.Item{Pool: sourcepool.PoolUSRegular, Symbol: "AAPL", Venue: "NASD",
+		From: time.Date(2026, 11, 30, 19, 0, 0, 0, time.UTC), To: time.Date(2026, 11, 30, 20, 0, 30, 0, time.UTC)}
+	result := source.Fetch(context.Background(), item)
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if befores[0] != "2026-11-30T20:01:00Z" {
+		t.Fatalf("before = %q, want the cursor rounded up to 20:01", befores[0])
+	}
+	if len(result.Bars) != 1 || !result.Bars[0].TimeUTC.Equal(time.Date(2026, 11, 30, 20, 0, 0, 0, time.UTC)) {
+		t.Fatalf("bars %+v, want the 20:00 bar", result.Bars)
+	}
+}

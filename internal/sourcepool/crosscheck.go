@@ -85,9 +85,10 @@ type CrossSample struct {
 }
 
 // CrossChecker keeps comparing the non-reference sources with KIS on a small
-// rotating sample. Each Check takes the next SampleSize items of the list and
-// pairs each with the next admitted candidate in turn, so over successive
-// checks every item and every candidate is sampled. A sample mismatches when
+// rotating sample. Each Check takes SampleSize samples; each sample goes to
+// the next admitted candidate in turn, and each candidate takes the next item
+// on its own cursor, so over successive checks every item/candidate pair is
+// sampled. A sample mismatches when
 // an overlapping minute differs or a KIS minute is missing at the candidate.
 // A candidate whose samples mismatch DemoteAfter times in a row is demoted
 // from the pool for the rest of the process. A read error, or a window where
@@ -106,7 +107,7 @@ type CrossChecker struct {
 	Logger      *slog.Logger
 
 	mu       sync.Mutex
-	itemNext map[Pool]int
+	itemNext map[string]int
 	candNext map[Pool]int
 	streak   map[string]int
 }
@@ -139,7 +140,7 @@ func (c *CrossChecker) Check(ctx context.Context, pool Pool, items []Item) ([]Cr
 
 	c.mu.Lock()
 	if c.itemNext == nil {
-		c.itemNext, c.candNext, c.streak = map[Pool]int{}, map[Pool]int{}, map[string]int{}
+		c.itemNext, c.candNext, c.streak = map[string]int{}, map[Pool]int{}, map[string]int{}
 	}
 	type pair struct {
 		item      Item
@@ -147,10 +148,13 @@ func (c *CrossChecker) Check(ctx context.Context, pool Pool, items []Item) ([]Cr
 	}
 	pairs := make([]pair, 0, sampleSize)
 	for range sampleSize {
-		item := items[c.itemNext[pool]%len(items)]
+		// Each candidate walks the item list on its own cursor, so every
+		// item/candidate pair is sampled whatever the two lengths are.
 		candidate := candidates[c.candNext[pool]%len(candidates)]
-		c.itemNext[pool]++
 		c.candNext[pool]++
+		cursor := gateKey(candidate.Name(), pool)
+		item := items[c.itemNext[cursor]%len(items)]
+		c.itemNext[cursor]++
 		pairs = append(pairs, pair{item: item, candidate: candidate})
 	}
 	c.mu.Unlock()

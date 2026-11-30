@@ -44,6 +44,9 @@ func (staticTokens) Reject(context.Context, string)        {}
 // Kiwoom and KB fixtures carry.
 type kisReader struct{}
 
+// KISHost says the fixture reader stands for the live host.
+func (kisReader) KISHost() string { return marketminute.DefaultHost }
+
 func (kisReader) Fetch(context.Context, marketminute.Target) marketminute.FetchResult {
 	s := func(v string) *string { return &v }
 	return marketminute.FetchResult{StatusCode: 200, Rows: []marketminute.FrameRow{

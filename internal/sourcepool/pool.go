@@ -75,6 +75,24 @@ func (p Pool) AcceptsVenue(venue string) bool {
 	}
 }
 
+// AcceptsSegment reports whether a bar's session segment belongs to the pool.
+// A regular-session venue code also labels extended hours (KRX_AFTER,
+// US_PRE, US_POST), and those bars are not the pool's.
+func (p Pool) AcceptsSegment(segment string) bool {
+	switch p {
+	case PoolKRXRegular:
+		return segment == marketminute.SegmentKRXRegular
+	case PoolNXT:
+		return segment == marketminute.SegmentNXTPre || segment == marketminute.SegmentNXTOverlap || segment == marketminute.SegmentNXTPost
+	case PoolUSRegular:
+		return segment == marketminute.SegmentUSRegular
+	case PoolUSDay:
+		return segment == marketminute.SegmentUSDay
+	default:
+		return false
+	}
+}
+
 // Source labels written into Bar.Source. KIS keeps marketminute.Source so the
 // rows it writes through the pool are byte-identical to the shadow poller's.
 const (

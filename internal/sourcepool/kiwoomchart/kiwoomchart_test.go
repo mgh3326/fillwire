@@ -16,6 +16,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/sourcepool/guard"
 )
@@ -304,3 +305,73 @@ func TestPageLimitWithMoreToReadIsIncomplete(t *testing.T) {
 		t.Fatal("a page reaching the window start was marked Incomplete")
 	}
 }
+
+// fakeClock is a limiter clock the test sleep moves.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *fakeClock) sleep(_ context.Context, d time.Duration) error {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+	return nil
+}
+
+// passingReport builds a passing gate report for Kiwoom in the KRX pool.
+func passingReport() sourcepool.Report {
+	var reference, candidate []marketminute.Bar
+	for index := range sourcepool.DefaultMinOverlap {
+		bar := marketminute.Bar{TimeUTC: at(9, index, 0).UTC(), Symbol: "005930", Venue: "KRX", Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+		reference = append(reference, bar)
+		candidate = append(candidate, bar)
+	}
+	return sourcepool.Compare(sourcepool.SourceKiwoom, sourcepool.HostLive, sourcepool.PoolKRXRegular, reference, candidate, 0)
+}
+
+type liveKIS struct{ sourcepool.Source }
+
+func (liveKIS) Name() string             { return sourcepool.SourceKIS }
+func (liveKIS) Host() sourcepool.Host    { return sourcepool.HostLive }
+func (liveKIS) Pools() []sourcepool.Pool { return nil }
+
+func TestEveryContinuationPageWaitsForItsOwnSlot(t *testing.T) {
+	rec := &recorder{answer: func(*http.Request) *http.Response {
+		response := jsonResponse(200, fixture(t, "ka10080_minute.json"))
+		response.Header.Set("cont-yn", "Y")
+		response.Header.Set("next-key", "k")
+		return response
+	}}
+	clock := &fakeClock{now: at(9, 4, 15)}
+	source := &Source{Enabled: true, Tokens: &tokens{}, HTTP: rec.client(), Calendar: calendar(t), MaxPages: 3, Clock: clock.Now}
+	limiter, err := sourcepool.NewLimiter([]sourcepool.Source{source}, ratebudget.Config{ResearchShare: 1, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := sourcepool.NewGate([]sourcepool.GateEntry{{Source: sourcepool.SourceKiwoom, Pool: sourcepool.PoolKRXRegular, State: sourcepool.GatePassed, Report: "r"}},
+		[]sourcepool.Source{liveKIS{}, source}, func(string) (sourcepool.Report, error) { return passingReport(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slept time.Duration
+	runner := &sourcepool.Runner{Gate: gate, Limiter: limiter, Sources: []sourcepool.Source{source}, Sink: discard{}, Sleep: func(ctx context.Context, d time.Duration) error {
+		slept += d
+		return clock.sleep(ctx, d)
+	}}
+	early := item()
+	early.From = at(8, 0, 0).UTC() // three pages are needed
+	if _, err := runner.Run(context.Background(), sourcepool.PoolKRXRegular, []sourcepool.Item{early}); err != nil {
+		t.Fatal(err)
+	}
+	// The default per-TR budget is 0.5/s with burst 1: pages two and three
+	// each wait two seconds.
+	if len(rec.requests) != 3 || slept < 4*time.Second {
+		t.Fatalf("%d chart requests after waiting %s; want 3 requests paced 2 s apart", len(rec.requests), slept)
+	}
+}
+
+type discard struct{}
+
+func (discard) Write(context.Context, marketminute.Bar) error { return nil }

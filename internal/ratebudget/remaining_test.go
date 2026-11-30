@@ -83,3 +83,20 @@ func TestRemainingRefusesAnUnknownKey(t *testing.T) {
 		t.Fatalf("Remaining(unknown) err = %v, want ErrUnknownKey", err)
 	}
 }
+
+func TestReleaseFreesAProbeWithoutCountingAFailure(t *testing.T) {
+	clock := newTestClock()
+	l := newLimiter(t, clock, 1, ratebudget.Limit{Rate: 100, Burst: 100},
+		ratebudget.Endpoint{Name: testQuote, Limit: ratebudget.Limit{Rate: 100, Burst: 100}},
+		ratebudget.Endpoint{Name: testCandles, Limit: ratebudget.Limit{Rate: 100, Burst: 100}},
+		ratebudget.Endpoint{Name: testDaily, Limit: ratebudget.Limit{Rate: 100, Burst: 100}})
+	for range 5 {
+		l.Observe(quoteKey(), ratebudget.Outcome{StatusCode: 503})
+	}
+	clock.advance(31 * time.Second)
+	mustAcquire(t, l, quoteKey()) // the probe
+	mustRefuse(t, l.Acquire(quoteKey()), ratebudget.CodeCircuitOpen)
+	l.Release(quoteKey())
+	mustAcquire(t, l, quoteKey()) // a fresh probe, not a reopened circuit
+	l.Release(ratebudget.Key{Provider: "nobody"})
+}

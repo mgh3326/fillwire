@@ -50,7 +50,10 @@ type Report struct {
 	GeneratedAt time.Time `json:"generated_at"`
 	Symbols     []string  `json:"symbols"`
 	MinOverlap  int       `json:"min_overlap"`
-	// ReferenceBars and CandidateBars count closed bars each source returned.
+	// ReferenceBars and CandidateBars count the distinct closed minutes
+	// (venue, symbol, start) each source returned; a minute read twice counts
+	// once, and DuplicateConflicts counts minutes read twice with different
+	// values, which fails the run.
 	ReferenceBars int `json:"reference_bars"`
 	CandidateBars int `json:"candidate_bars"`
 	// Overlap counts minutes both returned; Matched of them agree.
@@ -62,10 +65,11 @@ type Report struct {
 	MissingAtCandidate int `json:"missing_at_candidate"`
 	// Coverage is Matched / ReferenceBars: the share of KIS's confirmed
 	// minutes the candidate reproduced exactly (decision §9 quality measure).
-	Coverage         float64    `json:"coverage"`
-	ExtraAtCandidate int        `json:"extra_at_candidate"`
-	MismatchCount    int        `json:"mismatch_count"`
-	Mismatches       []Mismatch `json:"mismatches,omitempty"`
+	Coverage           float64    `json:"coverage"`
+	ExtraAtCandidate   int        `json:"extra_at_candidate"`
+	DuplicateConflicts int        `json:"duplicate_conflicts"`
+	MismatchCount      int        `json:"mismatch_count"`
+	Mismatches         []Mismatch `json:"mismatches,omitempty"`
 	// OffsetHint is set when the candidate matches KIS after moving every
 	// candidate bar by one minute: its timestamp is the other bar edge.
 	OffsetHint  string   `json:"offset_hint,omitempty"`
@@ -86,7 +90,6 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 	report := Report{
 		Version: ReportVersion, Source: source, Host: host, Pool: pool, Reference: ReferenceSource,
 		Tolerance: Tolerance, MinOverlap: minOverlap,
-		ReferenceBars: len(reference), CandidateBars: len(candidate),
 	}
 	symbols := map[string]bool{}
 	for _, bar := range reference {
@@ -98,6 +101,8 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 	sort.Strings(report.Symbols)
 
 	tally := compareShifted(reference, candidate, 0)
+	report.ReferenceBars, report.CandidateBars = tally.references, tally.candidates
+	report.DuplicateConflicts = tally.conflicts
 	report.Overlap, report.Matched = tally.overlap, tally.matched
 	report.MissingAtCandidate, report.ExtraAtCandidate = tally.missing, tally.extra
 	report.MismatchCount = len(tally.mismatches)
@@ -119,6 +124,9 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 	if report.MissingAtCandidate > 0 {
 		report.Reasons = append(report.Reasons, fmt.Sprintf("%d KIS minutes are missing at the candidate", report.MissingAtCandidate))
 	}
+	if report.DuplicateConflicts > 0 {
+		report.Reasons = append(report.Reasons, fmt.Sprintf("%d minutes were read twice with different values", report.DuplicateConflicts))
+	}
 	if len(report.Reasons) == 0 {
 		report.Verdict = VerdictPass
 		return report
@@ -126,7 +134,7 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 	report.Verdict = VerdictFail
 	for _, shift := range []time.Duration{-time.Minute, time.Minute} {
 		moved := compareShifted(reference, candidate, shift)
-		if moved.overlap >= minOverlap && len(moved.mismatches) == 0 && moved.matched > tally.matched {
+		if moved.overlap >= minOverlap && len(moved.mismatches) == 0 && moved.conflicts == 0 && moved.matched > tally.matched {
 			report.OffsetHint = fmt.Sprintf("candidate matches KIS when its bars move by %s: its timestamp names the other edge of the minute", shift)
 		}
 	}
@@ -134,24 +142,45 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 }
 
 type tally struct {
+	references, candidates           int
 	overlap, matched, missing, extra int
+	conflicts                        int
 	mismatches                       []Mismatch
 }
 
-func barKey(symbol string, at time.Time) string { return symbol + "|" + at.UTC().Format(time.RFC3339) }
+func barKey(bar marketminute.Bar, at time.Time) string {
+	return bar.Venue + "|" + bar.Symbol + "|" + at.UTC().Format(time.RFC3339)
+}
+
+// distinct keys bars by venue, symbol and start (after shift), so repeated
+// or overlapping windows count each minute once. Two different bars for one
+// minute are a conflict.
+func distinct(bars []marketminute.Bar, shift time.Duration) (map[string]marketminute.Bar, []string, int) {
+	byKey := make(map[string]marketminute.Bar, len(bars))
+	order := make([]string, 0, len(bars))
+	conflicts := 0
+	for _, bar := range bars {
+		bar.TimeUTC = bar.TimeUTC.Add(shift)
+		key := barKey(bar, bar.TimeUTC)
+		if previous, seen := byKey[key]; seen {
+			if !SameOHLCV(previous, bar) {
+				conflicts++
+			}
+			continue
+		}
+		byKey[key] = bar
+		order = append(order, key)
+	}
+	return byKey, order, conflicts
+}
 
 func compareShifted(reference, candidate []marketminute.Bar, shift time.Duration) tally {
-	byKey := make(map[string]marketminute.Bar, len(candidate))
-	for _, bar := range candidate {
-		bar.TimeUTC = bar.TimeUTC.Add(shift)
-		byKey[barKey(bar.Symbol, bar.TimeUTC)] = bar
-	}
-	result := tally{}
-	seen := make(map[string]bool, len(reference))
-	for _, ref := range reference {
-		key := barKey(ref.Symbol, ref.TimeUTC)
-		seen[key] = true
-		other, ok := byKey[key]
+	refs, refOrder, refConflicts := distinct(reference, 0)
+	cands, _, candConflicts := distinct(candidate, shift)
+	result := tally{references: len(refs), candidates: len(cands), conflicts: refConflicts + candConflicts}
+	for _, key := range refOrder {
+		ref := refs[key]
+		other, ok := cands[key]
 		if !ok {
 			result.missing++
 			continue
@@ -167,8 +196,8 @@ func compareShifted(reference, candidate []marketminute.Bar, shift time.Duration
 			Fields: fields, Reference: ref.Row(), Candidate: other.Row(),
 		})
 	}
-	for key := range byKey {
-		if !seen[key] {
+	for key := range cands {
+		if _, ok := refs[key]; !ok {
 			result.extra++
 		}
 	}
@@ -293,7 +322,7 @@ func (r Report) backs(source string, host Host, pool Pool) error {
 		return fmt.Errorf("the verdict is %q", r.Verdict)
 	case r.MinOverlap < DefaultMinOverlap || r.Overlap < r.MinOverlap:
 		return fmt.Errorf("overlap %d (minimum %d) is too small to prove equivalence", r.Overlap, r.MinOverlap)
-	case r.MismatchCount != 0 || r.MissingAtCandidate != 0 || r.Matched != r.Overlap:
+	case r.MismatchCount != 0 || r.MissingAtCandidate != 0 || r.DuplicateConflicts != 0 || r.Matched != r.Overlap:
 		return fmt.Errorf("the report records differences")
 	}
 	return nil

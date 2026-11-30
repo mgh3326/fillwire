@@ -2,6 +2,7 @@ package kissource
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,6 +15,9 @@ type reader func(marketminute.Target) marketminute.FetchResult
 func (r reader) Fetch(_ context.Context, target marketminute.Target) marketminute.FetchResult {
 	return r(target)
 }
+
+// KISHost makes the test reader stand for the live host.
+func (reader) KISHost() string { return marketminute.DefaultHost }
 
 func TestFetchKeepsKISRowsInsideTheWindowAndMarksLocalFailures(t *testing.T) {
 	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
@@ -79,5 +83,70 @@ func TestFetchMarksWindowsTheTrailingPageCannotCover(t *testing.T) {
 		if got := source.Fetch(context.Background(), item).Incomplete; got != tc.want {
 			t.Errorf("%s: Incomplete = %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+func TestHostComesFromTheReadersDestination(t *testing.T) {
+	cases := map[string]struct {
+		reader marketminute.Reader
+		want   sourcepool.Host
+	}{
+		"live client":           {&marketminute.Client{}, sourcepool.HostLive},
+		"explicit live client":  {&marketminute.Client{Host: marketminute.DefaultHost}, sourcepool.HostLive},
+		"paper client":          {&marketminute.Client{Host: marketminute.MockHost}, sourcepool.HostMock},
+		"loopback client":       {&marketminute.Client{Host: "http://127.0.0.1:9"}, sourcepool.HostMock},
+		"reader without a host": {silentReader{}, sourcepool.HostMock},
+	}
+	for name, tc := range cases {
+		source := &Source{Reader: tc.reader}
+		if got := source.Host(); got != tc.want {
+			t.Errorf("%s: Host = %s, want %s", name, got, tc.want)
+		}
+	}
+	paper := &Source{Reader: &marketminute.Client{Host: marketminute.MockHost}}
+	gate, err := sourcepool.NewGate(nil, []sourcepool.Source{paper}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gate.Admitted(paper, sourcepool.PoolKRXRegular) {
+		t.Fatal("a paper-host KIS reader was admitted as the reference")
+	}
+	calendar, _ := marketminute.LoadCalendar([]byte(`{}`))
+	paper.Calendar = calendar
+	item := sourcepool.Item{Pool: sourcepool.PoolKRXRegular, Symbol: "005930", Venue: "KRX", From: time.Unix(0, 0), To: time.Unix(60, 0)}
+	if result := paper.Fetch(context.Background(), item); !errors.Is(result.Err, ErrNotLive) {
+		t.Fatalf("a paper-host Fetch: %+v", result)
+	}
+}
+
+type silentReader struct{}
+
+func (silentReader) Fetch(context.Context, marketminute.Target) marketminute.FetchResult {
+	return marketminute.FetchResult{}
+}
+
+func TestAHistoricalUSWindowAShortTrailingPageCannotProveIsIncomplete(t *testing.T) {
+	calendar, _ := marketminute.LoadCalendar([]byte(`{}`))
+	s := func(v string) *string { return &v }
+	now := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC) // 10:00 ET Monday
+	// Today's short page: 20 rows from 09:40 ET.
+	rows := make([]marketminute.FrameRow, 20)
+	for index := range rows {
+		label := time.Date(2026, 11, 30, 9, 40+index, 0, 0, marketminute.Eastern).Format("2006-01-02 15:04")
+		rows[index] = marketminute.FrameRow{DateTime: label, Open: s("1"), High: s("1"), Low: s("1"), Close: s("1"), Volume: s("1"), Value: s("1")}
+	}
+	source := &Source{Calendar: calendar, Clock: func() time.Time { return now },
+		Reader: reader(func(marketminute.Target) marketminute.FetchResult {
+			return marketminute.FetchResult{StatusCode: 200, Rows: rows}
+		})}
+	friday := sourcepool.Item{Pool: sourcepool.PoolUSRegular, Symbol: "AAPL", Venue: "NASD",
+		From: time.Date(2026, 11, 27, 14, 30, 0, 0, time.UTC), To: time.Date(2026, 11, 27, 21, 0, 0, 0, time.UTC)}
+	if result := source.Fetch(context.Background(), friday); !result.Incomplete || len(result.Bars) != 0 {
+		t.Fatalf("a Friday backfill from Monday's short page: %+v", result)
+	}
+	today := sourcepool.Item{Pool: sourcepool.PoolUSRegular, Symbol: "AAPL", Venue: "NASD",
+		From: time.Date(2026, 11, 30, 14, 30, 0, 0, time.UTC), To: now}
+	if result := source.Fetch(context.Background(), today); result.Incomplete {
+		t.Fatalf("today's window from a short page is complete: %+v", result)
 	}
 }

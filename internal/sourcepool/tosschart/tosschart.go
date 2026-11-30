@@ -143,9 +143,15 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	if maxPages <= 0 {
 		maxPages = 3
 	}
-	// before is inclusive and names a bar END: the last bar of the window
-	// ends at To.
-	before := item.To.UTC().Format(time.RFC3339)
+	// before is inclusive and names a bar END. A bar starting before To
+	// ends at most at To rounded up to the minute, so a To inside a minute
+	// still reaches that minute's bar; BuildBars then filters the starts
+	// against the original window.
+	end := item.To.UTC()
+	if rounded := end.Truncate(time.Minute); !rounded.Equal(end) {
+		end = rounded.Add(time.Minute)
+	}
+	before := end.Format(time.RFC3339)
 	var rows []sourcepool.Row
 	var last sourcepool.Result
 	covered := false
@@ -170,7 +176,18 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	return last
 }
 
+// get sends one candles request under its own ratebudget slot: every page
+// of a read is paced and observed on its own.
 func (s *Source) get(ctx context.Context, symbol, before string) ([]sourcepool.Row, string, sourcepool.Result) {
+	if err := sourcepool.AcquireRequest(ctx); err != nil {
+		return nil, "", sourcepool.Result{Err: err, Local: true}
+	}
+	rows, next, result := s.send(ctx, symbol, before)
+	sourcepool.ObserveRequest(ctx, result)
+	return rows, next, result
+}
+
+func (s *Source) send(ctx context.Context, symbol, before string) ([]sourcepool.Row, string, sourcepool.Result) {
 	token, err := s.Token(ctx)
 	if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
 		return nil, "", sourcepool.Result{Err: ErrTokenUnavailable, Local: true}
@@ -187,7 +204,7 @@ func (s *Source) get(ctx context.Context, symbol, before string) ([]sourcepool.R
 			return nil, "", sourcepool.Result{Err: err, Local: true}
 		}
 		if ctx.Err() != nil {
-			return nil, "", sourcepool.Result{Err: ctx.Err()}
+			return nil, "", sourcepool.Result{Err: ctx.Err(), Local: true}
 		}
 		return nil, "", sourcepool.Result{Err: ErrRefused}
 	}

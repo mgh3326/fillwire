@@ -42,7 +42,7 @@ never reaches the transport.
 
 | Source | Package | Host | Pools | Read | Label | Default budget |
 |---|---|---|---|---|---|---|
-| KIS (reference) | `kissource` | live only | all four | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
+| KIS (reference) | `kissource` | live only (derived from the reader's host) | all four | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular` | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
 | KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560), token `POST /oauth2/token` | taken as start, **unverified** | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (**mock**) | `krx_regular`, `nxt` | `POST /krstock/quote/v1/period`, `gubun=5` | taken as start, **unverified** | 1/s |
@@ -111,13 +111,27 @@ the adapter refuses every minute read until `MinuteTimeField` names the field
 an operator saw in a mock answer. Until a gate run passes and the operator
 records it, NH serves no pool.
 
+### KIS: the live reference, and what its trailing page proves
+
+`kissource.Source.Host` is derived from the reader: live only when the reader
+is a `marketminute.Client` on `marketminute.DefaultHost` (or a reader that
+reports that host through `KISHost()`). A paper-host or loopback reader is
+mock, is not admitted, cannot be an equivalence reference, and its `Fetch`
+refuses. The reader only reads the latest trailing page, so a read is
+complete only when that page reaches back to the window start, or is short
+and the window is in the session the page was read in. Every historical
+window that cannot be proven that way, and any KR window before today, is
+`Incomplete` and moves to another source.
+
 ### Toss: US regular only
 
 `tosschart.New` refuses every pool but `us_regular`, and `Fetch` refuses a KR
 item. Toss's 1m `timestamp` is the bar end (auto_trader
 `dto.TossMinuteCandle`), so the bar start is one minute earlier. The US day
 pool is not declared: whether Toss candles separate the day-market venue is
-not established. Prices are read with `adjusted=false`.
+not established. Prices are read with `adjusted=false`. A window ending inside a minute rounds
+the first `before` cursor up to the next minute, so that minute's closed bar
+is read.
 
 ## Equivalence gate
 
@@ -138,6 +152,10 @@ pool = "krx_regular"
 state = "passed"            # or "unverified" (the default)
 report = "/var/lib/fillwire/sourcepool/KIWOOM-krx_regular.json"
 ```
+
+A minute is counted once per venue, symbol and start, however many items
+read it; two different values for one minute (`duplicate_conflicts`) fail
+the run, so repeated windows cannot inflate the overlap.
 
 **Tolerance** (stated in every report as `tolerance`): closed one-minute
 bars, unadjusted prices; volume exact; open, high, low and close the same
@@ -169,8 +187,13 @@ file is the evidence an operator reviews before writing `passed`.
 - takes the admitted sources (KIS first);
 - weighs each by `ratebudget.Limiter.Remaining`: tokens left plus refill over
   30 s; a closed or circuit-open key weighs zero;
+- refuses two items of one venue and symbol whose windows overlap;
 - splits the items into contiguous shares by largest remainder
   (deterministic) and runs one goroutine per source;
+- charges the ratebudget per HTTP request, not per item: an adapter takes a
+  slot with `sourcepool.AcquireRequest` and reports it with
+  `ObserveRequest` for every request, continuation pages and token retries
+  included, so a paged Kiwoom read keeps the 2 s pace;
 - bounds each read by `SlowAfter` (20 s) and ratebudget waits by `MaxWait`
   (30 s). On an error, a slow read, an open circuit, an exhausted budget,
   bars outside the item, or a read that could not reach back to the window
@@ -181,6 +204,13 @@ file is the evidence an operator reviews before writing `passed`.
   weight, so it gets work and the probe can close the circuit;
 - drops a slow source's late answer, so a minute is written once, from the
   source that served it, and stamps every bar's `source` with that source;
+- drops bars outside the pool's session segments (`krx_regular`:
+  KRX_REGULAR; `nxt`: NXT_PRE/OVERLAP/POST; `us_regular`: US_REGULAR;
+  `us_day`: US_DAY), so extended hours of a regular-session venue never land
+  in a regular pool;
+- records a caller cancellation as nothing: the held slot is released (a
+  reserved half-open probe is freed with `ratebudget.Limiter.Release`) and
+  the endpoint's health is untouched;
 - writes bars to the sink in item order after each wave, and reports items
   no source could serve.
 
@@ -190,8 +220,9 @@ item per local day.
 ## Continuous cross-check
 
 `CrossChecker.Check(ctx, pool, items)` reads `SampleSize` items (default 2)
-from KIS and from one other admitted source, rotating through the item list
-and the candidates on successive calls. Each sample is counted in
+from KIS and from one other admitted source. Candidates take turns, and each
+candidate walks the item list on its own cursor, so every item/candidate pair
+is sampled over successive calls. Each sample is counted in
 `sourcepool_crosscheck_samples_total{source,pool,result}` (`match`,
 `mismatch`, `error`) and mismatches are logged with the first differing
 minute and fields. `DemoteAfter` (default 3) mismatching samples in a row

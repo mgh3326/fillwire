@@ -45,3 +45,18 @@ func (l *Limiter) Remaining(k Key) (Remaining, error) {
 	}
 	return Remaining{Tokens: tokens, Rate: rate}, nil
 }
+
+// Release returns a slot taken by Acquire whose request produced no broker
+// outcome, because the caller cancelled it. A half-open probe it reserved is
+// freed for the next caller, and nothing counts against the endpoint's
+// health. The token is not refunded: the request may have reached the broker.
+// A key New did not configure is ignored.
+func (l *Limiter) Release(k Key) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ep, _, err := l.lookup(k)
+	if err != nil {
+		return
+	}
+	ep.breaker.abandonProbe()
+}

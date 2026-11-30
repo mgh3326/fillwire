@@ -282,22 +282,31 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
 		request.Header.Set("Content-Type", "application/json")
+		// Every request, a token retry included, takes its own slot.
+		if err := sourcepool.AcquireRequest(ctx); err != nil {
+			return nil, sourcepool.Result{Err: err, Local: true}
+		}
 		response, err := guard.Do(s.HTTP, request, chartTarget)
 		if err != nil {
-			if errors.Is(err, guard.ErrRefused) {
-				return nil, sourcepool.Result{Err: err, Local: true}
+			failed := sourcepool.Result{Err: ErrRefused}
+			switch {
+			case errors.Is(err, guard.ErrRefused):
+				failed = sourcepool.Result{Err: err, Local: true}
+			case ctx.Err() != nil:
+				failed = sourcepool.Result{Err: ctx.Err(), Local: true}
 			}
-			if ctx.Err() != nil {
-				return nil, sourcepool.Result{Err: ctx.Err()}
-			}
-			return nil, sourcepool.Result{Err: ErrRefused}
+			sourcepool.ObserveRequest(ctx, failed)
+			return nil, failed
 		}
 		if response.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			response.Body.Close()
+			sourcepool.ObserveRequest(ctx, sourcepool.Result{StatusCode: response.StatusCode, Local: true})
 			s.Tokens.Reject(ctx, token)
 			continue
 		}
-		return decode(response)
+		rows, result := decode(response)
+		sourcepool.ObserveRequest(ctx, result)
+		return rows, result
 	}
 	return nil, sourcepool.Result{Err: ErrTokenUnavailable, Local: true}
 }

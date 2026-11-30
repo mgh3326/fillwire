@@ -96,6 +96,9 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 			return report, err
 		}
 	}
+	if err := refuseOverlaps(items); err != nil {
+		return report, err
+	}
 	healthy := r.admitted(pool)
 	if len(healthy) == 0 {
 		return report, ErrNoSource
@@ -178,6 +181,23 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 	return report, nil
 }
 
+// refuseOverlaps rejects two items of one venue and symbol whose windows
+// overlap: each would write the shared minutes, possibly from different
+// sources.
+func refuseOverlaps(items []Item) error {
+	byInstrument := map[string][]Item{}
+	for _, item := range items {
+		key := item.Venue + "|" + item.Symbol
+		for _, other := range byInstrument[key] {
+			if item.From.Before(other.To) && other.From.Before(item.To) {
+				return fmt.Errorf("%w: items %s and %s overlap", ErrConfig, other.Key(), item.Key())
+			}
+		}
+		byInstrument[key] = append(byInstrument[key], item)
+	}
+	return nil
+}
+
 func (r *Runner) admitted(pool Pool) []Source {
 	var out []Source
 	for _, source := range r.Sources {
@@ -217,41 +237,27 @@ func (r *Runner) fetch(ctx context.Context, source Source, item Item) ([]marketm
 	return bars, failure
 }
 
-// fetchBudgeted is the one read path every caller shares: acquire a
-// ratebudget slot (waiting out rate refusals up to maxWait), run Fetch under
-// a slowAfter deadline on its own goroutine, record the outcome, and check
-// that every bar belongs to the item and names the source.
+// fetchBudgeted is the one read path every caller shares. It takes the first
+// ratebudget slot (waiting out rate refusals up to maxWait) and runs Fetch
+// under a slowAfter deadline on its own goroutine, with a budget handle in
+// its context so every further HTTP request of the read takes and reports
+// its own slot (AcquireRequest, ObserveRequest). It then checks that every
+// bar belongs to the item, drops bars outside the pool's session segments,
+// and stamps the source on each bar.
+//
+// A caller cancellation is never recorded as a broker failure: the held slot
+// is released instead, so cancelled passes cannot open a healthy circuit.
 func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Source, item Item, slowAfter, maxWait time.Duration, sleep func(context.Context, time.Duration) error) ([]marketminute.Bar, string, error) {
 	key, err := source.Key(item)
 	if err != nil {
 		return nil, FailError, err
 	}
-	waited := time.Duration(0)
-	for {
-		err := limiter.Acquire(key)
-		if err == nil {
-			break
-		}
-		var refusal *ratebudget.Refusal
-		if !errors.As(err, &refusal) {
-			return nil, FailError, err
-		}
-		if refusal.Code == ratebudget.CodeCircuitOpen && refusal.RetryAfter > 0 {
-			return nil, FailCircuitOpen, err
-		}
-		wait := max(refusal.RetryAfter, time.Millisecond)
-		if refusal.RetryAfter == 0 {
-			wait = 100 * time.Millisecond
-		}
-		if waited+wait > maxWait {
-			return nil, FailBudget, err
-		}
-		if err := sleep(ctx, wait); err != nil {
-			return nil, FailError, err
-		}
-		waited += wait
+	handle := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep}
+	if err := handle.take(ctx); err != nil {
+		return nil, failureOf(err), err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, slowAfter)
+	handle.prepaid = true
+	callCtx, cancel := context.WithTimeout(withBudget(ctx, handle), slowAfter)
 	defer cancel()
 	done := make(chan Result, 1)
 	go func() { done <- source.Fetch(callCtx, item) }()
@@ -261,29 +267,49 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 	case <-callCtx.Done():
 		// The source may still answer; that answer is dropped so the item
 		// is served once, by whichever source takes it next.
-		limiter.Observe(key, ratebudget.Outcome{Err: context.DeadlineExceeded})
 		if ctx.Err() != nil {
+			handle.finish(Result{}, true)
 			return nil, FailError, ctx.Err()
 		}
+		handle.slow()
 		return nil, FailSlow, context.DeadlineExceeded
 	}
-	if !response.Local {
-		limiter.Observe(key, ratebudget.Outcome{StatusCode: response.StatusCode, Err: response.Err, RetryAfter: response.RetryAfter, RateLimited: response.RateLimited})
+	if ctx.Err() != nil {
+		handle.finish(response, true)
+		return nil, FailError, ctx.Err()
 	}
+	handle.finish(response, false)
 	if response.Err != nil {
-		return nil, FailError, response.Err
+		return nil, failureOf(response.Err), response.Err
 	}
 	if response.Incomplete {
 		return nil, FailIncomplete, ErrIncomplete
 	}
-	for index := range response.Bars {
-		bar := &response.Bars[index]
+	bars := make([]marketminute.Bar, 0, len(response.Bars))
+	for _, bar := range response.Bars {
 		if bar.Symbol != item.Symbol || bar.Venue != item.Venue || bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) {
 			return nil, FailWrongBars, ErrMalformed
 		}
+		if !item.Pool.AcceptsSegment(bar.SessionSegment) {
+			// An extended-hours or unlabelled minute of a regular-session
+			// venue is not this pool's bar.
+			continue
+		}
 		bar.Source = source.Name()
+		bars = append(bars, bar)
 	}
-	return response.Bars, "", nil
+	return bars, "", nil
+}
+
+func failureOf(err error) string {
+	switch {
+	case errors.Is(err, ErrCircuitOpen):
+		return FailCircuitOpen
+	case errors.Is(err, ErrBudgetWait):
+		return FailBudget
+	default:
+		return FailError
+	}
 }
 
 func (r *Runner) slowAfter() time.Duration {

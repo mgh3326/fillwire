@@ -266,17 +266,25 @@ func (s *Source) post(ctx context.Context, apiID string, body map[string]string,
 		if nextKey != "" {
 			request.Header.Set("next-key", nextKey)
 		}
+		// Every chart request, a continuation page or a token retry
+		// included, takes its own ratebudget slot.
+		if err := sourcepool.AcquireRequest(ctx); err != nil {
+			return nil, "", "", sourcepool.Result{Err: err, Local: true}
+		}
 		response, err := guard.Do(s.HTTP, request, chartTarget)
 		if err != nil {
-			if errors.Is(err, guard.ErrRefused) {
-				return nil, "", "", sourcepool.Result{Err: err, Local: true}
+			failed := sourcepool.Result{Err: ErrRefused}
+			switch {
+			case errors.Is(err, guard.ErrRefused):
+				failed = sourcepool.Result{Err: err, Local: true}
+			case ctx.Err() != nil:
+				failed = sourcepool.Result{Err: ctx.Err(), Local: true}
 			}
-			if ctx.Err() != nil {
-				return nil, "", "", sourcepool.Result{Err: ctx.Err()}
-			}
-			return nil, "", "", sourcepool.Result{Err: ErrRefused}
+			sourcepool.ObserveRequest(ctx, failed)
+			return nil, "", "", failed
 		}
 		payload, result := decode(response)
+		sourcepool.ObserveRequest(ctx, result)
 		cont, next := response.Header.Get("cont-yn"), response.Header.Get("next-key")
 		if result.Err != nil {
 			return nil, "", "", result
