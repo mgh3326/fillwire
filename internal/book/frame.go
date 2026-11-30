@@ -115,9 +115,21 @@ func ParseFrame(raw []byte) (Frame, error) {
 	return parseFrame(raw, false)
 }
 
-// ParseNXTFrame parses only the NXT order book, whose depth fields share the
-// KRX offsets. The official KIS sample defines a 65-field record:
+// NXT book record widths. The official KIS sample defines a 65-field record:
 // https://github.com/koreainvestment/open-trading-api/blob/f098dc73cd418042d74f3c09c8dc6b80ee50f6a0/examples_llm/domestic_stock/asking_price_nxt/asking_price_nxt.py
+// Live H0NXASP0 frames (production, 2026-12-01) carry 62 fields per record.
+// Both share the KRX depth offsets for fields 0..44 (symbol, hour, hour
+// class, ten ask and ten bid prices, ten ask and ten bid sizes, total ask
+// and total bid); the trailing fields are not parsed and stay in the raw
+// frame.
+const (
+	nxtBookWidthLive   = 62
+	nxtBookWidthSample = 65
+)
+
+// ParseNXTFrame parses only the NXT order book, whose depth fields share the
+// KRX offsets. Records of 62 (live) or 65 (official sample) fields are
+// accepted; any other width is malformed.
 func ParseNXTFrame(raw []byte) (Frame, error) {
 	return parseFrame(raw, true)
 }
@@ -158,8 +170,8 @@ func parseFrame(raw []byte, nxtOnly bool) (Frame, error) {
 		return Frame{TR: tr}, fmt.Errorf("%w: %d fields do not split into %d records", ErrMalformed, len(fields), count)
 	}
 	width := len(fields) / count
-	if nxtOnly && width != 65 {
-		return Frame{TR: tr}, fmt.Errorf("%w: NXT book has %d fields per record, want 65", ErrMalformed, width)
+	if nxtOnly && width != nxtBookWidthLive && width != nxtBookWidthSample {
+		return Frame{TR: tr}, fmt.Errorf("%w: NXT book has %d fields per record, want %d or %d", ErrMalformed, width, nxtBookWidthLive, nxtBookWidthSample)
 	}
 	frame := Frame{TR: tr}
 	for i := 0; i < count; i++ {
