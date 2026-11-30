@@ -35,7 +35,10 @@ push access and support for publishing linux/amd64 and linux/arm64 images. The h
 `BROKER_EDGE_IMAGE_REPOSITORY` defaults to `ghcr.io/mgh3326/broker-edge`.
 When overriding it, use the repository in the existing image pins so those
 pins stay valid for rollback. The tag defaults to `main` and names the output image. The checkout
-selects the source revision. The script uses the registry credentials already
+selects the source revision. The build uses a unique staging tag. The script
+promotes the requested tag only after the unit passes its health gate. If
+promotion fails, the healthy unit keeps its new digest pin and the script
+reports the failure. The script uses the registry credentials already
 configured for the invoking user.
 
 ```sh

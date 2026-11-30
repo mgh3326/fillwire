@@ -17,11 +17,17 @@ repository=${BROKER_EDGE_IMAGE_REPOSITORY:-ghcr.io/mgh3326/broker-edge}
 printf '%s\n' "$*" >> "$TEST_LOG/docker"
 case "$1" in
   buildx)
+    if [ "$2" = imagetools ]; then
+      [ "$3" = create ] && [ "$4" = --tag ] && [ "$5" = "$repository:main" ] &&
+        [ "$6" = "$repository@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] &&
+        [ "$(cat "$TEST_LOG/curl-count")" = 1 ] || exit 1
+      exit 0
+    fi
     [ "$2" = build ] && [ "$3" = --push ] && [ "$4" = --platform ] &&
       [ "$5" = linux/amd64,linux/arm64 ] || exit 1
     shift 5
+    case "$4" in "$repository":edge-build-*) ;; *) exit 1 ;; esac
     [ "$1" = --file ] && [ -f "$2" ] && [ "$3" = --tag ] &&
-      [ "$4" = "$repository:main" ] &&
       [ "$5" = --metadata-file ] && [ -f "$7/go.mod" ] || exit 1
     printf '{"containerimage.digest":"%s"}\n' "${BUILD_DIGEST-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" > "$6"
     ;;
@@ -80,6 +86,7 @@ printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.im
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image")" = "IMAGE=$digest_a" ]
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image.previous")" = "IMAGE=$digest_b" ]
 grep -F "restart broker-edge.service IMAGE=$digest_a" "$TEST_LOG/systemctl" >/dev/null
+grep -F "imagetools create --tag ghcr.io/mgh3326/broker-edge:main $digest_a" "$TEST_LOG/docker" >/dev/null
 
 new_case invalid-build-digest
 printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.image"
@@ -101,6 +108,7 @@ fi
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image.previous")" = "IMAGE=$digest_c" ]
 grep -F "restart broker-edge.service IMAGE=$digest_b" "$TEST_LOG/systemctl" >/dev/null
 grep -F 'health gate failed; restored' "$TEST_LOG/output" >/dev/null
+! grep -q "imagetools create" "$TEST_LOG/docker"
 
 new_case no-previous
 printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.image"

@@ -125,9 +125,10 @@ source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 backup_dir=$(mktemp -d "$state_dir/.${unit}.deploy.XXXXXX")
 trap 'rm -rf "$backup_dir"' EXIT HUP INT TERM
 
+build_tag=edge-build-${backup_dir##*.}
 docker buildx build --push --platform linux/amd64,linux/arm64 \
   --file "$source_dir/Dockerfile.edge" \
-  --tag "$repository:$tag" --metadata-file "$backup_dir/build.json" "$source_dir"
+  --tag "$repository:$build_tag" --metadata-file "$backup_dir/build.json" "$source_dir"
 hash=$(jq -er '."containerimage.digest" | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' \
   "$backup_dir/build.json") || fail "could not read the published digest for $repository:$tag"
 digest=$repository@$hash
@@ -145,6 +146,8 @@ fi
 write_image "$new_image"
 
 if restart_and_gate; then
+  docker buildx imagetools create --tag "$repository:$tag" "$digest" ||
+    fail "$unit is healthy at $digest, but promotion of $repository:$tag failed"
   echo "deploy-pull: deployed $unit to $digest"
   exit 0
 fi
