@@ -192,7 +192,6 @@ func TestGateOffCapsAndTickMismatchDoNotReachBroker(t *testing.T) {
 		broker := &fakeBroker{result: BrokerResult{Accepted: true, BrokerOrderID: "nope"}}
 		command := testCommand("over-notional-cap")
 		command.Quantity = "15"
-		command.Price = "700000"
 		receipt, err := newTestService(store, broker, true).Process(context.Background(), command)
 		if err != nil {
 			t.Fatal(err)

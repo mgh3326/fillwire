@@ -13,13 +13,13 @@ const (
 	// MaxOrderQuantity and MaxOrderNotionalKRW are fixed process constants.
 	// They intentionally have no environment override.
 	MaxOrderQuantity    int64 = 100
-	MaxOrderNotionalKRW int64 = 10_000_000
+	MaxOrderNotionalKRW int64 = 1_000_000
 
 	// MaxAlpacaPaperCryptoNotionalUSD is the immutable paper-crypto smoke cap.
 	// It is deliberately an integer constant rather than an environment setting.
 	MaxAlpacaPaperCryptoNotionalUSD int64 = 10
 	// MaxKISMockUSNotionalUSD bounds the dedicated NASD mock-US surface.
-	MaxKISMockUSNotionalUSD int64 = 10_000
+	MaxKISMockUSNotionalUSD int64 = 1_000
 
 	ErrorInvalidCommand       = "invalid_command"
 	ErrorTickMismatch         = "tick_mismatch"

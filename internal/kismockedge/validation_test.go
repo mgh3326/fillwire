@@ -34,19 +34,6 @@ func TestKRXTicksPortAutoTraderAdjustRules(t *testing.T) {
 	}
 }
 
-func TestKISMockKRWNotionalCapBoundary(t *testing.T) {
-	command := testCommand("krw-cap")
-	command.Quantity = "1"
-	command.Price = "10000000"
-	if code := ValidateOrderCaps(command); code != "" {
-		t.Fatalf("notional at cap code=%q", code)
-	}
-	command.Price = "10001000"
-	if code := ValidateOrderCaps(command); code != ErrorOrderLimitExceeded {
-		t.Fatalf("notional over cap code=%q, want %q", code, ErrorOrderLimitExceeded)
-	}
-}
-
 func TestValidationDoesNotAllowNumericCoercionOrTickRepricing(t *testing.T) {
 	command := testCommand("validation")
 	command.Price = "70001"

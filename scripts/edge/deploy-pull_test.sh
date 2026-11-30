@@ -13,6 +13,7 @@ mkdir -p "$bin"
 cat > "$bin/docker" <<'EOF'
 #!/bin/sh
 set -eu
+repository=${BROKER_EDGE_IMAGE_REPOSITORY:-ghcr.io/mgh3326/broker-edge}
 printf '%s\n' "$*" >> "$TEST_LOG/docker"
 case "$1" in
   buildx)
@@ -20,12 +21,12 @@ case "$1" in
       [ "$5" = linux/amd64,linux/arm64 ] || exit 1
     shift 5
     [ "$1" = --file ] && [ -f "$2" ] && [ "$3" = --tag ] &&
-      [ "$4" = "$BROKER_EDGE_IMAGE_REPOSITORY:main" ] &&
+      [ "$4" = "$repository:main" ] &&
       [ "$5" = --metadata-file ] && [ -f "$7/go.mod" ] || exit 1
     printf '{"containerimage.digest":"%s"}\n' "${BUILD_DIGEST-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" > "$6"
     ;;
   pull)
-    [ "$2" = "$BROKER_EDGE_IMAGE_REPOSITORY@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]
+    [ "$2" = "$repository@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]
     ;;
   *) exit 1 ;;
 esac
@@ -75,7 +76,7 @@ new_case() {
 
 new_case success
 printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.image"
-"$script" broker-edge.service main
+(unset BROKER_EDGE_IMAGE_REPOSITORY; "$script" broker-edge.service)
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image")" = "IMAGE=$digest_a" ]
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image.previous")" = "IMAGE=$digest_b" ]
 grep -F "restart broker-edge.service IMAGE=$digest_a" "$TEST_LOG/systemctl" >/dev/null
@@ -119,7 +120,7 @@ printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.im
 grep -F "restart broker-edge.service IMAGE=$digest_b" "$TEST_LOG/systemctl" >/dev/null
 
 new_case fail-closed
-if (unset BROKER_EDGE_IMAGE_REPOSITORY; "$script" broker-edge.service); then exit 1; fi
+if BROKER_EDGE_IMAGE_REPOSITORY=invalid@repo "$script" broker-edge.service; then exit 1; fi
 [ ! -e "$TEST_LOG/docker" ]
 
 new_case failed-first

@@ -31,7 +31,7 @@ case "$tag" in
 esac
 
 state_dir=${BROKER_EDGE_STATE_DIR:-/var/lib/broker-edge}
-repository=${BROKER_EDGE_IMAGE_REPOSITORY:?set the explicitly approved edge image repository}
+repository=${BROKER_EDGE_IMAGE_REPOSITORY:-ghcr.io/mgh3326/broker-edge}
 health_port=${BROKER_EDGE_HEALTH_PORT:-8080}
 health_url=${BROKER_EDGE_HEALTH_URL:-http://127.0.0.1:${health_port}/metrics}
 health_attempts=${BROKER_EDGE_HEALTH_ATTEMPTS:-10}

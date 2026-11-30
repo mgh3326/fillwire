@@ -31,11 +31,11 @@ func TestKISMockUSValidationUsesUSSymbolsAndStrictDecimals(t *testing.T) {
 
 func TestKISMockUSCapsRemainIndependentOfDomesticKRWCap(t *testing.T) {
 	command := testKISMockUSCommand("us-cap")
-	command.Price = "10000"
+	command.Price = "1000"
 	if code := ValidateOrderCaps(command); code != "" {
 		t.Fatalf("cap code=%q", code)
 	}
-	command.Price = "10000.01"
+	command.Price = "1000.01"
 	if code := ValidateOrderCaps(command); code != ErrorOrderLimitExceeded {
 		t.Fatalf("cap code=%q, want %q", code, ErrorOrderLimitExceeded)
 	}

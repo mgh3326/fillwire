@@ -31,9 +31,10 @@ ownership required by the host's service setup.
 ## Deploy
 
 Use the approved Fillwire checkout and a Docker Buildx builder with registry
-push access and support for publishing linux/amd64 and linux/arm64 images. The host also needs `jq`. Set `BROKER_EDGE_IMAGE_REPOSITORY` to
-the repository in the existing image pins so those pins stay valid for
-rollback. The tag defaults to `main` and names the output image. The checkout
+push access and support for publishing linux/amd64 and linux/arm64 images. The host also needs `jq`.
+`BROKER_EDGE_IMAGE_REPOSITORY` defaults to `ghcr.io/mgh3326/broker-edge`.
+When overriding it, use the repository in the existing image pins so those
+pins stay valid for rollback. The tag defaults to `main` and names the output image. The checkout
 selects the source revision. The script uses the registry credentials already
 configured for the invoking user.
 
