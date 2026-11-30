@@ -431,6 +431,10 @@ func (o Outcome) ToExec(ch exec.Child) exec.Outcome {
 	if o.BrokerOrderID != nil {
 		out.BrokerOrderID = strings.TrimSpace(*o.BrokerOrderID)
 	}
+	if o.OutcomeNotRecorded && (o.Status == exec.StatusAccepted || o.Status == exec.StatusRefused) {
+		out.Reason = "e1 outcome not recorded"
+		return out
+	}
 	switch o.Status {
 	case exec.StatusAccepted:
 		if out.BrokerOrderID != "" || ch.Action == exec.ActCancel {

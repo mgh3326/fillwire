@@ -1,0 +1,8 @@
+{
+  "watchlist": [
+    {"market":"kr","venue":"KRX","symbol":"005930","sides":["buy"],"budget":"140600","quantity_step":"1","max_buy_price":"70300"},
+    {"market":"us_day","venue":"BAQ","symbol":"AAPL","sides":["buy"],"budget":"500","quantity_step":"1"},
+    {"market":"upbit","venue":"UPBIT","symbol":"KRW-BTC","sides":["buy"],"budget":"100000","quantity_step":"0.00000001"},
+    {"market":"binance","venue":"BINANCE_SPOT_DEMO","symbol":"BTCUSDT","sides":["buy"],"budget":"100","quantity_step":"0.00001"}
+  ]
+}

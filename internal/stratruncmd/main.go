@@ -1,0 +1,238 @@
+// Package stratruncmd runs pluggable strategies against existing market feeds.
+package stratruncmd
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+)
+
+const strategyName = "trend-breakout"
+
+type options struct {
+	mode, qty, redisURL                        string
+	registry, fixture, registryTokenEnv        string
+	gateway, gatewayTokenEnv, mandate, journal string
+	maxAge                                     time.Duration
+	allowLive                                  bool
+}
+
+func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.Writer) int {
+	var opts options
+	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
+	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (no compatible E1 live contract yet)")
+	fs.StringVar(&opts.qty, "qty", "1", "desired quantity for the sample trend-breakout strategy")
+	fs.StringVar(&opts.redisURL, "redis", "", "read KIS market-tap/bookfeed Redis Streams instead of JSONL stdin")
+	fs.StringVar(&opts.registry, "registry-url", "", "provisional registry watchlist HTTP GET endpoint")
+	fs.StringVar(&opts.fixture, "watchlist-fixture", "", "local registry fixture JSON")
+	fs.StringVar(&opts.registryTokenEnv, "registry-token-env", "", "environment variable for the registry bearer token")
+	fs.StringVar(&opts.gateway, "gateway-url", "", "E1 /execution-intents/children endpoint")
+	fs.StringVar(&opts.gatewayTokenEnv, "gateway-token-env", "", "environment variable for the E1 token")
+	fs.StringVar(&opts.mandate, "mandate", "", "approved E1 kis_mock intent JSON dedicated to stratrun")
+	fs.StringVar(&opts.journal, "journal-dir", "", "persistent directory shared by all instances using this mandate")
+	fs.DurationVar(&opts.maxAge, "max-age", 6*time.Minute, "maximum event age in mock/shadow mode")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 || positive(opts.qty) == nil || (opts.registry == "") == (opts.fixture == "") || opts.maxAge <= 0 {
+		fmt.Fprintln(stderr, "stratrun: supply exactly one registry source, a positive quantity and a positive maximum age")
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "stratrun: %v\n", err)
+		return 1
+	}
+	var gateway *mockGateway
+	switch opts.mode {
+	case "dry":
+	case "mock", "shadow":
+		if opts.mandate == "" || opts.journal == "" || opts.gatewayTokenEnv == "" ||
+			!strings.HasSuffix(opts.gateway, "/execution-intents/children") {
+			return fail(errors.New("mock/shadow requires the E1 children URL, token env, approved mock mandate and journal directory"))
+		}
+		var err error
+		gateway, err = newMockGateway(opts)
+		if err != nil {
+			return fail(err)
+		}
+	case "live":
+		if !opts.allowLive {
+			return fail(errors.New("live requires -allow-live"))
+		}
+		return fail(errors.New("live unavailable with the KIS mock E1 v1 contract"))
+	default:
+		return fail(errors.New("unknown mode"))
+	}
+	token := ""
+	if opts.registry != "" && opts.registryTokenEnv != "" {
+		token = os.Getenv(opts.registryTokenEnv)
+		if token == "" {
+			return fail(errors.New("registry token environment variable is unset"))
+		}
+	}
+	watch, err := loadWatchlist(ctx, opts.registry, opts.fixture, token)
+	if err != nil {
+		return fail(err)
+	}
+	strategy := &breakout{previous: make(map[Instrument]Bar), qty: opts.qty}
+	r := runner{
+		strategy: strategy, watch: watch, forming: make(map[Instrument]*formingBar),
+		lastBar: make(map[Instrument]time.Time), lastBook: make(map[Instrument]time.Time),
+		skipThrough: make(map[Instrument]time.Time),
+		reset:       func(i Instrument) { delete(strategy.previous, i) },
+	}
+	r.emit = func(i Instrument, at time.Time, d Desired, policy watchEntry) error {
+		if gateway == nil {
+			return json.NewEncoder(output).Encode(dryDecision{true, strategyName, i, at, d})
+		}
+		now := time.Now()
+		if age := now.Sub(at); age < 0 || age > opts.maxAge {
+			return nil
+		}
+		// Keep the subscription set fixed for this run, but recheck the
+		// current remote policy before every possible send.
+		if opts.registry != "" {
+			current, err := loadWatchlist(ctx, opts.registry, "", token)
+			if err != nil {
+				return err
+			}
+			var ok bool
+			policy = current[i]
+			d, ok = policy.clamp(d)
+			if !ok {
+				return nil
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now = time.Now()
+		if now.Sub(at) > opts.maxAge {
+			return nil
+		}
+		return gateway.emit(i, d, policy, now, output)
+	}
+	if opts.redisURL != "" {
+		err = readRedis(ctx, opts.redisURL, watch, r.handle)
+	} else {
+		err = readJSONL(ctx, input, r.handle)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return fail(err)
+	}
+	return 0
+}
+
+type dryDecision struct {
+	DryRun   bool   `json:"dry_run"`
+	Strategy string `json:"strategy"`
+	Instrument
+	At time.Time `json:"at"`
+	Desired
+}
+
+type runner struct {
+	strategy          Strategy
+	watch             watchlist
+	forming           map[Instrument]*formingBar
+	lastBar, lastBook map[Instrument]time.Time
+	skipThrough       map[Instrument]time.Time
+	reset             func(Instrument)
+	emit              func(Instrument, time.Time, Desired, watchEntry) error
+}
+
+func (r *runner) handle(event feedEvent) error {
+	if event.reset != nil {
+		i := event.reset.Instrument
+		if _, ok := r.watch[i]; !ok {
+			return nil
+		}
+		minute := event.reset.at.Truncate(time.Minute)
+		if minute.After(r.skipThrough[i]) {
+			r.skipThrough[i] = minute
+		}
+		delete(r.forming, i)
+		r.reset(i)
+		return nil
+	}
+	if event.trade != nil {
+		i := event.trade.Instrument
+		if _, ok := r.watch[i]; !ok || !event.trade.at.Truncate(time.Minute).After(r.skipThrough[i]) {
+			return nil
+		}
+		if r.forming[i] == nil {
+			r.forming[i] = &formingBar{}
+		}
+		event.bar = r.forming[i].add(*event.trade)
+	}
+	var i Instrument
+	var at time.Time
+	var wanted *Desired
+	switch {
+	case event.bar != nil:
+		bar := *event.bar
+		i, at = bar.Instrument, bar.At
+		if _, ok := r.watch[i]; !ok || !at.After(r.lastBar[i]) {
+			return nil
+		}
+		r.lastBar[i] = at
+		wanted = r.strategy.OnBar(bar)
+		at = at.Add(time.Minute)
+	case event.book != nil:
+		book := *event.book
+		i, at = book.Instrument, book.At
+		orderedAt := event.bookReceived
+		if orderedAt.IsZero() {
+			orderedAt = at
+		}
+		if _, ok := r.watch[i]; !ok || !orderedAt.After(r.lastBook[i]) {
+			return nil
+		}
+		r.lastBook[i] = orderedAt
+		wanted = r.strategy.OnBook(book)
+	}
+	if wanted == nil {
+		return nil
+	}
+	policy := r.watch[i]
+	if clamped, ok := policy.clamp(*wanted); ok {
+		return r.emit(i, at, clamped, policy)
+	}
+	return nil
+}
+
+func readJSONL(ctx context.Context, input io.Reader, handle func(feedEvent) error) error {
+	scan := bufio.NewScanner(input)
+	scan.Buffer(make([]byte, 64<<10), 1<<20)
+	for line := 1; scan.Scan(); line++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(strings.TrimSpace(scan.Text())) == 0 {
+			continue
+		}
+		event, err := decodeLine(scan.Bytes())
+		if err != nil {
+			return fmt.Errorf("feed line %d: %w", line, err)
+		}
+		if err := handle(event); err != nil {
+			return fmt.Errorf("feed line %d: %w", line, err)
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return scan.Err()
+}

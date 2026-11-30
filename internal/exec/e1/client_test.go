@@ -509,3 +509,13 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 		t.Fatalf("the redirect was followed: %d requests elsewhere", elsewhere.count())
 	}
 }
+
+func TestUnrecordedDefinitiveOutcomeRequiresReconciliation(t *testing.T) {
+	brokerOrder := "123"
+	for _, status := range []string{exec.StatusAccepted, exec.StatusRefused} {
+		answer := e1.Outcome{Status: status, BrokerOrderID: &brokerOrder, OutcomeNotRecorded: true}
+		if got := answer.ToExec(exec.Child{Key: "key", Action: exec.ActSubmit}); got.Status != exec.StatusUncertain {
+			t.Errorf("unrecorded %s mapped to %s", status, got.Status)
+		}
+	}
+}

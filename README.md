@@ -1159,3 +1159,9 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 ## broker-edge 통합
 
 `broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
+
+## Strategy runner
+
+[`stratrun`](docs/stratrun.md) evaluates strategies on KIS market-tap bars and
+recorded market feeds. It defaults to dry mode and can submit a child for an
+approved KIS mock mandate through E1.
