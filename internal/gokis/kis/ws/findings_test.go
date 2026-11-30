@@ -26,6 +26,7 @@ type gatedTransport struct {
 	closeOnce   sync.Once
 	writeGate   func(wireRequest) chan struct{} // a non-nil result holds that write
 	writeDelay  time.Duration
+	writeErr    error // reported after the frame reaches the fake server
 	writeCalled chan wireRequest
 }
 
@@ -50,7 +51,7 @@ func (g *gatedTransport) Write(ctx context.Context, data []byte) error {
 	var request wireRequest
 	_ = jsonUnmarshal(data, &request)
 	g.mu.Lock()
-	gateFor, delay := g.writeGate, g.writeDelay
+	gateFor, delay, writeErr := g.writeGate, g.writeDelay, g.writeErr
 	g.mu.Unlock()
 	select {
 	case g.writeCalled <- request:
@@ -64,7 +65,10 @@ func (g *gatedTransport) Write(ctx context.Context, data []byte) error {
 	if delay > 0 {
 		time.Sleep(delay)
 	}
-	return g.inner.Write(ctx, data)
+	if err := g.inner.Write(ctx, data); err != nil {
+		return err
+	}
+	return writeErr
 }
 
 func (g *gatedTransport) WriteControl(ctx context.Context, kind int, data []byte) error {
@@ -123,32 +127,83 @@ func returned(done <-chan struct{}, d time.Duration) bool {
 	}
 }
 
-// Review r4738944106: a request that times out after its frame was written
-// keeps its place in the ACK queue, so the late ACK cannot answer a later
-// request for the same pair.
-func TestLateAckAfterTimeoutDoesNotAnswerNextRequest(t *testing.T) {
-	const a = "005930"
+// A late or missing ACK cannot affect a request on the replacement socket.
+func TestUnresolvedAckRetiresSocket(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			const symbol = "005930"
+			server := newServer()
+			dialer := &gatedDialer{server: server}
+			reconnected := make(chan ws.ReconnectInfo, 1)
+			conn := dialTest(t, ws.Config{
+				Approval: &staticProvider{key: "k"}, Dialer: dialer, Clock: &testClock{},
+				OnReconnect: func(info ws.ReconnectInfo) { reconnected <- info },
+			})
+			if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, symbol); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			first := server.conn(t, 0)
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			dialer.first().set(func(g *gatedTransport) { g.closeGate = gate })
+			// Hold any old ACK until after the timeout by initially silencing KIS.
+			server.setReply(func(*fakeTransport, wireRequest, []byte) {})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			err := conn.Unsubscribe(ctx, ws.TRQuotePrice, symbol)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Unsubscribe = %v, want a deadline", err)
+			}
+			if !returned(dialer.first().closeCalled, 3*time.Second) {
+				t.Fatal("socket with an unresolved ACK was never closed")
+			}
+			server.setReply(func(sock *fakeTransport, _ wireRequest, _ []byte) {
+				sock.push(keyedAck(ws.TRQuotePrice, symbol, "1", "REFUSED"))
+			})
+			if late {
+				first.push(keyedAck(ws.TRQuotePrice, symbol, "0", "UNSUBSCRIBE SUCCESS"))
+			}
+			release()
+			select {
+			case <-reconnected:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no replacement socket")
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			var rejected *ws.SubscribeError
+			if err := conn.Subscribe(ctx, ws.TRQuotePrice, symbol); !errors.As(err, &rejected) {
+				t.Fatalf("Subscribe on replacement socket = %v, want its own refusal", err)
+			}
+		})
+	}
+}
+
+// An error from Write does not prove that KIS never received the frame.
+func TestUncertainWriteRetiresSocket(t *testing.T) {
 	server := newServer()
-	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server, Clock: &testClock{}})
-	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, a); err != nil {
-		t.Fatalf("Subscribe: %v", err)
+	dialer := &gatedDialer{server: server}
+	clock := newGatedClock()
+	t.Cleanup(clock.release)
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: dialer, Clock: clock})
+	first := dialer.first()
+	writeErr := errors.New("write failed after handing off the frame")
+	first.set(func(g *gatedTransport) { g.writeErr = writeErr })
+	server.setReply(func(*fakeTransport, wireRequest, []byte) {})
+	if err := conn.Unsubscribe(context.Background(), ws.TRQuotePrice, "005930"); !errors.Is(err, writeErr) {
+		t.Fatalf("Unsubscribe = %v, want the write error", err)
 	}
-	server.setReply(func(*fakeTransport, wireRequest, []byte) {}) // the unsubscribe ACK is late
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	err := conn.Unsubscribe(ctx, ws.TRQuotePrice, a)
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Unsubscribe = %v, want a deadline", err)
+	if !returned(first.closeCalled, time.Second) {
+		t.Fatal("socket with an uncertain write was never closed")
 	}
-	server.setReply(func(c *fakeTransport, request wireRequest, _ []byte) {
-		// The unsubscribe's late success arrives first, then this subscribe's
-		// own refusal.
-		c.push(keyedAck(ws.TRQuotePrice, a, "0", "UNSUBSCRIBE SUCCESS"))
-		c.push(keyedAck(ws.TRQuotePrice, a, "1", "REFUSED"))
-	})
-	var rejected *ws.SubscribeError
-	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, a); !errors.As(err, &rejected) {
-		t.Fatalf("Subscribe after a late ACK = %v, want its own refusal", err)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := conn.Unsubscribe(ctx, ws.TRQuotePrice, "000660"); !errors.Is(err, ws.ErrNotConnected) {
+		t.Fatalf("follow-up Unsubscribe = %v, want ErrNotConnected", err)
+	}
+	if got := len(first.inner.written()); got != 1 {
+		t.Fatalf("old socket received %d frames, want 1", got)
 	}
 }
 
@@ -166,6 +221,8 @@ func TestReadFailureClosesSocketBeforeNotConnected(t *testing.T) {
 	}
 	socket := dialer.first()
 	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
 	socket.set(func(g *gatedTransport) { g.closeGate = gate })
 	server.setReply(func(*fakeTransport, wireRequest, []byte) {}) // no ACK
 	done := make(chan struct{})
@@ -187,7 +244,22 @@ func TestReadFailureClosesSocketBeforeNotConnected(t *testing.T) {
 	if returned(done, 30*time.Millisecond) {
 		t.Fatalf("Unsubscribe returned %v while the socket's Close was still running", err)
 	}
-	close(gate)
+	fresh := make(chan error, 1)
+	go func() { fresh <- conn.Unsubscribe(context.Background(), ws.TRQuotePrice, "000660") }()
+	select {
+	case err := <-fresh:
+		t.Fatalf("fresh Unsubscribe returned %v with a socket still closing", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-fresh:
+		if !errors.Is(err, ws.ErrNotConnected) {
+			t.Fatalf("fresh Unsubscribe = %v, want ErrNotConnected", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("fresh Unsubscribe never returned")
+	}
 	if !returned(done, 3*time.Second) {
 		t.Fatal("Unsubscribe never returned")
 	}
@@ -283,6 +355,8 @@ func TestUnsubscribeDuringCloseWaitsForTheSocketToClose(t *testing.T) {
 	}
 	socket := dialer.first()
 	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
 	held := make(chan struct{})
 	var once sync.Once
 	socket.set(func(g *gatedTransport) {
@@ -310,7 +384,7 @@ func TestUnsubscribeDuringCloseWaitsForTheSocketToClose(t *testing.T) {
 	if returned(done, 30*time.Millisecond) {
 		t.Fatalf("Unsubscribe returned %v while Close still had the socket open", uerr)
 	}
-	close(gate)
+	release()
 	if !returned(done, 3*time.Second) || !returned(closed, 3*time.Second) {
 		t.Fatal("Close or Unsubscribe never returned")
 	}

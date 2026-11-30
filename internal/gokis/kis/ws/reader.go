@@ -45,11 +45,9 @@ func (c *Conn) run() {
 			// Another live session holds this app key. Neither a retry nor a
 			// new key can take it from them, so the loop ends here and the
 			// caller is told why.
-			c.dropTransport()
 			c.notify(ReconnectInfo{Attempt: attempt, Stopped: true, Err: ErrSessionOccupied, At: c.clock.Now()})
 			return
 		}
-		c.dropTransport()
 
 		attempt++
 		if errors.Is(err, ErrApprovalRejected) && c.markRejection(rejectionCode(err)) {
@@ -75,44 +73,41 @@ func (c *Conn) run() {
 // ended it, or the protocol verdict that made the socket unusable.
 func (c *Conn) readLoop() error {
 	c.mu.Lock()
-	transport, generation := c.transport, c.generation
+	sock := c.socket
 	c.mu.Unlock()
-	if transport == nil {
+	if sock == nil {
 		return errConnClosed
 	}
 	for {
-		raw, err := transport.Read(c.ctx)
+		raw, err := sock.Read(sock.ctx)
 		if err != nil {
-			c.retire(generation, fmt.Errorf("%w: %w", ErrNotConnected, err))
+			c.retire(sock, fmt.Errorf("%w: %w", ErrNotConnected, err))
 			return err
 		}
-		if fatal := c.handle(raw); fatal != nil {
+		if fatal := c.handle(sock, raw); fatal != nil {
 			verdict := fatal
 			if !errors.Is(fatal, ErrSessionOccupied) && !errors.Is(fatal, ErrApprovalRejected) {
 				verdict = fmt.Errorf("%w: %w", ErrNotConnected, fatal)
 			}
-			c.retire(generation, verdict)
+			c.retire(sock, verdict)
 			return fatal
 		}
 	}
 }
 
-// retire takes the socket of generation out of service in one step: it is
-// detached (so no new request can register against it), closed, and only
-// then are its waiters failed with err. A caller told ErrNotConnected can
-// therefore rely on the socket that held its pair being closed.
-func (c *Conn) retire(generation int, err error) {
+// retire stops new writes before closing the socket. It publishes the
+// disconnect only after the transport has released the connection.
+func (c *Conn) retire(sock *socket, err error) {
 	c.mu.Lock()
-	var transport Transport
-	if c.generation == generation {
-		transport, c.transport = c.transport, nil
-	}
+	sock.cancel()
 	waiters := c.pending
 	c.pending = nil
 	c.mu.Unlock()
-	if transport != nil {
-		_ = transport.Close()
-	}
+	sock.close()
+
+	c.mu.Lock()
+	c.socket = nil
+	c.mu.Unlock()
 	for _, wait := range waiters {
 		c.resolve(wait, err)
 	}
@@ -120,7 +115,7 @@ func (c *Conn) retire(generation int, err error) {
 
 // handle processes one frame and returns a non-nil error only when the frame
 // makes the socket unusable.
-func (c *Conn) handle(raw []byte) error {
+func (c *Conn) handle(sock *socket, raw []byte) error {
 	if frame, ok := parseRealtime(raw); ok {
 		c.publish(frame, raw)
 		return nil
@@ -132,21 +127,17 @@ func (c *Conn) handle(raw []byte) error {
 	}
 	if message.Header.TRID == trPingPong {
 		// Answer liveness immediately and never surface it as an event.
-		return c.pong(raw)
+		return c.pong(sock, raw)
 	}
 	return c.applyAck(message)
 }
 
 // pong echoes the PINGPONG payload back. A failure to answer means the socket
 // is gone, which is reported so the reconnect path takes over.
-func (c *Conn) pong(raw []byte) error {
-	transport := c.currentTransport()
-	if transport == nil {
-		return errConnClosed
-	}
+func (c *Conn) pong(sock *socket, raw []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return transport.WriteControl(c.ctx, PongMessage, raw)
+	return sock.WriteControl(sock.ctx, PongMessage, raw)
 }
 
 // applyAck records an ACK's side effects and hands its verdict to whoever is

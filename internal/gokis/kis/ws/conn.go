@@ -123,6 +123,26 @@ type pendingAck struct {
 	ch      chan error
 }
 
+type socket struct {
+	Transport
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newSocket(ctx context.Context, transport Transport) *socket {
+	ctx, cancel := context.WithCancel(ctx)
+	return &socket{Transport: transport, ctx: ctx, cancel: cancel, closed: make(chan struct{})}
+}
+
+func (s *socket) close() {
+	s.closeOnce.Do(func() {
+		_ = s.Close()
+		close(s.closed)
+	})
+}
+
 // Conn is a KIS realtime WebSocket connection. It reconnects and resubscribes
 // on its own; see the package documentation for ordering and backpressure.
 type Conn struct {
@@ -145,7 +165,7 @@ type Conn struct {
 	writeMu sync.Mutex
 
 	mu         sync.Mutex
-	transport  Transport
+	socket     *socket
 	key        string
 	generation int
 	subs       []subscription
@@ -212,11 +232,11 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		done:        make(chan struct{}),
 		stopped:     make(chan struct{}),
 		closeDone:   make(chan struct{}),
-		transport:   transport,
 		key:         key,
 		material:    map[string]aesMaterial{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.socket = newSocket(c.ctx, transport)
 	go c.run()
 	return c, nil
 }
@@ -274,26 +294,37 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 	// oldest-first, answers the frame the server actually saw first.
 	c.writeMu.Lock()
 	c.mu.Lock()
-	transport, approvalKey, generation := c.transport, c.key, c.generation
-	var wait *pendingAck
-	if transport != nil {
-		wait = c.expect(tr, key)
+	sock, approvalKey := c.socket, c.key
+	if c.closed {
+		c.mu.Unlock()
+		c.writeMu.Unlock()
+		return c.closedErr()
 	}
+	if sock == nil || sock.ctx.Err() != nil {
+		c.mu.Unlock()
+		c.writeMu.Unlock()
+		c.dropSubscriptionOnFailure(trType, tr, key)
+		if sock != nil {
+			select {
+			case <-sock.closed:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return errNoSocket
+	}
+	wait := c.expect(tr, key)
 	c.mu.Unlock()
-	err := error(errNoSocket)
-	if transport != nil {
-		err = transport.Write(ctx, requestFrame(approvalKey, trType, tr, key))
+	err := sock.Write(ctx, requestFrame(approvalKey, trType, tr, key))
+	if err != nil {
+		c.abortWrite(sock, wait)
 	}
 	c.writeMu.Unlock()
 	if err != nil {
-		// The request never reached the server, so no ACK will ever match it.
-		if wait != nil {
-			c.forget(wait)
-		}
 		c.dropSubscriptionOnFailure(trType, tr, key)
-		return c.notConnected(generation, err)
+		return err
 	}
-	err = c.await(ctx, wait)
+	err = c.await(ctx, sock, wait)
 	if trType == trTypeSubscribe && isRefusal(err) {
 		c.dropSubscriptionOnFailure(trType, tr, key)
 	}
@@ -308,20 +339,29 @@ func (c *Conn) expect(tr, key string) *pendingAck {
 	return wait
 }
 
-// await waits for the ACK of a frame already written, the caller's deadline,
-// or the connection's end.
-//
-// A caller that gives up leaves its waiter queued: the frame is on the wire,
-// so its late ACK must be consumed by this waiter and never resolve a later
-// request for the same pair. The socket's retirement clears it.
-func (c *Conn) await(ctx context.Context, wait *pendingAck) error {
+// abortWrite runs under writeMu. Transport cannot establish whether a
+// failed write reached KIS, so retire this socket before sending another frame.
+func (c *Conn) abortWrite(sock *socket, wait *pendingAck) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sock.cancel()
+	c.removePending(wait)
+}
+
+func (c *Conn) await(ctx context.Context, sock *socket, wait *pendingAck) error {
 	select {
 	case err := <-wait.ch:
 		return err
 	case <-ctx.Done():
+		// A missing ACK makes the remaining wire order ambiguous. Keep the
+		// waiter until retirement and prevent any new writes on this socket.
+		c.mu.Lock()
+		if slices.Contains(c.pending, wait) {
+			sock.cancel()
+		}
+		c.mu.Unlock()
 		return ctx.Err()
 	case <-c.stopped:
-		c.forget(wait)
 		if c.isClosed() {
 			return c.closedErr()
 		}
@@ -334,30 +374,6 @@ func (c *Conn) await(ctx context.Context, wait *pendingAck) error {
 func (c *Conn) closedErr() error {
 	<-c.closeDone
 	return errConnClosed
-}
-
-// notConnected marks a failed write as ErrNotConnected when the socket it went
-// to, identified by the generation captured with it, is no longer the
-// connection's socket: that socket has been closed, so nothing it held
-// survives. A failure on the socket still in use (a write deadline, say) says
-// nothing about the server's state and is returned as is. Sockets are told
-// apart by generation, never by comparing Transport values, which an injected
-// Transport need not support.
-func (c *Conn) notConnected(generation int, err error) error {
-	if errors.Is(err, ErrNotConnected) {
-		return err
-	}
-	c.mu.Lock()
-	closing := c.closed
-	gone := closing || c.transport == nil || c.generation != generation
-	c.mu.Unlock()
-	if closing {
-		<-c.closeDone
-	}
-	if gone {
-		return fmt.Errorf("%w: %w", ErrNotConnected, err)
-	}
-	return err
 }
 
 func isRefusal(err error) bool {
@@ -431,23 +447,23 @@ func (c *Conn) Close() error {
 		c.closed = true
 		subs := slices.Clone(c.subs)
 		c.subs = nil
-		transport, approvalKey := c.transport, c.key
+		sock, approvalKey := c.socket, c.key
 		c.mu.Unlock()
 
-		if transport != nil {
+		if sock != nil && sock.ctx.Err() == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 			for _, s := range subs {
 				// Best effort: the socket may already be gone, and a failed
 				// unsubscribe must not stop the remaining ones.
-				_ = c.write(ctx, transport, requestFrame(approvalKey, trTypeUnsubscribe, s.tr, s.key))
+				_ = c.write(ctx, sock, requestFrame(approvalKey, trTypeUnsubscribe, s.tr, s.key))
 			}
 			cancel()
 		}
 
 		close(c.done)
 		c.cancel()
-		if transport != nil {
-			_ = transport.Close()
+		if sock != nil {
+			sock.close()
 		}
 		close(c.closeDone)
 	})

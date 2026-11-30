@@ -12,30 +12,10 @@ import (
 // server cannot pin the resubscribe goroutine forever.
 const resubscribeTimeout = 30 * time.Second
 
-// currentTransport returns the socket in use, or nil once the connection has
-// been closed.
-func (c *Conn) currentTransport() Transport {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.transport
-}
-
 func (c *Conn) isClosed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed
-}
-
-// dropTransport releases the failed socket before a reconnect, so no write
-// lands on a connection the server has already abandoned.
-func (c *Conn) dropTransport() {
-	c.mu.Lock()
-	transport := c.transport
-	c.transport = nil
-	c.mu.Unlock()
-	if transport != nil {
-		_ = transport.Close()
-	}
 }
 
 // sleep waits out a backoff delay, reporting false if the connection was
@@ -101,7 +81,7 @@ func (c *Conn) redial() (int, error) {
 		_ = transport.Close()
 		return 0, errConnClosed
 	}
-	c.transport = transport
+	c.socket = newSocket(c.ctx, transport)
 	c.key = key
 	c.material = map[string]aesMaterial{}
 	c.generation++
@@ -171,21 +151,23 @@ func (c *Conn) restore(ctx context.Context, generation int, tr, key string) (sen
 		c.writeMu.Unlock()
 		return false, nil
 	}
-	transport, approvalKey := c.transport, c.key
-	if transport == nil {
+	sock, approvalKey := c.socket, c.key
+	if sock == nil || sock.ctx.Err() != nil {
 		c.mu.Unlock()
 		c.writeMu.Unlock()
 		return false, errNoSocket
 	}
 	wait := c.expect(tr, key)
 	c.mu.Unlock()
-	err = transport.Write(ctx, requestFrame(approvalKey, trTypeSubscribe, tr, key))
+	err = sock.Write(ctx, requestFrame(approvalKey, trTypeSubscribe, tr, key))
+	if err != nil {
+		c.abortWrite(sock, wait)
+	}
 	c.writeMu.Unlock()
 	if err != nil {
-		c.forget(wait)
-		return true, c.notConnected(generation, err)
+		return true, err
 	}
-	err = c.await(ctx, wait)
+	err = c.await(ctx, sock, wait)
 	if isRefusal(err) {
 		c.dropSubscriptionOnFailure(trTypeSubscribe, tr, key)
 	}
@@ -195,7 +177,7 @@ func (c *Conn) restore(ctx context.Context, generation int, tr, key string) (sen
 func (c *Conn) generationChanged(generation int) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.closed || c.generation != generation
+	return c.closed || c.generation != generation || c.socket == nil || c.socket.ctx.Err() != nil
 }
 
 func (c *Conn) notify(info ReconnectInfo) {
@@ -213,6 +195,9 @@ func (c *Conn) takePending(tr, key string) *pendingAck {
 	key = strings.TrimSpace(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.socket == nil || c.socket.ctx.Err() != nil {
+		return nil
+	}
 	for i, wait := range c.pending {
 		if tr == "" || (wait.tr == tr && (key == "" || strings.TrimSpace(wait.key) == key)) {
 			c.pending = slices.Delete(c.pending, i, i+1)
@@ -222,10 +207,8 @@ func (c *Conn) takePending(tr, key string) *pendingAck {
 	return nil
 }
 
-// forget removes an abandoned waiter, e.g. when its caller's context expired.
-func (c *Conn) forget(wait *pendingAck) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// removePending removes a waiter under c.mu.
+func (c *Conn) removePending(wait *pendingAck) {
 	if i := slices.Index(c.pending, wait); i >= 0 {
 		c.pending = slices.Delete(c.pending, i, i+1)
 	}
