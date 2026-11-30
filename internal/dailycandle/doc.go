@@ -3,10 +3,12 @@
 // (app/services/daily_candles/sync_service.py at auto_trader origin/main
 // e6f8cd27b8dad5f0c5b61d4ad971673b9ba15db2) and keeps its rules:
 //
-//   - KR: KIS FHKST03010100 (market J, adjusted), Toss 1d on a KIS error or an
-//     empty answer (source "toss"). A bar dated on or after the run's KST date
-//     is never kept: the KST day is still trading, so day D is written from
-//     D+1 (the 16:30 run writes D-1, the next-day 07:10 run writes D).
+//   - KR: KIS FHKST03010100 (market J, adjusted) only. Python falls back to
+//     Toss 1d (source "toss"); fillwire does not (hk 7495 owner scope: Toss KR
+//     candles are KRX+NXT integrated, not KRX daily). A bar dated on or after
+//     the run's KST date is never kept: the KST day is still trading, so day D
+//     is written from D+1 (the 16:30 run writes D-1, the next-day 07:10 run
+//     writes D).
 //   - US: one source per symbol per run. Lanes are [kis] or [kis, toss]; the
 //     first lane is sha256(symbol)[:8] mod len(lanes), the other lanes are
 //     tried in order after an error or no rows, and Yahoo is the last resort.

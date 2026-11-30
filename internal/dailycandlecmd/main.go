@@ -11,8 +11,10 @@
 // status); compare reads one run (the last by default, or -run-id) so an
 // older observation never stands in for the newest. Exit codes follow
 // scripts/sync_daily_candles.py: 0 every target synced, 3 partial (attention),
-// 1 job failed; 78 refuses a configuration. compare exits 0 when the two sides
-// agree, 3 when they differ, 1 when it could not compare.
+// 1 job failed; 78 refuses a configuration. compare prints a quality report
+// and exits 0 when fillwire's run is complete (run ok, no failed target, every
+// expected bar present), 3 when it is not, 1 when it could not compare.
+// Differences from the Python-written rows are reported, not failures.
 //
 // The database DSN, KIS app key and secret and the gatewayd credential are
 // read from environment variables named by flags; their values are never
@@ -29,6 +31,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -103,6 +106,8 @@ type syncOptions struct {
 	tossToken     string
 	tossTokenKey  string
 	tossHost      string
+	tossRate      float64
+	tossShare     float64
 	redisURLEnv   string
 	gatewaydURL   string
 	gatewaydToken string
@@ -127,9 +132,11 @@ func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 	flags.StringVar(&opts.appSec, "app-secret-env", "KIS_APP_SECRET", "environment variable holding the KIS app secret")
 	flags.StringVar(&opts.kisToken, "kis-token-source", "redis", "redis (read the cached kis:access_token) or gatewayd-fetch")
 	flags.StringVar(&opts.kisTokenKey, "kis-token-key", kisread.AccessTokenLiveKey, "Redis key of the cached KIS access token")
-	flags.StringVar(&opts.tossToken, "toss-token-source", "none", "none (no Toss source: KR fallback and US Toss lane off), redis or gatewayd-fetch")
+	flags.StringVar(&opts.tossToken, "toss-token-source", "none", "none (US Toss lane off), redis (cached token) or gatewayd-fetch")
 	flags.StringVar(&opts.tossTokenKey, "toss-token-key", "", "Redis key toss:oauth:<16 hex>:access_token for -toss-token-source redis")
 	flags.StringVar(&opts.tossHost, "toss-host", dailycandle.TossHost, "Toss open API host")
+	flags.Float64Var(&opts.tossRate, "toss-rate", 5, "Toss MARKET_DATA_CHART group requests per second (ratebudget)")
+	flags.Float64Var(&opts.tossShare, "toss-share", 1, "fixed share of the Toss group budget this process may use, (0,1]")
 	flags.StringVar(&opts.redisURLEnv, "redis-url-env", "REDIS_URL", "environment variable holding the Redis URL of the token caches")
 	flags.StringVar(&opts.gatewaydURL, "gatewayd-url", "", "gatewayd base URL for gatewayd-fetch token sources")
 	flags.StringVar(&opts.gatewaydToken, "gatewayd-token-env", "", "environment variable holding the gatewayd credential")
@@ -213,15 +220,65 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 		cfg.Upbit = &dailycandle.UpbitClient{Host: opts.upbitHost, Limiter: dailycandle.NewLimiter(8)}
 	}
 
+	// Every run has an id, printed in the summary, so a scheduled check can
+	// compare exactly that run (-run-id). With -out, every exit after this
+	// point closes the run with a record, a failed one included, so an
+	// interrupted occurrence is never mistaken for the previous good run.
+	runID := uuid.NewString()
+	startedAt := time.Now().UTC()
 	var sink *dailycandle.JSONLSink
 	if opts.out != "" {
-		file, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		file, err := os.OpenFile(opts.out, os.O_CREATE|os.O_RDWR, 0o644)
 		if err != nil {
 			return refuse("JSONL output is not writable")
 		}
 		closers = append(closers, func() { file.Close() })
-		sink = dailycandle.NewJSONLSink(file, uuid.NewString())
+		// Drop an unterminated fragment a failed earlier run left, then append.
+		if err := dailycandle.RepairTail(file); err != nil {
+			return refuse("JSONL output is not writable")
+		}
+		if _, err := file.Seek(0, io.SeekEnd); err != nil {
+			return refuse("JSONL output is not writable")
+		}
+		sink = dailycandle.NewJSONLSink(file, runID)
 		cfg.Sink = sink
+	}
+	finish := func(summary dailycandle.Summary, targets []dailycandle.Target, runErr error) int {
+		summary.RunID = runID
+		if runErr != nil {
+			summary.Status = "failed"
+		}
+		if sink != nil {
+			// The run record lists every attempted target, so compare can
+			// look up the stored side of a target that failed or produced no
+			// bar.
+			record := dailycandle.RunRecord{
+				Market: market, Mode: mode, StartedAt: startedAt, FinishedAt: time.Now().UTC(),
+				Status: summary.Status, Targets: targets, FailedSymbols: summary.FailedSymbols,
+				RowsKept: summary.RowsKept,
+			}
+			if runErr != nil {
+				record.JobError = dailycandle.ErrorClass(runErr)
+			}
+			err := sink.WriteRun(record)
+			if err == nil {
+				err = sink.Flush()
+			}
+			if err != nil && runErr == nil {
+				runErr = errors.New("JSONL flush failed")
+				summary.Status = "failed"
+			}
+		}
+		encoded, _ := json.Marshal(summary)
+		fmt.Fprintln(stdout, string(encoded))
+		if runErr != nil {
+			fmt.Fprintf(stderr, "daily-candles: job failed: %s\n", dailycandle.ErrorClass(runErr))
+			return exitFailed
+		}
+		return summary.ExitCode()
+	}
+	failed := func(err error) int {
+		return finish(dailycandle.Summary{Market: market, Mode: mode, FailedSymbols: []dailycandle.Failure{}}, extra, err)
 	}
 
 	var store dailycandle.Store
@@ -229,7 +286,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 		store, err = open(ctx, opts.dsnEnv)
 		if err != nil {
 			fmt.Fprintf(stderr, "daily-candles: %v\n", err)
-			return exitFailed
+			return failed(dailycandle.ErrDatabaseUnavailable)
 		}
 		closers = append(closers, store.Close)
 	}
@@ -246,42 +303,12 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 		universe, err := store.Universe(ctx, market)
 		if err != nil {
 			fmt.Fprintf(stderr, "daily-candles: universe read failed\n")
-			return exitFailed
+			return failed(dailycandle.ErrDatabaseUnavailable)
 		}
 		targets = Union(universe, extra)
 	}
-	startedAt := time.Now().UTC()
 	summary, runErr := runner.Run(ctx, targets)
-	if sink != nil {
-		// The run record lists every attempted target, so compare can look
-		// up the stored side of a target that failed or produced no bar.
-		record := dailycandle.RunRecord{
-			Market: market, Mode: mode, StartedAt: startedAt, FinishedAt: time.Now().UTC(),
-			Status: summary.Status, Targets: targets, FailedSymbols: summary.FailedSymbols,
-			RowsKept: summary.RowsKept,
-		}
-		if runErr != nil {
-			record.Status, record.JobError = "failed", dailycandle.ErrorClass(runErr)
-		}
-		if record.Targets == nil {
-			record.Targets = []dailycandle.Target{}
-		}
-		err := sink.WriteRun(record)
-		if err == nil {
-			err = sink.Flush()
-		}
-		if err != nil && runErr == nil {
-			runErr = errors.New("JSONL flush failed")
-			summary.Status = "failed"
-		}
-	}
-	encoded, _ := json.Marshal(summary)
-	fmt.Fprintln(stdout, string(encoded))
-	if runErr != nil {
-		fmt.Fprintf(stderr, "daily-candles: job failed: %s\n", dailycandle.ErrorClass(runErr))
-		return exitFailed
-	}
-	return summary.ExitCode()
+	return finish(summary, targets, runErr)
 }
 
 // Union adds extra targets the universe lacks, as the Python holdings union
@@ -414,9 +441,14 @@ func newKIS(opts *syncOptions) (*dailycandle.KISClient, func(), error) {
 
 func newToss(opts *syncOptions) (*dailycandle.TossClient, func(), error) {
 	noop := func() {}
-	switch opts.tossToken {
-	case "none":
+	if opts.tossToken == "none" {
 		return nil, noop, nil
+	}
+	budget, err := dailycandle.NewTossBudget(opts.tossRate, opts.tossShare)
+	if err != nil {
+		return nil, noop, errors.New("toss-rate and toss-share must be positive (share at most 1)")
+	}
+	switch opts.tossToken {
 	case "redis":
 		rc, err := redisClient(opts)
 		if err != nil {
@@ -427,7 +459,7 @@ func newToss(opts *syncOptions) (*dailycandle.TossClient, func(), error) {
 			rc.Close()
 			return nil, noop, err
 		}
-		return &dailycandle.TossClient{Host: opts.tossHost, Limiter: dailycandle.NewLimiter(5), Token: func(ctx context.Context) (string, error) {
+		return &dailycandle.TossClient{Host: opts.tossHost, Budget: budget, Token: func(ctx context.Context) (string, error) {
 			token, err := cached.Token(ctx)
 			if err != nil {
 				return "", dailycandle.ErrTokenUnavailable
@@ -443,7 +475,7 @@ func newToss(opts *syncOptions) (*dailycandle.TossClient, func(), error) {
 		if err != nil {
 			return nil, noop, err
 		}
-		return &dailycandle.TossClient{Host: opts.tossHost, Limiter: dailycandle.NewLimiter(5), Token: func(ctx context.Context) (string, error) {
+		return &dailycandle.TossClient{Host: opts.tossHost, Budget: budget, Token: func(ctx context.Context) (string, error) {
 			token, err := source.Token(ctx)
 			if err != nil {
 				return "", dailycandle.ErrTokenUnavailable
@@ -461,7 +493,8 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 	shadow := flags.String("shadow", "", "fillwire JSONL from sync -out")
 	runID := flags.String("run-id", "", "sync run to compare (default: the file's last completed run of the market)")
 	from := flags.String("from", "", "first bar date YYYY-MM-DD (default: the run's earliest bar)")
-	to := flags.String("to", "", "last bar date YYYY-MM-DD (default: the run's latest bar)")
+	to := flags.String("to", "", "last bar date YYYY-MM-DD (default: the later of the run's latest bar and the expected last closed session)")
+	expectEmpty := flags.String("expect-empty", "", "comma-separated symbols expected to have no closed bar (exempt from coverage)")
 	dsnEnv := flags.String("dsn-env", DefaultDSNEnv, "environment variable holding a DSN that can read the daily tables")
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -487,12 +520,18 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 		fmt.Fprintf(stderr, "daily-candles: %v\n", err)
 		return exitFailed
 	}
+	// The end defaults to the session the run should have reached, derived
+	// from its start time, not only from what it returned: a run that missed
+	// the newest session must not hide it by ending the range early.
 	first, last := *from, *to
+	if *to == "" {
+		last = dailycandle.ExpectedLastSession(market, run.StartedAt)
+	}
 	for _, bar := range bars {
 		if *from == "" && (first == "" || bar.Date < first) {
 			first = bar.Date
 		}
-		if *to == "" && (last == "" || bar.Date > last) {
+		if *to == "" && bar.Date > last {
 			last = bar.Date
 		}
 	}
@@ -533,10 +572,16 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 		fmt.Fprintln(stderr, "daily-candles: stored rows unreadable")
 		return exitFailed
 	}
-	report := dailycandle.Compare(market, first, last, run, bars, stored)
+	var exempt []string
+	for _, symbol := range strings.Split(*expectEmpty, ",") {
+		if symbol = strings.TrimSpace(symbol); symbol != "" {
+			exempt = append(exempt, symbol)
+		}
+	}
+	report := dailycandle.Compare(market, first, last, run, bars, stored, exempt)
 	encoded, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Fprintln(stdout, string(encoded))
-	if !report.Equal() {
+	if !report.QualityOK {
 		return exitAttention
 	}
 	return 0

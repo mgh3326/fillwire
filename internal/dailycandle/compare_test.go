@@ -3,86 +3,155 @@ package dailycandle
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
 
+// krStart is a KR run on Monday 2026-11-30 16:30 KST: its expected last
+// session is Friday 2026-11-27.
+var krStart = time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC)
+
 func okRun(targets ...Target) RunRecord {
-	return RunRecord{Kind: "run", RunID: "run-1", Status: "ok", Targets: targets}
+	return RunRecord{Kind: "run", RunID: "run-1", Status: "ok", StartedAt: krStart, Targets: targets}
 }
 
 func stored(bar Bar, firstReceived time.Time) StoredBar {
 	return StoredBar{Bar: bar, IngestedAt: firstReceived, FirstReceivedAt: &firstReceived}
 }
 
-func TestCompareClassifiesEveryBar(t *testing.T) {
+func fetchedAt(bars []Bar, at time.Time) []Bar {
+	for index := range bars {
+		bars[index].FetchStartedAt = at
+	}
+	return bars
+}
+
+// Quality first: differences from the stored (Python) rows are reported with
+// which side confirmed the bar after settle, and do not fail the run.
+func TestCompareReportsAgreementWithoutFailing(t *testing.T) {
 	target := kr("005930")
-	fetched := time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC) // 16:30 KST
-	mine := bars(target, SourceKIS, "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28")
-	for index := range mine {
-		mine[index].FetchStartedAt = fetched
-	}
-	theirs := bars(target, SourceKIS, "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27")
-	theirs[1].Open = "1"                                                          // 11-24: same number, other scale
-	theirs[2].Close = "1.5000000000000000000001"                                  // 11-25: rounds to the same float64
-	theirs[3].High, theirs[3].Volume = "2.5", "11.0"                              // 11-26: differs
-	theirs[4].Source = SourceToss                                                 // 11-27: other source
-	settle := time.Date(2026, 11, 23, 20, 0, 0, 0, time.FixedZone("KST", 9*3600)) // 11-23 20:00 KST
+	mine := fetchedAt(bars(target, SourceKIS, "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"), krStart)
+	theirs := bars(target, SourceKIS, "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27")
+	theirs[0].Open = "1"                             // same number, other scale
+	theirs[1].Close = "1.5000000000000000000001"     // rounds to the same float64
+	theirs[2].High, theirs[2].Volume = "2.5", "11.0" // differs
+	theirs[3].Source = SourceYahooFallback           // other source
+	// Stored rows were first received at 16:00 KST on their date, before the
+	// 20:00 KST settle: unconfirmed. fillwire fetched them all after settle.
 	var rows []StoredBar
-	for index, bar := range theirs {
+	for _, bar := range theirs {
 		day, _ := time.Parse("2006-01-02", bar.Date)
-		rows = append(rows, stored(bar, settle.AddDate(0, 0, int(day.Sub(time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)).Hours()/24)).Add(time.Duration(index+1)*time.Hour)))
+		rows = append(rows, stored(bar, day.Add(7*time.Hour)))
 	}
-	report := Compare(MarketKR, "2026-11-23", "2026-11-28", okRun(target), mine, rows)
+	report := Compare(MarketKR, "2026-11-24", "2026-11-27", okRun(target), mine, rows, nil)
+	if !report.QualityOK || len(report.Problems) != 0 {
+		t.Fatalf("differences from stored rows failed the run: %+v", report.Problems)
+	}
 	if report.Matched != 4 || report.ExactText != 1 || report.NumericEqual != 1 || report.FloatEqual != 1 ||
-		report.ValueMismatch != 1 || report.SourceMismatch != 1 || report.OnlyFillwire != 1 || report.OnlyStored != 1 {
-		t.Fatalf("report %+v", report)
+		report.ValueMismatch != 1 || report.SourceDiffers != 1 {
+		t.Fatalf("agreement %+v", report)
 	}
 	if report.MismatchFields["high"] != 1 || report.MismatchFields["volume"] != 1 || len(report.MismatchFields) != 2 {
 		t.Fatalf("fields %v", report.MismatchFields)
 	}
-	if report.Equal() {
-		t.Fatal("a differing report claims equality")
+	if report.FillwireConfirmed != 4 || report.StoredConfirmed != 0 || report.LatencyStored.MaxSeconds >= 0 {
+		t.Fatalf("confirmation %+v latency %+v", report, report.LatencyStored)
 	}
-	// The stored rows were first received 1..5 hours after their settle.
-	if report.LatencyStored.Count != 5 || report.LatencyStored.MinSeconds != 3600 || report.LatencyStored.MaxSeconds != 5*3600 {
-		t.Fatalf("stored latency %+v", report.LatencyStored)
-	}
-	if report.LatencyFillwire.Count != 5 {
-		t.Fatalf("fillwire latency %+v", report.LatencyFillwire)
-	}
-	kinds := map[string]int{}
 	for _, diff := range report.Differences {
-		kinds[diff.Kind]++
+		if diff.Kind == "mismatch" && diff.Confirmed != "fillwire" {
+			t.Fatalf("difference %+v: fillwire's observation is the confirmed one", diff)
+		}
 	}
-	if kinds["only_fillwire"] != 1 || kinds["only_stored"] != 1 || kinds["mismatch"] != 1 || kinds["source_mismatch"] != 1 {
-		t.Fatalf("differences %+v", report.Differences)
+	if report.ExpectedLastSession != "2026-11-27" || report.Coverage.Expected != 4 || report.Coverage.FillwireMissing != 0 {
+		t.Fatalf("coverage %+v", report.Coverage)
 	}
 }
 
-func TestCompareEqualSides(t *testing.T) {
-	target := crypto("KRW-BTC")
-	mine := bars(target, SourceUpbit, "2026-11-28", "2026-11-29")
+// A whole session the stored table lacks is reported per date (the US
+// 2026-11-27 half day), and the bars fillwire holds for it are recovery.
+// A weekday neither side has is a non-session (2026-11-26 Thanksgiving).
+func TestCompareReportsAMissingStoredSession(t *testing.T) {
+	aapl, msft := us("AAPL"), us("MSFT")
+	start := time.Date(2026, 11, 29, 22, 0, 0, 0, time.UTC) // Monday 07:00 KST
+	mine := append(bars(aapl, SourceKIS, "2026-11-24", "2026-11-25", "2026-11-27"), bars(msft, SourceKIS, "2026-11-24", "2026-11-25", "2026-11-27")...)
+	at := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 	var rows []StoredBar
 	for _, bar := range mine {
-		rows = append(rows, stored(bar, time.Date(2026, 11, 30, 0, 5, 0, 0, time.UTC)))
+		if bar.Date != "2026-11-27" {
+			rows = append(rows, stored(bar, at))
+		}
 	}
-	report := Compare(MarketCrypto, "2026-11-28", "2026-11-29", okRun(target), mine, rows)
-	if !report.Equal() || report.ExactText != 2 {
-		t.Fatalf("report %+v", report)
+	run := okRun(aapl, msft)
+	run.StartedAt = start
+	report := Compare(MarketUS, "2026-11-24", "2026-11-27", run, mine, rows, nil)
+	if report.ExpectedLastSession != "2026-11-27" {
+		t.Fatalf("expected last session %s", report.ExpectedLastSession)
 	}
-	// 11-29 settles at 11-30 00:00 UTC: five minutes.
-	if report.LatencyStored.MinSeconds != 300 {
-		t.Fatalf("latency %+v", report.LatencyStored)
+	if strings.Join(report.NonSessionDates, ",") != "2026-11-26" || strings.Join(report.SessionDates, ",") != "2026-11-24,2026-11-25,2026-11-27" {
+		t.Fatalf("sessions %v non-sessions %v", report.SessionDates, report.NonSessionDates)
+	}
+	if report.Coverage.StoredMissing != 2 || report.Coverage.StoredMissingByDate["2026-11-27"] != 2 ||
+		report.Coverage.RecoveredByFillwire != 2 || report.Coverage.FillwireMissing != 0 || !report.QualityOK {
+		t.Fatalf("coverage %+v ok %v %v", report.Coverage, report.QualityOK, report.Problems)
 	}
 }
 
-func TestCompareIgnoresOtherMarketsAndDates(t *testing.T) {
-	mine := append(bars(kr("005930"), SourceKIS, "2026-11-27"), bars(us("AAPL"), SourceKIS, "2026-11-27")...)
-	mine = append(mine, bars(kr("005930"), SourceKIS, "2026-12-01")...)
-	report := Compare(MarketKR, "2026-11-27", "2026-11-27", okRun(kr("005930")), mine, nil)
-	if report.FillwireRows != 1 || report.OnlyFillwire != 1 {
-		t.Fatalf("report %+v", report)
+// fillwire's own gaps fail the run: a target without bars, a failed target,
+// a missing expected session, or nothing compared at all.
+func TestCompareFailsOnFillwireGaps(t *testing.T) {
+	samsung, hynix := kr("005930"), kr("000660")
+	mine := fetchedAt(bars(samsung, SourceKIS, "2026-11-26", "2026-11-27"), krStart)
+	at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	rows := []StoredBar{stored(mine[0], at), stored(mine[1], at), stored(bars(hynix, SourceKIS, "2026-11-27")[0], at)}
+
+	// hynix produced no bar without failing (an empty answer).
+	report := Compare(MarketKR, "2026-11-26", "2026-11-27", okRun(samsung, hynix), mine, rows, nil)
+	if report.QualityOK || report.Coverage.FillwireMissing != 2 || report.Coverage.FillwireMissingByDate["2026-11-27"] != 1 ||
+		strings.Join(report.TargetsWithoutBars, ",") != "000660" {
+		t.Fatalf("report %+v", report.Coverage)
+	}
+	// Exempting it (a new listing) restores the run.
+	if exempt := Compare(MarketKR, "2026-11-26", "2026-11-27", okRun(samsung, hynix), mine, rows, []string{"000660"}); !exempt.QualityOK {
+		t.Fatalf("exempt run failed: %v", exempt.Problems)
+	}
+	// A failed target fails the run.
+	failedRun := okRun(samsung, hynix)
+	failedRun.Status, failedRun.FailedSymbols = "partial", []Failure{{Symbol: "000660", ErrorClass: "fetch_error"}}
+	if got := Compare(MarketKR, "2026-11-26", "2026-11-27", failedRun, mine, rows, []string{"000660"}); got.QualityOK {
+		t.Fatal("a run with a failed target passed")
+	}
+	// The newest expected session missing on the fillwire side.
+	older := mine[:1]
+	if got := Compare(MarketKR, "2026-11-26", "2026-11-27", okRun(samsung), older, rows, nil); got.QualityOK || got.Coverage.FillwireMissingByDate["2026-11-27"] != 1 {
+		t.Fatalf("missing newest session passed: %+v", got.Coverage)
+	}
+	// An ok run with zero bars and an empty stored side compares nothing.
+	if got := Compare(MarketKR, "2026-11-30", "2026-11-30", okRun(samsung), nil, nil, nil); got.QualityOK || got.Coverage.Expected != 0 {
+		t.Fatalf("an empty comparison passed: %+v", got)
+	}
+	// A run with a job error never passes.
+	jobFailed := okRun(samsung)
+	jobFailed.JobError = "database_unavailable"
+	if got := Compare(MarketKR, "2026-11-26", "2026-11-27", jobFailed, mine, rows, nil); got.QualityOK || got.RunStatus != "failed" {
+		t.Fatalf("a failed run passed: %+v", got)
+	}
+}
+
+func TestExpectedLastSession(t *testing.T) {
+	for _, c := range []struct {
+		market Market
+		at     time.Time
+		want   string
+	}{
+		{MarketKR, time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC), "2026-11-27"},  // Mon 16:30 KST
+		{MarketKR, time.Date(2026, 11, 30, 22, 10, 0, 0, time.UTC), "2026-11-30"}, // Tue 07:10 KST
+		{MarketUS, time.Date(2026, 11, 30, 22, 0, 0, 0, time.UTC), "2026-11-30"},  // Tue 07:00 KST
+		{MarketCrypto, time.Date(2026, 11, 30, 0, 5, 0, 0, time.UTC), "2026-11-29"},
+	} {
+		if got := ExpectedLastSession(c.market, c.at); got != c.want {
+			t.Errorf("ExpectedLastSession(%s, %s) = %s, want %s", c.market, c.at, got, c.want)
+		}
 	}
 }
 
@@ -124,26 +193,6 @@ func TestLastClosedNYSEDay(t *testing.T) {
 // A target that the run attempted but that produced no bar is still looked
 // up on the stored side: its stored rows are only_stored, never silently
 // skipped, and a failed target or a non-ok run is never equal.
-func TestCompareCountsTargetsWithoutBars(t *testing.T) {
-	samsung, hynix := kr("005930"), kr("000660")
-	mine := bars(samsung, SourceKIS, "2026-11-27")
-	rows := []StoredBar{
-		stored(mine[0], time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)),
-		stored(bars(hynix, SourceKIS, "2026-11-27")[0], time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)),
-	}
-	run := RunRecord{RunID: "run-2", Status: "partial", Targets: []Target{samsung, hynix},
-		FailedSymbols: []Failure{{Symbol: "000660", ErrorClass: "fetch_error"}}}
-	report := Compare(MarketKR, "2026-11-27", "2026-11-27", run, mine, rows)
-	if report.OnlyStored != 1 || report.Equal() || len(report.FailedTargets) != 1 ||
-		len(report.TargetsWithoutBars) != 1 || report.TargetsWithoutBars[0] != "000660" || report.TargetsTotal != 2 {
-		t.Fatalf("report %+v", report)
-	}
-	equalButFailed := Compare(MarketKR, "2026-11-27", "2026-11-27", RunRecord{Status: "ok", JobError: "fetch_error", Targets: []Target{samsung}}, mine, rows[:1])
-	if equalButFailed.Equal() || equalButFailed.RunStatus != "failed" {
-		t.Fatalf("a run with a job error compared equal: %+v", equalButFailed)
-	}
-}
-
 func TestShadowFileSelectsOneRun(t *testing.T) {
 	var buffer bytes.Buffer
 	target := kr("005930")
@@ -182,5 +231,44 @@ func TestShadowFileSelectsOneRun(t *testing.T) {
 	}
 	if _, _, err := file.Run(MarketUS, ""); !errors.Is(err, ErrNoRun) {
 		t.Fatalf("a market without a run: %v", err)
+	}
+}
+
+// Targets and failures are written in bounded chunk lines: a large universe
+// never produces a line the reader refuses, and a run whose chunks do not add
+// up is not complete.
+func TestRunRecordIsChunked(t *testing.T) {
+	var buffer bytes.Buffer
+	sink := NewJSONLSink(&buffer, "big")
+	targets := make([]Target, 0, 17000)
+	for index := range 17000 {
+		targets = append(targets, Target{Market: MarketUS, Symbol: strings.Repeat("A", 10) + string(rune('A'+index%26)) + strings.Repeat("B", index%5), Partition: "NASD"})
+	}
+	if err := sink.WriteRun(RunRecord{Market: MarketUS, Status: "ok", Targets: targets,
+		FailedSymbols: []Failure{{Symbol: "X", ErrorClass: "fetch_error"}}}); err != nil || sink.Flush() != nil {
+		t.Fatal(err)
+	}
+	for _, line := range bytes.Split(buffer.Bytes(), []byte("\n")) {
+		if len(line) > 256*1024 {
+			t.Fatalf("a %d-byte line", len(line))
+		}
+	}
+	file, err := ReadShadow(bytes.NewReader(buffer.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := file.Run(MarketUS, "big")
+	if err != nil || len(run.Targets) != 17000 || len(run.FailedSymbols) != 1 {
+		t.Fatalf("run %d targets %d failures, err %v", len(run.Targets), len(run.FailedSymbols), err)
+	}
+	// Drop one chunk line: the run is incomplete and is not selected.
+	lines := bytes.Split(buffer.Bytes(), []byte("\n"))
+	truncated := bytes.Join(append(append([][]byte{}, lines[:1]...), lines[2:]...), []byte("\n"))
+	file, err = ReadShadow(bytes.NewReader(truncated))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := file.Run(MarketUS, "big"); !errors.Is(err, ErrNoRun) {
+		t.Fatalf("an incomplete run was selected: %v", err)
 	}
 }

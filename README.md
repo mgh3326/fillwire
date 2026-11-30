@@ -1154,7 +1154,7 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 
 ## 일봉 적재기 `daily-candles` (기본 비활성화)
 
-`fillwire daily-candles sync -market kr|us|crypto -mode dry|shadow|write` 는 auto_trader 의 Dagu 일봉 동기화(`at-batch2-daily-candles-*`)를 대체하는 적재기입니다. KIS·Toss·Yahoo·Upbit 일봉을 Python 과 같은 규칙(KR 의 KST 당일 봉 제외, US 의 종목당 단일 원천과 `toss_fallback`·`yahoo_fallback` 라벨, crypto 의 닫힌 버킷)으로 `public.*_candles_1d` 에 `INSERT ... ON CONFLICT DO NOTHING` 만 합니다. DSN 은 환경변수(`FILLWIRE_MARKETDATA_DSN`, 역할 `at_marketdata_writer`)로 받습니다. `-mode` 없이는 아무 요청도 보내지 않습니다. `daily-candles compare` 는 그림자 JSONL 과 Python 이 쓴 행을 OHLCV·원천·빈 곳·마감 후 지연으로 대조합니다. 규칙, 플래그, 전환 순서와 Python 과 다른 점은 [`docs/daily-candles.md`](docs/daily-candles.md)를 보세요.
+`fillwire daily-candles sync -market kr|us|crypto -mode dry|shadow|write` 는 auto_trader 의 Dagu 일봉 동기화(`at-batch2-daily-candles-*`)를 대체합니다. 원천은 KR 이 KIS 만, US 가 KIS·Toss(`ratebudget` 안의 GET 시세 읽기)·Yahoo, crypto 가 Upbit 닫힌 버킷입니다. `public.*_candles_1d` 에 `INSERT ... ON CONFLICT DO NOTHING` 만 합니다. DSN 은 환경변수(`FILLWIRE_MARKETDATA_DSN`, 역할 `at_marketdata_writer`)로 받습니다. `-mode` 없이는 아무 요청도 보내지 않습니다. `daily-candles compare` 는 sync 실행 하나의 품질(기대 봉 대비 커버리지, 마감 후 지연, 저장 행과의 정확성, 누락 복구)을 보고합니다. 규칙, 플래그, 전환 순서는 [`docs/daily-candles.md`](docs/daily-candles.md)를 보세요.
 
 ## 분봉 shadow 폴러 `market-tap` (기본 비활성화)
 

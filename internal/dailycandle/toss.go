@@ -2,12 +2,16 @@ package dailycandle
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 // TossHost is the Toss Securities open API.
@@ -26,8 +30,11 @@ type TossClient struct {
 	Token TokenSource
 	Host  string
 	HTTP  *http.Client
-	// Limiter is the MARKET_DATA_CHART budget (auto_trader: 5/s), per page.
-	Limiter *Limiter
+	// Budget is fillwire's ratebudget for the Toss MARKET_DATA_CHART group
+	// (decision/2026-11-30/fillwire-toss-rest-allowed); one slot per page.
+	// Nil means no budget (tests only).
+	Budget *ratebudget.Limiter
+	Sleep  func(context.Context, time.Duration) error
 }
 
 func (c *TossClient) host() string {
@@ -112,7 +119,7 @@ func (c *TossClient) page(ctx context.Context, symbol string, count int, before 
 	if c.Token == nil {
 		return nil, "", ErrTokenUnavailable
 	}
-	if err := c.Limiter.Wait(ctx); err != nil {
+	if err := c.acquire(ctx); err != nil {
 		return nil, "", err
 	}
 	token, err := c.Token(ctx)
@@ -130,7 +137,10 @@ func (c *TossClient) page(ctx context.Context, symbol string, count int, before 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
 	header.Set("Accept", "application/json")
-	body, _, err := getJSON(ctx, c.HTTP, c.host()+tossCandles+"?"+query.Encode(), header)
+	body, status, err := getJSON(ctx, c.HTTP, c.host()+tossCandles+"?"+query.Encode(), header)
+	if c.Budget != nil {
+		c.Budget.Observe(TossBudgetKey, ratebudget.Outcome{StatusCode: status, Err: transportErr(status, err)})
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -187,4 +197,68 @@ func (c *TossClient) page(ctx context.Context, symbol string, count int, before 
 		next = text
 	}
 	return candles, next, nil
+}
+
+// TossBudgetKey is the ratebudget key of the Toss candle read: provider
+// "toss", the one account_ref fillwire uses, and the MARKET_DATA_CHART group
+// with the path.
+var TossBudgetKey = ratebudget.Key{Provider: "toss", AccountRef: "live", Endpoint: "MARKET_DATA_CHART|" + tossCandles}
+
+// NewTossBudget is the Toss provider budget: rate requests per second for the
+// MARKET_DATA_CHART group, of which share is this process's fixed part.
+func NewTossBudget(rate float64, share float64) (*ratebudget.Limiter, error) {
+	burst := max(int(rate), 1)
+	return ratebudget.New(ratebudget.Config{
+		Providers: []ratebudget.Provider{{
+			Name: TossBudgetKey.Provider, AccountRef: TossBudgetKey.AccountRef,
+			Limit:     ratebudget.Limit{Rate: rate, Burst: burst},
+			Endpoints: []ratebudget.Endpoint{{Name: TossBudgetKey.Endpoint, Limit: ratebudget.Limit{Rate: rate, Burst: burst}}},
+		}},
+		ResearchShare: share,
+	})
+}
+
+// acquire waits for a budget slot. A rate refusal waits its RetryAfter; an
+// open circuit (repeated failures) fails the page so the lane moves on.
+func (c *TossClient) acquire(ctx context.Context) error {
+	if c.Budget == nil {
+		return ctx.Err()
+	}
+	for {
+		err := c.Budget.Acquire(TossBudgetKey)
+		if err == nil {
+			return nil
+		}
+		var refusal *ratebudget.Refusal
+		if !errors.As(err, &refusal) || refusal.Code != ratebudget.CodeRateLimited {
+			return fmt.Errorf("%w: %v", ErrRateLimited, err)
+		}
+		wait := max(refusal.RetryAfter, 20*time.Millisecond)
+		if sleepErr := sleepCtx(ctx, c.Sleep, wait); sleepErr != nil {
+			return sleepErr
+		}
+	}
+}
+
+// transportErr is the ratebudget view of a request: a transport failure (no
+// status) counts as a circuit failure; HTTP statuses speak for themselves.
+func transportErr(status int, err error) error {
+	if err != nil && status == 0 {
+		return err
+	}
+	return nil
+}
+
+func sleepCtx(ctx context.Context, sleep func(context.Context, time.Duration) error, delay time.Duration) error {
+	if sleep != nil {
+		return sleep(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

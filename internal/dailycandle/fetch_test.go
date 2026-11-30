@@ -457,3 +457,29 @@ func TestUpbitCutoffIsFixedBeforeTheRequest(t *testing.T) {
 		t.Fatalf("to = %q, want the open bucket's start", got)
 	}
 }
+
+// Toss pages take a ratebudget slot (decision/2026-11-30/fillwire-toss-rest-
+// allowed): a refused slot waits its RetryAfter, and a 429 closes the
+// endpoint for the next page.
+func TestTossUsesTheRateBudget(t *testing.T) {
+	server, log := serveStatus(t, []int{429, 200}, []byte(`{}`), fixture(t, "toss_daily_aapl.json"))
+	budget, err := NewTossBudget(5, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var waits []time.Duration
+	client := &TossClient{Token: staticToken("toss"), Host: server.URL, Budget: budget,
+		Sleep: func(_ context.Context, d time.Duration) error { waits = append(waits, d); time.Sleep(d); return nil }}
+	target := Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}
+	if _, err := client.Daily(context.Background(), target, 10, SourceTossFallback); ErrorClass(err) != "rate_limited" {
+		t.Fatalf("429 page: %v", err)
+	}
+	// The endpoint is closed after the 429; the next page waits, then runs.
+	bars, err := client.Daily(context.Background(), target, 10, SourceTossFallback)
+	if err != nil || len(bars) != 10 || len(waits) == 0 || len(log.requests) != 2 {
+		t.Fatalf("bars %d err %v waits %v requests %d", len(bars), err, waits, len(log.requests))
+	}
+	if _, err := NewTossBudget(5, 1.5); err == nil {
+		t.Fatal("a share above 1 was accepted")
+	}
+}

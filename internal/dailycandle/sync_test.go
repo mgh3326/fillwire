@@ -111,21 +111,19 @@ func kr(symbol string) Target {
 	return Target{Market: MarketKR, Symbol: symbol, Partition: PartitionKRX}
 }
 
-func TestKRRunAppliesFallbackAndSameDayCutoff(t *testing.T) {
-	samsung, hynix, naver, kakao := kr("005930"), kr("000660"), kr("035420"), kr("035720")
+// KR is KIS only (hk 7495 owner scope): a KIS error fails the symbol and an
+// empty answer writes nothing, even with a Toss reader wired (it serves the
+// US lane only); the KST same-day cutoff drops the still-trading day.
+func TestKRRunIsKISOnlyWithSameDayCutoff(t *testing.T) {
+	samsung, hynix, naver := kr("005930"), kr("000660"), kr("035420")
 	kis := &fakeKIS{
-		kr: map[string][]Bar{
-			"005930": bars(samsung, SourceKIS, "2026-11-26", "2026-11-27", "2026-11-30"),
-		},
-		krErr: map[string]error{"000660": ErrRefused, "035720": ErrRefused},
+		kr:    map[string][]Bar{"005930": bars(samsung, SourceKIS, "2026-11-26", "2026-11-27", "2026-11-30")},
+		krErr: map[string]error{"000660": ErrRateLimited},
 	}
-	toss := &fakeToss{
-		rows: map[string][]Bar{
-			"000660": bars(hynix, "", "2026-11-27", "2026-11-30"),
-			"035420": bars(naver, "", "2026-11-27"),
-		},
-		err: map[string]error{"035720": ErrRateLimited},
-	}
+	toss := &fakeToss{rows: map[string][]Bar{
+		"000660": bars(hynix, "", "2026-11-27"),
+		"035420": bars(naver, "", "2026-11-27"),
+	}}
 	store := &fakeStore{}
 	var shadow bytes.Buffer
 	sink := NewJSONLSink(&shadow, "run-1")
@@ -134,23 +132,24 @@ func TestKRRunAppliesFallbackAndSameDayCutoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := runner.Run(context.Background(), []Target{samsung, hynix, naver, kakao})
+	summary, err := runner.Run(context.Background(), []Target{samsung, hynix, naver})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := sink.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// 005930 from KIS; 000660 Toss after a KIS error; 035420 Toss after an
-	// empty KIS answer; 035720 fails (KIS error, then Toss error).
+	if len(toss.sources) != 0 {
+		t.Fatalf("KR called Toss %d time(s)", len(toss.sources))
+	}
 	if summary.Status != "partial" || summary.ExitCode() != 3 || summary.FailedCount != 1 ||
-		summary.FailedSymbols[0] != (Failure{Symbol: "035720", ErrorClass: "rate_limited"}) {
+		summary.FailedSymbols[0] != (Failure{Symbol: "000660", ErrorClass: "rate_limited"}) {
 		t.Fatalf("summary %+v", summary)
 	}
-	if summary.FallbackCount != 2 || summary.InProgressDropped != 2 || summary.RowsFetched != 6 || summary.RowsKept != 4 {
+	if summary.FallbackCount != 0 || summary.InProgressDropped != 1 || summary.RowsFetched != 3 || summary.RowsKept != 2 {
 		t.Fatalf("counts %+v", summary)
 	}
-	if summary.SourceCounts[SourceKIS] != 2 || summary.SourceCounts[SourceToss] != 2 {
+	if summary.SourceCounts[SourceKIS] != 2 || len(summary.SourceCounts) != 1 {
 		t.Fatalf("sources %v", summary.SourceCounts)
 	}
 	for symbol, written := range store.inserted {
@@ -160,17 +159,14 @@ func TestKRRunAppliesFallbackAndSameDayCutoff(t *testing.T) {
 			}
 		}
 	}
-	if got := store.inserted["000660"][0].Source; got != SourceToss {
-		t.Fatalf("KR Toss source = %q, want %q", got, SourceToss)
-	}
 	if kis.krRun[0] != time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC) {
 		t.Fatalf("run date %s", kis.krRun[0])
 	}
-	if summary.Write == nil || summary.Write.Inserted != 4 {
+	if summary.Write == nil || summary.Write.Inserted != 2 {
 		t.Fatalf("write %+v", summary.Write)
 	}
 	shadowFile, err := ReadShadow(&shadow)
-	if err != nil || len(shadowFile.Rows) != 4 || shadowFile.Rows[0].RunID != "run-1" {
+	if err != nil || len(shadowFile.Rows) != 2 || shadowFile.Rows[0].RunID != "run-1" {
 		t.Fatalf("shadow rows %+v err %v", shadowFile.Rows, err)
 	}
 }
@@ -192,7 +188,7 @@ func TestKRNextMorningRunWritesThePreviousDay(t *testing.T) {
 	}
 }
 
-func TestKRWithoutTossFailsTheSymbolOnAKISError(t *testing.T) {
+func TestKRFailsTheSymbolOnAKISError(t *testing.T) {
 	kis := &fakeKIS{krErr: map[string]error{"005930": ErrRefused}}
 	runner, _ := NewRunner(Config{Market: MarketKR, Mode: ModeDry, KIS: kis, Now: func() time.Time { return krRunAt }})
 	summary, err := runner.Run(context.Background(), []Target{kr("005930")})

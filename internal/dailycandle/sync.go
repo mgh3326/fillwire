@@ -75,7 +75,7 @@ type Config struct {
 		KRReader
 		USReader
 	}
-	Toss  TossReader // nil disables the KR fallback and the US Toss lane
+	Toss  TossReader // the US Toss lane (toss_fallback); nil disables it. KR never uses Toss.
 	Yahoo DailyReader
 	Upbit DailyReader
 
@@ -120,6 +120,8 @@ type Summary struct {
 	SourceCounts      map[string]int       `json:"source_counts"`
 	Write             *WriteResult         `json:"write,omitempty"`
 	RunKSTDate        string               `json:"run_kst_date"`
+	// RunID names the run in the JSONL output (compare -run-id).
+	RunID string `json:"run_id,omitempty"`
 }
 
 // ExitCode is scripts/sync_daily_candles.py's: 0 ok, 3 partial (attention),
@@ -288,33 +290,21 @@ func (r *Runner) fail(target Target, err error) {
 	r.summary.FailedSymbols = append(r.summary.FailedSymbols, Failure{Symbol: target.Symbol, ErrorClass: ErrorClass(err)})
 }
 
-// syncKR is _sync_kr: KIS first; Toss (source "toss") on a KIS error or no
-// rows when Toss is wired; then the KST same-day cutoff.
+// syncKR is _sync_kr without the Toss fallback: KR daily is KIS only
+// (owner scope for hk 7495; Toss KR candles are KRX+NXT integrated, not KRX
+// daily, and public.kr_candles_1d is all source=kis). A KIS error fails the
+// symbol; then the KST same-day cutoff.
 func (r *Runner) syncKR(ctx context.Context, target Target) error {
 	runDate := r.runDate()
 	bars, err := r.cfg.KIS.KRDaily(ctx, target, r.cfg.Horizon, runDate)
-	fallback := false
 	if err != nil {
-		if r.cfg.Toss == nil || ctx.Err() != nil {
-			return err
-		}
-		bars = nil
-	}
-	if len(bars) == 0 && r.cfg.Toss != nil {
-		bars, err = r.cfg.Toss.Daily(ctx, target, r.cfg.Horizon, SourceToss)
-		if err != nil {
-			return err
-		}
-		fallback = true
+		return err
 	}
 	fetched := len(bars)
 	kept, dropped := DropNotYetFinal(bars, runDate)
 	r.mu.Lock()
 	r.summary.InProgressDropped += dropped
 	r.summary.RowsFetched += fetched
-	if fallback {
-		r.summary.FallbackCount++
-	}
 	r.mu.Unlock()
 	return r.persist(ctx, target, kept, nil)
 }

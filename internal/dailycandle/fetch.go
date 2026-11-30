@@ -26,7 +26,10 @@ var (
 	ErrCredentialHost   = errors.New("dailycandle: credential host must be https or loopback")
 	ErrNoData           = errors.New("dailycandle: no daily rows from any source")
 	ErrNotSeeded        = errors.New("dailycandle: crypto instrument not seeded")
-	errTokenExpired     = errors.New("dailycandle: cached token expired")
+	// ErrDatabaseUnavailable is a run that could not open the database or
+	// read its universe.
+	ErrDatabaseUnavailable = errors.New("dailycandle: database unavailable")
+	errTokenExpired        = errors.New("dailycandle: cached token expired")
 )
 
 // ErrorClass maps an error to the closed vocabulary used in summaries. The
@@ -47,6 +50,8 @@ func ErrorClass(err error) string {
 		return "credential_host"
 	case errors.Is(err, ErrNoData):
 		return "no_data"
+	case errors.Is(err, ErrDatabaseUnavailable):
+		return "database_unavailable"
 	case errors.Is(err, ErrNotSeeded):
 		return "instrument_not_seeded"
 	case errors.Is(err, ErrRefused):
