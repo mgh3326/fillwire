@@ -1,0 +1,106 @@
+{
+ "result": {
+  "candles": [
+   {
+    "timestamp": "2026-11-27T00:00:00.000-05:00",
+    "openPrice": "236.91",
+    "highPrice": "238.64",
+    "lowPrice": "235.28",
+    "closePrice": "237.33",
+    "volume": "45123456",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-26T00:00:00.000-05:00",
+    "openPrice": "235.74",
+    "highPrice": "237.47",
+    "lowPrice": "234.11",
+    "closePrice": "236.16",
+    "volume": "45124233",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-25T00:00:00.000-05:00",
+    "openPrice": "234.57",
+    "highPrice": "236.30",
+    "lowPrice": "232.94",
+    "closePrice": "234.99",
+    "volume": "45125010",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-24T00:00:00.000-05:00",
+    "openPrice": "233.40",
+    "highPrice": "235.13",
+    "lowPrice": "231.77",
+    "closePrice": "233.82",
+    "volume": "45125787",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-21T00:00:00.000-05:00",
+    "openPrice": "232.23",
+    "highPrice": "233.96",
+    "lowPrice": "230.60",
+    "closePrice": "232.65",
+    "volume": "45126564",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-20T00:00:00.000-05:00",
+    "openPrice": "231.06",
+    "highPrice": "232.79",
+    "lowPrice": "229.43",
+    "closePrice": "231.48",
+    "volume": "45127341",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-19T00:00:00.000-05:00",
+    "openPrice": "229.89",
+    "highPrice": "231.62",
+    "lowPrice": "228.26",
+    "closePrice": "230.31",
+    "volume": "45128118",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-18T00:00:00.000-05:00",
+    "openPrice": "228.72",
+    "highPrice": "230.45",
+    "lowPrice": "227.09",
+    "closePrice": "229.14",
+    "volume": "45128895",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-17T00:00:00.000-05:00",
+    "openPrice": "227.55",
+    "highPrice": "229.28",
+    "lowPrice": "225.92",
+    "closePrice": "227.97",
+    "volume": "45129672",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-14T00:00:00.000-05:00",
+    "openPrice": "226.38",
+    "highPrice": "228.11",
+    "lowPrice": "224.75",
+    "closePrice": "226.80",
+    "volume": "45130449",
+    "currency": "USD"
+   },
+   {
+    "timestamp": "2026-11-13T00:00:00.000-05:00",
+    "openPrice": "225.21",
+    "highPrice": "226.94",
+    "lowPrice": "223.58",
+    "closePrice": "225.63",
+    "volume": "45131226",
+    "currency": "USD"
+   }
+  ],
+  "nextBefore": "2026-11-13T00:00:00.000-05:00"
+ }
+}

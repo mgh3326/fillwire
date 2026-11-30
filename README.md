@@ -1152,6 +1152,10 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 
 `[reconcile] enabled = true`로 켜면 KIS 최초 구독 직후, 재연결 성공 직후, 그리고 `interval`(설정 시)마다 auto_trader의 `reconcile/trigger` 엔드포인트를 호출해 수 초의 체결 통지 공백을 바로 메웁니다. 토큰은 `[ingest]`와 같은 것을 쓰며 로그에 남지 않습니다. 호출은 체결 처리 경로와 분리되어 있어 느리거나 실패해도 처리·종료에 영향이 없습니다. 기본값 `dry_run = true`는 보고만 하며, `dry_run = false`(커밋) 전환과 auto_trader의 30분 TaskIQ 크론 해제는 별도 승인 후의 환경 변경입니다.
 
+## 일봉 적재기 `daily-candles` (기본 비활성화)
+
+`fillwire daily-candles sync -market kr|us|crypto -mode dry|shadow|write` 는 auto_trader 의 Dagu 일봉 동기화(`at-batch2-daily-candles-*`)를 대체하는 적재기입니다. KIS·Toss·Yahoo·Upbit 일봉을 Python 과 같은 규칙(KR 의 KST 당일 봉 제외, US 의 종목당 단일 원천과 `toss_fallback`·`yahoo_fallback` 라벨, crypto 의 닫힌 버킷)으로 `public.*_candles_1d` 에 `INSERT ... ON CONFLICT DO NOTHING` 만 합니다. DSN 은 환경변수(`FILLWIRE_MARKETDATA_DSN`, 역할 `at_marketdata_writer`)로 받습니다. `-mode` 없이는 아무 요청도 보내지 않습니다. `daily-candles compare` 는 그림자 JSONL 과 Python 이 쓴 행을 OHLCV·원천·빈 곳·마감 후 지연으로 대조합니다. 규칙, 플래그, 전환 순서와 Python 과 다른 점은 [`docs/daily-candles.md`](docs/daily-candles.md)를 보세요.
+
 ## 분봉 shadow 폴러 `market-tap` (기본 비활성화)
 
 `market-tap` 은 KIS 국내(KRX `J`·NTX `NX`)·해외 1분봉 GET 만 호출하는 shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream(`minute:kis:<venue>:<symbol>`)에만 쓰고 research 표에는 ingest 하지 않습니다. 주문·원장 경로와 KIS 토큰 발급 경로를 링크하지 않으며, 토큰은 Redis 또는 gatewayd `/fetch` 에서 읽기만 합니다. `-enabled` 없이는 아무 요청도 보내지 않습니다. 미국 주간거래 분봉(`US_DAY`)은 `-us-day-market` 을 따로 켜야 읽습니다(기본 off). 실행 플래그, 대상 목록·달력 파일 형식, 행 규칙과 검증 방법은 [`docs/market-tap.md`](docs/market-tap.md)를 보세요.
