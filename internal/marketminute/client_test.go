@@ -199,3 +199,24 @@ func TestFetchRefusesACredentialHostBeforeTheTransport(t *testing.T) {
 		t.Fatal("the KIS credentials were sent to a non-TLS, non-loopback host")
 	}
 }
+
+// auto_trader's _validate_overseas_minute_chart_chunk pads xhms to six digits
+// and reads clos/tvol/tamt when last/evol/eamt are empty.
+func TestOverseasRowPadsTheTimeAndFallsBack(t *testing.T) {
+	client, _ := newClient(t, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Write([]byte(`{"rt_cd":"0","output2":[
+{"xymd":"20261124","xhms":"93000","open":"1","high":"2","low":"1","last":"","clos":"1.5","evol":"","tvol":"7","eamt":"","tamt":"10"},
+{"xymd":"20261124","xhms":93100,"open":"1","high":"2","low":"1","last":"1.25","evol":"3","eamt":"4"}]}`))
+	}, fixedToken("fixture-token"))
+	result := client.Fetch(context.Background(), marketminute.Target{Market: "us", Symbol: "NVDA", Venue: "NASD"})
+	if result.Err != nil || len(result.Rows) != 2 {
+		t.Fatalf("result = %+v", result)
+	}
+	first, second := result.Rows[0], result.Rows[1]
+	if first.DateTime != "2026-11-24 09:30" || *first.Close != "1.5" || *first.Volume != "7" || *first.Value != "10" {
+		t.Fatalf("first = %+v", first)
+	}
+	if second.DateTime != "2026-11-24 09:31" || *second.Close != "1.25" {
+		t.Fatalf("second = %+v", second)
+	}
+}

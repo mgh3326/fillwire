@@ -11,7 +11,13 @@
 // -us-day-market adds the KIS US day-market (주간거래) minute source, rows
 // labelled US_DAY (hk 6347; see internal/marketminute/daymarket.go).
 //
-// The command and that source are each off by default. noorder_test.go fails if
+// -db-writer (hk 7493) adds the research.us_candles_1m writer for the US
+// bars: dry, shadow (JSONL) or write (direct INSERT through the
+// at_marketdata_writer DSN). -targets-url reads auto_trader's targets API
+// (market=us) every poll instead of a static -targets file. "market-tap
+// compare" compares the writer's rows to the Python collector's.
+//
+// The command and each of those sources are off by default. noorder_test.go fails if
 // an order package, an order transaction or the go-kis broker client is linked
 // in.
 package markettapcmd
@@ -36,11 +42,12 @@ import (
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/tokenfetch"
+	"github.com/mgh3326/fillwire/internal/usminute"
 	"github.com/redis/go-redis/v9"
 )
 
 const (
-	usage = "usage: market-tap -enabled (-targets FILE | -targets-url URL) -calendar FILE (-out FILE | -redis URL | -kr-writer MODE) [options]\n"
+	usage = "usage: market-tap -enabled (-targets FILE | -targets-url URL | -kr-targets-url URL) -calendar FILE (-out FILE | -redis URL | -db-writer MODE | -kr-writer MODE) [options]\n       market-tap compare -shadow FILE [-db-dsn-env NAME] [-python FILE] [-from RFC3339 -to RFC3339]\n"
 	// ExitConfiguration matches fillwire's configuration refusal.
 	ExitConfiguration = 78
 )
@@ -61,14 +68,14 @@ type options struct {
 	appSecret  string
 	usDay      bool
 
-	// hk 7492 KR minute writer (default off).
-	krWriter           string
-	krWriterOut        string
-	krWriterDSNEnv     string
-	krWriterRole       string
-	targetsURL         string
-	targetsTokenEnv    string
-	targetsTokenHeader string
+	// hk 7492 KR minute writer (default off; krwriter.go).
+	krWriter             string
+	krWriterOut          string
+	krWriterDSNEnv       string
+	krWriterRole         string
+	krTargetsURL         string
+	krTargetsTokenEnv    string
+	krTargetsTokenHeader string
 
 	tokenSource   string
 	tokenKey      string
@@ -81,6 +88,16 @@ type options struct {
 	endpointRate  float64
 	endpointBurst int
 	researchShare float64
+
+	dbWriter     string
+	dbShadowOut  string
+	dbDSNEnv     string
+	dbRole       string
+	targetsURL   string
+	targetsToken string
+	targetsHdr   string
+	usVenues     string
+	usVenuesDB   bool
 }
 
 func parseFlags(args []string) (*options, error) {
@@ -112,13 +129,22 @@ func parseFlags(args []string) (*options, error) {
 	flags.Float64Var(&opts.endpointRate, "endpoint-rate", 20, "per-endpoint requests per second")
 	flags.IntVar(&opts.endpointBurst, "endpoint-burst", 20, "per-endpoint bucket capacity")
 	flags.Float64Var(&opts.researchShare, "research-share", 0.25, "fixed share of the provider bucket this process may use")
-	flags.StringVar(&opts.krWriter, "kr-writer", "off", "KR minute writer for research.kr_candles_1m: off, dry, shadow or write")
-	flags.StringVar(&opts.krWriterOut, "kr-writer-out", "", "shadow mode: append the rows write mode would insert to this JSONL file")
-	flags.StringVar(&opts.krWriterDSNEnv, "kr-writer-dsn-env", "", "environment variable holding the Postgres DSN (write mode; also the nxt_eligible lookup)")
-	flags.StringVar(&opts.krWriterRole, "kr-writer-role", krcandles.DefaultRole, "database role the DSN must connect as")
-	flags.StringVar(&opts.targetsURL, "targets-url", "", "auto_trader research-minutes targets URL (KR writer only; read every poll)")
-	flags.StringVar(&opts.targetsTokenEnv, "targets-token-env", "", "environment variable holding the targets token")
-	flags.StringVar(&opts.targetsTokenHeader, "targets-token-header", krcandles.DefaultTargetsTokenHeader, "header the targets token travels on")
+	flags.StringVar(&opts.dbWriter, "db-writer", "off", "research.us_candles_1m writer: off, dry, shadow or write (default off)")
+	flags.StringVar(&opts.dbShadowOut, "db-shadow-out", "", "JSONL file of the rows the writer would insert (required for shadow, optional for write)")
+	flags.StringVar(&opts.dbDSNEnv, "db-dsn-env", "FILLWIRE_MARKETDATA_DSN", "environment variable holding the market-data writer DSN")
+	flags.StringVar(&opts.dbRole, "db-role", usminute.DefaultRole, "database role the DSN must connect as")
+	flags.StringVar(&opts.targetsURL, "targets-url", "", "auto_trader research-minutes targets URL, read with market=us every poll (instead of -targets)")
+	flags.StringVar(&opts.targetsToken, "targets-token-env", "", "environment variable holding the research-minutes ingest token for -targets-url")
+	flags.StringVar(&opts.targetsHdr, "targets-token-header", usminute.DefaultTargetsTokenHeader, "header carrying the -targets-url token")
+	flags.StringVar(&opts.usVenues, "us-venues", "", "JSON {symbol: NASD|NYSE|AMEX} exported from us_symbol_universe, for -targets-url")
+	flags.StringVar(&opts.krWriter, "kr-writer", "off", "research.kr_candles_1m writer: off, dry, shadow or write (default off)")
+	flags.StringVar(&opts.krWriterOut, "kr-writer-out", "", "-kr-writer shadow: append the rows write mode would insert to this JSONL file")
+	flags.StringVar(&opts.krWriterDSNEnv, "kr-writer-dsn-env", "", "environment variable holding the KR writer DSN (write mode; also the nxt_eligible lookup)")
+	flags.StringVar(&opts.krWriterRole, "kr-writer-role", krcandles.DefaultRole, "database group role every KR writer connection runs as (SET ROLE)")
+	flags.StringVar(&opts.krTargetsURL, "kr-targets-url", "", "auto_trader research-minutes targets URL, read with market=kr every poll (KR writer only)")
+	flags.StringVar(&opts.krTargetsTokenEnv, "kr-targets-token-env", "", "environment variable holding the token for -kr-targets-url")
+	flags.StringVar(&opts.krTargetsTokenHeader, "kr-targets-token-header", krcandles.DefaultTargetsTokenHeader, "header carrying the -kr-targets-url token")
+	flags.BoolVar(&opts.usVenuesDB, "us-venues-db", false, "resolve -targets-url venues from us_symbol_universe through the -db-dsn-env DSN")
 	if err := flags.Parse(args); err != nil {
 		return nil, err
 	}
@@ -126,6 +152,9 @@ func parseFlags(args []string) (*options, error) {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "compare" {
+		return runCompare(args[1:], stdout, stderr)
+	}
 	opts, err := parseFlags(args)
 	if err != nil {
 		fmt.Fprint(stderr, usage)
@@ -135,29 +164,46 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "market-tap: disabled (default off); nothing polled")
 		return 0
 	}
-	writerMode, err := krcandles.ParseMode(opts.krWriter)
+	writerMode, err := usminute.ParseMode(opts.dbWriter)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return 2
+	}
+	krMode, err := krcandles.ParseMode(opts.krWriter)
 	if err != nil {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	writerOn := writerMode != krcandles.ModeOff
-	if (opts.targets == "") == (opts.targetsURL == "") || opts.calendar == "" || (!writerOn && opts.out == "" && opts.redisURL == "") {
+	krOn := krMode != krcandles.ModeOff
+	sources := 0
+	for _, source := range []string{opts.targets, opts.targetsURL, opts.krTargetsURL} {
+		if source != "" {
+			sources++
+		}
+	}
+	if sources != 1 || opts.calendar == "" ||
+		(opts.out == "" && opts.redisURL == "" && writerMode == usminute.ModeOff && !krOn) {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	if opts.targetsURL != "" && !writerOn {
-		fmt.Fprintln(stderr, "market-tap: -targets-url feeds the KR writer only; set -kr-writer")
+	if opts.krTargetsURL != "" && !krOn {
+		fmt.Fprintln(stderr, "market-tap: -kr-targets-url feeds the KR writer only; set -kr-writer")
 		return 2
 	}
-	if writerOn {
-		if err := validateKRWriterOptions(opts, writerMode); err != nil {
+	if krOn {
+		// One market's writer per process: research.kr_candles_1m and
+		// research.us_candles_1m never share a run.
+		if writerMode != usminute.ModeOff || opts.targetsURL != "" || opts.usDay {
+			fmt.Fprintln(stderr, "market-tap: the KR writer does not run with -db-writer, -targets-url or -us-day-market")
+			return ExitConfiguration
+		}
+		if err := validateKRWriterOptions(opts, krMode); err != nil {
 			fmt.Fprintf(stderr, "market-tap: %v\n", err)
 			return ExitConfiguration
 		}
-		if opts.usDay {
-			fmt.Fprintln(stderr, "market-tap: the KR writer does not run with -us-day-market")
-			return ExitConfiguration
-		}
+	}
+	if code := checkWriterFlags(opts, writerMode, stderr); code != 0 {
+		return code
 	}
 	if opts.interval <= 0 || opts.workers <= 0 {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
@@ -186,7 +232,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return ExitConfiguration
 		}
 	}
-	if writerOn {
+	if krOn {
 		for _, target := range targets {
 			// research.kr_candles_1m takes KR rows only: a US target in the
 			// same run would never reach it, so the list is refused instead.
@@ -242,22 +288,27 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
 
-	var sink marketminute.Sink
-	flush := func() error { return nil }
-	if opts.out != "" || opts.redisURL != "" {
-		built, flushSink, closeSink, err := newSink(opts)
-		if err != nil {
-			fmt.Fprintf(stderr, "market-tap: %v\n", err)
-			return ExitConfiguration
-		}
-		defer closeSink()
-		sink, flush = built, flushSink
+	sink, flush, closeSink, err := newSink(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
+	}
+	defer closeSink()
+	writer, closeWriter, err := newWriter(ctx, opts, writerMode, logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
+	}
+	defer closeWriter()
+	if writer.sink != nil {
+		sink = append(sink, writer.sink)
 	}
 	var kr *krWriter
 	var reads marketminute.ReadSink
-	if writerOn {
-		built, code, err := newKRWriter(ctx, opts, writerMode, calendar)
+	if krOn {
+		built, code, err := newKRWriter(ctx, opts, krMode, calendar)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap: %v\n", err)
 			return code
@@ -287,7 +338,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 
-	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	for {
 		var krTargets *krTargetsReport
 		if kr != nil {
@@ -303,6 +353,14 @@ func Run(args []string, stdout, stderr io.Writer) int {
 				case <-time.After(opts.interval):
 				}
 				continue
+			}
+		}
+		refreshFailed, pending := false, 0
+		if opts.targetsURL != "" {
+			if err := writer.refreshTargets(ctx, poller); err != nil {
+				// The previous list stays; a first failure polls nothing.
+				refreshFailed = true
+				logger.Warn("market-tap targets refresh failed", "error", err.Error())
 			}
 		}
 		report, err := poller.Run(ctx)
@@ -321,12 +379,28 @@ func Run(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "market-tap: KR writer flush failed\n")
 				return 1
 			}
-			writer, _ := json.Marshal(struct {
+			krReport, _ := json.Marshal(struct {
 				Mode    krcandles.Mode   `json:"mode"`
 				Targets *krTargetsReport `json:"targets,omitempty"`
 				Result  krcandles.Result `json:"result"`
-			}{writerMode, krTargets, kr.sink.Result()})
-			logger.Info("market-tap kr writer", "report", string(writer))
+			}{krMode, krTargets, kr.sink.Result()})
+			logger.Info("market-tap kr writer", "report", string(krReport))
+		}
+		if writer.sink != nil {
+			written, err := writer.sink.StartBatch(time.Now())
+			if err != nil {
+				fmt.Fprintf(stderr, "market-tap: %v\n", err)
+				return 1
+			}
+			encoded, _ := json.Marshal(written)
+			logger.Info("market-tap us_candles_1m", "report", string(encoded))
+			pending = written.RetryPending
+		}
+		if opts.once {
+			if reason := onceFailure(refreshFailed, pending); reason != "" {
+				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				return 1
+			}
 		}
 		if opts.once || errors.Is(err, context.Canceled) {
 			return 0
@@ -381,7 +455,7 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 	})
 }
 
-func newSink(opts *options) (marketminute.Sink, func() error, func(), error) {
+func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error) {
 	var sinks marketminute.MultiSink
 	var jsonl *marketminute.JSONLSink
 	var file *os.File

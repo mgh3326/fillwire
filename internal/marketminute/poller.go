@@ -229,28 +229,25 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.DayMarketBudget < 0 {
 		return nil, fmt.Errorf("%w: day-market budget must not be negative", ErrConfig)
 	}
-	poller := &Poller{config: config, written: make(map[string]time.Time)}
-	if err := poller.SetTargets(config.Targets); err != nil {
+	dayTargets, endpoints, err := planTargets(config.Targets, config.USDayMarket)
+	if err != nil {
 		return nil, err
 	}
-	return poller, nil
+	return &Poller{config: config, endpoint: endpoints, written: make(map[string]time.Time), dayTargets: dayTargets}, nil
 }
 
-// SetTargets replaces the target list between runs (a refreshed auto_trader
-// target set). The list is validated as in NewPoller; on error the previous
-// list stays. Every watermark is kept, also for targets that leave the list:
-// a target that comes back must not repeat the minutes the JSONL and Redis
-// sinks already received. The map is bounded by the symbol universe.
-func (p *Poller) SetTargets(targets []Target) error {
+// planTargets validates a listed target set and derives its day-market
+// targets and ratebudget endpoints.
+func planTargets(targets []Target, usDayMarket bool) ([]Target, map[string]string, error) {
 	var dayTargets []Target
 	for _, target := range targets {
 		if err := target.validate(); err != nil {
-			return err
+			return nil, nil, err
 		}
 		if isDayVenue(target.Venue) {
-			return fmt.Errorf("%w: day-market venue %q is derived by the US day-market source and must not be listed", ErrConfig, target.Venue)
+			return nil, nil, fmt.Errorf("%w: day-market venue %q is derived by the US day-market source and must not be listed", ErrConfig, target.Venue)
 		}
-		if venue, ok := dayVenueOf[target.Venue]; ok && p.config.USDayMarket {
+		if venue, ok := dayVenueOf[target.Venue]; ok && usDayMarket {
 			dayTargets = append(dayTargets, Target{Market: target.Market, Symbol: target.Symbol, Venue: venue})
 		}
 	}
@@ -259,16 +256,31 @@ func (p *Poller) SetTargets(targets []Target) error {
 		for _, target := range list {
 			name, err := Endpoint(target.Venue)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			endpoints[target.Venue] = name
 		}
 	}
-	p.config.Targets = targets
+	return dayTargets, endpoints, nil
+}
+
+// SetTargets replaces the listed targets between runs, for a target list that
+// is re-read every poll (auto_trader's targets API). Every per-target
+// watermark is kept, also for a target that leaves the list and comes back,
+// so the JSONL and Redis sinks never receive a minute twice. An invalid list is refused and the current one stays. It must not be
+// called while Run is in progress.
+func (p *Poller) SetTargets(targets []Target) error {
+	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
+	if err != nil {
+		return err
+	}
+	p.config.Targets = append([]Target(nil), targets...)
 	p.endpoint = endpoints
 	p.dayTargets = dayTargets
-	if len(dayTargets) == 0 || p.dayProbe >= len(dayTargets) {
+	if len(dayTargets) == 0 {
 		p.dayProbe = 0
+	} else {
+		p.dayProbe %= len(dayTargets)
 	}
 	return nil
 }
@@ -553,7 +565,11 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		result.empty = true
 		return result
 	}
+	receivedAt := p.config.Clock()
 	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
+	for index := range frame.Bars {
+		frame.Bars[index].ReceivedAt = receivedAt
+	}
 	result.bars = frame.Bars
 	if p.config.Reads != nil && len(frame.Bars) > 0 {
 		result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars)
