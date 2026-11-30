@@ -1,0 +1,121 @@
+# 차트 read-through API (`chart-api`, 기본 비활성화)
+
+hk 7490 / 결정 `decision/2026-11-30/at-market-data-to-fillwire` §7. auto_trader 가 차트
+봉을 요청하면 fillwire 가 DB 를 먼저 읽고, 빈 구간과 아직 저장되지 않은 최신 확정 봉은
+REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응답합니다. fillwire 가 응답하지
+않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
+
+첫 어댑터는 Upbit 1분봉(KRW-)과 일봉(KRW-/USDT-)입니다. KIS KR(hk 7492)·KIS US(hk 7493)·
+Binance(hk 7494)·일봉 writer(hk 7495)는 같은 `chartapi.Adapter`(Schedule + Fetcher)로
+붙습니다.
+
+## 실행
+
+```sh
+FILLWIRE_CHART_API_TOKEN=... FILLWIRE_MARKETDATA_DSN=postgres://at_marketdata_writer@... \
+fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
+```
+
+| 플래그 | 기본값 | 의미 |
+|---|---|---|
+| `-enabled` | off | 켜지 않으면 아무 것도 하지 않고 0 으로 끝남 |
+| `-listen` | `127.0.0.1:8793` | loopback 주소만 허용(그 외 exit 78) |
+| `-token-env` | `FILLWIRE_CHART_API_TOKEN` | bearer 토큰 환경변수. 16자 미만이면 exit 78 |
+| `-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | 시세 DB DSN 환경변수(역할 `at_marketdata_writer`, hk 7488) |
+| `-no-db` | off | DB 없이 실행(dry·shadow 만). 모든 봉을 REST 로 읽음. 점검용 |
+| `-write-mode` | `dry` | `dry`(쓰지 않음), `shadow`(`-shadow-out` JSONL 추가), `write`(DB INSERT) |
+| `-shadow-out` | — | shadow 모드 JSONL 경로 |
+| `-max-wait` | 3s | 요청이 채우기를 기다리는 최대 시간. 넘으면 있는 봉 + `not_collected` 로 응답 |
+| `-fill-timeout` | 20s | 채우기 하나의 최대 시간. 요청이 먼저 끝나도 채우기는 계속 돌며 기록함 |
+| `-max-fills` | 8 | 동시 채우기 수. 넘으면 `busy` 로 즉시 응답 |
+| `-upbit-rate` / `-upbit-burst` | 4 / 4 | 이 프로세스의 Upbit 캔들 요청 예산(IP 당 그룹 한도 10/s 를 다른 Upbit 리더와 나눠 씀) |
+| `-upbit-base-url` | `https://api.upbit.com` | https 또는 loopback http 만 |
+
+종료 코드: `0` 정상, `1` 실행 실패(DB 연결 포함), `2` 명령줄 오류, `78` 설정 거부.
+`GET /healthz` 는 토큰 없이 `{"state":"ok","write_mode":...}` 를 돌려줍니다.
+
+## 요청과 응답
+
+```
+GET /v1/bars?market=crypto&venue=upbit&symbol=KRW-BTC&interval=1m&from=2026-11-30T03:00:00Z[&to=...]
+Authorization: Bearer <token>
+```
+
+- `from` 필수, `to` 생략 시 지금까지. 둘 다 RFC3339(오프셋 필수), 봉 **시작** 시각 기준
+  `[from, to)`. 아직 시작하지 않은 봉은 기대하지 않으므로 `to` 는 현재 봉 다음으로 잘립니다.
+- 한 요청 상한: 1m 1440봉, 1d 1000봉(넘으면 400).
+- 오류: 400 `invalid_request`, 401 `unauthorized`, 404 `unsupported_series`(시장·venue·간격
+  조합 없음), 503 `store_unavailable`(DB 읽기 실패: 호출자는 DB 를 직접 읽고 미수집 표시).
+
+```json
+{"market":"crypto","venue":"upbit","symbol":"KRW-BTC","interval":"1m",
+ "from":"...","to":"...","as_of":"...","write_mode":"dry",
+ "fill":{"state":"ok","source":"upbit","span_from":"...","span_until":"...","inserted":0},
+ "bars":[{"time":"2026-11-30T04:24:00Z","status":"confirmed","open":"81453000.00000000",
+          "high":"...","low":"...","close":"...","volume":"...","value":"...",
+          "source":"upbit_rest_recovery_1m","first_received_at":"...","stored":false}]}
+```
+
+기대하는 봉마다 한 항목이 있습니다. 값이 없으면 키는 있고 `null` 입니다. 가격·수량은
+거래소가 보낸(또는 DB numeric 의) 10진 문자열 그대로입니다.
+
+| `status` | 의미 |
+|---|---|
+| `confirmed` | 확정 봉. DB 행(`stored: true`) 또는 방금 읽은 확정 봉 |
+| `forming` | 아직 확정 전(1m: 시작 + 62초 전, 1d: 다음 00:00 UTC 전). 거래소에 봉이 있으면 값 포함, 기록하지 않음 |
+| `no_trade` | 확정 시각이 지났고 체결이 없음이 증명됨: Python 수집기의 `upbit_minute_collection_coverage` 구간, 또는 이번 REST 걸음이 빠짐없이 읽은 구간에 봉이 없음(Upbit 는 무체결 분을 보내지 않음) |
+| `not_collected` | 확정 시각이 지났지만 자료 없음: 채우기 실패·시간 초과·한도 거절·페이지 상한 밖 |
+
+`fill.state`: `none`(빠진 봉 없음), `ok`, `partial`(페이지 상한 8쪽에서 멈춤), `timeout`
+(요청이 기다리기를 그만둠; 채우기는 계속), `rate_limited`, `busy`, `error`, `unavailable`.
+
+## 규칙 (Python 과 동일)
+
+hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader Python writer 를 그대로
+따릅니다. 스냅샷이 들어오면 vendor 해서 CI 대조 검사로 바꿉니다.
+
+- **1m** (`app/services/minute_candles/upbit_collector.py`, `repository.py insert_rows`):
+  `public.crypto_candles_1m`, 키 `(instrument_id, time)`, `ON CONFLICT DO NOTHING`. 봉은
+  시작 + 62초(`CANDLE_FINALIZATION_DELAY`) 이후, 채우기를 시작한 시각 기준으로 확정. 최초
+  수신 시각은 페이지 수신 시각(`source_event_at`). 200개 페이지를 `to` 커서로 거꾸로 읽고
+  채우기당 8쪽(`MAX_PAGES_PER_MARKET`). 범위 시작에 닿거나 짧은 페이지가 오면 그 구간을
+  다 읽은 것으로 봅니다. KRW- 마켓만.
+- **1d** (`daily_candles/sync_service.py`, `repository.py _build_insert_sql`,
+  `get_last_closed_bucket_kst`): `public.crypto_candles_1d`, 봉 시각은 00:00 UTC(KST 09:00),
+  다음 00:00 UTC 부터 확정, `source = "upbit"`, `ingested_at`·`first_received_at` 은
+  `statement_timestamp()`. Python 의 변경 이력(revision) 문장은 UPDATE 라서 쓰기 역할이
+  하지 않습니다: 이미 있는 봉은 그대로 둡니다. KRW-/USDT- 마켓.
+- **종목 행**: `crypto_instruments (venue 'upbit', product 'spot')`. 없는 KRW- 종목은 Python
+  과 같이 `ON CONFLICT DO NOTHING` 로 시드하고, 그 외(USDT-)는 일봉 repository 처럼 거부합니다.
+- **출처 값**: 1m 채우기는 `upbit_rest_recovery_1m` 입니다. Python 1m 수집기는 자기 출처
+  `upbit_rest_1m` 의 `max(time)` 에서 이어 읽으므로, 병행 운영 중 같은 출처로 쓰면 그
+  체크포인트가 아직 걷지 않은 빈 구간을 건너뜁니다. 그래서 fillwire Upbit 1m writer(hk 7489)의
+  REST 복구 출처와 같은 이름을 씁니다. 1d 는 체크포인트가 없어 Python 과 같은 `upbit` 입니다.
+- 한 시리즈는 한 venue·한 간격입니다. 어댑터는 다른 시장·venue·간격을 받지 않습니다.
+- 같은 (시리즈, 빠진 구간) 채우기는 동시에 하나만 돕니다(`ratebudget.Group`). 출처별 요청
+  예산은 `internal/ratebudget` 의 provider 버킷이고, 거절 대기 시간이 남은 응답 시간보다
+  길면 기다리지 않고 `rate_limited` 로 답합니다. 429 는 endpoint 를 닫고, 418(Upbit IP 차단)도
+  한도 응답으로 봅니다.
+
+## shadow 비교
+
+```sh
+FILLWIRE_MARKETDATA_DSN=... fillwire chart-api compare -shadow /var/lib/fillwire/chart-shadow.jsonl
+```
+
+shadow JSONL 의 봉마다 같은 시각의 Python 행(1m `upbit_rest_1m`, 1d `upbit`)과 OHLCV·거래대금을
+수치로 비교합니다(`81769000.00000000` = `81769000`). 시리즈별로 일치 수, 불일치 필드, 양쪽
+빈 구간(`shadow_only`·`reference_only`), 봉 마감 뒤 최초 수신까지의 지연(p50/p95/max 초)을
+JSON 으로 냅니다. 종료 코드 `0` 일치, `3` 차이 있음, `1` 실행 실패.
+
+## 검증
+
+```sh
+go test ./internal/chartapi/... ./internal/chartstore ./internal/chartapicmd ./cmd/chart-api
+```
+
+`internal/chartapi/upbitsrc/testdata` 는 2026-11-30 에 기록한 Upbit 공개 응답입니다(연속
+두 페이지, 무체결 분이 많은 KRW-MOC, 일봉, 404). DB 경로는 가짜 querier 로 SQL 문장과
+인자를 Python 문장과 대조합니다. 실제 DB 대조는 hk 7488 역할이 생긴 뒤 shadow → compare 로
+합니다. `cmd/chart-api/noorder_test.go` 는 주문·자격증명·토큰 발급 패키지가 링크되지 않음을
+확인합니다.
