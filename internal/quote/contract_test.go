@@ -1,6 +1,8 @@
 package quote
 
 import (
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -45,6 +47,9 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	issuerDirs := map[string]bool{
 		filepath.Join(root, "internal", "gatewayd"): true,
 		filepath.Join(root, "cmd", "gatewayd"):      true,
+		// The copied go-toss package is an isolated library; it must have no
+		// consumers until the shared-token policy explicitly permits one.
+		filepath.Join(root, "internal", "tossapi"): true,
 	}
 	for dir := range issuerDirs {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
@@ -152,6 +157,40 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	}
 	if restHosts != len(tossRESTFiles) {
 		t.Fatalf("the Toss REST host appears %d times in %d REST files; want one pinned host per file", restHosts, len(tossRESTFiles))
+	}
+}
+
+// TestTossAPIRemainsUnreferenced keeps the copied OAuth-capable client inert:
+// only gatewayd may issue Toss tokens until the shared-token policy changes.
+func TestTossAPIRemainsUnreferenced(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const importPath = "github.com/mgh3326/fillwire/internal/" + "tossapi"
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && (entry.Name() == ".git" || entry.Name() == "testdata" || path == filepath.Join(root, "internal", "tossapi")) {
+			return filepath.SkipDir
+		}
+		if entry.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		for _, spec := range file.Imports {
+			if strings.Trim(spec.Path.Value, `"`) == importPath {
+				t.Errorf("%s imports the isolated Toss API package", path)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
