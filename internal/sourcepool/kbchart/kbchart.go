@@ -5,9 +5,8 @@
 //
 //   - Developer guide, https://openapi.kbsec.com/guide_b2c: the service URL
 //     is https://developer.kbsec.com:32484 (운영 환경); requests and answers
-//     are JSON; a token comes from POST /oauth2/token with appKey, appSecret
-//     and grantType=client_credentials and answers access_token, token_type
-//     and expires_in; API calls are POST /api/v1/<tr> with
+//     are JSON; an access token is issued from appKey and appSecret by the
+//     guide's token endpoint; API calls are POST /api/v1/<tr> with
 //     "Authorization: Bearer <token>" and a {"dataHeader", "dataBody"} body.
 //   - API catalog, https://openapi.kbsec.com/apidoc_b2c, 국내주식 > 기본시세 >
 //     통합차트 (IVS11560): catalog access URL /api/v1/ivs11560. Request body
@@ -40,7 +39,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -54,18 +52,17 @@ import (
 const (
 	Host      = "developer.kbsec.com:32484"
 	BaseURL   = "https://" + Host
-	TokenPath = "/oauth2/token"
 	ChartPath = "/api/v1/ivs11560"
 	ChartTR   = "IVS11560"
 
-	// Credential environment names. Values are read only by
-	// CredentialsFromEnv and never logged.
+	// Credential environment names. This package never reads them: the
+	// token issuer (a gatewayd "kb" provider, follow-up) does, and the
+	// adapter only receives the resulting token.
 	AppKeyEnv    = "KB_APP_KEY"
 	AppSecretEnv = "KB_APP_SECRET"
 )
 
 var chartTarget = guard.Target{Host: Host, Methods: map[string]string{ChartPath: http.MethodPost}}
-var tokenTarget = guard.Target{Host: Host, Methods: map[string]string{TokenPath: http.MethodPost}}
 
 // Default budget. KB publishes no rate for IVS11560; one request per second
 // is a guess kept deliberately low.
@@ -82,30 +79,8 @@ var (
 	ErrClass            = errors.New("kbchart: item class must be kospi or kosdaq")
 )
 
-// Credentials are the KB app key and secret.
-type Credentials struct {
-	AppKey    string
-	AppSecret string
-}
-
-// CredentialsFromEnv reads KB_APP_KEY and KB_APP_SECRET through getenv. A
-// missing value is an error naming the variable, never its value.
-func CredentialsFromEnv(getenv func(string) string) (Credentials, error) {
-	credentials := Credentials{AppKey: strings.TrimSpace(getenv(AppKeyEnv)), AppSecret: strings.TrimSpace(getenv(AppSecretEnv))}
-	var missing []string
-	if credentials.AppKey == "" {
-		missing = append(missing, AppKeyEnv)
-	}
-	if credentials.AppSecret == "" {
-		missing = append(missing, AppSecretEnv)
-	}
-	if len(missing) > 0 {
-		return Credentials{}, fmt.Errorf("kbchart: %s not set", strings.Join(missing, " and "))
-	}
-	return credentials, nil
-}
-
-// TokenSource returns a KB access token; Reject drops a refused one.
+// TokenSource returns a KB access token from a read-only source (gatewayd
+// fetch); Reject reports a token KB refused.
 type TokenSource interface {
 	Token(context.Context) (string, error)
 	Reject(context.Context, string)
@@ -358,65 +333,5 @@ func text(value any) string {
 		return strconv.FormatFloat(typed, 'f', -1, 64)
 	default:
 		return ""
-	}
-}
-
-// Issuer issues and caches a KB access token (POST /oauth2/token). The token
-// and credentials stay in memory and never reach an error.
-type Issuer struct {
-	Credentials Credentials
-	HTTP        *http.Client
-	Now         func() time.Time
-
-	mu      sync.Mutex
-	token   string
-	expires time.Time
-}
-
-// Token returns the cached token or issues one.
-func (i *Issuer) Token(ctx context.Context) (string, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	now := time.Now
-	if i.Now != nil {
-		now = i.Now
-	}
-	if i.token != "" && now().Add(time.Minute).Before(i.expires) {
-		return i.token, nil
-	}
-	if i.Credentials.AppKey == "" || i.Credentials.AppSecret == "" {
-		return "", ErrTokenUnavailable
-	}
-	body, _ := json.Marshal(map[string]string{"appKey": i.Credentials.AppKey, "appSecret": i.Credentials.AppSecret, "grantType": "client_credentials"})
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+TokenPath, bytes.NewReader(body))
-	if err != nil {
-		return "", ErrTokenUnavailable
-	}
-	request.Header.Set("Content-Type", "application/json")
-	response, err := guard.Do(i.HTTP, request, tokenTarget)
-	if err != nil {
-		return "", ErrTokenUnavailable
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", ErrTokenUnavailable
-	}
-	var parsed struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-	}
-	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&parsed) != nil || strings.TrimSpace(parsed.AccessToken) == "" || parsed.ExpiresIn <= 0 {
-		return "", ErrTokenUnavailable
-	}
-	i.token, i.expires = parsed.AccessToken, now().Add(time.Duration(parsed.ExpiresIn)*time.Second)
-	return i.token, nil
-}
-
-// Reject drops the cached token when it is the one KB refused.
-func (i *Issuer) Reject(_ context.Context, token string) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.token == token {
-		i.token = ""
 	}
 }

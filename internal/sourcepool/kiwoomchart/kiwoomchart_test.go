@@ -230,26 +230,6 @@ func TestDailyReadsTheFixture(t *testing.T) {
 	}
 }
 
-func TestIssuerUsesTheLiveTokenPathAndKeepsTheToken(t *testing.T) {
-	rec := &recorder{answer: func(request *http.Request) *http.Response {
-		return jsonResponse(200, []byte(`{"token":"issued","token_type":"bearer","expires_dt":"20261201090000","return_code":0}`))
-	}}
-	issuer := &Issuer{Credentials: Credentials{AppKey: "ak", AppSecret: "sk"}, HTTP: rec.client(), Now: func() time.Time { return at(9, 0, 0) }}
-	for range 2 {
-		token, err := issuer.Token(context.Background())
-		if err != nil || token != "issued" {
-			t.Fatalf("Token = %q, %v", token, err)
-		}
-	}
-	if len(rec.requests) != 1 || rec.requests[0].url != "https://api.kiwoom.com/oauth2/token" || rec.requests[0].body["appkey"] != "ak" {
-		t.Fatalf("token requests %+v", rec.requests)
-	}
-	issuer.Reject(context.Background(), "issued")
-	if _, err := issuer.Token(context.Background()); err != nil || len(rec.requests) != 2 {
-		t.Fatalf("a rejected token was not reissued: %v, %d requests", err, len(rec.requests))
-	}
-}
-
 // accountOrOrder matches every way this package could reach an account or
 // an order: Kiwoom order and account TRs, their paths, and an account number
 // setting by any spelling.

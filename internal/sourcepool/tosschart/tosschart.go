@@ -1,6 +1,6 @@
 // Package tosschart is the Toss Securities candle source of the source pool,
 // for the US regular pool only. It reads GET
-// https://openapi.tossinvest.com/api/v1/candles?interval=1m (rate group
+// /api/v1/candles?interval=1m on the pinned Host (rate group
 // MARKET_DATA_CHART), the route and shape auto_trader's
 // app/services/brokers/toss/client.py minute_candles and dto.py
 // parse_minute_candle_page use: result.candles rows with timestamp,
@@ -33,7 +33,10 @@ import (
 	"github.com/mgh3326/fillwire/internal/sourcepool/guard"
 )
 
-// Pinned destination.
+// Pinned destination. This file is one of internal/quote's tossRESTFiles
+// (auto_trader decision/2026-11-30/fillwire-toss-rest-allowed): GET market
+// data only, the token from the token manager, nothing that issues a token or
+// reaches an account or order.
 const (
 	Host        = "openapi.tossinvest.com"
 	BaseURL     = "https://" + Host

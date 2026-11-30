@@ -165,39 +165,6 @@ func TestFailureAnswers(t *testing.T) {
 	}
 }
 
-func TestCredentialsComeFromTheTwoEnvNamesOnly(t *testing.T) {
-	env := map[string]string{"KB_APP_KEY": " key ", "KB_APP_SECRET": "secret"}
-	credentials, err := CredentialsFromEnv(func(name string) string { return env[name] })
-	if err != nil || credentials.AppKey != "key" || credentials.AppSecret != "secret" {
-		t.Fatalf("credentials %+v, %v", credentials, err)
-	}
-	_, err = CredentialsFromEnv(func(string) string { return "" })
-	if err == nil || !strings.Contains(err.Error(), "KB_APP_KEY and KB_APP_SECRET") {
-		t.Fatalf("missing credentials: %v", err)
-	}
-}
-
-func TestIssuerFollowsTheGuideTokenExchange(t *testing.T) {
-	var bodies []map[string]string
-	var urls []string
-	httpClient := &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
-		raw, _ := io.ReadAll(request.Body)
-		body := map[string]string{}
-		_ = json.Unmarshal(raw, &body)
-		bodies, urls = append(bodies, body), append(urls, request.URL.String())
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"access_token":"tok","token_type":"Bearer","expires_in":86400}`)), Request: request}, nil
-	})}
-	issuer := &Issuer{Credentials: Credentials{AppKey: "k", AppSecret: "s"}, HTTP: httpClient}
-	for range 2 {
-		if token, err := issuer.Token(context.Background()); err != nil || token != "tok" {
-			t.Fatalf("Token = %q, %v", token, err)
-		}
-	}
-	if len(urls) != 1 || urls[0] != "https://developer.kbsec.com:32484/oauth2/token" || bodies[0]["grantType"] != "client_credentials" || bodies[0]["appKey"] != "k" {
-		t.Fatalf("token exchange %v %v", urls, bodies)
-	}
-}
-
 // accountOrOrder matches KB account, balance and order surfaces: the
 // guide's account TRs (ss*), the 계좌잔고/주식주문 groups, and account words.
 var accountOrOrder = regexp.MustCompile(`(?i)/api/v1/ss|acct|acnt|account|order|계좌|주문`)

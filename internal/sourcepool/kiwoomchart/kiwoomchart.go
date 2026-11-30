@@ -10,11 +10,12 @@
 //     only, checked before any token or network work. This port is narrower
 //     than the Python allowlist, which also admits the weekly and monthly
 //     charts.
-//   - Host and path pinned: https://api.kiwoom.com, POST /api/dostk/chart
-//     (and /oauth2/token for the token issuer only), checked again on the
-//     built request immediately before it is sent.
-//   - Redirects are never followed, for the token request and the chart
-//     request alike: this host also serves orders.
+//   - Host and path pinned: https://api.kiwoom.com, POST /api/dostk/chart,
+//     checked again on the built request immediately before it is sent.
+//   - Redirects are never followed: this host also serves orders.
+//   - No token issuance here. The access token comes from the caller's
+//     read-only TokenSource; issuing it belongs to gatewayd, the repository's
+//     one token issuer (internal/quote contract test).
 //   - No account number: no field, setting or environment name of this
 //     package carries one. A static test fails the build if one appears.
 //
@@ -39,7 +40,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -54,7 +54,6 @@ const (
 	Host      = "api.kiwoom.com"
 	BaseURL   = "https://" + Host
 	ChartPath = "/api/dostk/chart"
-	TokenPath = "/oauth2/token"
 	APIMinute = "ka10080"
 	APIDaily  = "ka10081"
 
@@ -68,7 +67,6 @@ const (
 var allowedAPIIDs = map[string]bool{APIMinute: true, APIDaily: true}
 
 var chartTarget = guard.Target{Host: Host, Methods: map[string]string{ChartPath: http.MethodPost}}
-var tokenTarget = guard.Target{Host: Host, Methods: map[string]string{TokenPath: http.MethodPost}}
 
 // Default budget. Kiwoom's portal lists 5 requests per second per live TR
 // (https://openapi.kiwoom.com/intro, checked by auto_trader 2026-11-10);
@@ -92,8 +90,9 @@ var (
 	ErrRateLimited = errors.New("kiwoomchart: Kiwoom rate limited the read")
 )
 
-// TokenSource returns a live access token. Reject, when set, is told which
-// token Kiwoom refused so the next call reissues.
+// TokenSource returns a live access token from a read-only source (gatewayd
+// fetch). Reject is told which token Kiwoom refused so the next call asks
+// for a fresh one.
 type TokenSource interface {
 	Token(context.Context) (string, error)
 	Reject(context.Context, string)
@@ -413,75 +412,4 @@ func text(value any) string {
 func magnitude(value any) string {
 	raw := text(value)
 	return strings.TrimLeft(raw, "+-")
-}
-
-// Credentials are the live app key and secret, and nothing else.
-type Credentials struct {
-	AppKey    string
-	AppSecret string
-}
-
-// Issuer issues and caches a live access token through au10001. It keeps the
-// token in memory only and never puts a credential or token in an error.
-type Issuer struct {
-	Credentials Credentials
-	HTTP        *http.Client
-	Now         func() time.Time
-
-	mu      sync.Mutex
-	token   string
-	expires time.Time
-}
-
-// Token returns the cached token or issues one.
-func (i *Issuer) Token(ctx context.Context) (string, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	now := time.Now
-	if i.Now != nil {
-		now = i.Now
-	}
-	if i.token != "" && now().Add(30*time.Second).Before(i.expires) {
-		return i.token, nil
-	}
-	if strings.TrimSpace(i.Credentials.AppKey) == "" || strings.TrimSpace(i.Credentials.AppSecret) == "" {
-		return "", ErrTokenUnavailable
-	}
-	body, _ := json.Marshal(map[string]string{"grant_type": "client_credentials", "appkey": i.Credentials.AppKey, "secretkey": i.Credentials.AppSecret})
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+TokenPath, bytes.NewReader(body))
-	if err != nil {
-		return "", ErrTokenUnavailable
-	}
-	request.Header.Set("Content-Type", "application/json;charset=UTF-8")
-	response, err := guard.Do(i.HTTP, request, tokenTarget)
-	if err != nil {
-		return "", ErrTokenUnavailable
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", ErrTokenUnavailable
-	}
-	var parsed struct {
-		Token      string `json:"token"`
-		ExpiresDT  string `json:"expires_dt"`
-		ReturnCode *int   `json:"return_code"`
-	}
-	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&parsed) != nil || strings.TrimSpace(parsed.Token) == "" || (parsed.ReturnCode != nil && *parsed.ReturnCode != 0) {
-		return "", ErrTokenUnavailable
-	}
-	expires, err := time.ParseInLocation("20060102150405", parsed.ExpiresDT, kst.Zone)
-	if err != nil {
-		expires = now().Add(time.Hour)
-	}
-	i.token, i.expires = parsed.Token, expires
-	return i.token, nil
-}
-
-// Reject drops the cached token when it is the one Kiwoom refused.
-func (i *Issuer) Reject(_ context.Context, token string) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.token == token {
-		i.token = ""
-	}
 }

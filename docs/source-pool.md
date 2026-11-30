@@ -44,7 +44,7 @@ never reaches the transport.
 |---|---|---|---|---|---|---|
 | KIS (reference) | `kissource` | live only (derived from the reader's host) | all four | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular` | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
-| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560), token `POST /oauth2/token` | taken as start, **unverified** | 1/s (no published rate) |
+| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560) | taken as start, **unverified** | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (**mock**) | `krx_regular`, `nxt` | `POST /krstock/quote/v1/period`, `gubun=5` | taken as start, **unverified** | 1/s |
 | Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
 
@@ -63,10 +63,20 @@ guard and narrows one:
 - api-id allowlist `ka10080`/`ka10081` (the Python client also allows
   `ka10082`/`ka10083`), checked before a token is read;
 - host and path pinned and re-checked on the built request;
-- redirects off for the token request and the chart request;
-- no account number anywhere: `Credentials` is the app key and secret only,
-  and `TestPackageNamesNoAccountOrOrder` fails the build if an account or
-  order TR, path or setting name appears in the package.
+- redirects off;
+- no account number anywhere, and `TestPackageNamesNoAccountOrOrder` fails
+  the build if an account or order TR, path or setting name appears in the
+  package.
+
+### Tokens: read, never issued here
+
+No adapter issues a token. Each takes a read-only token source from its
+caller, the way `marketminute` takes the KIS token from Redis or gatewayd
+`/fetch`. Issuance stays with gatewayd, the repository's one token issuer:
+`internal/quote`'s contract test forbids OAuth issuance in any other
+production file. Running Kiwoom live or KB therefore needs gatewayd providers
+for them (follow-up); the KB provider reads `KB_APP_KEY` and
+`KB_APP_SECRET`.
 
 Prices are requested unadjusted (`upd_stkpc_tp=0`) and the direction sign
 Kiwoom puts in front of prices (`"-78800"`) is dropped.
@@ -94,9 +104,9 @@ The catalog page does not print the HTTP method; POST comes from the guide's
 call convention. The chart has no NXT market code, so KB declares
 `krx_regular` only. `mkt_clsf` is per symbol, so a KB item must carry
 `Class: "kospi"` or `"kosdaq"`; the adapter refuses an item without one rather
-than guessing. Credentials come only from `KB_APP_KEY` and `KB_APP_SECRET`
-(`kbchart.CredentialsFromEnv`). No account, balance or order TR is named in
-the package, and a test enforces it.
+than guessing. The KB credentials are `KB_APP_KEY` and `KB_APP_SECRET`, read
+by the token issuer, not by this package. No account, balance or order TR is
+named in the package, and a test enforces it.
 
 ### NH: mock host only, unverified
 

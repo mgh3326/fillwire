@@ -116,7 +116,7 @@ func TestFetchPinsTheMockPeriodRoute(t *testing.T) {
 	if result.Err != nil {
 		t.Fatal(result.Err)
 	}
-	if len(toks.invalidated) != 1 || len(urls) != 2 || urls[1] != "https://moapi.nhplug.com:8443/krstock/quote/v1/period" {
+	if len(toks.invalidated) != 1 || len(urls) != 2 || urls[1] != MockURL+PeriodPath {
 		t.Fatalf("invalidated %v, urls %v", toks.invalidated, urls)
 	}
 	if inputs[1]["market_cd"] != "NXT" || inputs[1]["gubun"] != "5" || inputs[1]["edate"] != "20261130" {
