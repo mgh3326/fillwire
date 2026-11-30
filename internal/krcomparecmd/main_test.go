@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	fwFile = "../krcompare/testdata/fillwire.jsonl"
-	pyFile = "../krcompare/testdata/python.jsonl"
+	fwFile       = "../krcompare/testdata/fillwire.jsonl"
+	pyFile       = "../krcompare/testdata/python.jsonl"
+	calendarFile = "../krcompare/testdata/calendar.json"
 )
 
 func TestJSONLSides(t *testing.T) {
@@ -21,8 +22,17 @@ func TestJSONLSides(t *testing.T) {
 		args []string
 		code int
 	}{
-		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile}, ExitBlock},
-		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", fwFile}, ExitPass},
+		// Differences from Python are reported, not failures.
+		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile}, ExitReported},
+		// fillwire REST rows as the reference: selected by batch prefix.
+		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", fwFile, "-python-batch-prefix", "fillwire-minutes-kr-"}, ExitReported},
+		// The default reference prefix is the Python collector's: fillwire
+		// rows offered as the reference are not taken.
+		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", fwFile}, ExitInconclusive},
+		// No websocket rows in the subject file.
+		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile, "-fillwire-batch-prefix", "fillwire-ws-kr-"}, ExitInconclusive},
+		// A calendar gives a coverage report even without an overlap.
+		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-jsonl", fwFile, "-calendar", calendarFile}, ExitReported},
 		{[]string{"-from", "2026-11-28", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile}, ExitInconclusive},
 		{[]string{"-from", "2026-11-27", "-symbols", "000660", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile}, ExitInconclusive},
 		{[]string{"-from", "2026-11-27", "-fillwire-jsonl", "missing.jsonl", "-python-jsonl", pyFile}, ExitReadFailed},
@@ -48,6 +58,8 @@ func TestUsage(t *testing.T) {
 		nil,
 		{"-from", "2026-11-27"},
 		{"-from", "2026-11-27", "-venues", "NASD", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile},
+		{"-from", "2026-11-27", "-late-after", "0s", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile},
+		{"-from", "2026-11-27", "-calendar", "missing.json", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile},
 		{"-from", "2026-11-27", "-to", "2026-11-26", "-fillwire-jsonl", fwFile, "-python-jsonl", pyFile},
 		{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-fillwire-db", "-python-jsonl", pyFile},
 		{"-from", "2026-11-27", "-fillwire-jsonl", fwFile, "-python-db"},
@@ -61,8 +73,8 @@ func TestUsage(t *testing.T) {
 }
 
 // A fillwire run without an nxt_eligible source reads KRX only: against a
-// Python side with NTX sessions it BLOCKs on one-sided sessions, and
-// -venues KRX compares what both sides read.
+// reference with NTX sessions it lists one-sided sessions, and -venues KRX
+// compares what both sides read.
 func TestVenuesKRXForAKRXOnlyRun(t *testing.T) {
 	data, err := os.ReadFile(fwFile)
 	if err != nil {
@@ -78,14 +90,21 @@ func TestVenuesKRXForAKRXOnlyRun(t *testing.T) {
 	if err := os.WriteFile(krxOnly, []byte(strings.Join(krx, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for args, want := range map[string]int{"": ExitBlock, "KRX": ExitPass} {
+	for args, oneSided := range map[string]bool{"": true, "KRX": false} {
 		var stdout, stderr bytes.Buffer
-		argv := []string{"-from", "2026-11-27", "-fillwire-jsonl", krxOnly, "-python-jsonl", fwFile}
+		argv := []string{"-from", "2026-11-27", "-fillwire-jsonl", krxOnly, "-python-jsonl", fwFile, "-python-batch-prefix", "fillwire-"}
 		if args != "" {
 			argv = append(argv, "-venues", args)
 		}
-		if code := Run(argv, &stdout, &stderr); code != want {
-			t.Fatalf("-venues %q: exit %d, want %d", args, code, want)
+		if code := Run(argv, &stdout, &stderr); code != ExitReported {
+			t.Fatalf("-venues %q: exit %d", args, code)
+		}
+		var report krcompare.Report
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(strings.Join(report.Reasons, ","), "one_sided_sessions"); got != oneSided {
+			t.Fatalf("-venues %q: reasons %v", args, report.Reasons)
 		}
 	}
 }

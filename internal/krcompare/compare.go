@@ -1,9 +1,16 @@
-// Package krcompare compares fillwire's KR minute rows with the rows
-// auto_trader's Python session-minutes collector wrote for the same minutes
-// and days (hk 7492): OHLCV, value and label equality per minute, the receipt
-// latency after each bar closed, and the minutes one side has and the other
-// lacks. It is pure: rows come in already read (JSONL or a read-only SELECT,
-// see internal/krcomparecmd).
+// Package krcompare reports the quality of fillwire's KR minute rows (hk
+// 7492; decision/2026-11-30/at-market-data-to-fillwire §9): coverage of the
+// expected labelled minutes, receipt latency after each bar closed, accuracy
+// against a REST-confirmed reference (OHLCV, value and label per matched
+// minute), and gap recovery (expected minutes still missing, minutes first
+// received only by a late poll).
+//
+// The reference is any set of KIS REST-confirmed rows: auto_trader's Python
+// collector rows, or fillwire's own REST writer rows when the subject is the
+// websocket writer. A difference from the reference is reported, never a
+// failure by itself: fillwire does not have to match Python. It is pure: rows
+// come in already read (JSONL or a read-only SELECT, see
+// internal/krcomparecmd).
 package krcompare
 
 import (
@@ -14,6 +21,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 // Row is one research.kr_candles_1m row, both sides in the same shape. The
@@ -35,12 +45,37 @@ type Row struct {
 	BatchID        string    `json:"batch_id"`
 }
 
-// Verdicts and exit codes.
+// Verdicts. REPORTED: the quality figures were computed. INCONCLUSIVE: there
+// is nothing to measure (no subject rows, or neither a reference overlap nor
+// a calendar for coverage).
 const (
-	Pass         = "PASS"
-	Block        = "BLOCK"
+	Reported     = "REPORTED"
 	Inconclusive = "INCONCLUSIVE"
 )
+
+// DefaultLateAfter is the post-close latency past which a first receipt
+// counts as recovered by a later poll rather than taken on time (two 5-minute
+// REST polls).
+const DefaultLateAfter = 10 * time.Minute
+
+// Options tune a comparison. A nil Calendar skips coverage and the expected
+// minutes; LateAfter zero takes DefaultLateAfter.
+type Options struct {
+	Calendar  *marketminute.Calendar
+	LateAfter time.Duration
+}
+
+// Coverage is rows against the expected labelled minutes of one venue and
+// session segment.
+type Coverage struct {
+	Venue          string  `json:"venue"`
+	Segment        string  `json:"session_segment"`
+	Expected       int     `json:"expected"`
+	Fillwire       int     `json:"fillwire"`
+	Python         int     `json:"python"`
+	FillwireRatio  float64 `json:"fillwire_ratio"`
+	ReferenceRatio float64 `json:"python_ratio"`
+}
 
 // maxListed caps the minutes listed per session and per kind.
 const maxListed = 20
@@ -91,6 +126,15 @@ type Session struct {
 	PythonLongestGap   int `json:"python_longest_gap"`
 	// Missing names the side that has no row at all for this session.
 	Missing string `json:"missing,omitempty"`
+	// With a calendar: expected labelled minutes of this session and how
+	// many of them each side lacks (gaps never recovered).
+	Expected                int `json:"expected,omitempty"`
+	FillwireMissingExpected int `json:"fillwire_missing_expected,omitempty"`
+	PythonMissingExpected   int `json:"python_missing_expected,omitempty"`
+	// Late receipts: first receipt more than LateAfter after the bar closed,
+	// i.e. a gap a later poll recovered.
+	FillwireLateReceipts int `json:"fillwire_late_receipts"`
+	PythonLateReceipts   int `json:"python_late_receipts"`
 }
 
 // Report is the whole comparison.
@@ -108,8 +152,12 @@ type Report struct {
 	// already seen minute that were dropped before comparing.
 	FillwireDuplicates int `json:"fillwire_duplicates"`
 	PythonDuplicates   int `json:"python_duplicates"`
-	OHLCVMismatch      int `json:"ohlcv_mismatch"`
-	ValueMismatch      int `json:"value_mismatch"`
+	// Coverage per venue and segment; empty without a calendar.
+	Coverage             []Coverage `json:"coverage,omitempty"`
+	FillwireLateReceipts int        `json:"fillwire_late_receipts"`
+	PythonLateReceipts   int        `json:"python_late_receipts"`
+	OHLCVMismatch        int        `json:"ohlcv_mismatch"`
+	ValueMismatch        int        `json:"value_mismatch"`
 }
 
 type sessionKey struct{ symbol, venue, date string }
@@ -150,7 +198,10 @@ func keyOf(r Row) sessionKey { return sessionKey{r.Symbol, r.Venue, r.SessionDat
 // that re-reads it; only the first line is the receipt the table would keep,
 // so rows, latency and matches all use it. Report.*Duplicates count the
 // dropped repeats.
-func Compare(fillwire, python []Row) Report {
+func Compare(fillwire, python []Row, options Options) Report {
+	if options.LateAfter <= 0 {
+		options.LateAfter = DefaultLateAfter
+	}
 	report := Report{}
 	fillwire, report.FillwireDuplicates = firstReceipts(fillwire)
 	python, report.PythonDuplicates = firstReceipts(python)
@@ -187,9 +238,40 @@ func Compare(fillwire, python []Row) Report {
 		pyLatency = append(pyLatency, latency(r))
 	}
 	missingSessions := 0
+	coverage := map[[2]string]*Coverage{}
+	var coverageOrder [][2]string
 	for _, k := range keys {
 		pair := sides[k]
 		session := compareSession(k, pair[0], pair[1], &delta)
+		session.FillwireLateReceipts = late(pair[0], options.LateAfter)
+		session.PythonLateReceipts = late(pair[1], options.LateAfter)
+		report.FillwireLateReceipts += session.FillwireLateReceipts
+		report.PythonLateReceipts += session.PythonLateReceipts
+		if options.Calendar != nil {
+			expected := expectedMinutes(options.Calendar, k.venue, k.date)
+			session.Expected = len(expected)
+			fwHave, pyHave := minuteSet(pair[0]), minuteSet(pair[1])
+			for minute, segment := range expected {
+				key := [2]string{k.venue, segment}
+				c := coverage[key]
+				if c == nil {
+					c = &Coverage{Venue: k.venue, Segment: segment}
+					coverage[key] = c
+					coverageOrder = append(coverageOrder, key)
+				}
+				c.Expected++
+				if fwHave[minute] {
+					c.Fillwire++
+				} else {
+					session.FillwireMissingExpected++
+				}
+				if pyHave[minute] {
+					c.Python++
+				} else {
+					session.PythonMissingExpected++
+				}
+			}
+		}
 		if session.Missing != "" {
 			missingSessions++
 		}
@@ -198,18 +280,35 @@ func Compare(fillwire, python []Row) Report {
 		report.ValueMismatch += session.ValueMismatch
 		report.Sessions = append(report.Sessions, session)
 	}
+	sort.Slice(coverageOrder, func(i, j int) bool {
+		if coverageOrder[i][0] != coverageOrder[j][0] {
+			return coverageOrder[i][0] < coverageOrder[j][0]
+		}
+		return coverageOrder[i][1] < coverageOrder[j][1]
+	})
+	for _, key := range coverageOrder {
+		c := coverage[key]
+		if c.Expected > 0 {
+			c.FillwireRatio = float64(c.Fillwire) / float64(c.Expected)
+			c.ReferenceRatio = float64(c.Python) / float64(c.Expected)
+		}
+		report.Coverage = append(report.Coverage, *c)
+	}
 	report.FillwireLatency = summarize(fwLatency)
 	report.PythonLatency = summarize(pyLatency)
 	report.MatchedDelta = summarize(delta)
+	// Reasons list what to look at; none of them is a failure by itself.
 	switch {
 	case len(fillwire) == 0:
 		report.Verdict, report.Reasons = Inconclusive, []string{"fillwire_rows_empty"}
-	case len(python) == 0:
-		report.Verdict, report.Reasons = Inconclusive, []string{"python_rows_empty"}
-	case report.Matched == 0:
-		report.Verdict, report.Reasons = Inconclusive, []string{"no_matched_minutes"}
+	case report.Matched == 0 && options.Calendar == nil:
+		reason := "no_matched_minutes"
+		if len(python) == 0 {
+			reason = "python_rows_empty"
+		}
+		report.Verdict, report.Reasons = Inconclusive, []string{reason}
 	default:
-		report.Verdict = Pass
+		report.Verdict = Reported
 		if report.OHLCVMismatch > 0 {
 			report.Reasons = append(report.Reasons, fmt.Sprintf("ohlcv_mismatch=%d", report.OHLCVMismatch))
 		}
@@ -219,11 +318,48 @@ func Compare(fillwire, python []Row) Report {
 		if missingSessions > 0 {
 			report.Reasons = append(report.Reasons, fmt.Sprintf("one_sided_sessions=%d", missingSessions))
 		}
-		if len(report.Reasons) > 0 {
-			report.Verdict = Block
+		if report.FillwireLateReceipts > 0 {
+			report.Reasons = append(report.Reasons, fmt.Sprintf("fillwire_late_receipts=%d", report.FillwireLateReceipts))
 		}
 	}
 	return report
+}
+
+// expectedMinutes maps every minute start (Unix seconds) of the KST date
+// whose session_segment_of label for venue is not UNKNOWN to that label: the
+// bars a complete writer could store. A closed day has none.
+func expectedMinutes(calendar *marketminute.Calendar, venue, date string) map[int64]string {
+	day, err := time.ParseInLocation("2006-01-02", date, kst.Zone)
+	out := map[int64]string{}
+	if err != nil {
+		return out
+	}
+	for minute := 0; minute < 24*60; minute++ {
+		at := day.Add(time.Duration(minute) * time.Minute)
+		if segment := calendar.Segment("kr", venue, at); segment != marketminute.SegmentUnknown {
+			out[at.Unix()] = segment
+		}
+	}
+	return out
+}
+
+func minuteSet(rows []Row) map[int64]bool {
+	out := make(map[int64]bool, len(rows))
+	for _, r := range rows {
+		out[r.TimeUTC.Unix()] = true
+	}
+	return out
+}
+
+// late counts first receipts more than after past the bar's close.
+func late(rows []Row, after time.Duration) int {
+	n := 0
+	for _, r := range rows {
+		if r.RetrievedAt.Sub(r.TimeUTC.Add(time.Minute)) > after {
+			n++
+		}
+	}
+	return n
 }
 
 func compareSession(k sessionKey, fw, py []Row, delta *[]float64) Session {
@@ -413,6 +549,18 @@ func Filter(rows []Row, from, to string, symbols, venues map[string]bool) []Row 
 			continue
 		}
 		out = append(out, r)
+	}
+	return out
+}
+
+// FilterBatch keeps rows whose batch_id starts with prefix. The table filter
+// does the same in SQL (starts_with).
+func FilterBatch(rows []Row, prefix string) []Row {
+	out := rows[:0:0]
+	for _, r := range rows {
+		if strings.HasPrefix(r.BatchID, prefix) {
+			out = append(out, r)
+		}
 	}
 	return out
 }
