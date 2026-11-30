@@ -435,8 +435,9 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 				recorded(event)
 				auction.Handle(event)
 			}
-			// After a reconnect go-kis has restored its list; the collector
-			// sweeps registrations the restore may have revived.
+			// After a reconnect go-kis has restored its list, which never
+			// holds a removed pair, so the collector releases the slots of
+			// removals it could not confirm.
 			reconnected = func() {
 				recordedReconnect()
 				auction.Reconnected()

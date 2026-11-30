@@ -33,15 +33,12 @@ const (
 	// retryEvery is how often a removal that could not be confirmed is
 	// retried between windows.
 	retryEvery = time.Minute
-	// closeBudget bounds one window close, so a shutdown that closes the
-	// window never waits on a silent socket for long; what it cannot
-	// confirm stays charged and is retried.
+	// closeBudget bounds one window close, and the final removal pass when
+	// Run returns, so a shutdown never waits on a silent socket for long.
 	closeBudget = 20 * time.Second
-	// removalRetention is how long removed pairs stay subject to the
-	// post-reconnect sweep. Each reconnect notice and each removal extends
-	// it, so a chain of overlapping reconnects (each restoring a snapshot
-	// taken before the previous sweep) is swept after every notice.
-	removalRetention = 10 * time.Minute
+	// windowRetry is how long Run waits before asking the calendar again
+	// when it cannot name the next window (for example a calendar that ends).
+	windowRetry = time.Hour
 	// MaxRegistrations bounds Limit: the shared session budget is itself at
 	// most 40 (cmd/fillwire kisTapeLimitMax; KIS's numeric per-session cap is
 	// unverified).
@@ -103,22 +100,20 @@ type Collector struct {
 	sleep func(context.Context, time.Time) error
 
 	// opMu serialises every session operation (window open and close,
-	// reconcile, sweep), so a sweep never races a subscribe of the same pair.
+	// reconcile, retry), so a retry never races a subscribe of the same pair.
 	opMu sync.Mutex
 
-	mu     sync.Mutex
+	mu sync.Mutex
+	// active holds the registrations being routed; each holds its slot.
 	active map[Registration]bool
-	// stale holds registrations whose removal was not confirmed: the wire
-	// registration may still be live, so the slot stays charged until a
-	// later unsubscribe or a reconnect proves it gone (sweep).
-	stale map[Registration]bool
-	// removed holds registrations removed since the last reconnect sweep.
-	// go-kis restores a snapshot of its list after a reconnect, so a pair
-	// removed while that restore runs can come back; the sweep after the
-	// reconnect notice removes it again.
-	removed     map[Registration]bool
-	retainUntil time.Time
-	reconnect   chan struct{}
+	// unconfirmed holds pairs whose Unsubscribe got no clean answer (a
+	// timeout or a refusal on a live socket), so that socket may still hold
+	// them. The value says whether the pair's slot is still charged: true
+	// for a window close, false for a pair whose slot a higher-priority lane
+	// took (it is never charged again). go-kis has already dropped these
+	// pairs from its restore list, and since go-kis#5 (hk 7577) a restore never
+	// brings a removed pair back, so the next reconnect proves them gone.
+	unconfirmed map[Registration]bool
 	batchID     string
 	closed      bool
 	stats       Stats
@@ -164,11 +159,9 @@ func New(cfg Config) (*Collector, error) {
 	}
 	return &Collector{
 		cfg: cfg, now: now, sleep: sleep,
-		active:    make(map[Registration]bool),
-		stale:     make(map[Registration]bool),
-		removed:   make(map[Registration]bool),
-		reconnect: make(chan struct{}, 1),
-		queue:     make(chan Observation, cfg.Buffer),
+		active:      make(map[Registration]bool),
+		unconfirmed: make(map[Registration]bool),
+		queue:       make(chan Observation, cfg.Buffer),
 	}, nil
 }
 
@@ -229,14 +222,29 @@ func (c *Collector) Handle(ev ws.Event) {
 			c.refusedRecords.Add(1)
 			continue
 		}
-		select {
-		case c.queue <- Observation{Row: row, Record: rec.Raw}:
-		default:
-			if c.dropped.Add(1) == 1 {
-				c.log().Warn("KIS 예상체결 기록 큐 초과, 행을 버립니다")
-			}
+		if !c.enqueue(Observation{Row: row, Record: rec.Raw}) {
+			return
 		}
 	}
+}
+
+// enqueue hands a row to the writer without blocking. It checks closed and
+// sends in one critical section, so no row lands in the queue after Run's
+// final drain has started. It reports false once the collector is closed.
+func (c *Collector) enqueue(obs Observation) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	select {
+	case c.queue <- obs:
+	default:
+		if c.dropped.Add(1) == 1 {
+			c.log().Warn("KIS 예상체결 기록 큐 초과, 행을 버립니다")
+		}
+	}
+	return true
 }
 
 // Stats returns the counters.
@@ -269,31 +277,23 @@ func (c *Collector) Run(ctx context.Context, session Session) error {
 		stopWriter()
 		<-writerDone
 	}()
-	sweepCtx, stopSweep := context.WithCancel(ctx)
-	sweepDone := make(chan struct{})
-	go func() {
-		defer close(sweepDone)
-		for {
-			select {
-			case <-sweepCtx.Done():
-				return
-			case <-c.reconnect:
-				c.sweep(sweepCtx, session, true)
-			}
-		}
-	}()
-	defer func() {
-		stopSweep()
-		<-sweepDone
-	}()
+	defer c.finish(ctx, session)
 	for ctx.Err() == nil {
 		window, err := NextWindow(c.now(), c.cfg.Calendar)
 		if err != nil {
-			return err
+			// A calendar that cannot name the next window (it ends, say)
+			// must not stop collection for the rest of the process: wait
+			// and ask again, so a reloaded calendar is picked up.
+			c.log().Warn("다음 동시호가 창을 정하지 못해 잠시 뒤 다시 확인합니다", "reason", err.Error())
+			if err := c.sleep(ctx, c.now().Add(windowRetry)); err != nil {
+				return nil
+			}
+			c.retry(ctx, session)
+			continue
 		}
-		// Retry unconfirmed removals until they are proven gone, so a
-		// failed close never keeps shared slots charged until tomorrow.
-		for c.hasStale() && c.now().Before(window.SubscribeAt()) {
+		// Retry unconfirmed removals between windows, so a removal a silent
+		// socket left open is cleaned up before the next window.
+		for c.hasUnconfirmed() && c.now().Before(window.SubscribeAt()) {
 			next := c.now().Add(retryEvery)
 			if next.After(window.SubscribeAt()) {
 				next = window.SubscribeAt()
@@ -301,7 +301,7 @@ func (c *Collector) Run(ctx context.Context, session Session) error {
 			if err := c.sleep(ctx, next); err != nil {
 				return nil
 			}
-			c.sweep(ctx, session, false)
+			c.retry(ctx, session)
 		}
 		if err := c.sleep(ctx, window.SubscribeAt()); err != nil {
 			return nil
@@ -311,35 +311,54 @@ func (c *Collector) Run(ctx context.Context, session Session) error {
 	return nil
 }
 
-// Reconnected tells the collector that the session reconnected and go-kis
-// finished restoring its registrations. It never blocks: the sweep runs on
-// the collector's own goroutine.
-func (c *Collector) Reconnected() {
-	c.mu.Lock()
-	c.retain()
-	c.mu.Unlock()
-	select {
-	case c.reconnect <- struct{}{}:
-	default:
-	}
-}
-
-// retain extends the removal retention; it runs under c.mu.
-func (c *Collector) retain() {
-	if until := c.now().Add(removalRetention); until.After(c.retainUntil) {
-		c.retainUntil = until
-	}
-}
-
-func (c *Collector) hasStale() bool {
+// finish runs when Run returns: one bounded removal pass over the pairs still
+// unconfirmed, then the release of every slot still charged. Those pairs are
+// out of go-kis's restore list, so at worst one lives until the next
+// reconnect; a slot charged for the rest of the process is the worse failure.
+func (c *Collector) finish(ctx context.Context, session Session) {
+	budget, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeBudget)
+	defer cancel()
+	c.retry(budget, session)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.stale) > 0
+	for reg, charged := range c.unconfirmed {
+		c.log().Warn("KIS 예상체결 구독 해제를 확인하지 못한 채 슬롯을 반납합니다", "tr", reg.TR, "symbol", reg.Symbol)
+		if charged {
+			c.cfg.Slots.Release(slotID(reg))
+		}
+	}
+	c.unconfirmed = make(map[Registration]bool)
 }
 
-func isRejection(err error) bool {
-	var rejected *ws.SubscribeError
-	return errors.As(err, &rejected)
+// Reconnected tells the collector that the session reconnected and go-kis
+// finished restoring its registrations. Every pair whose removal was
+// unconfirmed before this notice is gone: it left go-kis's restore list when
+// it was removed, the old socket died with whatever it held, and the restore
+// sends only pairs still in the list. Their slots are released. It never
+// blocks and makes no session call.
+func (c *Collector) Reconnected() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for reg, charged := range c.unconfirmed {
+		if charged {
+			c.cfg.Slots.Release(slotID(reg))
+		}
+	}
+	c.unconfirmed = make(map[Registration]bool)
+}
+
+func (c *Collector) hasUnconfirmed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.unconfirmed) > 0
+}
+
+// removed reports whether an Unsubscribe outcome proves the pair gone: a
+// success ACK, or go-kis's ErrNotConnected (the pair left the restore list and
+// the socket that held it is closed). A timeout or a refusal on a live socket
+// proves nothing: go-kis reports every nonzero rt_cd as a SubscribeError.
+func removed(err error) bool {
+	return err == nil || errors.Is(err, ws.ErrNotConnected)
 }
 
 // call runs one session request with its own timeout under parent.
@@ -349,40 +368,15 @@ func call(parent context.Context, op func(context.Context, string, string) error
 	return op(ctx, reg.TR, reg.Symbol)
 }
 
-// markStale records an unconfirmed removal and keeps (or puts back) its
-// slot charged, so the budget never hands out capacity the broker may still
-// hold. It runs under c.mu.
-func (c *Collector) markStale(reg Registration) {
-	if !c.stale[reg] {
-		_, _ = c.cfg.Slots.Admit(slotID(reg), 0)
-	}
-	c.stale[reg] = true
-}
-
-// sweep removes registrations this collector does not want that may still
-// be live: unconfirmed removals (stale) and, after a reconnect notice, pairs
-// removed within the retention that the restore may have revived. Only a
-// success ACK proves a pair gone: go-kis reports every nonzero rt_cd as a
-// SubscribeError, so a refusal proves nothing. A stale pair refused again is
-// registered once more and removed, and that removal's success is the
-// proof; its slot is charged throughout. The sweep stops when ctx ends and
-// takes opMu per pair, so it never holds a window transition for long;
-// whatever it did not finish stays recorded for the next pass.
-func (c *Collector) sweep(ctx context.Context, session Session, afterReconnect bool) {
+// retry sends a plain Unsubscribe for each unconfirmed pair. It stops when ctx
+// ends and takes opMu per pair, so it never holds a window transition for
+// long; whatever it did not confirm stays recorded for the next pass. It never
+// subscribes and never charges a slot.
+func (c *Collector) retry(ctx context.Context, session Session) {
 	c.mu.Lock()
-	if c.now().After(c.retainUntil) {
-		c.removed = make(map[Registration]bool)
-	}
-	var targets []Registration
-	for reg := range c.stale {
+	targets := make([]Registration, 0, len(c.unconfirmed))
+	for reg := range c.unconfirmed {
 		targets = append(targets, reg)
-	}
-	if afterReconnect {
-		for reg := range c.removed {
-			if !c.stale[reg] {
-				targets = append(targets, reg)
-			}
-		}
 	}
 	c.mu.Unlock()
 	sort.Slice(targets, func(i, j int) bool { return slotID(targets[i]) < slotID(targets[j]) })
@@ -390,36 +384,31 @@ func (c *Collector) sweep(ctx context.Context, session Session, afterReconnect b
 		if ctx.Err() != nil {
 			return
 		}
-		c.sweepOne(ctx, session, reg)
+		c.retryOne(ctx, session, reg)
 	}
 }
 
-func (c *Collector) sweepOne(ctx context.Context, session Session, reg Registration) {
+func (c *Collector) retryOne(ctx context.Context, session Session, reg Registration) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.mu.Lock()
-	live, stale := c.active[reg], c.stale[reg]
+	_, pending := c.unconfirmed[reg]
 	c.mu.Unlock()
-	if live {
+	if !pending {
 		return
 	}
 	err := call(ctx, session.Unsubscribe, reg)
-	if err != nil && stale && isRejection(err) {
-		// Prove the removal with a success ACK: register the pair again (its
-		// slot is already charged) and remove it.
-		if serr := call(ctx, session.Subscribe, reg); serr == nil || isRejection(serr) {
-			err = call(ctx, session.Unsubscribe, reg)
-		}
+	if !removed(err) {
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	switch {
-	case err == nil && stale:
-		delete(c.stale, reg)
-		c.cfg.Slots.Release(slotID(reg))
-	case err == nil:
-	default:
-		c.markStale(reg)
+	// A reconnect notice may have settled the pair while the call ran.
+	if charged, ok := c.unconfirmed[reg]; ok {
+		delete(c.unconfirmed, reg)
+		if charged {
+			c.cfg.Slots.Release(slotID(reg))
+		}
 	}
 }
 
@@ -435,7 +424,7 @@ func (c *Collector) runWindow(ctx context.Context, session Session, window Windo
 	c.stats.Preferred += plan.Preferred
 	c.stats.Capped += plan.Capped
 	c.mu.Unlock()
-	c.sweep(ctx, session, false)
+	c.retry(ctx, session)
 	c.opMu.Lock()
 	var admitted, refused, failed int
 	for _, reg := range plan.Registrations {
@@ -475,7 +464,7 @@ func (c *Collector) runWindow(ctx context.Context, session Session, window Windo
 			break
 		}
 		c.reconcile(ctx, session)
-		c.sweep(ctx, session, false)
+		c.retry(ctx, session)
 	}
 	c.closeWindow(ctx, session)
 	// The window's own counts. Rows still queued are written after this
@@ -513,8 +502,9 @@ func isRefusal(err error) bool {
 }
 
 // subscribe takes a slot at the lowest priority, then registers on the
-// session. A failed subscribe releases the slot unless the rollback could
-// not prove the wire registration gone.
+// session. It is the collector's only Subscribe. A failed subscribe is rolled
+// back, and its slot released unless the rollback could not prove the wire
+// registration gone (then the pair waits, charged, as unconfirmed).
 func (c *Collector) subscribe(ctx context.Context, session Session, reg Registration) error {
 	id := slotID(reg)
 	if _, err := c.cfg.Slots.Admit(id, 0); err != nil {
@@ -528,18 +518,18 @@ func (c *Collector) subscribe(ctx context.Context, session Session, reg Registra
 		uerr := session.UnsubscribeUnheld(cleanCtx, reg.TR, reg.Symbol)
 		clean()
 		c.mu.Lock()
-		if uerr == nil {
+		if removed(uerr) {
+			delete(c.unconfirmed, reg)
 			c.cfg.Slots.Release(id)
 		} else {
-			c.stale[reg] = true
+			c.unconfirmed[reg] = true
 		}
 		c.mu.Unlock()
 		return err
 	}
 	c.mu.Lock()
 	c.active[reg] = true
-	delete(c.stale, reg)
-	delete(c.removed, reg)
+	delete(c.unconfirmed, reg)
 	c.mu.Unlock()
 	return nil
 }
@@ -564,6 +554,8 @@ func (c *Collector) reconcile(ctx context.Context, session Session) {
 	c.mu.Unlock()
 	for _, reg := range lost {
 		c.log().Warn("KIS 예상체결 구독이 예산 강등으로 해제됩니다", "tr", reg.TR, "symbol", reg.Symbol)
+		// The slot is gone already: the pair is only removed (and retried),
+		// never charged or subscribed again.
 		c.unsubscribe(ctx, session, reg, false)
 	}
 }
@@ -586,25 +578,21 @@ func (c *Collector) closeWindow(ctx context.Context, session Session) {
 	}
 }
 
-// unsubscribe removes the wire registration under parent. Only a success
-// ACK releases the slot; any other outcome keeps it charged (or, for a
-// demoted slot, charges it again) until sweep proves the pair gone.
-func (c *Collector) unsubscribe(parent context.Context, session Session, reg Registration, release bool) {
+// unsubscribe removes the wire registration under parent. charged says
+// whether the collector still holds the pair's slot. A removal that proves the
+// pair gone releases that slot; any other outcome leaves the pair unconfirmed,
+// its slot (if any) still charged, until a retry succeeds, the next reconnect
+// notice, or Run's return.
+func (c *Collector) unsubscribe(parent context.Context, session Session, reg Registration, charged bool) {
 	err := call(parent, session.Unsubscribe, reg)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.removed[reg] = true
-	c.retain()
-	if err != nil {
+	if !removed(err) {
 		c.log().Warn("KIS 예상체결 구독 해제 미확인, 확인될 때까지 슬롯을 점유합니다", "tr", reg.TR, "symbol", reg.Symbol)
-		if release {
-			c.stale[reg] = true
-		} else {
-			c.markStale(reg)
-		}
+		c.unconfirmed[reg] = charged
 		return
 	}
-	if release {
+	if charged {
 		c.cfg.Slots.Release(slotID(reg))
 	}
 }

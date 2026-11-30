@@ -46,6 +46,10 @@ github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWE
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
 github.com/mgh3326/go-kis v0.0.0-20260907034827-836e62cb04f0 h1:pW5vDqi/Og0KBu11C/YiN0dvonSo89OrZKU5pmdatiI=
 github.com/mgh3326/go-kis v0.0.0-20260907034827-836e62cb04f0/go.mod h1:0eBdBw//Kr/AqzEqLubLDzfLjvpPd58gUtRFBFtSXpY=
+github.com/mgh3326/go-kis v0.0.0-20261130114757-bf35d4a7c34e h1:aIAOyJ9i4TUXBKnHHAV9WGejes0GF/47BPt63ciCgeA=
+github.com/mgh3326/go-kis v0.0.0-20261130114757-bf35d4a7c34e/go.mod h1:0eBdBw//Kr/AqzEqLubLDzfLjvpPd58gUtRFBFtSXpY=
+github.com/mgh3326/go-kis v0.0.0-20261130120316-f7a38d76303a h1:tx3tnDSj171fEarQn8oOzVfiy/nxWhg54R4BIihL0Gw=
+github.com/mgh3326/go-kis v0.0.0-20261130120316-f7a38d76303a/go.mod h1:0eBdBw//Kr/AqzEqLubLDzfLjvpPd58gUtRFBFtSXpY=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/ncruces/go-strftime v1.0.0 h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=

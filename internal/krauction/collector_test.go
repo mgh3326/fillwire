@@ -12,19 +12,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/go-kis/kis/ws"
 )
 
+// errSilent is an unsubscribe that got no ACK on a live socket.
+var errSilent = context.DeadlineExceeded
+
+// errGone is go-kis's answer when the socket is gone (no socket during
+// backoff, or the socket died before the ACK).
+var errGone = fmt.Errorf("ws: no socket while reconnecting: %w", ws.ErrNotConnected)
+
 type fakeSession struct {
-	mu        sync.Mutex
-	calls     []string
-	failOn    map[string]bool // "tr:key" whose Subscribe fails
-	unsubFail bool            // the socket is gone: unsubscribe writes fail
-	// wire is what the server holds; reject makes an unsubscribe of a pair
-	// it does not hold come back as a KIS rejection.
-	wire   map[string]bool
-	reject bool
+	mu     sync.Mutex
+	calls  []string
+	failOn map[string]bool // "tr:key" whose Subscribe fails
+	// unsubErr, when set, is every unsubscribe's answer. errGone also drops
+	// the pair from the wire (its socket is closed); any other error leaves
+	// the pair live.
+	unsubErr error
+	// wire is what the server holds.
+	wire map[string]bool
 	// refuse makes the next n unsubscribes of a pair come back as a KIS
 	// refusal while the pair stays live (a generic rt_cd != 0).
 	refuse map[string]int
@@ -67,11 +76,11 @@ func (s *fakeSession) Unsubscribe(ctx context.Context, tr, key string) error {
 		s.refuse[tr+":"+key]--
 		return &ws.SubscribeError{TR: tr, RTCD: "1", Msg1: "refused"}
 	}
-	if s.unsubFail {
-		return errors.New("unsubscribe failed")
-	}
-	if s.reject && !s.wire[tr+":"+key] {
-		return &ws.SubscribeError{TR: tr, RTCD: "1", Msg1: "not subscribed"}
+	if s.unsubErr != nil {
+		if errors.Is(s.unsubErr, ws.ErrNotConnected) {
+			delete(s.wire, tr+":"+key)
+		}
+		return s.unsubErr
 	}
 	delete(s.wire, tr+":"+key)
 	return nil
@@ -296,21 +305,27 @@ func TestCollectorSubscribeFailureAndUniverseOutage(t *testing.T) {
 }
 
 // A registration whose slot another lane demoted is removed at the next
-// reconcile, before the window ends; a failed unsubscribe at the end keeps
-// the slot charged.
+// reconcile, before the window ends; an unconfirmed removal at the end keeps
+// the slot charged and is retried between windows, and Run's return releases
+// it with a warning.
 func TestCollectorDemotionAndStuckUnsubscribe(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{
 		{Symbol: "005930", Name: "삼성전자"}, {Symbol: "005935", Name: "삼성전자우"},
 	}}
 	h := newHarness(t, 10, 10, uni)
 	h.at(kstAt(8, 40, 0, 0), func() { h.slots.Release("auction-H0STANC0-005935") })
-	h.at(kstAt(8, 50, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubFail = true }) })
+	h.at(kstAt(8, 50, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubErr = errSilent }) })
+	h.at(kstAt(9, 4, 0, 0), func() {
+		if got := heldIDs(h.slots); !slices.Contains(got, "auction-H0STANC0-005930") {
+			t.Errorf("a stuck registration must keep its slot: %v", got)
+		}
+	})
 	h.run(t)
 	calls := h.session.Calls()
 	if len(calls) < 4 || calls[2] != "unsub H0STANC0:005935" || calls[3] != "unsub H0STANC0:005930" {
 		t.Fatalf("calls %v", calls)
 	}
-	// The unconfirmed removal is retried between windows.
+	// The unconfirmed removal is retried between windows, and only removed.
 	for _, call := range calls[4:] {
 		if call != "unsub H0STANC0:005930" {
 			t.Fatalf("retry calls %v", calls[4:])
@@ -319,9 +334,8 @@ func TestCollectorDemotionAndStuckUnsubscribe(t *testing.T) {
 	if len(calls) < 6 {
 		t.Fatalf("no retry of the unconfirmed removal: %v", calls)
 	}
-	held := h.slots.Held()
-	if len(held) != 2 || !slices.ContainsFunc(held, func(x ratebudget.Held) bool { return x.ID == "auction-H0STANC0-005930" }) {
-		t.Fatalf("a stuck registration must keep its slot: %+v", held)
+	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+		t.Fatalf("Run's return must release what it could not confirm: %v", got)
 	}
 }
 
@@ -381,179 +395,221 @@ func heldIDs(slots *ratebudget.Slots) []string {
 	return out
 }
 
-// Review r4736933871: a window that closes while the socket is gone keeps
-// the slots charged only until a later removal proves the pairs gone, not
-// for the rest of the process.
-func TestCollectorReleasesStaleSlotsOnceRemovalIsConfirmed(t *testing.T) {
+// A removal that times out on a live socket keeps the slot charged until a
+// retry confirms it, not for the rest of the process.
+func TestCollectorReleasesUnconfirmedSlotsOnceRemovalIsConfirmed(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}, {Symbol: "005935", Name: "삼성전자우"}}}
 	h := newHarness(t, 10, 10, uni)
-	h.at(kstAt(9, 0, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubFail = true }) })
+	h.at(kstAt(9, 0, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubErr = errSilent }) })
 	h.at(kstAt(9, 0, 31, 0), func() {
 		if got := heldIDs(h.slots); len(got) != 3 {
 			t.Errorf("stuck removals must stay charged while unconfirmed: %v", got)
 		}
 	})
-	h.at(kstAt(9, 2, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubFail = false }) })
+	h.at(kstAt(9, 2, 0, 0), func() { h.session.set(func(s *fakeSession) { s.unsubErr = nil }) })
+	h.at(kstAt(9, 4, 0, 0), func() {
+		if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+			t.Errorf("slots after the confirmed retry %v", got)
+		}
+	})
 	h.run(t)
-	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
-		t.Fatalf("slots after the confirmed retry %v", got)
-	}
 	if live := h.session.live(); len(live) != 0 {
 		t.Fatalf("still live %v", live)
 	}
 }
 
-// Review r4736933871 and r4736933875: after a reconnect the collector
-// sweeps what it does not want. A KIS rejection of the removal proves the
-// pair gone (the slot is released), and a pair that the restore brought
-// back after its removal is removed again.
-func TestCollectorReconnectSweep(t *testing.T) {
+// Review r4736933871 (bHiI): a window that closes while the socket is gone
+// (reconnect backoff) releases its slots. go-kis's ErrNotConnected says the
+// pair left the restore list and its socket is closed, so nothing is retried.
+func TestCollectorCloseDuringBackoffReleasesSlots(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}, {Symbol: "005935", Name: "삼성전자우"}}}
+	h := newHarness(t, 10, 10, uni)
+	h.at(kstAt(8, 59, 59, 0), func() { h.session.set(func(s *fakeSession) { s.unsubErr = errGone }) })
+	h.at(kstAt(9, 0, 31, 0), func() {
+		if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+			t.Errorf("a close during backoff must release its slots: %v", got)
+		}
+	})
+	h.run(t)
+	if calls := h.session.Calls(); len(calls) != 4 {
+		t.Fatalf("a removal proven gone must not be retried: %v", calls)
+	}
+}
+
+// A window that closes while the socket is dying (the removals time out) keeps
+// the slots charged until the reconnect completes, and the reconnect notice
+// releases them without a session call: go-kis's restore never brings a
+// removed pair back.
+func TestCollectorReconnectReleasesUnconfirmedSlots(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}, {Symbol: "005935", Name: "삼성전자우"}}}
 	h := newHarness(t, 10, 10, uni)
 	h.clock.stop = kstAt(9, 1, 0, 0)
-	waitFor := func(what string, ok func() bool) {
-		deadline := time.Now().Add(2 * time.Second)
-		for !ok() {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s: calls %v", what, h.session.Calls())
-			}
-			time.Sleep(time.Millisecond)
+	h.at(kstAt(8, 59, 59, 0), func() { h.session.set(func(s *fakeSession) { s.unsubErr = errSilent }) })
+	var before int
+	h.at(kstAt(9, 0, 31, 0), func() {
+		if got := heldIDs(h.slots); len(got) != 3 {
+			t.Errorf("unconfirmed removals must stay charged before the reconnect: %v", got)
 		}
-	}
-	// The window closes during reconnect backoff: the removals fail.
-	h.at(kstAt(8, 59, 59, 0), func() { h.session.set(func(s *fakeSession) { s.unsubFail = true }) })
-	h.at(kstAt(9, 0, 31, 0), func() {
-		// The new socket comes up. 005930 was dropped from the restore
-		// list; 005935 was being restored when the removal ran and is back.
-		h.session.set(func(s *fakeSession) {
-			s.unsubFail, s.reject = false, true
-			s.wire = map[string]bool{"H0STANC0:005935": true}
-		})
+		before = len(h.session.Calls())
 		h.collector.Reconnected()
-		waitFor("the sweep", func() bool {
-			return len(h.session.live()) == 0 && slices.Equal(heldIDs(h.slots), []string{"fills"})
-		})
-	})
-	h.run(t)
-	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
-		t.Fatalf("slots %v", got)
-	}
-}
-
-// Review r4736933875: the window closed cleanly (removals acknowledged, slots
-// released), but a reconnect restore that overlapped the close brought a
-// pair back. The sweep after the reconnect notice removes it.
-func TestCollectorReconnectRemovesRevivedPair(t *testing.T) {
-	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
-	h := newHarness(t, 10, 10, uni)
-	h.clock.stop = kstAt(9, 1, 0, 0)
-	h.at(kstAt(9, 0, 31, 0), func() {
+		if got := len(h.session.Calls()); got != before {
+			t.Errorf("Reconnected made session calls: %v", h.session.Calls()[before:])
+		}
 		if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
-			t.Errorf("a clean close must release its slots: %v", got)
-		}
-		h.session.set(func(s *fakeSession) { s.wire = map[string]bool{"H0STANC0:005930": true} })
-		h.collector.Reconnected()
-		deadline := time.Now().Add(2 * time.Second)
-		for len(h.session.live()) != 0 {
-			if time.Now().After(deadline) {
-				t.Errorf("revived pair still live: %v", h.session.live())
-				return
-			}
-			time.Sleep(time.Millisecond)
+			t.Errorf("the reconnect must release unconfirmed slots: %v", got)
 		}
 	})
 	h.run(t)
-	// The close removed the pair, and the sweep removed it again.
-	calls := h.session.Calls()
-	if n := len(calls); calls[n-1] != "unsub H0STANC0:005930" || calls[n-2] != "unsub H0STANC0:005930" {
-		t.Fatalf("calls %v", calls)
-	}
-}
-
-func waitUntil(t *testing.T, what string, ok func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !ok() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
+	// The collector's only subscribes are the window's own two.
+	var subs []string
+	for _, call := range h.session.Calls() {
+		if strings.HasPrefix(call, "sub ") {
+			subs = append(subs, call)
 		}
-		time.Sleep(time.Millisecond)
+	}
+	if !slices.Equal(subs, []string{"sub H0STANC0:005930", "sub H0STANC0:005935"}) {
+		t.Fatalf("subscribes %v", subs)
 	}
 }
 
 // Review r4737043217: a refused unsubscribe is not proof the pair is gone
 // (go-kis reports every nonzero rt_cd as a SubscribeError). The slot stays
-// charged while the pair is live, and is released once a success ACK proves
-// the removal.
-func TestCollectorRefusedRemovalIsNotProof(t *testing.T) {
+// charged through the retries, which only unsubscribe, until the reconnect.
+func TestCollectorRefusedRemovalHoldsSlotUntilReconnect(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
 	h := newHarness(t, 10, 10, uni)
-	// Refused at the close and again at the first retry, both while live.
-	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 2} })
-	h.at(kstAt(9, 0, 31, 0), func() {
-		if got := heldIDs(h.slots); !slices.Contains(got, "auction-H0STANC0-005930") || len(h.session.live()) != 1 {
-			t.Errorf("a refused removal released the slot of a live pair: slots %v live %v", got, h.session.live())
+	h.clock.stop = kstAt(9, 10, 0, 0)
+	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 1000} })
+	h.at(kstAt(9, 5, 0, 0), func() {
+		if got := heldIDs(h.slots); !slices.Contains(got, "auction-H0STANC0-005930") {
+			t.Errorf("a refused removal released the slot of a live pair: slots %v", got)
+		}
+		h.collector.Reconnected()
+		if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+			t.Errorf("the reconnect must release the refused removal's slot: %v", got)
 		}
 	})
 	h.run(t)
-	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) || len(h.session.live()) != 0 {
-		t.Fatalf("after the confirmed retry: slots %v live %v", got, h.session.live())
+	calls := h.session.Calls()
+	if calls[0] != "sub H0STANC0:005930" || len(calls) < 3 {
+		t.Fatalf("calls %v", calls)
+	}
+	for _, call := range calls[1:] {
+		if call != "unsub H0STANC0:005930" {
+			t.Fatalf("a retry may only unsubscribe: %v", calls)
+		}
+	}
+	// No retry after the reconnect settled the pair.
+	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+		t.Fatalf("slots %v", got)
 	}
 }
 
-// Review r4737043398: a second reconnect whose restore revives the pair
-// again after the first sweep is swept too.
-func TestCollectorOverlappingReconnectsSweepAgain(t *testing.T) {
+// Review r4737131623 (blIB): a clean close followed by a reconnect 11 or more
+// minutes later makes no session calls.
+func TestCollectorLateReconnectAfterCleanCloseIsSilent(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
 	h := newHarness(t, 10, 10, uni)
-	h.clock.stop = kstAt(9, 1, 0, 0)
-	revive := func() { h.session.set(func(s *fakeSession) { s.wire = map[string]bool{"H0STANC0:005930": true} }) }
-	h.at(kstAt(9, 0, 31, 0), func() {
-		revive()
+	h.clock.stop = kstAt(9, 20, 0, 0)
+	var before int
+	h.at(kstAt(9, 0, 31, 0), func() { before = len(h.session.Calls()) })
+	h.at(kstAt(9, 12, 0, 0), func() {
 		h.collector.Reconnected()
-		waitUntil(t, "the first sweep", func() bool { return len(h.session.live()) == 0 })
-		revive()
 		h.collector.Reconnected()
-		waitUntil(t, "the second sweep", func() bool { return len(h.session.live()) == 0 })
 	})
 	h.run(t)
+	if calls := h.session.Calls(); len(calls) != before || before != 2 {
+		t.Fatalf("calls %v (before the reconnect %d)", calls, before)
+	}
+	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+		t.Fatalf("slots %v", got)
+	}
 }
 
-// Review r4737043209: a revived pair whose post-reconnect removal cannot be
-// confirmed keeps a charged slot.
-func TestCollectorUnconfirmedRevivalStaysCharged(t *testing.T) {
-	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
-	h := newHarness(t, 10, 10, uni)
-	h.clock.stop = kstAt(9, 1, 0, 0)
-	h.at(kstAt(9, 0, 31, 0), func() {
-		h.session.set(func(s *fakeSession) {
-			s.wire = map[string]bool{"H0STANC0:005930": true}
-			s.unsubFail = true
-		})
-		h.collector.Reconnected()
-		waitUntil(t, "the sweep to charge the slot", func() bool {
-			return slices.Contains(heldIDs(h.slots), "auction-H0STANC0-005930")
-		})
+// Review r4737131644 (blIM): a demoted pair whose removal is refused is never
+// charged or subscribed again; it is only retried with Unsubscribe.
+func TestCollectorDemotedUnconfirmedPairIsNeverRecharged(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}, {Symbol: "005935", Name: "삼성전자우"}}}
+	// Fills plus two auction slots fill the budget.
+	h := newHarness(t, 3, 10, uni)
+	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005935": 1000} })
+	h.at(kstAt(8, 40, 0, 0), func() {
+		// A higher-priority lane takes 005935's slot.
+		h.slots.Release("auction-H0STANC0-005935")
+		if _, err := h.slots.Reserve("other", 10); err != nil {
+			t.Error(err)
+		}
+	})
+	h.at(kstAt(8, 45, 0, 0), func() {
+		if got := heldIDs(h.slots); slices.Contains(got, "auction-H0STANC0-005935") {
+			t.Errorf("a demoted pair was charged again: %v", got)
+		}
 	})
 	h.run(t)
+	calls := h.session.Calls()
+	for i, call := range calls {
+		if call == "sub H0STANC0:005935" && i != 1 {
+			t.Fatalf("a demoted pair was subscribed again: %v", calls)
+		}
+	}
+	if slices.Index(calls, "unsub H0STANC0:005935") < 0 {
+		t.Fatalf("the demoted pair was never removed: %v", calls)
+	}
+	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills", "other"}) {
+		t.Fatalf("slots %v", got)
+	}
 }
 
-// Review r4737043419: the sweep stops when its context ends instead of
+// Review r4737043419: the retry stops when its context ends instead of
 // waiting out every silent request.
-func TestCollectorSweepIsCancellationAware(t *testing.T) {
+func TestCollectorRetryIsCancellationAware(t *testing.T) {
 	h := newHarness(t, 50, 40, nil)
 	h.session.set(func(s *fakeSession) { s.block = true })
 	h.collector.mu.Lock()
 	for i := 0; i < 10; i++ {
-		h.collector.removed[Registration{TR: TRKRX, Symbol: fmt.Sprintf("00593%d", i)}] = true
+		h.collector.unconfirmed[Registration{TR: TRKRX, Symbol: fmt.Sprintf("00593%d", i)}] = true
 	}
-	h.collector.retainUntil = h.clock.Now().Add(time.Hour)
 	h.collector.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	started := time.Now()
-	h.collector.sweep(ctx, h.session, true)
+	h.collector.retry(ctx, h.session)
 	if took := time.Since(started); took > time.Second {
-		t.Fatalf("sweep took %v after cancellation", took)
+		t.Fatalf("retry took %v after cancellation", took)
+	}
+}
+
+// CodeRabbit r4737007323: a calendar that cannot name the next window does
+// not stop collection for good; Run waits and asks again.
+func TestCollectorRetriesWhenNoWindowIsKnown(t *testing.T) {
+	var closed []string
+	for day := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC); day.Before(time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)); day = day.AddDate(0, 0, 1) {
+		closed = append(closed, `"`+day.Format("2006-01-02")+`"`)
+	}
+	calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":[` + strings.Join(closed, ",") + `]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 10, 10, nil)
+	h.collector.cfg.Calendar = calendar
+	// No window within 30 days of 2026-11-30; from 2026-12-01 the 2026-12-30
+	// opening window is in range.
+	h.clock.stop = time.Date(2026, 12, 30, 9, 5, 0, 0, time.FixedZone("KST", 9*3600))
+	h.run(t)
+	if calls := h.session.Calls(); len(calls) == 0 || calls[0] != "sub H0STANC0:005930" {
+		t.Fatalf("Run stopped instead of waiting for a window: %v", calls)
+	}
+}
+
+// CodeRabbit r4737007303: a frame that arrives after Run closed the collector
+// is not queued behind the final drain.
+func TestHandleAfterCloseQueuesNothing(t *testing.T) {
+	h := newHarness(t, 10, 10, nil)
+	h.collector.active[Registration{TR: TRKRX, Symbol: "005930"}] = true
+	h.collector.batchID = testBatch
+	h.collector.closed = true
+	h.collector.Handle(frameEvent(t, "h0stanc0_one.txt", kstAt(8, 59, 58, 0)))
+	if len(h.collector.queue) != 0 {
+		t.Fatalf("queued %d rows after close", len(h.collector.queue))
 	}
 }

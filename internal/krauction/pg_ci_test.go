@@ -2,6 +2,7 @@ package krauction
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mgh3326/fillwire/internal/krcandles"
 )
 
@@ -209,7 +211,30 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	if _, err := conn.Exec(ctx, "SET ROLE at_marketdata_writer"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(ctx, "UPDATE research.kr_auction_observations SET batch_id = 'x'"); err == nil {
-		t.Fatal("the writer role updated an observation")
+	if _, err := conn.Exec(ctx, "UPDATE research.kr_auction_observations SET batch_id = 'x'"); sqlState(err) != "42501" {
+		t.Fatalf("writer UPDATE: %v, want insufficient_privilege (42501)", err)
 	}
+	// The insert-only trigger refuses every mutation, even the owner's.
+	for _, stmt := range []string{
+		"UPDATE research.kr_auction_observations SET batch_id = 'x'",
+		"DELETE FROM research.kr_auction_observations",
+		"TRUNCATE research.kr_auction_observations",
+	} {
+		if _, err := admin.Exec(ctx, stmt); sqlState(err) != "23001" {
+			t.Fatalf("owner %q: %v, want the insert-only trigger's restrict_violation (23001)", stmt, err)
+		}
+	}
+	var count int
+	if err := admin.QueryRow(ctx, "SELECT count(*) FROM research.kr_auction_observations").Scan(&count); err != nil || count != len(first) {
+		t.Fatalf("rows after refused mutations = %d (err %v), want %d", count, err, len(first))
+	}
+}
+
+// sqlState returns the SQLSTATE of a Postgres error, or "" for anything else.
+func sqlState(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
 }
