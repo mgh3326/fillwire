@@ -38,24 +38,44 @@ func migrationChecks() []string {
 	return checks
 }
 
-// inDatabase points a postgres:// URL DSN at another database.
+// inDatabase points a postgres:// URL DSN at another database. pgx applies
+// a dbname or database query parameter after the path, so both are removed;
+// every connection still checks current_database() (onlyIn) before use.
 func inDatabase(t *testing.T, dsn, database string) string {
 	t.Helper()
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		t.Fatal("the CI DSNs must be postgres:// URLs")
 	}
+	query := u.Query()
+	query.Del("dbname")
+	query.Del("database")
+	u.RawQuery = query.Encode()
 	u.Path = "/" + database
 	return u.String()
 }
 
+type queryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// onlyIn fails the test unless conn is connected to database.
+func onlyIn(ctx context.Context, t *testing.T, conn queryRower, database string) {
+	t.Helper()
+	var current string
+	if err := conn.QueryRow(ctx, "SELECT current_database()").Scan(&current); err != nil || current != database {
+		t.Fatalf("fixture connection is in database %q, not the scratch database %q (err %v)", current, database, err)
+	}
+}
+
 // The fixture runs only in the CI job with a fresh PostgreSQL service (see
 // .github/workflows/ci.yml); no database is needed for local tests. Every
-// table lives in a database the test creates under a unique name and drops
-// at the end, so the fixture never touches an existing relation, whatever
-// the DSNs point at; it also refuses to run if either relation exists. Role
-// creation is idempotent because the job's Upbit test creates the same
-// roles first.
+// object it creates lives in a database the test creates under a unique
+// name and drops at the end, and every connection checks it is in that
+// database, so the fixture never touches an existing relation; it also
+// refuses to run if either relation exists. It changes no cluster-wide
+// state: the CI job provisions the writer role and the fixture login in the
+// throwaway service before this test, and the test only checks them.
 func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	adminDSN, writerDSN := os.Getenv("KR_AUCTION_CI_ADMIN_DSN"), os.Getenv("KR_AUCTION_CI_WRITER_DSN")
 	if adminDSN == "" || writerDSN == "" {
@@ -81,6 +101,13 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close(context.Background())
+	onlyIn(ctx, t, admin, database)
+	var member bool
+	if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fillwire_ci')
+		AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'at_marketdata_writer')
+		AND pg_has_role('fillwire_ci', 'at_marketdata_writer', 'MEMBER')`).Scan(&member); err != nil || !member {
+		t.Fatalf("the CI job must provision fillwire_ci as a member of at_marketdata_writer (err %v)", err)
+	}
 	var existing int
 	if err := admin.QueryRow(ctx, `SELECT count(*) FROM (VALUES (to_regclass('research.kr_auction_observations')),
 		(to_regclass('public.kr_symbol_universe'))) AS r(oid) WHERE oid IS NOT NULL`).Scan(&existing); err != nil || existing != 0 {
@@ -104,11 +131,6 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	}
 	definitions = append(definitions, migrationChecks()...)
 	for _, stmt := range []string{
-		`DO $$ BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'at_marketdata_writer') THEN CREATE ROLE at_marketdata_writer NOLOGIN; END IF;
-			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fillwire_ci') THEN CREATE ROLE fillwire_ci LOGIN PASSWORD 'fillwire-ci'; END IF;
-		END $$`,
-		"GRANT at_marketdata_writer TO fillwire_ci",
 		"CREATE SCHEMA IF NOT EXISTS research",
 		"CREATE TABLE research.kr_auction_observations (" + strings.Join(definitions, ",") + ")",
 		`CREATE OR REPLACE FUNCTION research.kr_auction_observations_reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -135,6 +157,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
+	onlyIn(ctx, t, pool.Raw(), database)
 	rows, err := PoolUniverse{Pool: pool}.Lookup(ctx, Prefixes([]string{"005930", "005380"}))
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +205,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background())
+	onlyIn(ctx, t, conn, database)
 	if _, err := conn.Exec(ctx, "SET ROLE at_marketdata_writer"); err != nil {
 		t.Fatal(err)
 	}

@@ -146,3 +146,28 @@ func TestAuctionShadowCollectorFromTapeTargets(t *testing.T) {
 		t.Fatalf("shadow file %v %v", info, err)
 	}
 }
+
+// Review r4737043435: a writable shadow file the service cannot read keeps
+// the auction writer on, starting on a new line.
+func TestAuctionShadowFileWritableButUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	calendar := filepath.Join(dir, "calendar.json")
+	if err := os.WriteFile(calendar, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "auction.jsonl")
+	if err := os.WriteFile(out, []byte(`{"partial`), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Open(out); err == nil {
+		t.Skip("the test user can read a 0200 file (root)")
+	}
+	slots, _ := ratebudget.NewSlots(10)
+	_, closeAuction, err := newAuction(context.Background(),
+		auctionSettings{mode: krcandles.ModeShadow, calendar: calendar, out: out, registrations: 4, role: krcandles.DefaultRole},
+		[]kistape.Target{{Market: kistape.MarketKR, Symbol: "005930", Venue: "KRX"}}, slots, nil)
+	if err != nil {
+		t.Fatalf("a writable shadow file was refused: %v", err)
+	}
+	closeAuction()
+}

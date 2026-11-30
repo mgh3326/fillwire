@@ -160,10 +160,11 @@ func newAuction(ctx context.Context, settings auctionSettings, targets []kistape
 	case krcandles.ModeDry:
 		writer = krauction.DryWriter{}
 	case krcandles.ModeShadow:
+		// A file the service may append to but not read cannot show its
+		// last byte: assume a torn line, which costs at most one blank line.
 		torn, err := krauction.EndsTorn(settings.out)
 		if err != nil {
-			closeAll()
-			return nil, nop, auctionConfigError{errors.New("kis_book_tape: auction_out is not readable")}
+			torn = true
 		}
 		file, err := os.OpenFile(settings.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {

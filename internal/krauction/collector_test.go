@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,11 @@ type fakeSession struct {
 	// it does not hold come back as a KIS rejection.
 	wire   map[string]bool
 	reject bool
+	// refuse makes the next n unsubscribes of a pair come back as a KIS
+	// refusal while the pair stays live (a generic rt_cd != 0).
+	refuse map[string]int
+	// block makes every unsubscribe wait for its context.
+	block bool
 }
 
 func (s *fakeSession) record(call string) {
@@ -46,10 +52,21 @@ func (s *fakeSession) Subscribe(_ context.Context, tr, key string) error {
 	return nil
 }
 
-func (s *fakeSession) Unsubscribe(_ context.Context, tr, key string) error {
+func (s *fakeSession) Unsubscribe(ctx context.Context, tr, key string) error {
 	s.record("unsub " + tr + ":" + key)
 	s.mu.Lock()
+	block := s.block
+	s.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.refuse[tr+":"+key] > 0 {
+		s.refuse[tr+":"+key]--
+		return &ws.SubscribeError{TR: tr, RTCD: "1", Msg1: "refused"}
+	}
 	if s.unsubFail {
 		return errors.New("unsubscribe failed")
 	}
@@ -450,5 +467,92 @@ func TestCollectorReconnectRemovesRevivedPair(t *testing.T) {
 	calls := h.session.Calls()
 	if n := len(calls); calls[n-1] != "unsub H0STANC0:005930" || calls[n-2] != "unsub H0STANC0:005930" {
 		t.Fatalf("calls %v", calls)
+	}
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Review r4737043217: a refused unsubscribe is not proof the pair is gone
+// (go-kis reports every nonzero rt_cd as a SubscribeError). The slot stays
+// charged while the pair is live, and is released once a success ACK proves
+// the removal.
+func TestCollectorRefusedRemovalIsNotProof(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
+	h := newHarness(t, 10, 10, uni)
+	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 1} })
+	h.at(kstAt(9, 0, 31, 0), func() {
+		if got := heldIDs(h.slots); !slices.Contains(got, "auction-H0STANC0-005930") || len(h.session.live()) != 1 {
+			t.Errorf("a refused removal released the slot of a live pair: slots %v live %v", got, h.session.live())
+		}
+	})
+	h.run(t)
+	if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) || len(h.session.live()) != 0 {
+		t.Fatalf("after the confirmed retry: slots %v live %v", got, h.session.live())
+	}
+}
+
+// Review r4737043398: a second reconnect whose restore revives the pair
+// again after the first sweep is swept too.
+func TestCollectorOverlappingReconnectsSweepAgain(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
+	h := newHarness(t, 10, 10, uni)
+	h.clock.stop = kstAt(9, 1, 0, 0)
+	revive := func() { h.session.set(func(s *fakeSession) { s.wire = map[string]bool{"H0STANC0:005930": true} }) }
+	h.at(kstAt(9, 0, 31, 0), func() {
+		revive()
+		h.collector.Reconnected()
+		waitUntil(t, "the first sweep", func() bool { return len(h.session.live()) == 0 })
+		revive()
+		h.collector.Reconnected()
+		waitUntil(t, "the second sweep", func() bool { return len(h.session.live()) == 0 })
+	})
+	h.run(t)
+}
+
+// Review r4737043209: a revived pair whose post-reconnect removal cannot be
+// confirmed keeps a charged slot.
+func TestCollectorUnconfirmedRevivalStaysCharged(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
+	h := newHarness(t, 10, 10, uni)
+	h.clock.stop = kstAt(9, 1, 0, 0)
+	h.at(kstAt(9, 0, 31, 0), func() {
+		h.session.set(func(s *fakeSession) {
+			s.wire = map[string]bool{"H0STANC0:005930": true}
+			s.unsubFail = true
+		})
+		h.collector.Reconnected()
+		waitUntil(t, "the sweep to charge the slot", func() bool {
+			return slices.Contains(heldIDs(h.slots), "auction-H0STANC0-005930")
+		})
+	})
+	h.run(t)
+}
+
+// Review r4737043419: the sweep stops when its context ends instead of
+// waiting out every silent request.
+func TestCollectorSweepIsCancellationAware(t *testing.T) {
+	h := newHarness(t, 50, 40, nil)
+	h.session.set(func(s *fakeSession) { s.block = true })
+	h.collector.mu.Lock()
+	for i := 0; i < 10; i++ {
+		h.collector.removed[Registration{TR: TRKRX, Symbol: fmt.Sprintf("00593%d", i)}] = true
+	}
+	h.collector.retainUntil = h.clock.Now().Add(time.Hour)
+	h.collector.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	started := time.Now()
+	h.collector.sweep(ctx, h.session, true)
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("sweep took %v after cancellation", took)
 	}
 }
