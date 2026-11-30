@@ -191,7 +191,7 @@ separate approval.
 
 The `kis_mock` path supports Korean limit orders only. It preserves price and
 quantity strings verbatim, rejects invalid KRX ticks rather than adjusting them,
-and has non-configurable caps of 100 shares and KRW 1,000,000 notional. It
+and has non-configurable caps of 100 shares and KRW 10,000,000 notional. It
 reuses the read path's GET-only cached token loader; it cannot issue or mutate a
 token.
 
@@ -299,7 +299,7 @@ accepts uppercase US symbols (including `BRK.B`, sent as `BRK/B`), positive
 integer shares, and positive decimal prices. It mirrors auto_trader's overseas
 VTS TR IDs: buy `VTTT1002U`, US sell `VTTT1001U`, and cancellation
 `VTTT1004U`; no hashkey is sent. Its immutable limits are 100 shares and USD
-1,000 notional.
+10,000 notional.
 
 UNKNOWN US receipts are resolved only by mock-available overseas daily history:
 GET `/uapi/overseas-stock/v1/trading/inquire-ccnl` with `VTTS3035R`.

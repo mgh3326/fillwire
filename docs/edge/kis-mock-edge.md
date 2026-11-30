@@ -136,7 +136,9 @@ When disabled, no configuration load, Redis access, or broker transport call
 is attempted and the receipt is `NOT_CREATED/place_disabled`.
 
 For `kis_mock`, immutable process constants cap a command at 100 shares and KRW
-1,000,000 notional. There is no environment override that can raise either cap.
+10,000,000 notional (raised from 1,000,000 by operator decision
+`decision/2026-11-02/mock-trading-all-venues-no-caps`, see also
+`decision/2026-11-30/at-all-markets-strategy-stack`). There is no environment override that can raise either cap.
 The only KIS broker URL is the pinned HTTPS VTS authority
 `openapivts.koreainvestment.com:29443`; redirects are refused and the final URL
 is rechecked inside the transport.
