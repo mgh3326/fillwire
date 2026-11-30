@@ -54,6 +54,7 @@ pi 배포 사본과 전환 순서는 [serve 전환 런북](docs/serve-cutover.md
 | `[upbit_fills]` | Upbit 개인 체결 그림자 기록. |
 | `[alpaca]` | Alpaca paper 체결 및 IEX 시세 기록. |
 | `[binance_demo]` | Binance Spot Demo 시장·사용자 스트림 기록. |
+| (명령) `binance-bars` | Binance 현물·USD-M 선물 1분봉을 `crypto_candles_1m`에 적재(기본 꺼짐, dry/shadow/write)하고 Python 행과 비교한다. `serve` 모듈이 아니라 별도 명령이다. [docs/binance-bars.md](docs/binance-bars.md)를 보세요. |
 | `[quotes]` | 기존 Toss 해외 종목 시세 피드. |
 
 KIS 체결·호가·선물은 `[kis]`에 설정한 웹소켓 세션을 공유합니다. 호가 또는 선물만
