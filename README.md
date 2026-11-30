@@ -1156,6 +1156,10 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 
 `market-tap` 은 KIS 국내(KRX `J`·NTX `NX`)·해외 1분봉 GET 만 호출하는 shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream(`minute:kis:<venue>:<symbol>`)에만 쓰고 research 표에는 ingest 하지 않습니다. 주문·원장 경로와 KIS 토큰 발급 경로를 링크하지 않으며, 토큰은 Redis 또는 gatewayd `/fetch` 에서 읽기만 합니다. `-enabled` 없이는 아무 요청도 보내지 않습니다. 미국 주간거래 분봉(`US_DAY`)은 `-us-day-market` 을 따로 켜야 읽습니다(기본 off). 실행 플래그, 대상 목록·달력 파일 형식, 행 규칙과 검증 방법은 [`docs/market-tap.md`](docs/market-tap.md)를 보세요.
 
+## 차트 read-through API `chart-api` (기본 비활성화)
+
+`fillwire chart-api serve -enabled` 는 loopback·토큰 전용 HTTP API(`GET /v1/bars`)입니다. DB 를 먼저 읽고 빈 구간은 출처 REST 로 채워 쓰기 계약대로(`dry`/`shadow`/`write`, 기본 `dry`) 기록한 뒤 봉마다 `confirmed`/`forming`/`no_trade`/`not_collected`, 출처, 최초 수신 시각을 답합니다. 첫 어댑터는 Upbit 1분봉·일봉입니다. `fillwire chart-api compare` 는 shadow 기록을 Python 이 쓴 행과 비교합니다. 자세한 내용은 [`docs/chart-api.md`](docs/chart-api.md)를 보세요.
+
 ## broker-edge 통합
 
 `broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
