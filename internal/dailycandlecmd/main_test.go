@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/mgh3326/fillwire/internal/dailycandle"
 )
 
@@ -433,22 +432,18 @@ func TestTossHostCannotBeConfigured(t *testing.T) {
 	}
 }
 
-// redis token mode wires the read-only replacement wait as the KIS Reject, so
-// a rejected cached token is never presented again on the retry.
-func TestRedisTokenModeWaitsForAReplacement(t *testing.T) {
-	server := miniredis.RunT(t)
-	t.Setenv("DAILY_TEST_REDIS", "redis://"+server.Addr())
+// The KIS token comes from gatewayd only: the redis token source (whose
+// owner fillwire would have to wait on after a rejection) is gone.
+func TestKISTokenComesFromGatewaydOnly(t *testing.T) {
+	targets := writeTargets(t, `{"targets":[{"market":"kr","symbol":"005930","partition":"KRX"}]}`)
 	t.Setenv("DAILY_TEST_KEY", "key")
 	t.Setenv("DAILY_TEST_SECRET", "secret")
-	client, closeClient, err := newKIS(&syncOptions{
-		appKey: "DAILY_TEST_KEY", appSec: "DAILY_TEST_SECRET", kisHost: dailycandle.KISLiveHost, kisRate: 10,
-		kisToken: "redis", kisTokenKey: "kis:access_token", redisURLEnv: "DAILY_TEST_REDIS",
-	})
-	if err != nil {
-		t.Fatal(err)
+	base := []string{"sync", "-market", "kr", "-mode", "dry", "-universe", "none", "-targets", targets,
+		"-app-key-env", "DAILY_TEST_KEY", "-app-secret-env", "DAILY_TEST_SECRET"}
+	if code, _, stderr := run(t, opener(nil), append(base, "-kis-token-source", "redis")...); code != 2 || !strings.Contains(stderr, "kis-token-source") {
+		t.Fatalf("-kis-token-source redis accepted: exit %d %s", code, stderr)
 	}
-	defer closeClient()
-	if client.Reject == nil {
-		t.Fatal("redis token mode has no Reject: the retry would present the rejected token again")
+	if code, _, stderr := run(t, opener(nil), base...); code != ExitConfiguration || !strings.Contains(stderr, "gatewayd") {
+		t.Fatalf("KR without gatewayd: exit %d %s", code, stderr)
 	}
 }

@@ -52,30 +52,6 @@ func (c *KISClient) host() string {
 	return strings.TrimRight(c.Host, "/")
 }
 
-// AwaitReplacement is the Reject of a read-only cached token (the Redis key
-// another process owns): after KIS rejects a token, it waits up to timeout,
-// reading the cache every interval, for a token different from the rejected
-// one, so the single retry never presents the rejected token again. It never
-// writes, refreshes or issues. No replacement in time is ErrTokenUnavailable.
-func AwaitReplacement(token TokenSource, timeout, interval time.Duration, sleep func(context.Context, time.Duration) error) func(context.Context, string) error {
-	if sleep == nil {
-		sleep = func(ctx context.Context, delay time.Duration) error { return sleepCtx(ctx, nil, delay) }
-	}
-	return func(ctx context.Context, rejected string) error {
-		for waited := time.Duration(0); ; waited += interval {
-			if current, err := token(ctx); err == nil && current != "" && current != rejected {
-				return nil
-			}
-			if waited >= timeout {
-				return ErrTokenUnavailable
-			}
-			if err := sleep(ctx, interval); err != nil {
-				return err
-			}
-		}
-	}
-}
-
 // KRDaily is inquire_daily_itemchartprice_unclamped(code, market="J", n,
 // adj=True, period="D", end_date=today_kst()): 150-day windows walked back
 // until n rows, then the newest n unique dates.

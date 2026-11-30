@@ -39,7 +39,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/mgh3326/fillwire/internal/dailycandle"
 	"github.com/mgh3326/fillwire/internal/jsonx"
-	"github.com/mgh3326/fillwire/internal/kisread"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/quote"
@@ -55,10 +54,6 @@ const (
 	ExitConfiguration = 78
 	exitFailed        = 1
 	exitAttention     = 3
-	// kisReplacementWait bounds how long a redis-mode retry waits for the
-	// key's owner to replace a token KIS rejected.
-	kisReplacementWait = 10 * time.Second
-	kisReplacementPoll = 250 * time.Millisecond
 	// DefaultDSNEnv names the at_marketdata_writer DSN.
 	DefaultDSNEnv = "FILLWIRE_MARKETDATA_DSN"
 )
@@ -107,8 +102,6 @@ type syncOptions struct {
 	appKey   string
 	appSec   string
 
-	kisToken      string
-	kisTokenKey   string
 	tossToken     string
 	tossTokenKey  string
 	tossRate      float64
@@ -135,8 +128,6 @@ func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 	flags.Float64Var(&opts.kisRate, "kis-rate", 10, "KIS requests per second for this process")
 	flags.StringVar(&opts.appKey, "app-key-env", "KIS_APP_KEY", "environment variable holding the KIS app key")
 	flags.StringVar(&opts.appSec, "app-secret-env", "KIS_APP_SECRET", "environment variable holding the KIS app secret")
-	flags.StringVar(&opts.kisToken, "kis-token-source", "redis", "redis (read the cached kis:access_token) or gatewayd-fetch")
-	flags.StringVar(&opts.kisTokenKey, "kis-token-key", kisread.AccessTokenLiveKey, "Redis key of the cached KIS access token")
 	flags.StringVar(&opts.tossToken, "toss-token-source", "none", "none (US Toss lane off), redis (cached token) or gatewayd-fetch")
 	flags.StringVar(&opts.tossTokenKey, "toss-token-key", "", "Redis key toss:oauth:<16 hex>:access_token for -toss-token-source redis")
 	flags.Float64Var(&opts.tossRate, "toss-rate", 5, "Toss MARKET_DATA_CHART group requests per second (ratebudget)")
@@ -426,49 +417,27 @@ func newKIS(opts *syncOptions) (*dailycandle.KISClient, func(), error) {
 	if client.AppKey == "" || client.AppSecret == "" {
 		return nil, noop, errors.New("KIS app key and secret environment variables are unset")
 	}
-	switch opts.kisToken {
-	case "redis":
-		rc, err := redisClient(opts)
-		if err != nil {
-			return nil, noop, err
-		}
-		cached, err := kisread.NewCachedToken(rc, opts.kisTokenKey)
-		if err != nil {
-			rc.Close()
-			return nil, noop, err
-		}
-		client.Token = func(ctx context.Context) (string, error) {
-			token, err := cached.Token(ctx)
-			if err != nil {
-				return "", dailycandle.ErrTokenUnavailable
-			}
-			return token, nil
-		}
-		// The key's owner replaces a token KIS rejected; fillwire only reads,
-		// so the single retry waits for that replacement instead of
-		// presenting the rejected token again.
-		client.Reject = dailycandle.AwaitReplacement(client.Token, kisReplacementWait, kisReplacementPoll, nil)
-		return client, func() { rc.Close() }, nil
-	case "gatewayd-fetch":
-		fetcher, err := gatewayd(opts)
-		if err != nil {
-			return nil, noop, err
-		}
-		holder := tokenfetch.NewHolder(fetcher, "kis-live", time.Minute, false, time.Now)
-		client.Token = func(ctx context.Context) (string, error) {
-			token, _, err := holder.Current(ctx)
-			if err != nil {
-				return "", dailycandle.ErrTokenUnavailable
-			}
-			return token.Value(), nil
-		}
-		client.Reject = func(ctx context.Context, rejected string) error {
-			_, err := holder.Reissue(ctx, rejected)
-			return err
-		}
-		return client, noop, nil
+	// The KIS token comes from gatewayd only (hk 7495 round-7 scope cut):
+	// gatewayd reissues a token KIS rejected (failed_token_sha256), so the
+	// single retry never presents the rejected token again and fillwire never
+	// waits on a cache key another process owns.
+	fetcher, err := gatewayd(opts)
+	if err != nil {
+		return nil, noop, err
 	}
-	return nil, noop, errors.New("kis-token-source must be redis or gatewayd-fetch")
+	holder := tokenfetch.NewHolder(fetcher, "kis-live", time.Minute, false, time.Now)
+	client.Token = func(ctx context.Context) (string, error) {
+		token, _, err := holder.Current(ctx)
+		if err != nil {
+			return "", dailycandle.ErrTokenUnavailable
+		}
+		return token.Value(), nil
+	}
+	client.Reject = func(ctx context.Context, rejected string) error {
+		_, err := holder.Reissue(ctx, rejected)
+		return err
+	}
+	return client, noop, nil
 }
 
 func newToss(opts *syncOptions) (*dailycandle.TossClient, func(), error) {

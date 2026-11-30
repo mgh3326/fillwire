@@ -88,11 +88,11 @@ fillwire daily-candles compare -market us -shadow <out_file> -calendar /etc/fill
 | `-horizon` | 10 | 종목당 봉 수, 1–400 |
 | `-kis-host` / `-kis-rate` | 실전 / 10 | KIS REST 호스트와 프로세스 요청 한도 |
 | `-app-key-env` / `-app-secret-env` | `KIS_APP_KEY` / `KIS_APP_SECRET` | KR·US 에 필요 |
-| `-kis-token-source` / `-kis-token-key` | `redis` / `kis:access_token` | KIS 토큰을 Redis 또는 gatewayd `/fetch` 에서 **읽기만** |
+| (KIS 토큰) | gatewayd `/fetch` 만 | KR·US 에 `-gatewayd-url`·`-gatewayd-token-env` 필요. KIS 가 토큰을 거부하면 gatewayd 가 재발급하므로(`failed_token_sha256`) 거부된 토큰을 다시 보내지 않음. Redis 캐시 모드는 없음(hk 7495 7차 범위 축소) |
 | `-toss-token-source` / `-toss-token-key` | `none` / — | `none` 이면 US Toss 레인 끔. `redis`(캐시 키) 또는 `gatewayd-fetch` |
 | `-toss-rate` / `-toss-share` | 5 / 1 | Toss `MARKET_DATA_CHART` 그룹 초당 요청과 이 프로세스 몫((0,1]). 병행 기간에 Python 과 같은 그룹을 쓰면 몫을 줄임 |
-| `-redis-url-env` | `REDIS_URL` | 토큰 캐시 Redis URL 환경변수 이름 |
-| `-gatewayd-url` / `-gatewayd-token-env` | — | `gatewayd-fetch` 설정(KIS `kis-live`, Toss `toss`) |
+| `-redis-url-env` | `REDIS_URL` | `-toss-token-source redis` 의 Toss 토큰 캐시 Redis URL 환경변수 이름 |
+| `-gatewayd-url` / `-gatewayd-token-env` | — | gatewayd 설정. KIS(`kis-live`)는 항상, Toss(`toss`)는 `-toss-token-source gatewayd-fetch` 일 때 |
 | `-upbit-host` / `-yahoo-host` | 공식 호스트 | `https://` 또는 loopback `http://` 만 허용. Toss 주소는 설정할 수 없음(공유 Toss 토큰이 다른 곳으로 가지 않도록 `openapi.tossinvest.com` 고정) |
 
 **요약:** 표준 출력에 JSON 한 줄로 나옵니다. `run_id`, `out_file`, `status`, `targets_total`,
