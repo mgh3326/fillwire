@@ -106,7 +106,7 @@ type wsKline struct {
 	High       string `json:"h"`
 	Low        string `json:"l"`
 	Volume     string `json:"v"`
-	Trades     int64  `json:"n"`
+	Trades     *int64 `json:"n"`
 	Closed     bool   `json:"x"`
 	QuoteVol   string `json:"q"`
 	// Taker-buy volumes are read but not written: the Python ingester leaves
@@ -151,14 +151,20 @@ func ParseStreamFrame(venue Venue, raw []byte, subscribed map[string]bool, recei
 	if !k.Closed {
 		return Bar{}, false, nil
 	}
-	if k.Trades == 0 {
+	if k.Trades == nil {
+		return Bar{}, false, fmt.Errorf("%w: missing trade count", ErrFrame)
+	}
+	if *k.Trades == 0 {
+		if !isZero(k.Volume) || !isZero(k.QuoteVol) {
+			return Bar{}, false, fmt.Errorf("%w: zero trades with volume", ErrFrame)
+		}
 		return Bar{}, false, ErrNoTrade
 	}
 	bar := Bar{
 		Venue: venue, Symbol: k.Symbol,
 		OpenTime: time.UnixMilli(k.Start).UTC(), CloseTime: time.UnixMilli(k.End).UTC(),
 		Open: k.Open, High: k.High, Low: k.Low, Close: k.Close,
-		BaseVolume: k.Volume, QuoteVolume: k.QuoteVol, TradeCount: k.Trades,
+		BaseVolume: k.Volume, QuoteVolume: k.QuoteVol, TradeCount: *k.Trades,
 		Source: venue.WSSource(), ReceivedAt: receivedAt.UTC(),
 	}
 	if err := bar.Validate(); err != nil {
@@ -193,17 +199,20 @@ type RESTPage struct {
 // left absent (hk 7488 writer contract) and a malformed row is skipped; both
 // still advance Next so one bad row cannot stop recovery of later minutes.
 func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time.Time) (RESTPage, error) {
-	var rows [][]json.RawMessage
-	if err := json.Unmarshal(raw, &rows); err != nil {
+	var members []json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
 		return RESTPage{}, fmt.Errorf("%w: klines json", ErrFrame)
 	}
-	page := RESTPage{Rows: len(rows)}
-	for _, row := range rows {
-		// A null, non-numeric, non-positive or off-minute open time cannot
-		// be placed on the minute grid: the row makes the page uncertain.
+	page := RESTPage{Rows: len(members)}
+	for _, member := range members {
+		// Each member is decoded on its own, so one member of the wrong
+		// JSON type cannot hide its valid siblings. A member that is not an
+		// array, or whose open time is null, non-numeric, before 2000 or
+		// off the minute grid, cannot be placed: the page is uncertain.
+		var row []json.RawMessage
 		var start int64
-		if len(row) == 0 || string(row[0]) == "null" || json.Unmarshal(row[0], &start) != nil ||
-			start <= 0 || start%time.Minute.Milliseconds() != 0 {
+		if json.Unmarshal(member, &row) != nil || len(row) == 0 || string(row[0]) == "null" ||
+			json.Unmarshal(row[0], &start) != nil || start < minOpen.UnixMilli() || start%time.Minute.Milliseconds() != 0 {
 			page.Invalid++
 			page.Untimed++
 			continue
@@ -213,12 +222,12 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 			page.Forming++
 			continue
 		}
-		if next := open.Truncate(time.Minute).Add(time.Minute); next.After(page.Next) {
+		if next := open.Add(time.Minute); next.After(page.Next) {
 			page.Next = next
 		}
 		var end, trades int64
 		var o, h, l, c, v, q string
-		decoded := len(row) >= 9
+		decoded := len(row) >= 9 && string(row[8]) != "null"
 		for i, dst := range []any{&o, &h, &l, &c, &v, &end, &q, &trades} {
 			if decoded && json.Unmarshal(row[i+1], dst) != nil {
 				decoded = false
@@ -230,7 +239,14 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 			continue
 		}
 		if trades == 0 {
-			page.NoTrade++
+			// Confirmed no-trade only with zero volumes; a zero count with
+			// volume is contradictory and stays unresolved.
+			if isZero(v) && isZero(q) {
+				page.NoTrade++
+			} else {
+				page.Invalid++
+				page.InvalidAt = append(page.InvalidAt, open)
+			}
 			continue
 		}
 		bar := Bar{
@@ -246,6 +262,12 @@ func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time
 		page.Bars = append(page.Bars, bar)
 	}
 	return page, nil
+}
+
+// isZero reports whether s is a plain decimal equal to zero.
+func isZero(s string) bool {
+	r, ok := ratOf(s)
+	return ok && r.Sign() == 0
 }
 
 // ShadowRow is one JSONL line of shadow mode and the fillwire side of the

@@ -126,13 +126,29 @@ func (c *RESTClient) Klines(ctx context.Context, symbol string, from, to time.Ti
 			return res, err
 		}
 		received := c.now().UTC()
-		for i := range p.Bars {
-			p.Bars[i].ReceivedAt = received
+		inRange := func(t time.Time) bool { return !t.Before(cursor) && t.Before(to) }
+		for _, b := range p.Bars {
+			if !inRange(b.OpenTime) {
+				// A row outside the requested range is not evidence for
+				// this page: keep nothing from it and trust no absence.
+				res.Uncertain = true
+				continue
+			}
+			b.ReceivedAt = received
+			res.Bars = append(res.Bars, b)
 		}
-		res.Bars = append(res.Bars, p.Bars...)
+		for _, m := range p.InvalidAt {
+			if inRange(m) {
+				res.Retry = append(res.Retry, m)
+			} else {
+				res.Uncertain = true
+			}
+		}
+		if p.Next.After(to) {
+			p.Next = to
+		}
 		res.NoTrade += p.NoTrade
 		res.Invalid += p.Invalid
-		res.Retry = append(res.Retry, p.InvalidAt...)
 		res.Uncertain = res.Uncertain || p.Untimed > 0
 		if p.Forming > 0 {
 			// The rest of the range is not closed yet.

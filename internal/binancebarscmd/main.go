@@ -372,6 +372,9 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 	}
 	fillBy := map[sk][]binancebars.Bar{}
 	for _, b := range fill {
+		if b.OpenTime.Before(from) || !b.OpenTime.Before(to) {
+			continue // series are discovered only from rows in the window
+		}
 		k := sk{b.Venue, b.Symbol}
 		add(k)
 		fillBy[k] = append(fillBy[k], b)

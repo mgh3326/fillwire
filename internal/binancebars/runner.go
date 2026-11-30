@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +59,10 @@ type Runner struct {
 	mu       sync.Mutex
 	frontier map[series]time.Time
 	state    map[Key]minuteState
+	// pinned, when set, fixes the fill window [pinFrom, pinTo) for RunOnce
+	// so a retry pass cannot slide past a minute the first pass missed.
+	pinned         bool
+	pinFrom, pinTo time.Time
 
 	wsBars, restBars, written, duplicates, malformed, noTrade, writeErrors, fillErrors atomic.Int64
 }
@@ -123,7 +128,19 @@ func (r *Runner) venues() []Venue {
 }
 
 func (r *Runner) floor() time.Time {
+	if r.pinned {
+		return r.pinFrom
+	}
 	return r.cfg.Now().UTC().Add(-r.cfg.Backfill).Truncate(time.Minute)
+}
+
+// target is the exclusive end of a fill: the minute after the newest
+// REST-closed bar less slack, or the pinned end.
+func (r *Runner) target(slack time.Duration) time.Time {
+	if r.pinned {
+		return r.pinTo
+	}
+	return r.cfg.Now().UTC().Add(-RESTCloseMargin - slack).Truncate(time.Minute).Add(time.Minute)
 }
 
 func (r *Runner) init(ctx context.Context) error {
@@ -176,7 +193,7 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 	var errs []error
 	for _, symbol := range r.cfg.Symbols[venue] {
 		s := series{venue, symbol}
-		to := r.cfg.Now().UTC().Add(-RESTCloseMargin - slack).Truncate(time.Minute).Add(time.Minute)
+		to := r.target(slack)
 		r.mu.Lock()
 		from := r.advance(s)
 		r.mu.Unlock()
@@ -201,9 +218,18 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 					delete(r.state, Key{venue, symbol, m})
 				}
 			}
-			for m := from; !res.Uncertain && m.Before(res.Reached); m = m.Add(time.Minute) {
-				if !got[m] && r.state[Key{venue, symbol, m}] == 0 {
-					r.state[Key{venue, symbol, m}] = stateEmpty
+			// Without positive evidence for a minute, an uncertain call
+			// also withdraws an earlier "empty" answer within its span.
+			for m := from; m.Before(res.Reached); m = m.Add(time.Minute) {
+				k := Key{venue, symbol, m}
+				switch {
+				case got[m]:
+				case res.Uncertain:
+					if r.state[k] == stateEmpty {
+						delete(r.state, k)
+					}
+				case r.state[k] == 0:
+					r.state[k] = stateEmpty
 				}
 			}
 			r.mu.Unlock()
@@ -264,13 +290,18 @@ func (r *Runner) write(ctx context.Context, bars []Bar) error {
 // untimed REST rows); a later fill asks for them again.
 var ErrIncompleteFill = errors.New("binancebars: fill left minutes unresolved")
 
-// onceAttempts bounds how often RunOnce re-reads unresolved minutes.
-const onceAttempts = 2
+// onceAttempts bounds how often RunOnce reads the pinned window.
+const onceAttempts = 3
 
-// RunOnce fills every series from REST up to the newest closed bar and
-// writes the result, without opening a websocket. Unresolved minutes are
-// read again once; if any remain, the error says so instead of nil.
+// RunOnce fills every series from REST over one window fixed at start,
+// [now - Backfill, newest REST-closed minute], and writes the result
+// without opening a websocket. Each pass rereads only what is unresolved.
+// It returns nil only when every minute of the window is written, stored or
+// confirmed absent; otherwise the error names the remaining ranges.
 func (r *Runner) RunOnce(ctx context.Context) error {
+	r.pinFrom = r.cfg.Now().UTC().Add(-r.cfg.Backfill).Truncate(time.Minute)
+	r.pinTo = r.cfg.Now().UTC().Add(-RESTCloseMargin).Truncate(time.Minute).Add(time.Minute)
+	r.pinned = true
 	if err := r.init(ctx); err != nil {
 		return err
 	}
@@ -286,11 +317,50 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
-		if err := errors.Join(errs...); err == nil || !errors.Is(err, ErrIncompleteFill) {
-			return err
+		if len(r.unresolved()) == 0 || ctx.Err() != nil {
+			break
 		}
 	}
-	return errors.Join(errs...)
+	if gaps := r.unresolved(); len(gaps) > 0 {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrIncompleteFill, strings.Join(gaps, "; ")))
+		return errors.Join(errs...)
+	}
+	// Every minute is resolved: transient errors that a later pass
+	// recovered from do not fail the run.
+	return nil
+}
+
+// unresolved lists, per series, the minute ranges of the pinned window that
+// are neither written, stored nor confirmed absent.
+func (r *Runner) unresolved() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, venue := range r.venues() {
+		for _, symbol := range r.cfg.Symbols[venue] {
+			s := series{venue, symbol}
+			start := r.advance(s) // minutes before the frontier are resolved
+			var runFrom time.Time
+			flush := func(end time.Time) {
+				if !runFrom.IsZero() {
+					out = append(out, fmt.Sprintf("%s %s %s..%s", venue, symbol,
+						runFrom.Format(time.RFC3339), end.Add(-time.Minute).Format(time.RFC3339)))
+					runFrom = time.Time{}
+				}
+			}
+			for m := start; m.Before(r.pinTo); m = m.Add(time.Minute) {
+				if r.state[Key{venue, symbol, m}] == 0 {
+					if runFrom.IsZero() {
+						runFrom = m
+					}
+				} else {
+					flush(m)
+				}
+			}
+			flush(r.pinTo)
+		}
+	}
+	return out
 }
 
 // Run streams and fills until ctx ends. Sink errors are logged and the bars
@@ -332,6 +402,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.fillLoop(runCtx, venue, trigger, bars)
 		}()
 	}
+	var pending []Bar // a batch interrupted by shutdown, for the drain
 	sweep := time.NewTicker(r.cfg.Sweep)
 	defer sweep.Stop()
 	report := time.NewTicker(5 * time.Minute)
@@ -341,7 +412,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			cancel()
 			wg.Wait()
-			return r.drain(bars)
+			return r.drain(pending, bars)
 		case <-sweep.C:
 			for _, t := range triggers {
 				select {
@@ -368,6 +439,12 @@ func (r *Runner) Run(ctx context.Context) error {
 				}
 			}
 			if err := r.write(ctx, batch); err != nil {
+				if ctx.Err() != nil {
+					// Shutdown interrupted this batch: the final drain
+					// writes it again under its own deadline.
+					pending = append(pending, batch...)
+					continue
+				}
 				if errors.Is(err, ErrSinkFatal) {
 					cancel()
 					wg.Wait()
@@ -404,10 +481,11 @@ func (r *Runner) fillLoop(ctx context.Context, venue Venue, trigger <-chan struc
 	}
 }
 
-// drain writes bars still buffered at shutdown under a short deadline. It
-// returns any write error so a failed final write is not reported as success.
-func (r *Runner) drain(bars chan Bar) error {
-	var rest []Bar
+// drain writes, under a short deadline, the batch shutdown interrupted and
+// the bars still buffered. It returns any write error so a failed final
+// write is not reported as success.
+func (r *Runner) drain(pending []Bar, bars chan Bar) error {
+	rest := pending
 	for {
 		select {
 		case b := <-bars:

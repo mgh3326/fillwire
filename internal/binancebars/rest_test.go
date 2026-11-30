@@ -16,12 +16,16 @@ import (
 // klineServer serves synthetic closed 1m klines for every minute in the
 // requested range (capped at limit), or a recorded body when fixed is set.
 type klineServer struct {
-	mu       sync.Mutex
-	paths    []string
-	queries  []string
-	missing  map[int64]bool
-	noTrade  map[int64]bool
-	invalid  map[int64]bool
+	mu      sync.Mutex
+	paths   []string
+	queries []string
+	missing map[int64]bool
+	noTrade map[int64]bool
+	invalid map[int64]bool
+	// untimed prepends a member without a usable open time to every page.
+	untimed bool
+	// after runs once each request has been answered.
+	after    func()
 	status   int
 	fixed    []byte
 	requests int
@@ -64,7 +68,13 @@ func (s *klineServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = append(rows, fmt.Sprintf(`[%d,"100.0","101.0","99.0","100.5","2.5",%d,"250.0",7,"1","100","0"]`, t, t+59999))
 	}
+	if s.untimed {
+		rows = append([]string{`[null]`}, rows...)
+	}
 	_, _ = w.Write([]byte("[" + strings.Join(rows, ",") + "]"))
+	if s.after != nil {
+		s.after()
+	}
 }
 
 func newTestREST(t *testing.T, venue Venue, srv *klineServer, now func() time.Time) *RESTClient {
@@ -180,5 +190,16 @@ func TestKlinesSkipsBadAndNoTradeRowsButKeepsPaging(t *testing.T) {
 		if b.TradeCount == 0 || b.OpenTime.Equal(from.Add(3*time.Minute)) {
 			t.Fatalf("written %+v", b)
 		}
+	}
+}
+
+// A row outside the requested range is dropped and makes the call uncertain.
+func TestKlinesDropsRowsOutsideTheRequestedRange(t *testing.T) {
+	srv := &klineServer{fixed: readFixture(t, "rest_spot_btcusdt.json")}
+	first := time.UnixMilli(1796012040000).UTC()
+	c := newTestREST(t, Spot, srv, fixedClock(first.Add(time.Hour)))
+	res, err := c.Klines(t.Context(), "BTCUSDT", first.Add(time.Minute), first.Add(3*time.Minute))
+	if err != nil || !res.Uncertain || len(res.Bars) != 2 || !res.Bars[0].OpenTime.Equal(first.Add(time.Minute)) {
+		t.Fatalf("%+v %v", res, err)
 	}
 }

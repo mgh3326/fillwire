@@ -3,6 +3,7 @@ package binancebars
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,7 +102,7 @@ func TestRunnerRefillsAfterAFailedWriteAndSkipsEmptyMinutes(t *testing.T) {
 	nowFn := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
 	missing := now.Add(-5 * time.Minute).Truncate(time.Minute)
 	srv := &klineServer{missing: map[int64]bool{missing.UnixMilli(): true}}
-	sink := &memSink{fail: 1}
+	sink := &memSink{fail: onceAttempts} // every -once pass fails to write
 	r, err := NewRunner(Config{
 		Symbols: map[Venue][]string{Spot: {"ETHUSDT"}}, Sink: sink,
 		REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, srv, nowFn)},
@@ -110,8 +111,10 @@ func TestRunnerRefillsAfterAFailedWriteAndSkipsEmptyMinutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.RunOnce(t.Context()); err == nil {
-		t.Fatal("failed write not reported")
+	if err := r.RunOnce(t.Context()); !errors.Is(err, ErrIncompleteFill) ||
+		!strings.Contains(err.Error(), "spot ETHUSDT 2026-11-30T03:50:00Z..2026-11-30T03:54:00Z; spot ETHUSDT 2026-11-30T03:56:00Z..2026-11-30T03:59:00Z") {
+		// 03:55 is confirmed empty, so it splits the unresolved ranges.
+		t.Fatalf("failed writes not reported with their range: %v", err)
 	}
 	// The failed batch was not marked written; the next fill reads it again.
 	bars, err := r.fill(t.Context(), Spot, 0)
@@ -379,7 +382,7 @@ func TestDrainReportsAFatalSink(t *testing.T) {
 	}
 	ch := make(chan Bar, 2)
 	ch <- spot[0]
-	if err := r.drain(ch); !errors.Is(err, ErrSinkFatal) {
+	if err := r.drain(nil, ch); !errors.Is(err, ErrSinkFatal) {
 		t.Fatalf("drain err %v", err)
 	}
 }
@@ -423,7 +426,144 @@ func TestDrainReportsAnyWriteError(t *testing.T) {
 	}
 	ch := make(chan Bar, 1)
 	ch <- spot[0]
-	if err := r.drain(ch); err == nil {
+	if err := r.drain(nil, ch); err == nil {
 		t.Fatal("drain swallowed a database write error")
+	}
+}
+
+// A transient write failure is recovered within -once's pinned window.
+func TestRunOnceRecoversATransientWriteFailure(t *testing.T) {
+	now := time.Date(2026, 11, 30, 4, 0, 30, 0, time.UTC)
+	sink := &memSink{fail: 1}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"ETHUSDT"}}, Sink: sink,
+		REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{}, fixedClock(now))},
+		Backfill: 10 * time.Minute, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunOnce(t.Context()); err != nil || len(sink.snapshot()) != 10 {
+		t.Fatalf("err %v rows %d", err, len(sink.snapshot()))
+	}
+}
+
+// The -once window is fixed at start: a retry pass that begins after the
+// clock crossed a minute still rereads the first minute of the window
+// (the two high findings on 400fd7c).
+func TestRunOnceKeepsItsWindowAcrossRetries(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Date(2026, 11, 30, 12, 2, 59, 0, time.UTC)
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	first := time.Date(2026, 11, 30, 11, 1, 0, 0, time.UTC) // floor of a 1h62s window
+	srv := &klineServer{invalid: map[int64]bool{first.UnixMilli(): true}}
+	sink := &memSink{}
+	rest := newTestREST(t, Spot, srv, now)
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink,
+		REST:     map[Venue]*RESTClient{Spot: rest},
+		Backfill: time.Hour + 2*time.Minute - time.Second, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After the first page, the clock moves on: a floor recomputed from
+	// 12:04:30 would start at 11:02 and never reread 11:01.
+	srv.after = func() {
+		mu.Lock()
+		clock = time.Date(2026, 11, 30, 12, 4, 30, 0, time.UTC)
+		mu.Unlock()
+	}
+	err = r.RunOnce(t.Context())
+	if !errors.Is(err, ErrIncompleteFill) || !strings.Contains(err.Error(), "11:01:00Z..2026-11-30T11:01:00Z") {
+		t.Fatalf("err %v; want the malformed 11:01 reported", err)
+	}
+	// Corrected on the exchange: a fresh -once over the same window succeeds.
+	srv.mu.Lock()
+	srv.invalid, srv.after = nil, nil
+	srv.mu.Unlock()
+	mu.Lock()
+	clock = time.Date(2026, 11, 30, 12, 2, 59, 0, time.UTC)
+	mu.Unlock()
+	rest.mu.Lock() // the fake clock went back; drop the pacing deadline
+	rest.next = time.Time{}
+	rest.mu.Unlock()
+	if err := r.RunOnce(t.Context()); err != nil {
+		t.Fatalf("corrected run: %v", err)
+	}
+	if keysOf(sink.snapshot())[Key{Spot, "BTCUSDT", first}] != 1 {
+		t.Fatal("11:01 never written")
+	}
+}
+
+// An uncertain REST call withdraws an earlier "empty" answer in its span.
+func TestUncertainCallClearsStaleEmptyMarks(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 5, 30, 0, time.UTC)
+	m := time.Date(2026, 11, 30, 12, 2, 0, 0, time.UTC)
+	srv := &klineServer{missing: map[int64]bool{m.UnixMilli(): true}, untimed: true}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: &memSink{},
+		REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, srv, fixedClock(now))},
+		Backfill: 5*time.Minute + 30*time.Second, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.state[Key{Spot, "BTCUSDT", m}] = stateEmpty
+	if _, err := r.fill(t.Context(), Spot, 0); !errors.Is(err, ErrIncompleteFill) {
+		t.Fatalf("fill err %v", err)
+	}
+	if st := r.state[Key{Spot, "BTCUSDT", m}]; st != 0 {
+		t.Fatalf("12:02 state %d, want the stale empty mark withdrawn", st)
+	}
+}
+
+// A batch interrupted by shutdown is written again by the drain.
+type blockingSink struct {
+	memSink
+	entered chan struct{}
+	first   bool
+}
+
+func (s *blockingSink) Write(ctx context.Context, bars []Bar) (int, error) {
+	s.mu.Lock()
+	first := !s.first
+	s.first = true
+	s.mu.Unlock()
+	if first {
+		close(s.entered)
+		<-ctx.Done() // shutdown arrives while this write is in flight
+		return 0, ctx.Err()
+	}
+	return s.memSink.Write(ctx, bars)
+}
+
+func TestShutdownDrainsTheInterruptedBatch(t *testing.T) {
+	now := time.UnixMilli(1796012340500).UTC()
+	sink := &blockingSink{entered: make(chan struct{})}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT", "ETHUSDT"}}, Sink: sink,
+		REST: map[Venue]*RESTClient{Spot: newTestREST(t, Spot, &klineServer{fixed: []byte("[]")}, fixedClock(now))},
+		Dial: func(context.Context, string) (Socket, error) {
+			return &chanSocket{frames: fixtureLines(t, "ws_spot_kline.jsonl")}, nil
+		},
+		Sweep: time.Hour, Backfill: time.Minute, Now: fixedClock(now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	<-sink.entered
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if n := len(sink.snapshot()); n == 0 {
+		t.Fatal("the interrupted batch was dropped at shutdown")
 	}
 }

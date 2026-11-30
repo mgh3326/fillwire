@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -201,9 +202,35 @@ func TestShadowRowRoundTrip(t *testing.T) {
 
 func TestClosedStreamKlineWithoutTradesIsAbsent(t *testing.T) {
 	lines := fixtureLines(t, "ws_spot_kline.jsonl")
-	closed := strings.Replace(string(lines[len(lines)-1]), `"n":`, `"n":0,"_n":`, 1)
-	if _, ok, err := ParseStreamFrame(Spot, []byte(closed), both, time.Now()); ok || !errors.Is(err, ErrNoTrade) {
-		t.Fatalf("ok %v err %v", ok, err)
+	frame := string(lines[len(lines)-1])
+	zero := regexp.MustCompile(`"([vqVQ])":"[0-9.]+"`).ReplaceAllString(frame, `"$1":"0.00000000"`)
+	noTrade := strings.Replace(zero, `"n":`, `"n":0,"_n":`, 1)
+	if _, ok, err := ParseStreamFrame(Spot, []byte(noTrade), both, time.Now()); ok || !errors.Is(err, ErrNoTrade) {
+		t.Fatalf("no-trade: ok %v err %v", ok, err)
+	}
+	// Zero trades with volume, or no trade count at all, is malformed.
+	for name, bad := range map[string]string{
+		"zero trades with volume": strings.Replace(frame, `"n":`, `"n":0,"_n":`, 1),
+		"null trade count":        strings.Replace(zero, `"n":`, `"n":null,"_n":`, 1),
+	} {
+		if _, ok, err := ParseStreamFrame(Spot, []byte(bad), both, time.Now()); ok || !errors.Is(err, ErrFrame) || errors.Is(err, ErrNoTrade) {
+			t.Errorf("%s: ok %v err %v", name, ok, err)
+		}
+	}
+}
+
+// REST: a non-array member does not hide valid siblings; a null count or a
+// zero count with volume stays unresolved; only zero count + zero volume is
+// confirmed no-trade.
+func TestRESTMembersAreClassifiedIndependently(t *testing.T) {
+	raw := []byte(`["junk",{"a":1},` +
+		`[1796012280000,"1","1","1","1","0",1796012339999,"0",0,"0","0","0"],` +
+		`[1796012340000,"1","1","1","1","5",1796012399999,"5",0,"0","0","0"],` +
+		`[1796012400000,"1","1","1","1","0",1796012459999,"0",null,"0","0","0"],` +
+		`[1796012460000,"1","1","1","1","1",1796012519999,"1",1,"0","0","0"]]`)
+	page, err := ParseRESTKlines(Spot, "BTCUSDT", raw, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || page.Untimed != 2 || page.NoTrade != 1 || len(page.InvalidAt) != 2 || len(page.Bars) != 1 {
+		t.Fatalf("%+v %v", page, err)
 	}
 }
 

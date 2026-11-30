@@ -214,3 +214,20 @@ func TestShadowOutputHasOneWriter(t *testing.T) {
 		t.Fatalf("code %d stderr %s file %q", code, stderr.String(), got)
 	}
 }
+
+// A shadow series with rows only outside the window is not reported.
+func TestCompareIgnoresShadowSeriesOutsideTheWindow(t *testing.T) {
+	bars := recorded(t)
+	old := bars[1] // ETHUSDT, moved an hour before the window
+	old.OpenTime, old.CloseTime = old.OpenTime.Add(-time.Hour), old.CloseTime.Add(-time.Hour)
+	fill := writeShadow(t, "fill.jsonl", []binancebars.Bar{bars[0], old})
+	ref := writeShadow(t, "ref.jsonl", bars[:1])
+	from := bars[0].OpenTime.Format(time.RFC3339)
+	to := bars[0].OpenTime.Add(time.Minute).Format(time.RFC3339)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"compare", "-shadow", fill, "-ref", ref, "-from", from, "-to", to, "-venues", "spot", "-symbols", "BTCUSDT"}, &stdout, &stderr, noEnv)
+	var rep compareReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil || code != 0 || len(rep.Series) != 1 || rep.Series[0].Symbol != "BTCUSDT" {
+		t.Fatalf("code %d %v %s", code, err, stdout.String())
+	}
+}
