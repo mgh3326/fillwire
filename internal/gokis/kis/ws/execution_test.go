@@ -147,8 +147,8 @@ func TestPlaintextQuoteFrame(t *testing.T) {
 	}
 }
 
-// A truncated notice preserves the wire data without interpreting a fill.
-func TestShortExecutionRecordPreservesWireData(t *testing.T) {
+// A truncated execution record fills what it can and never panics.
+func TestShortExecutionRecordIsTolerated(t *testing.T) {
 	server := newServer()
 	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server})
 	if err := conn.Subscribe(context.Background(), ws.TRExecutionLive, "USERID01"); err != nil {
@@ -159,8 +159,12 @@ func TestShortExecutionRecordPreservesWireData(t *testing.T) {
 	server.conn(t, 0).push(frame)
 
 	event := waitEvent(t, conn)
-	if event.Execution != nil || len(event.Fields) != 5 {
-		t.Fatalf("truncated notice = %+v, want all five fields and no execution", event)
+	if event.Execution == nil {
+		t.Fatal("Execution is nil")
+	}
+	want := ws.Execution{OrderNo: "0000012345", Side: ws.SideSell}
+	if got := *event.Execution; got != want {
+		t.Fatalf("execution = %+v, want %+v", got, want)
 	}
 	if string(event.Raw) != frame {
 		t.Fatalf("Raw = %s", event.Raw)

@@ -81,11 +81,7 @@ consumer.
 
 **Errors.** The protocol vocabulary is closed: `ws.ErrSessionOccupied`,
 `ws.ErrApprovalRejected`, and `*ws.SubscribeError` (matched in bulk with
-`errors.Is(err, ws.ErrSubscribeFailed)`). Separately, `ws.ErrNotConnected`
-reports that a request reached no live socket; for `Unsubscribe` it means the
-pair is gone, because the socket that held it is closed and no restore brings
-it back. ACKs are matched to requests by `tr_id` and `tr_key`, so overlapping
-requests for different keys of one stream each get their own verdict.
+`errors.Is(err, ws.ErrSubscribeFailed)`).
 
 ### Handover between processes: break before make
 
@@ -111,9 +107,6 @@ Within a single process no handover is needed: after an unexpected drop the
 connection redials on a bounded exponential backoff, restores every active
 subscription in its original subscribe order, and then calls
 `Config.OnReconnect` — the signal to trigger any reconciliation the gap
-requires; `Subscriptions` counts restores the server accepted and `Unrestored`
-the ones it did not. A pair is restored only if it is still subscribed when its frame is
-written, so an `Unsubscribe` that lands while a restore is running is never
-undone by that restore.
+requires.
 
 See [examples/ws_executions](examples/ws_executions) for a runnable stream.

@@ -82,12 +82,10 @@ func IsExecution(tr string) bool {
 	return tr == TRExecutionLive || tr == TRExecutionVTS
 }
 
-// parseExecution reads the required prefix of a decrypted notice. Live
-// H0STCNI0 records include trailing fields, which remain in Event.Fields.
+// parseExecution maps a decrypted record onto Execution. A record shorter than
+// the highest index simply leaves the missing members at their zero value; the
+// caller still receives every field it did contain, plus Event.Raw.
 func parseExecution(fields []string) *Execution {
-	if len(fields) <= idxFilled {
-		return nil
-	}
 	return &Execution{
 		OrderNo:  field(fields, idxOrderNo),
 		Symbol:   field(fields, idxSymbol),

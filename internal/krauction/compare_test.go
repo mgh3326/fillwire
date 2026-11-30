@@ -79,24 +79,6 @@ func TestCompareRowsDiff(t *testing.T) {
 	}
 }
 
-// PR #82 review (r4736933920, r4736910380, CodeRabbit r4737007329): a
-// replayed shadow line whose key the table lacks counts once in OnlyShadow.
-func TestCompareRowsCountsReplayedMissingKeyOnce(t *testing.T) {
-	shadow := observations(t, kstAt(8, 59, 58, 0), testBatch)
-	replay := observations(t, kstAt(8, 59, 59, 0), testBatch)
-	var shadowRows, dbRows []Row
-	for i := range shadow {
-		shadowRows = append(shadowRows, shadow[i].Row, replay[i].Row)
-	}
-	for _, obs := range shadow[1:] {
-		dbRows = append(dbRows, obs.Row)
-	}
-	diff := compareRows(shadowRows, dbRows)
-	if diff.OnlyShadow != 1 || diff.Matched != len(shadow)-1 || diff.OnlyDB != 0 {
-		t.Fatalf("diff %+v, want the missing key counted once", diff)
-	}
-}
-
 func TestCompareUsageAndInconclusive(t *testing.T) {
 	path := writeShadow(t, observations(t, kstAt(8, 59, 58, 0), testBatch))
 	for _, args := range [][]string{

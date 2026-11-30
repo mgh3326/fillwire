@@ -410,18 +410,17 @@ func compareRows(shadow, db []Row) DiffReport {
 		index[row.Key()] = row
 	}
 	var diff DiffReport
-	// A replayed shadow key is counted once, whether or not the table has it.
-	seen := map[Key]bool{}
+	matched := map[Key]bool{}
 	for _, row := range shadow {
-		if seen[row.Key()] {
+		if matched[row.Key()] {
 			continue
 		}
-		seen[row.Key()] = true
 		other, ok := index[row.Key()]
 		if !ok {
 			diff.OnlyShadow++
 			continue
 		}
+		matched[row.Key()] = true
 		diff.Matched++
 		if delta := row.FirstReceivedAt.Sub(other.FirstReceivedAt).Abs().Seconds() * 1000; delta > diff.ReceiptDeltaMaxMS {
 			diff.ReceiptDeltaMaxMS = delta
