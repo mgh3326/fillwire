@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,10 +58,14 @@ func strict(data []byte, out any) error {
 }
 
 func (c *Client) read(ctx context.Context, suffix string, out any) error {
+	return c.readPath(ctx, "/intents/"+c.intent.IntentID+suffix, out)
+}
+
+func (c *Client) readPath(ctx context.Context, path string, out any) error {
 	if c.mode != Send || c.http == nil || !strings.HasSuffix(c.url, "/children") {
 		return ErrNoReconcile
 	}
-	endpoint := strings.TrimSuffix(c.url, "/children") + "/intents/" + c.intent.IntentID + suffix
+	endpoint := strings.TrimSuffix(c.url, "/children") + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return errors.New("e1: invalid read endpoint")
@@ -138,7 +143,7 @@ func (c *Client) query(intentID string) (exec.View, error) {
 // LevelStatus reads the reconciled view and the broker terminal evidence for
 // the current order lineage. A cancel acknowledgment alone may precede the
 // final fill records.
-func (c *Client) LevelStatus(ctx context.Context, root string) (exec.View, bool, error) {
+func (c *Client) LevelStatus(ctx context.Context, root string, previousFills int64) (exec.View, bool, error) {
 	var answer struct {
 		IntentID   string `json:"intent_id"`
 		Reconciled bool   `json:"reconciled"`
@@ -156,10 +161,11 @@ func (c *Client) LevelStatus(ctx context.Context, root string) (exec.View, bool,
 				Quantity       int64  `json:"high_water_quantity"`
 				Notional       int64  `json:"high_water_notional_krw"`
 				CancelEvidence struct {
-					Terminal  string `json:"broker_terminal"`
-					FillQty   string `json:"ledger_fill_qty"`
-					Confirmed bool   `json:"confirmed_cancel_no_fill"`
-					Reason    string `json:"reason"`
+					Terminal       string `json:"broker_terminal"`
+					FillQty        string `json:"ledger_fill_qty"`
+					Confirmed      bool   `json:"confirmed_cancel_no_fill"`
+					Reason         string `json:"reason"`
+					FinalFilledQty *int64 `json:"broker_final_filled_qty"`
 				} `json:"cancel_evidence"`
 			} `json:"orders"`
 			Cap       json.RawMessage `json:"cap"`
@@ -178,8 +184,42 @@ func (c *Client) LevelStatus(ctx context.Context, root string) (exec.View, bool,
 		if lineage.Root == root {
 			e := lineage.CancelEvidence
 			terminal := e.Terminal == "cancelled" || e.Terminal == "expired"
-			return view, terminal && (e.Confirmed || e.Reason == "filled" || e.Reason == "expired_not_cancel"), nil
+			committed, err := strconv.ParseInt(e.FillQty, 10, 64)
+			settled := terminal && err == nil && committed >= 0 && committed == view.FilledQty-previousFills &&
+				e.FinalFilledQty != nil && *e.FinalFilledQty == committed
+			return view, settled, nil
 		}
 	}
 	return view, false, nil
+}
+
+// LevelChild returns a definitive outcome only when the gateway's stored
+// identity and order terms match the local reservation.
+func (c *Client) LevelChild(ctx context.Context, child exec.Child) (exec.Outcome, error) {
+	var row struct {
+		IntentID      string          `json:"intent_id"`
+		ChildID       int64           `json:"child_id"`
+		Key           string          `json:"idempotency_key"`
+		Action        string          `json:"action"`
+		Target        string          `json:"target_idempotency_key"`
+		Quantity      int64           `json:"quantity"`
+		Price         int64           `json:"limit_price_krw"`
+		State         string          `json:"state"`
+		Reason        string          `json:"refusal_reason"`
+		BrokerOrderID string          `json:"broker_order_id"`
+		Result        json.RawMessage `json:"result"`
+	}
+	if child.IntentID != c.intent.IntentID || !strings.HasPrefix(child.Key, "level:") || strings.ContainsAny(child.Key, "/?#%") {
+		return exec.Outcome{}, ErrNoReconcile
+	}
+	if err := c.readPath(ctx, "/children/"+child.Key, &row); err != nil {
+		return exec.Outcome{}, err
+	}
+	if row.IntentID != child.IntentID || row.Key != child.Key || row.Action != child.Action ||
+		row.Target != child.TargetKey || row.Quantity != child.Qty || row.Price != child.Price ||
+		(row.State != exec.StatusAccepted && row.State != exec.StatusRefused) ||
+		(row.State == exec.StatusAccepted && child.Action == exec.ActSubmit && row.BrokerOrderID == "") {
+		return exec.Outcome{}, ErrNoReconcile
+	}
+	return exec.Outcome{Key: row.Key, Status: row.State}, nil
 }

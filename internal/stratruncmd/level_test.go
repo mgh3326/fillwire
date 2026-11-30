@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,16 +15,22 @@ import (
 )
 
 type scriptedLevelGateway struct {
-	sent      []exec.Child
-	views     [3]exec.View
-	terminal  [3]bool
-	uncertain bool
+	cancelRefusals int
+	recovered      bool
+	sent           []exec.Child
+	views          [3]exec.View
+	terminal       [3]bool
+	uncertain      bool
 }
 
 func (g *scriptedLevelGateway) send(i int, child exec.Child) (exec.Outcome, error) {
 	g.sent = append(g.sent, child)
 	if g.uncertain {
 		return exec.Outcome{}, errors.New("response lost")
+	}
+	if child.Action == exec.ActCancel && g.cancelRefusals > 0 {
+		g.cancelRefusals--
+		return exec.Outcome{Key: child.Key, Status: exec.StatusRefused}, nil
 	}
 	if child.Action == exec.ActSubmit {
 		g.views[i].Order = &exec.Order{Key: child.Key, Price: child.Price, Qty: child.Qty}
@@ -33,7 +40,15 @@ func (g *scriptedLevelGateway) send(i int, child exec.Child) (exec.Outcome, erro
 	return exec.Outcome{Key: child.Key, Status: exec.StatusAccepted}, nil
 }
 
-func (g *scriptedLevelGateway) status(_ context.Context, i int, _ string) (exec.View, bool, error) {
+func (g *scriptedLevelGateway) lookup(_ context.Context, i int, child exec.Child) (exec.Outcome, error) {
+	if !g.recovered {
+		return exec.Outcome{}, errors.New("not yet recorded")
+	}
+	g.views[i].Order = &exec.Order{Key: child.Key, Price: child.Price, Qty: child.Qty}
+	return exec.Outcome{Key: child.Key, Status: exec.StatusAccepted}, nil
+}
+
+func (g *scriptedLevelGateway) status(_ context.Context, i int, _ string, _ int64) (exec.View, bool, error) {
 	return g.views[i], g.terminal[i], nil
 }
 
@@ -68,6 +83,8 @@ func testLevelExecutor(p levelPlan, g *scriptedLevelGateway) *levelExecutor {
 		if i == entryLeg {
 			in.Side, in.LimitPriceKRW = exec.Buy, p.Buy
 		}
+		in.IntentID = [3]string{"entry", "target", "stop"}[i]
+		e.state.MandateIDs[i] = in.IntentID
 		e.mandates[i] = in
 	}
 	return e
@@ -150,8 +167,8 @@ func TestLevelUncertainChildSurvivesRestart(t *testing.T) {
 	if _, err := openLevelJournal(testLevelExecutor(p, g), dir, ids); err == nil {
 		t.Fatal("another process acquired the symbol")
 	}
-	if err := e.step(context.Background(), books[1].At, &books[1]); err == nil {
-		t.Fatal("ambiguous submit reported success")
+	if err := e.step(context.Background(), books[1].At, &books[1]); err != nil {
+		t.Fatal(err)
 	}
 	done()
 	e = testLevelExecutor(p, g)
@@ -160,8 +177,24 @@ func TestLevelUncertainChildSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer done()
-	if err := e.step(context.Background(), books[2].At, &books[2]); err == nil || len(g.sent) != 1 {
+	if err := e.step(context.Background(), books[2].At, &books[2]); err != nil || len(g.sent) != 1 || e.state.Pending == nil {
 		t.Fatalf("restart resent the child: %+v, err=%v", g.sent, err)
+	}
+	other := p
+	other.ID, other.Symbol = "other-level", "000660"
+	otherGateway := &scriptedLevelGateway{}
+	otherExecutor := testLevelExecutor(other, otherGateway)
+	otherBook := books[2]
+	otherBook.Instrument = other.Instrument
+	if err := otherExecutor.step(context.Background(), otherBook.At, &otherBook); err != nil || len(otherGateway.sent) != 1 {
+		t.Fatalf("another symbol did not make progress: sent=%+v err=%v", otherGateway.sent, err)
+	}
+	g.recovered, g.uncertain = true, false
+	if err := e.step(context.Background(), p.Expires, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.sent) != 2 || g.sent[1].Action != exec.ActCancel || g.sent[1].TargetKey != g.sent[0].Key || e.state.Pending != nil {
+		t.Fatalf("recovered order did not resume expiry: %+v", g.sent)
 	}
 }
 
@@ -189,5 +222,169 @@ func TestLevelLiveRequiresOptInAndCompatibleGateway(t *testing.T) {
 			t.Fatalf("code=%d stderr=%s", code, stderr.String())
 		}
 		args = append(args, "-allow-live")
+	}
+}
+
+func TestLevelExpiryReadsFullFillBeforeCancel(t *testing.T) {
+	p, books := levelFixtures(t)
+	g := &scriptedLevelGateway{}
+	e := testLevelExecutor(p, g)
+	ctx := context.Background()
+	if err := e.step(ctx, books[1].At, &books[1]); err != nil {
+		t.Fatal(err)
+	}
+	g.views[entryLeg] = exec.View{FilledQty: p.Quantity}
+	if err := e.step(ctx, p.Expires, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.sent) != 2 || g.sent[1].Action != exec.ActSubmit || g.sent[1].Price != p.Target {
+		t.Fatalf("expiry sent %+v", g.sent)
+	}
+}
+
+func TestLevelRefusedCancelRetriesAfterOpenStatus(t *testing.T) {
+	p, books := levelFixtures(t)
+	g := &scriptedLevelGateway{cancelRefusals: 1}
+	e := testLevelExecutor(p, g)
+	ctx := context.Background()
+	if err := e.step(ctx, books[1].At, &books[1]); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{p.Expires, p.Expires.Add(time.Second)} {
+		if err := e.step(ctx, at, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(g.sent) != 2 {
+		t.Fatalf("retry before cooldown: %+v", g.sent)
+	}
+	if err := e.step(ctx, p.Expires.Add(5*time.Second), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.sent) != 3 || g.sent[2].Key == g.sent[1].Key || g.sent[2].TargetKey != g.sent[0].Key {
+		t.Fatalf("expected fresh cancel against same working child: %+v", g.sent)
+	}
+}
+
+func TestLevelRejectsOmittedUnsettledJournal(t *testing.T) {
+	p, _ := levelFixtures(t)
+	dir := t.TempDir()
+	closeJournal, err := openLevelJournal(testLevelExecutor(p, &scriptedLevelGateway{}), dir, [3]string{"entry", "target", "stop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeJournal()
+	empty := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(empty, []byte(`{"plans":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	args := []string{"-strategy", "level", "-mode", "mock", "-level-plans-fixture", empty,
+		"-redis", "redis://127.0.0.1:6379", "-journal-dir", dir, "-mandate", "unused", "-gateway-token-env", "UNUSED"}
+	if code := Run(context.Background(), args, nil, io.Discard, &stderr); code == 0 || !bytes.Contains(stderr.Bytes(), []byte("restore the unsettled level plan")) {
+		t.Fatalf("empty list bypassed unsettled journal: code=%d stderr=%s", code, &stderr)
+	}
+	if err := checkLevelCoverage(dir, []levelPlan{p}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLevelResidualStopsReplacementAtCumulativeCap(t *testing.T) {
+	p, books := levelFixtures(t)
+	for _, index := range []int{targetLeg, stopLeg} {
+		g := &scriptedLevelGateway{}
+		e := testLevelExecutor(p, g)
+		e.state.Entry = levelLeg{Seq: 1, Filled: p.Quantity}
+		e.state.Triggered = index == stopLeg
+		ctx := context.Background()
+		tick := books[7]
+		if index == targetLeg {
+			tick = books[3]
+		}
+		if err := e.step(ctx, tick.At, &tick); err != nil {
+			t.Fatal(err)
+		}
+		g.views[index] = exec.View{FilledQty: 1}
+		g.terminal[index] = true
+		if err := e.step(ctx, tick.At, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(g.sent) != 1 || e.state.Residual == "" || e.state.Done {
+			t.Fatalf("leg %d: expected residual with no automatic replacement, sent %+v state %+v", index, g.sent, e.state)
+		}
+	}
+}
+
+func TestLevelDryReplayRejectsStaleBook(t *testing.T) {
+	_, books := levelFixtures(t)
+	data, err := os.ReadFile("testdata/level-books.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := bytes.Split(data, []byte("\n"))[1]
+	actual := books[1].At.Format(time.RFC3339)
+	stale := books[1].At.Add(-time.Minute).Format(time.RFC3339)
+	row = bytes.Replace(row, []byte(`"ts_exchange":"`+actual), []byte(`"ts_exchange":"`+stale), 1)
+	var out, stderr bytes.Buffer
+	args := []string{"-strategy", "level", "-level-plans-fixture", "testdata/level-plans.json", "-max-age", "3s"}
+	if code := Run(context.Background(), args, bytes.NewReader(row), &out, &stderr); code != 0 || out.Len() != 0 {
+		t.Fatalf("stale replay code=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+}
+
+func TestLevelExpiryTicksDuringBlockedFeedStartup(t *testing.T) {
+	p, books := levelFixtures(t)
+	g := &scriptedLevelGateway{}
+	e := testLevelExecutor(p, g)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := e.step(ctx, books[1].At, &books[1]); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	ticks := 0
+	err := runLevelFeed(ctx, func(ctx context.Context, _ func(feedEvent) error) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}, func(feedEvent) error { return nil }, func() {}, func() error {
+		ticks++
+		if ticks == 1 {
+			return nil
+		}
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		err := e.step(ctx, p.Expires, nil)
+		cancel()
+		return err
+	}, time.Millisecond)
+	if !errors.Is(err, context.Canceled) || len(g.sent) != 2 || g.sent[1].Action != exec.ActCancel {
+		t.Fatalf("expiry during feed startup: sent=%+v err=%v", g.sent, err)
+	}
+}
+
+func TestLevelDryTickDoesNotFillWithCachedBook(t *testing.T) {
+	p, books := levelFixtures(t)
+	e := testLevelExecutor(p, &scriptedLevelGateway{})
+	e.gateway = nil
+	e.book = &books[1]
+	ctx := context.Background()
+	if err := e.step(ctx, e.book.At, e.book); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.tick(ctx, e.book.At.Add(time.Second), 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if e.state.Entry.Filled != 0 || e.state.Target.Seq != 0 {
+		t.Fatal("timer matched the cached entry book")
+	}
+	if err := e.step(ctx, books[2].At, &books[2]); err != nil {
+		t.Fatal(err)
+	}
+	if e.state.Entry.Filled != p.Quantity || e.state.Target.Seq != 1 {
+		t.Fatal("distinct book did not fill the entry")
 	}
 }

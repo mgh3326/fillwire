@@ -29,10 +29,10 @@ func redisStreams(watch watchlist) []string {
 }
 
 func readRedis(ctx context.Context, raw string, watch watchlist, handle func(feedEvent) error) error {
-	return readRedisStreams(ctx, raw, redisStreams(watch), handle, func() error { return nil })
+	return readRedisStreams(ctx, raw, redisStreams(watch), handle)
 }
 
-func readRedisStreams(ctx context.Context, raw string, keys []string, handle func(feedEvent) error, tick func() error) error {
+func readRedisStreams(ctx context.Context, raw string, keys []string, handle func(feedEvent) error) error {
 	if err := netpolicy.ValidateRedisURL(raw); err != nil {
 		return err
 	}
@@ -59,9 +59,6 @@ func readRedisStreams(ctx context.Context, raw string, keys []string, handle fun
 		}
 	}
 	for ctx.Err() == nil {
-		if err := tick(); err != nil {
-			return err
-		}
 		batches, err := client.XRead(ctx, &redis.XReadArgs{Streams: streams, Count: 100, Block: time.Second}).Result()
 		if errors.Is(err, redis.Nil) {
 			continue

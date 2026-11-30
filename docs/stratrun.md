@@ -81,7 +81,8 @@ Plans load at startup from `-level-plans-fixture` or from the provisional
 [fixture](../internal/stratruncmd/testdata/level-plans.json) shows the hk 7464
 stub format. Each symbol admits one plan, and plan IDs and versions identify
 immutable orders. Restart to load a new set of plans. Include unsettled plans
-and their original mandates on restart so the runner can resume monitoring them.
+and their original mandates on restart. Startup rejects a plan list that omits
+an unsettled journal.
 
 ```sh
 go run ./cmd/stratrun -strategy level \
@@ -89,9 +90,10 @@ go run ./cmd/stratrun -strategy level \
   < internal/stratruncmd/testdata/level-books.jsonl
 ```
 
-Dry replay uses the recorded receive clock and simulates a full fill on a
-subsequent eligible book. Mock and shadow use the Redis KIS book streams and
-wall-clock expiry. The maximum age of a book used for a price trigger defaults
+Dry replay uses the recorded receive clock, ignores stale prices, and simulates
+a full fill on a subsequent eligible book. Mock and shadow use the Redis KIS book streams and
+wall-clock expiry. Expiry checks and order reconciliation continue during a
+Redis outage. The maximum age of a book used for a price trigger defaults
 to 3 seconds and can be set with `-max-age`.
 
 - At or below the buy limit, send the full plan quantity at the buy limit once.
@@ -115,8 +117,20 @@ period. The stop mandate needs to cover the entire configured slippage band.
 
 Use the same persistent journal directory for all instances. A symbol lock
 prevents concurrent execution and a versioned reservation is synced before
-each POST. A refused submit or ambiguous POST halts execution and retains
-the reservation for gateway reconciliation. An unresolved cancel blocks any
-dependent sell until gateway status proves the order terminal. The current
-KRX E1 contract authorizes mock execution. Live requires both `-allow-live`
-and a compatible live route and mandate.
+each POST. After an ambiguous POST, the runner queries the exact reserved
+child key and applies a definitive outcome only if its terms match. While
+that symbol waits, the runner continues work for other symbols. A definitive
+cancel refusal can be retried up to twice, at least five seconds apart, after
+gateway status confirms the same child is still working.
+
+A terminal partial order requires E1 to report the broker's final cumulative
+fill for that order in `cancel_evidence.broker_final_filled_qty`. Dependent
+orders wait until the committed fills match that quantity. The current KRX
+E1 response needs an upstream change to provide this evidence.
+
+When a stop leaves shares open or a replacement target exceeds the cumulative
+mandate, the runner records the residual position and alerts via stderr.
+An operator must reconcile the terminal orders and arrange any residual
+exit through a separate gateway-approved action. Keep the original journal
+as the record of the unsettled plan. Live requires `-allow-live` and a
+compatible live route and mandate.

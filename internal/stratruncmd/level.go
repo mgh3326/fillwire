@@ -81,8 +81,12 @@ type levelLeg struct {
 	Seq           int64
 	Root, Working string
 	// Base is the cumulative fill just before placing this working child.
-	Base, Quantity, Price, Filled int64
-	CancelSent                    bool
+	Base, Quantity, Price, Filled   int64
+	CancelSent                      bool
+	CancelRefusals                  int
+	RetryCancelAt                   time.Time
+	SubmittedQty, SubmittedNotional int64
+	SubmitRefused                   bool
 }
 
 type levelState struct {
@@ -91,12 +95,14 @@ type levelState struct {
 	Triggered, Done     bool
 	Pending             *exec.Child
 	MandateIDs          [3]string
+	Residual            string
 	Seen                map[string]int64
 }
 
 type levelGateway interface {
+	lookup(context.Context, int, exec.Child) (exec.Outcome, error)
 	send(int, exec.Child) (exec.Outcome, error)
-	status(context.Context, int, string) (exec.View, bool, error)
+	status(context.Context, int, string, int64) (exec.View, bool, error)
 }
 
 const (
@@ -106,17 +112,17 @@ const (
 )
 
 type levelExecutor struct {
-	state      levelState
-	mandates   [3]exec.Intent
-	gateway    levelGateway
-	save       func(levelState) error
-	log        *json.Encoder
-	lastBook   time.Time
-	book       *Book
-	warn       io.Writer
-	readFailed bool
-	clock      func() time.Time
-	maxAge     time.Duration
+	state       levelState
+	mandates    [3]exec.Intent
+	gateway     levelGateway
+	save        func(levelState) error
+	log         *json.Encoder
+	lastBook    time.Time
+	book        *Book
+	warn        io.Writer
+	lastWarning string
+	clock       func() time.Time
+	maxAge      time.Duration
 }
 
 func (e *levelExecutor) legs() [3]*levelLeg {
@@ -129,7 +135,19 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 		return nil
 	}
 	if s.Pending != nil {
-		return fmt.Errorf("child %s requires gateway reconciliation", s.Pending.Key)
+		child := *s.Pending
+		index := slices.Index(s.MandateIDs[:], child.IntentID)
+		if index < 0 || e.gateway == nil {
+			return errors.New("invalid level pending reservation")
+		}
+		outcome, err := e.gateway.lookup(ctx, index, child)
+		if err != nil {
+			e.warning("waiting for definitive gateway outcome for " + child.Key)
+			return nil
+		}
+		if err := e.record(index, child, outcome.Status, now); err != nil {
+			return err
+		}
 	}
 	legs := e.legs()
 	fresh := book != nil
@@ -137,45 +155,29 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 	if fresh {
 		bid, ask = decimal(book.Bid).Num().Int64(), decimal(book.Ask).Num().Int64()
 	}
-	if fresh && s.Entry.Filled > s.Target.Filled && bid <= p.Stop && !s.Triggered {
-		s.Triggered = true
-		if err := e.save(*s); err != nil {
-			return err
-		}
-	}
-	// Safety actions also run while the feed is silent or status is delayed.
-	if s.Entry.Working != "" && !s.Entry.CancelSent && (s.Triggered || !now.Before(p.Expires)) {
-		if err := e.act(ctx, entryLeg, exec.ActCancel, 0, 0, now); err != nil {
-			return err
-		}
-	}
-	if s.Triggered && s.Target.Working != "" && !s.Target.CancelSent {
-		if err := e.act(ctx, targetLeg, exec.ActCancel, 0, 0, now); err != nil {
-			return err
-		}
-	}
 	previous := [3]levelLeg{*legs[0], *legs[1], *legs[2]}
 	updated := previous
+	var openAtGateway, readMissing [3]bool
+	statusMissing := false
 	for i := range updated {
 		leg := &updated[i]
 		if leg.Working == "" {
 			continue
 		}
 		if e.gateway == nil {
-			if fresh && ((i == entryLeg && ask <= leg.Price) || (i != entryLeg && bid >= leg.Price)) {
+			openAtGateway[i] = true
+			if fresh && (i != entryLeg || now.Before(p.Expires)) && ((i == entryLeg && ask <= leg.Price) || (i != entryLeg && bid >= leg.Price)) {
 				leg.Filled = leg.Base + leg.Quantity
 				leg.Working = ""
 			}
 			continue
 		}
-		view, terminal, err := e.gateway.status(ctx, i, leg.Root)
+		view, terminal, err := e.gateway.status(ctx, i, leg.Root, leg.Base)
 		if err != nil {
-			if !e.readFailed {
-				fmt.Fprintf(e.warn, "stratrun: level %s waiting for reconciled gateway status\n", p.Symbol)
-			}
-			e.readFailed = true
-			return nil
+			statusMissing, readMissing[i] = true, true
+			continue
 		}
+		openAtGateway[i] = view.Order != nil
 		if view.FilledQty < leg.Filled || view.FilledQty > leg.Base+leg.Quantity ||
 			(view.Order != nil && (view.Order.Key != leg.Working || view.Order.Price != leg.Price || view.Order.Qty != leg.Quantity)) {
 			return errors.New("level gateway status disagrees with journal")
@@ -185,7 +187,6 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 			leg.Working = ""
 		}
 	}
-	e.readFailed = false
 	for i, leg := range legs {
 		*leg = updated[i]
 	}
@@ -193,16 +194,9 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 	if open < 0 {
 		return errors.New("level exit fills exceed entry fills")
 	}
-	if fresh && open > 0 && bid <= p.Stop && !s.Triggered {
-		// The first fill can become visible on the same book that hits
-		// the stop. Persist the trigger before considering a target sell.
-		s.Triggered = true
-		if err := e.save(*s); err != nil {
-			return err
-		}
-		return e.step(ctx, now, book)
-	}
-	if previous != updated {
+	triggeredNow := fresh && open > 0 && bid <= p.Stop && !s.Triggered
+	s.Triggered = s.Triggered || triggeredNow
+	if previous != updated || triggeredNow {
 		if err := e.save(*s); err != nil {
 			return err
 		}
@@ -210,6 +204,28 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 	if e.clock != nil {
 		now = e.clock()
 		fresh = book != nil && now.Sub(book.At) >= 0 && now.Sub(book.At) <= e.maxAge
+	}
+	for _, index := range []int{entryLeg, targetLeg} {
+		leg := legs[index]
+		cancelDue := s.Triggered || (index == entryLeg && !now.Before(p.Expires))
+		// The first cancel can proceed during a read outage. A refused
+		// cancel needs fresh evidence of that same open order before retry.
+		canCancel := openAtGateway[index] || (readMissing[index] && leg.CancelRefusals == 0)
+		if cancelDue && leg.Working != "" && !leg.CancelSent && canCancel &&
+			leg.CancelRefusals < 3 && !now.Before(leg.RetryCancelAt) {
+			if err := e.act(ctx, index, exec.ActCancel, 0, 0, now); err != nil || s.Pending != nil {
+				return err
+			}
+		}
+	}
+	if statusMissing {
+		e.warning("waiting for reconciled gateway status")
+		return nil
+	}
+	for _, leg := range legs {
+		if leg.Working != "" && leg.CancelSent && leg.Filled < leg.Base+leg.Quantity {
+			e.warning("waiting for authoritative terminal quantity for " + leg.Working)
+		}
 	}
 	switch {
 	case s.Entry.Seq == 0 && now.Before(p.Expires):
@@ -220,11 +236,23 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 		s.Done = true
 		return e.save(*s)
 	case s.Triggered:
+		if s.Stop.Seq != 0 && s.Stop.Working == "" && open > 0 {
+			return e.residual("stop terminal or refused with shares remaining")
+		}
 		if open > 0 && s.Entry.Working == "" && s.Target.Working == "" &&
 			s.Stop.Seq == 0 && fresh && bid >= p.stopFloor() && bid == exec.FloorTick(bid) {
+			if e.gateway != nil && !now.Before(e.mandates[stopLeg].ExpiresAt) {
+				return e.residual("stop requires fresh authorization for remaining shares")
+			}
 			return e.act(ctx, stopLeg, exec.ActSubmit, open, min(bid, p.Stop), now)
 		}
 	case open > 0 && s.Target.Working == "":
+		in := e.mandates[targetLeg]
+		if e.gateway != nil && (s.Target.SubmitRefused || !now.Before(in.ExpiresAt) ||
+			open > in.TargetQty()-s.Target.SubmittedQty ||
+			open > (in.MaxNotionalKRW-s.Target.SubmittedNotional)/p.Target) {
+			return e.residual("target requires fresh authorization for remaining shares")
+		}
 		return e.act(ctx, targetLeg, exec.ActSubmit, open, p.Target, now)
 	}
 	return nil
@@ -254,24 +282,55 @@ func (e *levelExecutor) act(ctx context.Context, index int, action string, quant
 		}
 		outcome, err := e.gateway.send(index, child)
 		if err != nil || outcome.Key != child.Key || (outcome.Status != exec.StatusAccepted && outcome.Status != exec.StatusRefused) {
-			return fmt.Errorf("child %s uncertain; reconcile at gateway", child.Key)
+			e.warning("waiting for definitive gateway outcome for " + child.Key)
+			return nil
 		}
 		status = outcome.Status
 	}
-	if action == exec.ActCancel {
-		leg.CancelSent = true
-		if e.gateway == nil {
-			leg.Working = ""
+	return e.record(index, child, status, now)
+}
+
+func (e *levelExecutor) warning(message string) {
+	if message != e.lastWarning {
+		fmt.Fprintf(e.warn, "stratrun: level %s: %s\n", e.state.Plan.Symbol, message)
+		e.lastWarning = message
+	}
+}
+
+func (e *levelExecutor) residual(reason string) error {
+	if e.state.Residual != reason {
+		e.state.Residual = reason
+		if err := e.save(e.state); err != nil {
+			return err
+		}
+	}
+	e.warning(reason)
+	return nil
+}
+
+func (e *levelExecutor) record(index int, child exec.Child, status string, now time.Time) error {
+	s, leg := &e.state, e.legs()[index]
+	if child.Action == exec.ActCancel {
+		if status == exec.StatusAccepted {
+			leg.CancelSent = true
+			if e.gateway == nil {
+				leg.Working = ""
+			}
+		} else {
+			leg.CancelRefusals++
+			leg.RetryCancelAt = now.Add(5 * time.Second)
+			if leg.CancelRefusals >= 3 {
+				e.warning("cancel retries exhausted for " + child.TargetKey)
+			}
 		}
 	} else if status == exec.StatusAccepted {
 		leg.Root = child.Key
-		leg.Working, leg.Base, leg.Quantity, leg.Price = child.Key, leg.Filled, quantity, price
-		leg.CancelSent = false
-	}
-	if status == exec.StatusRefused && action != exec.ActCancel {
-		// Keep the reservation and prevent a restart from issuing replacement
-		// risk against a refused mandate.
-		return fmt.Errorf("level child %s refused by gateway", child.Key)
+		leg.Working, leg.Base, leg.Quantity, leg.Price = child.Key, leg.Filled, child.Qty, child.Price
+		leg.CancelSent, leg.CancelRefusals, leg.RetryCancelAt = false, 0, time.Time{}
+		leg.SubmittedQty += child.Qty
+		leg.SubmittedNotional += child.Qty * child.Price
+	} else {
+		leg.SubmitRefused = true
 	}
 	s.Pending = nil
 	if err := e.save(*s); err != nil {
@@ -303,8 +362,16 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		return errors.New("unknown mode")
 	}
 	plans, err := loadLevelPlans(ctx, opts)
-	if err != nil || len(plans) == 0 {
+	if err != nil {
 		return err
+	}
+	if opts.mode != "dry" {
+		if err := checkLevelCoverage(opts.journal, plans); err != nil {
+			return err
+		}
+	}
+	if len(plans) == 0 {
+		return nil
 	}
 	executors := map[Instrument]*levelExecutor{}
 	var ordered []*levelExecutor
@@ -355,12 +422,15 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 			}
 		}
 		e.lastBook = received
+		if opts.redisURL == "" {
+			if age := received.Sub(book.At); event.bookEmpty || age < 0 || age > opts.maxAge {
+				book = nil
+			}
+			return e.step(ctx, received, book)
+		}
 		if event.bookEmpty {
 			e.book = nil
 			return nil
-		}
-		if e.gateway == nil && opts.redisURL == "" {
-			return e.step(ctx, received, book)
 		}
 		now := time.Now()
 		if age := now.Sub(book.At); age < 0 || age > opts.maxAge {
@@ -374,17 +444,25 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		return readJSONL(ctx, input, handle)
 	}
 	slices.Sort(streams)
-	return readRedisStreams(ctx, opts.redisURL, streams, handle, func() error {
+	return runLevelRedis(ctx, opts.redisURL, streams, handle, func() {
+		for _, e := range ordered {
+			e.book = nil
+		}
+	}, func() error {
 		for _, e := range ordered {
 			now := time.Now()
-			book := e.book
-			if book != nil && now.Sub(book.At) > opts.maxAge {
-				book = nil
-			}
-			if err := e.step(ctx, now, book); err != nil {
+			if err := e.tick(ctx, now, opts.maxAge); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+func (e *levelExecutor) tick(ctx context.Context, now time.Time, maxAge time.Duration) error {
+	book := e.book
+	if e.gateway == nil || (book != nil && now.Sub(book.At) > maxAge) {
+		book = nil
+	}
+	return e.step(ctx, now, book)
 }

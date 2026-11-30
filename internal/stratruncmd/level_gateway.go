@@ -62,12 +62,16 @@ func readLevelMandates(path string) ([]levelMandate, error) {
 
 type levelE1 [3]*e1.Client
 
+func (g levelE1) lookup(ctx context.Context, i int, child exec.Child) (exec.Outcome, error) {
+	return g[i].LevelChild(ctx, child)
+}
+
 func (g levelE1) send(i int, child exec.Child) (exec.Outcome, error) {
 	return g[i].Send(child)
 }
 
-func (g levelE1) status(ctx context.Context, i int, root string) (exec.View, bool, error) {
-	return g[i].LevelStatus(ctx, root)
+func (g levelE1) status(ctx context.Context, i int, root string, base int64) (exec.View, bool, error) {
+	return g[i].LevelStatus(ctx, root, base)
 }
 
 func bindLevelExecutor(e *levelExecutor, opts options, bundles []levelMandate) (func(), error) {
@@ -197,4 +201,33 @@ func saveLevelState(dir, path string, state levelState) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+func checkLevelCoverage(dir string, plans []levelPlan) error {
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	activeKeys := make(map[string]string, len(plans))
+	for _, p := range plans {
+		activeKeys["level-"+p.Symbol+".json"] = p.key()
+	}
+	for _, entry := range names {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "level-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return err
+		}
+		var recorded levelState
+		if jsonx.DecodeStrict(data, &recorded) != nil || name != "level-"+recorded.Plan.Symbol+".json" {
+			return fmt.Errorf("invalid level journal %s", name)
+		}
+		if !recorded.Done && activeKeys[name] != recorded.Plan.key() {
+			return fmt.Errorf("restore the unsettled level plan %s version %d for %s before startup", recorded.Plan.ID, recorded.Plan.Version, recorded.Plan.Symbol)
+		}
+	}
+	return nil
 }
