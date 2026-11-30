@@ -1,0 +1,143 @@
+# KIS KR 분봉 DB 기록기 (hk 7492)
+
+결정 hk:doc `decision/2026-11-30/at-market-data-to-fillwire` §1·§3·§4 에 따라 KIS 국내 분봉을
+fillwire 가 `research.kr_candles_1m` 에 직접 씁니다. 기존 auto_trader Python 수집기
+(`app/services/research_candles/session_minutes_collector.py`, auto_trader@e6f8cd27b)와 저장 규칙이
+같고, 두 기록기를 나란히 돌려 비교한 뒤 Python 수집기를 끕니다. 모든 기록 경로는 **기본 꺼짐**입니다.
+
+두 원천이 있습니다.
+
+| 원천 | 실행 | 대상 | 비고 |
+|---|---|---|---|
+| REST 분봉(`FHKST03010200`) | `market-tap -kr-writer …` | KRX(`J`), NTX(`NX`, `nxt_eligible` 종목만) | 경매 정정 규칙 적용 |
+| 웹소켓 체결(`H0STCNT0`) | `fillwire serve` 의 `[kis_book_tape] minute_bars` | 기록기 대상 중 KR·KRX | 증명된 봉만, 경매 분 제외 |
+
+## 저장 규칙 (Python 과 동일)
+
+- `INSERT … ON CONFLICT (time_utc, symbol, venue) DO NOTHING`. 먼저 쓴 쪽의 행과 `retrieved_at`(최초 수신
+  시각)이 남고, 다시 읽어도 기존 행은 바뀌지 않습니다. 종목×venue 읽기 하나가 트랜잭션 하나입니다.
+- 마감 봉만 씁니다. REST 는 `봉 시작 + 1분 + 10초 <= 요청 직전 시각` 인 봉만(`internal/marketminute`).
+- `value` 는 누적 거래대금(`acml_tr_pbmn`)에서 증명될 때만 기록하고, 아니면 `NULL` 입니다.
+- `session_segment` 는 `session_segment_of` 와 같은 규칙(`internal/marketminute` 골든 테스트로 고정)이고,
+  모르면 `UNKNOWN` 입니다.
+- `source` 는 `KIS`. `batch_id` 는 REST `fillwire-minutes-kr-<UTC>-<8hex>`, 웹소켓
+  `fillwire-ws-kr-<UTC>-<8hex>` 입니다. Python 의 `session-minutes-kr-` 와 겹치지 않고, 경매 정정 규칙이
+  건너뛰는 `backfill`·`promote-` 를 포함하지 않습니다.
+- **거래소·세션을 섞지 않습니다.** 쓰기 전에 읽기 하나의 모든 봉이 같은 종목·venue 인지, venue 가
+  KRX/NTX 인지, 라벨이 그 venue 의 라벨(KRX: `KRX_REGULAR`/`KRX_AFTER`/`UNKNOWN`, NTX:
+  `NXT_PRE`/`NXT_OVERLAP`/`NXT_POST`/`UNKNOWN`)인지, 세션 날짜가 봉의 KST 날짜인지 검사하고, 하나라도
+  어긋나면 그 읽기 전체를 거절합니다(`refused`).
+- **경매 정정(hk 6757).** REST KRX 읽기가 KST 09:05–09:30 에 관측되면 08:59–09:00 봉, 15:35–16:00 이면
+  15:19–15:30 봉 중 이미 저장된(충돌한) 거래량 > 0 인 봉을 `research.kr_auction_minute_revisions` 에 한 번
+  넣습니다. 저장 행의 `retrieved_at` 이 관측 시각보다 앞서고 `batch_id` 가 backfill·promote 가 아닐 때만이며,
+  거래일(달력)에만 적용합니다. 웹소켓 봉은 이 분들을 만들지 않으므로 정정하지 않습니다.
+
+## 모드
+
+| 모드 | 동작 |
+|---|---|
+| `off` (기본) | 아무 것도 만들지 않음 |
+| `dry` | 검사·집계만, 쓰기 없음 |
+| `shadow` | write 모드가 넣을 행(표 열 순서 + `retrieved_at`, `batch_id`)을 JSONL 로 추가 기록 |
+| `write` | Postgres 에 기록. DSN 은 환경변수 이름으로만 받으며, 접속한 `current_user` 가 역할(기본 `at_marketdata_writer`, hk 7488)과 다르면 기동을 거부(exit 78) |
+
+DSN·토큰 값은 로그에 남지 않습니다. 오류는 분류어(`refused`, `write_failed`)로만 보고합니다.
+
+## REST: `market-tap -kr-writer`
+
+```sh
+market-tap -enabled -kr-writer write \
+  -targets-url https://auto-trader.example/trading/api/research-minutes/targets \
+  -targets-token-env RESEARCH_MINUTES_INGEST_TOKEN \
+  -kr-writer-dsn-env AT_MARKETDATA_WRITER_DSN \
+  -calendar /etc/fillwire/market-tap-calendar.json \
+  -token-redis rediss://redis.example.invalid:6380/0
+```
+
+| 플래그 | 기본값 | 의미 |
+|---|---|---|
+| `-kr-writer` | `off` | `off`/`dry`/`shadow`/`write` |
+| `-kr-writer-out` | — | shadow JSONL 경로(shadow 에서만, 필수) |
+| `-kr-writer-dsn-env` | — | DSN 환경변수 이름. write 필수, 다른 모드에선 `nxt_eligible` 조회용 |
+| `-kr-writer-role` | `at_marketdata_writer` | DSN 이 접속해야 하는 역할 |
+| `-targets-url` | — | AT `GET …/research-minutes/targets`. 폴마다 `?market=kr` 로 다시 읽음. `-targets` 와 택일 |
+| `-targets-token-env` / `-targets-token-header` | — / `X-Research-Minutes-Ingest-Token` | 대상 토큰 |
+
+- 대상은 AT 응답의 `targeted_symbols` 순서대로 종목마다 KRX, 그리고 `nxt_eligible` 이면 NTX 를 읽습니다
+  (Python `collect` 의 계획과 같음). `nxt_eligible` 은 응답에 키가 있으면 그것을, 없으면 DSN 으로
+  `public.kr_symbol_universe` 를 조회합니다(hk 7488 역할에 SELECT 권한, ESC 답변 Q1 A). 둘 다 없으면 NTX 를
+  읽지 않고 `nxt_source: unavailable` 로 보고합니다.
+- 응답의 `backfill`(장중 신규 종목의 이전 페이지) 은 아직 읽지 않고 `backfill_skipped` 로 셉니다.
+- KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-us-day-market` 을 함께 주면 기동을 거부합니다.
+- 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
+  `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
+- 대상 GET 이 실패하면 그 폴을 건너뜁니다(`-once` 면 exit 1). 쓰기 실패는 해당 종목×venue 의 오류로만
+  남고 폴은 계속됩니다(Python 과 같음).
+
+## 웹소켓: `[kis_book_tape] minute_bars`
+
+```toml
+[kis_book_tape]
+enabled = true
+# … 기존 기록기 키 …
+minute_bars = "shadow"                          # off(기본)/dry/shadow/write
+minute_bars_calendar = "/etc/fillwire/market-tap-calendar.json"
+minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
+# minute_bars_dsn_env = "AT_MARKETDATA_WRITER_DSN"       # write 만
+# minute_bars_role = "at_marketdata_writer"
+```
+
+기록기가 이미 구독한 `H0STCNT0` 중 기록기 대상의 KR·KRX 종목만 봉으로 만듭니다. 봉은 **증명될 때만**
+씁니다. KIS 는 체결마다 누적 거래량(`ACML_VOL`)을 주므로 `ACML_VOL - CNTG_VOL` 이 직전 체결의 `ACML_VOL`
+과 같으면 체결이 이어진 것입니다. 봉의 첫 체결이 같은 날 앞선 체결에서 이어지고, 봉 안의 모든 체결이
+이어지고, 다음 분의 체결이 봉의 마지막 체결에서 이어질 때만 그 봉을 씁니다. 재접속·날짜 변경·순서가
+뒤바뀐 체결은 사슬과 열린 봉을 버립니다. 체결이 없는 분은 봉이 없고 REST 가 채웁니다.
+
+- 시작 KST 09:01–15:18 의 `KRX_REGULAR` 봉만 씁니다. 동시호가 분(08:59–09:00, 15:19–15:30)과 시간외는
+  REST 가 씁니다.
+- `value` 는 봉 마지막 체결의 `ACML_TR_PBMN` 에서 사슬 직전 체결의 값을 뺀 값이며, 어느 쪽이든 정수가 아니면
+  `NULL` 입니다.
+- 웹소켓 수신 경로는 막히지 않습니다. 완성된 봉은 크기 4096 의 큐로 가고 가득 차면 버리고 셉니다. 쓰기는
+  봉 시작 + 1분 + 10초 이후에 따로 돕니다.
+- 같은 분을 REST 와 웹소켓이 모두 쓰면 먼저 쓴 쪽이 남습니다(`ON CONFLICT DO NOTHING`).
+
+## 비교: `kr-minute-compare`
+
+```sh
+kr-minute-compare -from 2026-12-01 -fillwire-jsonl /var/lib/fillwire/kr-shadow.jsonl \
+  -python-db -dsn-env AT_MARKETDATA_WRITER_DSN
+```
+
+같은 날짜(KST `session_date_kst`)·종목·venue 의 분을 `(time_utc, symbol, venue)` 로 맞춰 봅니다.
+
+- OHLCV·`session_segment` 불일치, `value` 불일치(NULL 대 숫자 포함)를 분 단위로 셉니다(숫자 비교).
+- 수신 지연: 양쪽의 `retrieved_at - (time_utc + 1분)` p50/p95/max 와, 맞춘 분의 fillwire − Python 차이.
+- 공백: 한쪽에만 있는 분, 각자 행 사이의 빠진 분(라벨 있는 세션 안에서).
+- 종료 코드: 0 PASS, 3 BLOCK(맞춘 분의 불일치 또는 한쪽에만 있는 세션), 4 INCONCLUSIVE(한쪽이 비었거나
+  맞춘 분이 없음), 1 읽기 실패, 2 사용법.
+- DB 읽기는 READ ONLY 트랜잭션입니다. 두 기록기가 같은 표에 쓰는 동안에는 분마다 한 행만 남으므로,
+  fillwire 쪽은 shadow JSONL 로 비교합니다. Python 쪽은 표에서 `batch_id` 가 `session-minutes-kr-` 로
+  시작하는 행입니다(`-python-jsonl` 로 내보낸 파일도 됨).
+
+## 전환 런북
+
+1. **shadow.** `market-tap -kr-writer shadow -kr-writer-out …` 와 (선택) `minute_bars = "shadow"` 로
+   하루 이상 돌리고, Python 수집기는 그대로 둡니다.
+2. **비교.** 거래일마다 `kr-minute-compare -fillwire-jsonl <shadow> -python-db` 를 돌립니다. BLOCK 이면
+   전환하지 않고 원인을 기록합니다. 지연과 공백은 판정이 아니라 참고 수치입니다.
+3. **write.** hk 7488 역할이 생긴 뒤 `-kr-writer write -kr-writer-dsn-env …` 로 켭니다. Python 과 같은
+   표에 함께 쓰는 동안은 먼저 쓴 쪽이 남습니다. 첫 거래일에 `market-tap kr writer` 로그의 `inserted`
+   가 0보다 큰지, `research.kr_candles_1m` 에 `batch_id LIKE 'fillwire-minutes-kr-%'` 행이 있는지 확인합니다.
+4. **Python 끄기.** auto_trader 쪽에서 Python 수집기를 끄는 것은 auto_trader 저장소의 작업입니다.
+5. **되돌리기.** `-kr-writer off`(또는 플래그 제거)와 `minute_bars = "off"` 로 끄고 Python 수집기를 다시
+   켭니다. 이미 쓴 행은 지우지 않습니다(역할에 DELETE 가 없음). `batch_id` 접두어로 구분됩니다.
+
+## 검증
+
+```sh
+go test ./internal/krcandles ./internal/krcompare ./internal/krcomparecmd ./internal/krminutews \
+  ./internal/marketminute ./internal/markettapcmd ./cmd/market-tap ./cmd/fillwire ./internal/book
+```
+
+`internal/krcandles/pg_integration_test.go` 는 `FILLWIRE_KRCANDLES_TEST_DSN` 이 버려도 되는 Postgres 를
+가리킬 때만 돌고(스키마 사본 `testdata/schema.sql`), 표가 이미 있으면 건너뜁니다.
