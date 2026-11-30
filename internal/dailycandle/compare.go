@@ -60,12 +60,19 @@ type Difference struct {
 // CompareReport compares fillwire's bars with the rows the Python writer
 // stored for the same symbols and dates.
 type CompareReport struct {
-	Market       Market `json:"market"`
-	From         string `json:"from"`
-	To           string `json:"to"`
-	FillwireRows int    `json:"fillwire_rows"`
-	StoredRows   int    `json:"stored_rows"`
-	Matched      int    `json:"matched"`
+	Market Market `json:"market"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+	// The compared sync run: its status, every target it attempted, the ones
+	// that failed and the ones that produced no bar in [From, To].
+	RunID              string    `json:"run_id"`
+	RunStatus          string    `json:"run_status"`
+	TargetsTotal       int       `json:"targets_total"`
+	FailedTargets      []Failure `json:"failed_targets"`
+	TargetsWithoutBars []string  `json:"targets_without_bars"`
+	FillwireRows       int       `json:"fillwire_rows"`
+	StoredRows         int       `json:"stored_rows"`
+	Matched            int       `json:"matched"`
 	// ExactText bars carry the same numeric text (value and scale).
 	ExactText int `json:"exact_text"`
 	// NumericEqual bars are equal as numbers with another scale.
@@ -91,16 +98,37 @@ type CompareReport struct {
 // MaxDifferences bounds the listed differences; the counts stay complete.
 const MaxDifferences = 50
 
-// Equal reports whether every bar matched with equal values and source and
-// neither side has a gap.
+// Equal reports whether the run completed with every target synced, every
+// bar matched with equal values and source, and neither side has a gap.
 func (r CompareReport) Equal() bool {
-	return r.ValueMismatch == 0 && r.SourceMismatch == 0 && r.OnlyFillwire == 0 && r.OnlyStored == 0
+	return r.RunStatus == "ok" && len(r.FailedTargets) == 0 &&
+		r.ValueMismatch == 0 && r.SourceMismatch == 0 && r.OnlyFillwire == 0 && r.OnlyStored == 0
 }
 
-// Compare matches bars by (symbol, partition, date). stored must cover the
-// same symbols and [from, to]; bars of another market are ignored.
-func Compare(market Market, from, to string, fillwire []Bar, stored []StoredBar) CompareReport {
-	report := CompareReport{Market: market, From: from, To: to, MismatchFields: map[string]int{}, Differences: []Difference{}}
+// Compare matches one run's bars with the stored rows by (symbol, partition,
+// date). stored must cover every target of run over [from, to]; bars of
+// another market or outside the range are ignored.
+func Compare(market Market, from, to string, run RunRecord, fillwire []Bar, stored []StoredBar) CompareReport {
+	report := CompareReport{
+		Market: market, From: from, To: to, RunID: run.RunID, RunStatus: run.Status,
+		TargetsTotal: len(run.Targets), FailedTargets: append([]Failure{}, run.FailedSymbols...),
+		TargetsWithoutBars: []string{}, MismatchFields: map[string]int{}, Differences: []Difference{},
+	}
+	if run.JobError != "" {
+		report.RunStatus = "failed"
+	}
+	withBars := map[string]bool{}
+	for _, bar := range fillwire {
+		if bar.Market == market && bar.Date >= from && bar.Date <= to {
+			withBars[bar.Symbol+"|"+bar.Partition] = true
+		}
+	}
+	for _, target := range run.Targets {
+		if !withBars[target.Symbol+"|"+target.Partition] {
+			report.TargetsWithoutBars = append(report.TargetsWithoutBars, target.Symbol)
+		}
+	}
+	sort.Strings(report.TargetsWithoutBars)
 	byKey := map[string]StoredBar{}
 	for _, row := range stored {
 		if row.Market != market || row.Date < from || row.Date > to {

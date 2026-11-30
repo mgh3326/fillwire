@@ -6,7 +6,10 @@
 //	fillwire daily-candles sync -market kr -mode write
 //	fillwire daily-candles compare -market kr -shadow kr.jsonl
 //
-// sync is off unless -mode is dry, shadow or write. Exit codes follow
+// sync is off unless -mode is dry, shadow or write. With -out, each run
+// appends its bars and then one run record (attempted targets, failures,
+// status); compare reads one run (the last by default, or -run-id) so an
+// older observation never stands in for the newest. Exit codes follow
 // scripts/sync_daily_candles.py: 0 every target synced, 3 partial (attention),
 // 1 job failed; 78 refuses a configuration. compare exits 0 when the two sides
 // agree, 3 when they differ, 1 when it could not compare.
@@ -29,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mgh3326/fillwire/internal/dailycandle"
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/kisread"
@@ -216,7 +220,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 			return refuse("JSONL output is not writable")
 		}
 		closers = append(closers, func() { file.Close() })
-		sink = dailycandle.NewJSONLSink(file)
+		sink = dailycandle.NewJSONLSink(file, uuid.NewString())
 		cfg.Sink = sink
 	}
 
@@ -246,10 +250,29 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 		}
 		targets = Union(universe, extra)
 	}
+	startedAt := time.Now().UTC()
 	summary, runErr := runner.Run(ctx, targets)
 	if sink != nil {
-		if err := sink.Flush(); err != nil && runErr == nil {
+		// The run record lists every attempted target, so compare can look
+		// up the stored side of a target that failed or produced no bar.
+		record := dailycandle.RunRecord{
+			Market: market, Mode: mode, StartedAt: startedAt, FinishedAt: time.Now().UTC(),
+			Status: summary.Status, Targets: targets, FailedSymbols: summary.FailedSymbols,
+			RowsKept: summary.RowsKept,
+		}
+		if runErr != nil {
+			record.Status, record.JobError = "failed", dailycandle.ErrorClass(runErr)
+		}
+		if record.Targets == nil {
+			record.Targets = []dailycandle.Target{}
+		}
+		err := sink.WriteRun(record)
+		if err == nil {
+			err = sink.Flush()
+		}
+		if err != nil && runErr == nil {
 			runErr = errors.New("JSONL flush failed")
+			summary.Status = "failed"
 		}
 	}
 	encoded, _ := json.Marshal(summary)
@@ -436,8 +459,9 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 	flags.SetOutput(stderr)
 	marketFlag := flags.String("market", "", "kr, us or crypto")
 	shadow := flags.String("shadow", "", "fillwire JSONL from sync -out")
-	from := flags.String("from", "", "first bar date YYYY-MM-DD (default: earliest fillwire bar)")
-	to := flags.String("to", "", "last bar date YYYY-MM-DD (default: latest fillwire bar)")
+	runID := flags.String("run-id", "", "sync run to compare (default: the file's last completed run of the market)")
+	from := flags.String("from", "", "first bar date YYYY-MM-DD (default: the run's earliest bar)")
+	to := flags.String("to", "", "last bar date YYYY-MM-DD (default: the run's latest bar)")
 	dsnEnv := flags.String("dsn-env", DefaultDSNEnv, "environment variable holding a DSN that can read the daily tables")
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -452,19 +476,19 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 		fmt.Fprintln(stderr, "daily-candles: shadow file unreadable")
 		return exitFailed
 	}
-	bars, err := dailycandle.ReadShadow(file)
+	parsed, err := dailycandle.ReadShadow(file)
 	file.Close()
 	if err != nil {
 		fmt.Fprintf(stderr, "daily-candles: %v\n", err)
 		return exitFailed
 	}
-	symbolSet := map[string]bool{}
+	run, bars, err := parsed.Run(market, *runID)
+	if err != nil {
+		fmt.Fprintf(stderr, "daily-candles: %v\n", err)
+		return exitFailed
+	}
 	first, last := *from, *to
 	for _, bar := range bars {
-		if bar.Market != market {
-			continue
-		}
-		symbolSet[bar.Symbol] = true
 		if *from == "" && (first == "" || bar.Date < first) {
 			first = bar.Date
 		}
@@ -472,8 +496,25 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 			last = bar.Date
 		}
 	}
+	for _, date := range []string{first, last} {
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			fmt.Fprintln(stderr, "daily-candles: the run has no bars; give -from and -to as YYYY-MM-DD")
+			return exitFailed
+		}
+	}
+	if first > last {
+		fmt.Fprintln(stderr, "daily-candles: -from is after -to")
+		return exitFailed
+	}
+	symbolSet := map[string]bool{}
+	for _, target := range run.Targets {
+		symbolSet[target.Symbol] = true
+	}
+	for _, bar := range bars {
+		symbolSet[bar.Symbol] = true
+	}
 	if len(symbolSet) == 0 {
-		fmt.Fprintln(stderr, "daily-candles: the shadow file has no bars of this market")
+		fmt.Fprintln(stderr, "daily-candles: the run attempted no target")
 		return exitFailed
 	}
 	symbols := make([]string, 0, len(symbolSet))
@@ -492,7 +533,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 		fmt.Fprintln(stderr, "daily-candles: stored rows unreadable")
 		return exitFailed
 	}
-	report := dailycandle.Compare(market, first, last, bars, stored)
+	report := dailycandle.Compare(market, first, last, run, bars, stored)
 	encoded, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Fprintln(stdout, string(encoded))
 	if !report.Equal() {

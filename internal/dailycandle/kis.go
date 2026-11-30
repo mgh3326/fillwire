@@ -243,14 +243,25 @@ func (c *KISClient) getOnce(ctx context.Context, path, tr string, query url.Valu
 	header.Set("tr_id", tr)
 	header.Set("custtype", "P")
 	body, _, err := getJSON(ctx, c.HTTP, c.host()+path+"?"+query.Encode(), header)
-	if err != nil {
-		return nil, token, err
-	}
 	var envelope struct {
 		RTCD    string `json:"rt_cd"`
 		MsgCD   string `json:"msg_cd"`
 		Output  any    `json:"output"`
 		Output2 any    `json:"output2"`
+	}
+	if err != nil {
+		// KIS answers token expiry (EGW00123) and throttling (EGW00201) with
+		// a business envelope on HTTP 500 too; classify it so the token retry
+		// and the throttle backoff still run. Any other refusal stays as is.
+		if len(body) > 0 && decodeJSON(body, &envelope) == nil && envelope.RTCD != "" && envelope.RTCD != "0" {
+			switch {
+			case envelope.MsgCD == kisRateLimitCode:
+				return nil, token, ErrRateLimited
+			case kisTokenExpired[envelope.MsgCD]:
+				return nil, token, errTokenExpired
+			}
+		}
+		return nil, token, err
 	}
 	if err := decodeJSON(body, &envelope); err != nil {
 		return nil, token, err

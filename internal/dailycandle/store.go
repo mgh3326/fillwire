@@ -340,7 +340,9 @@ var writePlans = map[Market]writePlan{
 		values:     []column{{"open", "numeric"}, {"high", "numeric"}, {"low", "numeric"}, {"close", "numeric"}, {"base_volume", "numeric"}, {"quote_volume", "numeric"}, {"is_closed", "boolean"}, {"source", "text"}},
 		precedence: cryptoPrecedence,
 		readFrom:   "public.crypto_candles_1d AS t JOIN public.crypto_instruments AS ci ON ci.id = t.instrument_id AND ci.venue = 'upbit' AND ci.product = 'spot'",
-		readWhere:  "ci.venue_symbol = ANY($1::text[])",
+		// Only closed rows: the Python crypto reader filters is_closed, so an
+		// open stored row is a gap, not a match.
+		readWhere:  "ci.venue_symbol = ANY($1::text[]) AND t.is_closed = TRUE",
 		readIdent:  "ci.venue_symbol, 'upbit_' || lower(ci.quote_asset)",
 		readValues: "t.open::text, t.high::text, t.low::text, t.close::text, NULL::text, t.base_volume::text, COALESCE(t.quote_volume::text, '')",
 	},

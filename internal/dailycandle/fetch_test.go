@@ -1,6 +1,7 @@
 package dailycandle
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -356,5 +357,103 @@ func TestValidateHostRefusesCleartextRemote(t *testing.T) {
 		if err := ValidateHost(raw); err != nil {
 			t.Errorf("ValidateHost(%q) = %v", raw, err)
 		}
+	}
+}
+
+// serveStatus answers each request with the next (status, body) pair; the
+// last one repeats.
+func serveStatus(t *testing.T, statuses []int, bodies ...[]byte) (*httptest.Server, *recorded) {
+	t.Helper()
+	log := &recorded{}
+	var next int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		log.add(request)
+		mu.Lock()
+		index := min(next, len(bodies)-1)
+		next++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statuses[index])
+		_, _ = w.Write(bodies[index])
+	}))
+	t.Cleanup(server.Close)
+	return server, log
+}
+
+// KIS answers token expiry and throttling with a business envelope on HTTP
+// 500 as well; the token retry and the throttle backoff must still run.
+func TestKISBusinessErrorsOnHTTP500(t *testing.T) {
+	expired := []byte(`{"rt_cd":"1","msg_cd":"EGW00123","msg1":"expired"}`)
+	server, log := serveStatus(t, []int{500, 200}, expired, fixture(t, "kis_us_daily_aapl.json"))
+	client := kisClient(server.URL)
+	var rejected []string
+	client.Reject = func(_ context.Context, token string) error {
+		rejected = append(rejected, token)
+		return nil
+	}
+	bars, err := client.USDaily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10)
+	if err != nil || len(bars) != 10 || len(rejected) != 1 || len(log.requests) != 2 {
+		t.Fatalf("bars %d err %v rejected %v requests %d", len(bars), err, rejected, len(log.requests))
+	}
+
+	throttled, throttleLog := serveStatus(t, []int{500}, fixture(t, "kis_rate_limited.json"))
+	_, err = kisClient(throttled.URL).USDaily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10)
+	if ErrorClass(err) != "rate_limited" || len(throttleLog.requests) != 1+len(kisThrottleBackoff) {
+		t.Fatalf("err %v after %d requests", err, len(throttleLog.requests))
+	}
+
+	other, _ := serveStatus(t, []int{500}, []byte(`{"rt_cd":"1","msg_cd":"OPSQ0001","msg1":"x"}`))
+	if _, err := kisClient(other.URL).USDaily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10); ErrorClass(err) != "fetch_error" {
+		t.Fatalf("other 500 refusal: %v", err)
+	}
+}
+
+// A blank numeric field fails the lane like Python's float(""), instead of
+// defaulting to the close or to zero volume.
+func TestKISUSBlankFieldIsMalformed(t *testing.T) {
+	for _, field := range []string{"tvol", "open", "high", "low"} {
+		body := []byte(`{"rt_cd":"0","output2":[{"xymd":"20261127","clos":"237.33","open":"236.91","high":"238.64","low":"235.28","tvol":"45123456"}]}`)
+		body = bytes.Replace(body, []byte(`"`+field+`":"`), []byte(`"`+field+`":"","x_`+field+`":"`), 1)
+		server, _ := serve(t, body)
+		_, err := kisClient(server.URL).USDaily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10)
+		if ErrorClass(err) != "malformed_response" {
+			t.Errorf("blank %s: err %v", field, err)
+		}
+	}
+	// An absent field still takes the frame_to_rows default.
+	server, _ := serve(t, []byte(`{"rt_cd":"0","output2":[{"xymd":"20261127","clos":"237.33","tvol":"10"}]}`))
+	bars, err := kisClient(server.URL).USDaily(context.Background(), Target{Market: MarketUS, Symbol: "AAPL", Partition: "NASD"}, 10)
+	if err != nil || len(bars) != 1 || bars[0].Open != "237.33" {
+		t.Fatalf("absent open: %+v %v", bars, err)
+	}
+}
+
+// The closed-bucket cutoff is fixed before the request: a response that
+// finishes after the 09:00 KST roll still drops the bucket that was open when
+// the request was sent, and the request bounds itself with "to".
+func TestUpbitCutoffIsFixedBeforeTheRequest(t *testing.T) {
+	server, log := serve(t, fixture(t, "upbit_days_krw_btc.json"))
+	clock := []time.Time{
+		time.Date(2026, 11, 28, 23, 59, 59, 0, time.UTC), // 08:59:59 KST 11-29: bucket 11-28 is open
+		time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC),    // 09:00:01 KST 11-29
+	}
+	calls := 0
+	client := &UpbitClient{Host: server.URL, Now: func() time.Time {
+		now := clock[min(calls, len(clock)-1)]
+		calls++
+		return now
+	}}
+	bars, err := client.Daily(context.Background(), Target{Market: MarketCrypto, Symbol: "KRW-BTC", Partition: PartitionUpbitKRW}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bar := range bars {
+		if bar.Date >= "2026-11-28" {
+			t.Fatalf("the bucket open at request time was kept: %s", bar.Date)
+		}
+	}
+	if got := log.requests[0].URL.Query().Get("to"); got != "2026-11-28T00:00:00Z" {
+		t.Fatalf("to = %q, want the open bucket's start", got)
 	}
 }

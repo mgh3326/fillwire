@@ -128,7 +128,7 @@ func TestKRRunAppliesFallbackAndSameDayCutoff(t *testing.T) {
 	}
 	store := &fakeStore{}
 	var shadow bytes.Buffer
-	sink := NewJSONLSink(&shadow)
+	sink := NewJSONLSink(&shadow, "run-1")
 	runner, err := NewRunner(Config{Market: MarketKR, Mode: ModeWrite, Store: store, Sink: sink, KIS: kis, Toss: toss,
 		Now: func() time.Time { return krRunAt }})
 	if err != nil {
@@ -169,9 +169,9 @@ func TestKRRunAppliesFallbackAndSameDayCutoff(t *testing.T) {
 	if summary.Write == nil || summary.Write.Inserted != 4 {
 		t.Fatalf("write %+v", summary.Write)
 	}
-	shadowBars, err := ReadShadow(&shadow)
-	if err != nil || len(shadowBars) != 4 {
-		t.Fatalf("shadow rows %d err %v", len(shadowBars), err)
+	shadowFile, err := ReadShadow(&shadow)
+	if err != nil || len(shadowFile.Rows) != 4 || shadowFile.Rows[0].RunID != "run-1" {
+		t.Fatalf("shadow rows %+v err %v", shadowFile.Rows, err)
 	}
 }
 
@@ -179,7 +179,7 @@ func TestKRNextMorningRunWritesThePreviousDay(t *testing.T) {
 	target := kr("005930")
 	kis := &fakeKIS{kr: map[string][]Bar{"005930": bars(target, SourceKIS, "2026-11-27", "2026-11-30")}}
 	var shadow bytes.Buffer
-	sink := NewJSONLSink(&shadow)
+	sink := NewJSONLSink(&shadow, "run-1")
 	// 2026-12-01 07:10 KST, the confirm run.
 	runner, err := NewRunner(Config{Market: MarketKR, Mode: ModeShadow, Sink: sink, KIS: kis,
 		Now: func() time.Time { return time.Date(2026, 11, 30, 22, 10, 0, 0, time.UTC) }})
@@ -378,9 +378,14 @@ func TestJobWideDatabaseFailureStopsTheRun(t *testing.T) {
 	}}
 	store := &fakeStore{insertErr: map[string]error{"000660": errors.New("connection reset")}}
 	runner, _ := NewRunner(Config{Market: MarketKR, Mode: ModeWrite, Store: store, KIS: kis, Now: func() time.Time { return krRunAt }})
-	_, err := runner.Run(context.Background(), []Target{first, second})
+	summary, err := runner.Run(context.Background(), []Target{first, second})
 	if err == nil || len(store.inserted) != 0 {
 		t.Fatalf("err %v inserted %v; a dropped database must stop the job", err, store.inserted)
+	}
+	// No symbol-local failure was recorded, yet the job failed: the status
+	// must say so rather than "ok".
+	if summary.Status != "failed" || summary.ExitCode() != 1 {
+		t.Fatalf("status %q after a job-wide failure", summary.Status)
 	}
 }
 
