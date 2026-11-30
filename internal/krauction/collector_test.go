@@ -422,3 +422,33 @@ func TestCollectorReconnectSweep(t *testing.T) {
 		t.Fatalf("slots %v", got)
 	}
 }
+
+// Review r4736933875: the window closed cleanly (removals acknowledged, slots
+// released), but a reconnect restore that overlapped the close brought a
+// pair back. The sweep after the reconnect notice removes it.
+func TestCollectorReconnectRemovesRevivedPair(t *testing.T) {
+	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
+	h := newHarness(t, 10, 10, uni)
+	h.clock.stop = kstAt(9, 1, 0, 0)
+	h.at(kstAt(9, 0, 31, 0), func() {
+		if got := heldIDs(h.slots); !slices.Equal(got, []string{"fills"}) {
+			t.Errorf("a clean close must release its slots: %v", got)
+		}
+		h.session.set(func(s *fakeSession) { s.wire = map[string]bool{"H0STANC0:005930": true} })
+		h.collector.Reconnected()
+		deadline := time.Now().Add(2 * time.Second)
+		for len(h.session.live()) != 0 {
+			if time.Now().After(deadline) {
+				t.Errorf("revived pair still live: %v", h.session.live())
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	h.run(t)
+	// The close removed the pair, and the sweep removed it again.
+	calls := h.session.Calls()
+	if n := len(calls); calls[n-1] != "unsub H0STANC0:005930" || calls[n-2] != "unsub H0STANC0:005930" {
+		t.Fatalf("calls %v", calls)
+	}
+}
