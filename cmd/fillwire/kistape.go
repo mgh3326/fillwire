@@ -14,9 +14,11 @@ import (
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/kistape"
+	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/recording"
+	"github.com/mgh3326/go-kis/kis/ws"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/redis/go-redis/v9"
 )
@@ -40,6 +42,13 @@ type kisTapeFileConfig struct {
 	RedisMirror       bool   `toml:"redis_mirror"`
 	MaxLen            int64  `toml:"max_len"`
 	Buffer            int    `toml:"buffer"`
+
+	// hk 7492 websocket minute bars (default off; see kisminutebars.go).
+	MinuteBars         string `toml:"minute_bars"`
+	MinuteBarsOut      string `toml:"minute_bars_out"`
+	MinuteBarsDSNEnv   string `toml:"minute_bars_dsn_env"`
+	MinuteBarsRole     string `toml:"minute_bars_role"`
+	MinuteBarsCalendar string `toml:"minute_bars_calendar"`
 }
 
 // kisTapeSettings is the resolved book-and-trade recorder. When err is set
@@ -58,6 +67,7 @@ type kisTapeSettings struct {
 	redisMirror  bool
 	maxLen       int64
 	buffer       int
+	minuteBars   minuteBarSettings
 }
 
 // resolveKisTapeSettings never fails the other lanes' configuration.
@@ -142,6 +152,11 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	if settings.buffer <= 0 {
 		return reject("buffer must be positive")
 	}
+	minuteBars, err := resolveMinuteBarSettings(f)
+	if err != nil {
+		return reject(err.Error())
+	}
+	settings.minuteBars = minuteBars
 	return settings
 }
 
@@ -344,12 +359,43 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	defer lane.Close()
+	handle, reconnected := lane.Handle, lane.Reconnected
+	if settings.minuteBars.mode != krcandles.ModeOff {
+		bars, closeBars, err := newMinuteBars(ctx, settings.minuteBars, targets, logger)
+		if err != nil {
+			var config minuteBarsConfigError
+			if errors.As(err, &config) {
+				return errors.Join(reader.ErrApprovalConfig, err)
+			}
+			return err
+		}
+		defer closeBars()
+		barsCtx, stopBars := context.WithCancel(ctx)
+		barsDone := make(chan struct{})
+		go func() {
+			defer close(barsDone)
+			_ = bars.Run(barsCtx)
+		}()
+		// Stop the writer before closeBars releases its file or pool.
+		defer func() {
+			stopBars()
+			<-barsDone
+		}()
+		handle = func(event ws.Event) {
+			lane.Handle(event)
+			bars.Handle(event.TR, event.Raw, event.ReceivedAt)
+		}
+		reconnected = func() {
+			lane.Reconnected()
+			bars.Reconnected()
+		}
+	}
 	session, err := h.wait(ctx)
 	if err != nil {
 		return err
 	}
 	session.mu.Lock()
-	session.tape, session.tapeReconnect = lane.Handle, lane.Reconnected
+	session.tape, session.tapeReconnect = handle, reconnected
 	session.mu.Unlock()
 	defer func() {
 		session.mu.Lock()

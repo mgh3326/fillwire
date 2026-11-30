@@ -62,6 +62,10 @@ const (
 
 // Config wires the aggregator.
 type Config struct {
+	// Symbols limits the aggregator to these KRX symbols (the tape lane's KR
+	// targets). Frames for other symbols that share the session, such as the
+	// quote lane's, are ignored. Nil takes every symbol.
+	Symbols  map[string]bool
 	Calendar *marketminute.Calendar
 	Writer   krcandles.Writer
 	Clock    func() time.Time
@@ -151,6 +155,9 @@ func (a *Aggregator) Handle(tr string, raw []byte, received time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, trade := range frame.Trades {
+		if a.cfg.Symbols != nil && !a.cfg.Symbols[trade.Symbol] {
+			continue
+		}
 		a.trade(trade, received)
 	}
 }

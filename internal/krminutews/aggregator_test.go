@@ -220,6 +220,21 @@ func TestRunWaitsForCloseGraceAndSurvivesWriteErrors(t *testing.T) {
 	}
 }
 
+func TestSymbolsFilter(t *testing.T) {
+	writer := &captureWriter{}
+	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer, Symbols: map[string]bool{"000660": true}, Clock: func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) }})
+	replay(t, a, "testdata/trades.jsonl")
+	drain(t, a)
+	for _, read := range writer.reads {
+		if read.Bars[0].Symbol != "000660" {
+			t.Fatalf("bar for an unlisted symbol: %+v", read.Bars[0])
+		}
+	}
+	if len(writer.reads) != 2 {
+		t.Fatalf("%d reads, want 2", len(writer.reads))
+	}
+}
+
 func TestFullQueueDropsAndCounts(t *testing.T) {
 	a, _ := New(Config{Calendar: testCalendar(t), Writer: &captureWriter{}, Buffer: 1})
 	replay(t, a, "testdata/trades.jsonl")
