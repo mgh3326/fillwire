@@ -1,0 +1,5 @@
+# Historical false positive (hk 7499, PR #79; auto_trader-design ESC answer 2026-11-30, option B).
+# Commit 76d23fd, nhchart_test.go:119 asserted the NH PLUG mock URL string
+# "https://moapi.nhplug.com:8443/krstock/quote/v1/period" (no credential). Later commits compare
+# against MockURL+PeriodPath instead.
+76d23fd8d8bbe514d1035350c78623dd0f62fe5c:internal/sourcepool/nhchart/nhchart_test.go:generic-api-key:119
