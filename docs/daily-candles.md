@@ -196,11 +196,17 @@ KR·US 는 KIS 토큰을 gatewayd `/fetch`(provider `kis-live`)에서만 받습�
 `--env-file` 은 값만 넣고 플래그는 넣지 못합니다. env 파일(`/etc/fillwire/daily-candles.env`,
 값은 Infisical)에 넣는 항목은 다음과 같습니다(이름은 자리표시자).
 
+`docker run --env-file` 은 `=` 뒤 줄 끝까지를 값으로 넣으므로(줄 안 `#` 도 값의 일부), 설명은
+반드시 따로 된 `#` 줄에 둡니다.
+
 ```sh
-FILLWIRE_MARKETDATA_DSN=...     # at_marketdata_writer (universe 읽기·write 모드)
-KIS_APP_KEY=...                 # KIS REST 헤더
+# at_marketdata_writer DSN (universe 읽기·write 모드)
+FILLWIRE_MARKETDATA_DSN=...
+# KIS REST 헤더
+KIS_APP_KEY=...
 KIS_APP_SECRET=...
-GATEWAYD_FETCH_TOKEN=...        # gatewayd /v1/tokens/kis-live/fetch 호출 자격증명(-gatewayd-token-env 가 이 이름을 가리킴)
+# gatewayd /v1/tokens/kis-live/fetch 호출 자격증명 (-gatewayd-token-env 가 이 이름을 가리킴)
+GATEWAYD_FETCH_TOKEN=...
 ```
 
 ```yaml
