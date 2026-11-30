@@ -488,7 +488,8 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 func TestCollectorRefusedRemovalIsNotProof(t *testing.T) {
 	uni := fakeUniverse{rows: []UniverseRow{{Symbol: "005930", Name: "삼성전자"}}}
 	h := newHarness(t, 10, 10, uni)
-	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 1} })
+	// Refused at the close and again at the first retry, both while live.
+	h.session.set(func(s *fakeSession) { s.refuse = map[string]int{"H0STANC0:005930": 2} })
 	h.at(kstAt(9, 0, 31, 0), func() {
 		if got := heldIDs(h.slots); !slices.Contains(got, "auction-H0STANC0-005930") || len(h.session.live()) != 1 {
 			t.Errorf("a refused removal released the slot of a live pair: slots %v live %v", got, h.session.live())
