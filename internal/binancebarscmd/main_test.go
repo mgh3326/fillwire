@@ -1,0 +1,160 @@
+package binancebarscmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/binancebars"
+)
+
+func noEnv(string) string { return "" }
+
+func TestDefaultOffAndArgumentRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		code int
+		out  string
+	}{
+		{[]string{"run"}, 0, "disabled (default off)"},
+		{[]string{"run", "-mode", "write"}, 0, "disabled (default off)"},
+		{[]string{"run", "-enabled", "-mode", "shadow"}, 2, "needs -out"},
+		{[]string{"run", "-enabled", "-mode", "live"}, 2, "-mode must be"},
+		{[]string{"run", "-enabled", "-venues", "spot,coinm"}, 2, "unknown venue"},
+		{[]string{"run", "-enabled", "-symbols", "BTCBUSD"}, 2, "invalid symbol"},
+		{[]string{"run", "-enabled", "-backfill", "0s"}, 2, "-backfill"},
+		{[]string{"run", "-enabled", "-mode", "write"}, ExitConfiguration, "AT_MARKETDATA_WRITER_DSN is not set"},
+		{[]string{"run", "-enabled", "-watchlist"}, ExitConfiguration, "is not set"},
+		{[]string{"compare", "-shadow", "x"}, 2, "usage"},
+		{[]string{"nope"}, 2, "usage"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(tc.args, &stdout, &stderr, noEnv)
+		if code != tc.code || !strings.Contains(stdout.String()+stderr.String(), tc.out) {
+			t.Errorf("%v: code %d\n%s%s", tc.args, code, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestWriteModeNeverPrintsTheDSN(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	secret := "postgres://u:hunter2@[::1:bad"
+	code := run([]string{"run", "-enabled", "-mode", "write", "-dsn-env", "X"}, &stdout, &stderr,
+		func(k string) string {
+			if k == "X" {
+				return secret
+			}
+			return ""
+		})
+	if code != ExitConfiguration || strings.Contains(stdout.String()+stderr.String(), "hunter2") {
+		t.Fatalf("code %d output %s%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func writeShadow(t *testing.T, name string, bars []binancebars.Bar) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := binancebars.NewJSONLSink(f).Write(t.Context(), bars); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	return path
+}
+
+func recorded(t *testing.T) []binancebars.Bar {
+	t.Helper()
+	data, err := os.ReadFile("../binancebars/testdata/ws_spot_kline.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []binancebars.Bar
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		b, closed, err := binancebars.ParseStreamFrame(binancebars.Spot, line, map[string]bool{"BTCUSDT": true, "ETHUSDT": true}, time.UnixMilli(1796012340100))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if closed {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func TestCompareAgainstAReferenceFile(t *testing.T) {
+	bars := recorded(t)
+	fill := writeShadow(t, "fill.jsonl", bars)
+	ref := bars[0]
+	ref.Source = "binance_rest_1m"
+	refPath := writeShadow(t, "ref.jsonl", []binancebars.Bar{ref})
+	from := bars[0].OpenTime.Format(time.RFC3339)
+	to := bars[0].OpenTime.Add(time.Minute).Format(time.RFC3339)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to}, &stdout, &stderr, noEnv)
+	if code != 0 {
+		t.Fatalf("code %d: %s", code, stderr.String())
+	}
+	var rep compareReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK || len(rep.Series) != 2 || rep.Series[0].Symbol != "BTCUSDT" || rep.Series[0].Matched != 1 || rep.Series[1].OnlyFill != 1 {
+		t.Fatalf("report %s", stdout.String())
+	}
+
+	// A reference row with a different close fails the run.
+	ref.Close = "60340.00000000"
+	ref.Low = "60340.00000000"
+	refPath = writeShadow(t, "ref2.jsonl", []binancebars.Bar{ref})
+	stdout.Reset()
+	if code := run([]string{"compare", "-shadow", fill, "-ref", refPath, "-day", bars[0].OpenTime.Format(time.DateOnly)}, &stdout, &stderr, noEnv); code != 1 {
+		t.Fatalf("mismatch exit %d: %s", code, stdout.String())
+	}
+	// A source filter that excludes the reference leaves only missing rows.
+	stdout.Reset()
+	code = run([]string{"compare", "-shadow", fill, "-ref", refPath, "-ref-sources", "binance_sdk_ws", "-from", from, "-to", to}, &stdout, &stderr, noEnv)
+	if code != 0 || !strings.Contains(stdout.String(), `"reference_rows": 0`) {
+		t.Fatalf("filtered: %d %s", code, stdout.String())
+	}
+}
+
+func TestSweepFloorIsCheckedBeforeAnyIO(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "s.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"run", "-enabled", "-mode", "shadow", "-out", out, "-venues", "spot", "-backfill", "1h", "-sweep", "1s"}, &stdout, &stderr, noEnv)
+	if code != 2 || !strings.Contains(stderr.String(), "-sweep") {
+		t.Fatalf("code %d %s", code, stderr.String())
+	}
+}
+
+// The binary must not link order, signing, token or execution packages.
+func TestBinaryLinksNoOrderPath(t *testing.T) {
+	cmd := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "../../cmd/binance-bars")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := strings.Fields(string(out))
+	if len(deps) == 0 {
+		t.Fatal("go list returned nothing")
+	}
+	for _, d := range deps {
+		if strings.HasPrefix(d, "github.com/mgh3326/fillwire/internal/") &&
+			d != "github.com/mgh3326/fillwire/internal/binancebars" && d != "github.com/mgh3326/fillwire/internal/binancebarscmd" {
+			t.Errorf("binance-bars links %s", d)
+		}
+		if strings.HasPrefix(d, "github.com/mgh3326/go-kis") {
+			t.Errorf("binance-bars links %s", d)
+		}
+	}
+}

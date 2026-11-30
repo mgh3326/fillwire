@@ -1,0 +1,374 @@
+package binancebars
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Config wires a Runner. Symbols holds each venue's watch set separately.
+type Config struct {
+	Symbols map[Venue][]string
+	Sink    Sink
+	REST    map[Venue]*RESTClient
+	Dial    DialFunc
+	// Start, when set, returns the newest stored bar of a series; filling
+	// resumes the minute after it (write mode reads the table).
+	Start func(context.Context, Venue, string) (time.Time, bool, error)
+	// Backfill is how far back a series is filled at start when Start knows
+	// nothing newer; it also bounds the look-back after a long outage.
+	Backfill time.Duration
+	// Sweep is how often every series is checked for missing minutes.
+	Sweep  time.Duration
+	Now    func() time.Time
+	Sleep  func(context.Context, time.Duration) error
+	Logger *slog.Logger
+}
+
+type series struct {
+	venue  Venue
+	symbol string
+}
+
+type minuteState uint8
+
+const (
+	stateWritten minuteState = iota + 1
+	// stateEmpty is a minute REST answered without a kline.
+	stateEmpty
+)
+
+// Stats are cumulative counters of one run.
+type Stats struct {
+	WSBars, RESTBars, Written, Duplicates, Malformed, WriteErrors, FillErrors int64
+}
+
+// Runner streams closed bars for every configured series and fills missing
+// minutes from REST. All sink writes happen on one goroutine.
+type Runner struct {
+	cfg Config
+
+	mu       sync.Mutex
+	frontier map[series]time.Time
+	state    map[Key]minuteState
+
+	wsBars, restBars, written, duplicates, malformed, writeErrors, fillErrors atomic.Int64
+}
+
+// NewRunner validates cfg.
+func NewRunner(cfg Config) (*Runner, error) {
+	if cfg.Sink == nil || len(cfg.Symbols) == 0 {
+		return nil, errors.New("binancebars: runner needs a sink and at least one venue")
+	}
+	for venue, symbols := range cfg.Symbols {
+		if _, err := ParseVenue(string(venue)); err != nil {
+			return nil, err
+		}
+		if len(symbols) == 0 || cfg.REST[venue] == nil {
+			return nil, fmt.Errorf("binancebars: %s needs symbols and a REST client", venue)
+		}
+		if cfg.REST[venue].venue != venue {
+			return nil, fmt.Errorf("binancebars: %s REST client belongs to another venue", venue)
+		}
+		for _, s := range symbols {
+			if !ValidSymbol(s) {
+				return nil, fmt.Errorf("binancebars: invalid symbol %q", s)
+			}
+		}
+	}
+	if cfg.Backfill <= 0 {
+		cfg.Backfill = time.Hour
+	}
+	if cfg.Sweep <= 0 {
+		cfg.Sweep = 30 * time.Second
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Sleep == nil {
+		cfg.Sleep = sleepContext
+	}
+	if cfg.Dial == nil {
+		cfg.Dial = Dial
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	return &Runner{cfg: cfg, frontier: map[series]time.Time{}, state: map[Key]minuteState{}}, nil
+}
+
+// Stats returns the counters so far.
+func (r *Runner) Stats() Stats {
+	return Stats{
+		WSBars: r.wsBars.Load(), RESTBars: r.restBars.Load(), Written: r.written.Load(),
+		Duplicates: r.duplicates.Load(), Malformed: r.malformed.Load(),
+		WriteErrors: r.writeErrors.Load(), FillErrors: r.fillErrors.Load(),
+	}
+}
+
+func (r *Runner) venues() []Venue {
+	out := make([]Venue, 0, len(r.cfg.Symbols))
+	for v := range r.cfg.Symbols {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func (r *Runner) init(ctx context.Context) error {
+	floor := r.cfg.Now().UTC().Add(-r.cfg.Backfill).Truncate(time.Minute)
+	for _, venue := range r.venues() {
+		for _, symbol := range r.cfg.Symbols[venue] {
+			start := floor
+			if r.cfg.Start != nil {
+				last, ok, err := r.cfg.Start(ctx, venue, symbol)
+				if err != nil {
+					return fmt.Errorf("binancebars: newest stored bar of %s %s: %w", venue, symbol, err)
+				}
+				if ok && !last.Add(time.Minute).Before(start) {
+					start = last.UTC().Truncate(time.Minute).Add(time.Minute)
+				}
+			}
+			r.frontier[series{venue, symbol}] = start
+		}
+	}
+	return nil
+}
+
+// advance moves a series' frontier over minutes already written or known
+// empty and prunes state well behind it. Callers hold r.mu.
+func (r *Runner) advance(s series) time.Time {
+	f := r.frontier[s]
+	for r.state[Key{s.venue, s.symbol, f}] != 0 {
+		f = f.Add(time.Minute)
+	}
+	r.frontier[s] = f
+	horizon := f.Add(-3 * time.Hour)
+	for k := range r.state {
+		if k.Venue == s.venue && k.Symbol == s.symbol && k.Time.Before(horizon) {
+			delete(r.state, k)
+		}
+	}
+	return f
+}
+
+// fill reads from REST every minute of venue's series between its frontier
+// and the newest REST-closed bar, less slack. The slack leaves the newest
+// minute to the websocket, which delivers it first in normal operation.
+func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]Bar, error) {
+	var out []Bar
+	var errs []error
+	for _, symbol := range r.cfg.Symbols[venue] {
+		s := series{venue, symbol}
+		to := r.cfg.Now().UTC().Add(-RESTCloseMargin - slack).Truncate(time.Minute).Add(time.Minute)
+		r.mu.Lock()
+		from := r.advance(s)
+		r.mu.Unlock()
+		if !from.Before(to) {
+			continue
+		}
+		bars, reached, err := r.cfg.REST[venue].Klines(ctx, symbol, from, to)
+		if err != nil {
+			r.fillErrors.Add(1)
+			errs = append(errs, fmt.Errorf("%s %s: %w", venue, symbol, err))
+		}
+		got := make(map[time.Time]bool, len(bars))
+		for _, b := range bars {
+			got[b.OpenTime] = true
+		}
+		r.mu.Lock()
+		for m := from; m.Before(reached); m = m.Add(time.Minute) {
+			if !got[m] && r.state[Key{venue, symbol, m}] == 0 {
+				r.state[Key{venue, symbol, m}] = stateEmpty
+			}
+		}
+		r.mu.Unlock()
+		r.restBars.Add(int64(len(bars)))
+		out = append(out, bars...)
+	}
+	return out, errors.Join(errs...)
+}
+
+// write drops bars already written, writes the rest and marks them written
+// only when the sink succeeded, so a failed batch is refilled by a sweep.
+func (r *Runner) write(ctx context.Context, bars []Bar) error {
+	r.mu.Lock()
+	fresh := bars[:0:0]
+	batch := map[Key]bool{}
+	for _, b := range bars {
+		k := b.Key()
+		if r.state[k] == stateWritten || batch[k] {
+			r.duplicates.Add(1)
+			continue
+		}
+		batch[k] = true
+		fresh = append(fresh, b)
+	}
+	r.mu.Unlock()
+	if len(fresh) == 0 {
+		return nil
+	}
+	n, err := r.cfg.Sink.Write(ctx, fresh)
+	if err != nil {
+		r.writeErrors.Add(1)
+		return err
+	}
+	r.written.Add(int64(n))
+	r.mu.Lock()
+	for k := range batch {
+		r.state[k] = stateWritten
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// RunOnce fills every series from REST up to the newest closed bar and
+// writes the result, without opening a websocket.
+func (r *Runner) RunOnce(ctx context.Context) error {
+	if err := r.init(ctx); err != nil {
+		return err
+	}
+	var errs []error
+	for _, venue := range r.venues() {
+		bars, err := r.fill(ctx, venue, 0)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if err := r.write(ctx, bars); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Run streams and fills until ctx ends. Sink errors are logged and the bars
+// are refilled later; only start-up errors are returned.
+func (r *Runner) Run(ctx context.Context) error {
+	if err := r.init(ctx); err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	bars := make(chan Bar, 1024)
+	triggers := map[Venue]chan struct{}{}
+	var wg sync.WaitGroup
+	for _, venue := range r.venues() {
+		trigger := make(chan struct{}, 1)
+		triggers[venue] = trigger
+		poke := func() {
+			select {
+			case trigger <- struct{}{}:
+			default:
+			}
+		}
+		symbols := r.cfg.Symbols[venue]
+		subscribed := make(map[string]bool, len(symbols))
+		for _, s := range symbols {
+			subscribed[s] = true
+		}
+		st := &stream{
+			venue: venue, symbols: symbols, subscribed: subscribed,
+			dial: r.cfg.Dial, now: r.cfg.Now, sleep: r.cfg.Sleep, log: r.cfg.Logger,
+			connected: poke, bars: bars, malformed: func() { r.malformed.Add(1) },
+		}
+		wg.Add(2)
+		go func() { defer wg.Done(); st.run(runCtx) }()
+		go func() {
+			defer wg.Done()
+			r.fillLoop(runCtx, venue, trigger, bars)
+		}()
+	}
+	sweep := time.NewTicker(r.cfg.Sweep)
+	defer sweep.Stop()
+	report := time.NewTicker(5 * time.Minute)
+	defer report.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			cancel()
+			wg.Wait()
+			r.drain(bars)
+			return nil
+		case <-sweep.C:
+			for _, t := range triggers {
+				select {
+				case t <- struct{}{}:
+				default:
+				}
+			}
+		case <-report.C:
+			r.cfg.Logger.Info("binance bars", "stats", r.Stats())
+		case b := <-bars:
+			batch := []Bar{b}
+		more:
+			for len(batch) < insertBatch {
+				select {
+				case b := <-bars:
+					batch = append(batch, b)
+				default:
+					break more
+				}
+			}
+			for _, b := range batch {
+				if b.Source == b.Venue.WSSource() {
+					r.wsBars.Add(1)
+				}
+			}
+			if err := r.write(ctx, batch); err != nil {
+				r.cfg.Logger.Warn("binance bars write failed; minutes will be refilled", "bars", len(batch), "err", err)
+			}
+		}
+	}
+}
+
+func (r *Runner) fillLoop(ctx context.Context, venue Venue, trigger <-chan struct{}, out chan<- Bar) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-trigger:
+		}
+		bars, err := r.fill(ctx, venue, time.Minute)
+		if err != nil && ctx.Err() == nil {
+			r.cfg.Logger.Warn("binance REST fill incomplete", "venue", venue, "err", err)
+			var limited *RateLimitedError
+			if errors.As(err, &limited) {
+				_ = r.cfg.Sleep(ctx, limited.RetryAfter)
+			}
+		}
+		for _, b := range bars {
+			select {
+			case out <- b:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+// drain writes bars still buffered at shutdown under a short deadline.
+func (r *Runner) drain(bars chan Bar) {
+	var rest []Bar
+	for {
+		select {
+		case b := <-bars:
+			rest = append(rest, b)
+			continue
+		default:
+		}
+		break
+	}
+	if len(rest) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.write(ctx, rest); err != nil {
+		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", len(rest), "err", err)
+	}
+}
