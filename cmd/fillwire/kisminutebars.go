@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/krminutews"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/pelletier/go-toml/v2"
 )
 
 // minuteBarSettings are the [kis_book_tape] minute_bars_* keys (hk 7492):
@@ -24,9 +26,43 @@ type minuteBarSettings struct {
 	calendar string
 }
 
-// resolveMinuteBarSettings validates the keys without touching files or the
-// network.
-func resolveMinuteBarSettings(f kisTapeFileConfig) (minuteBarSettings, error) {
+// minuteBarsFileConfig is the minute_bars_* subset of [kis_book_tape],
+// decoded strictly on its own.
+type minuteBarsFileConfig struct {
+	MinuteBars         string `toml:"minute_bars"`
+	MinuteBarsOut      string `toml:"minute_bars_out"`
+	MinuteBarsDSNEnv   string `toml:"minute_bars_dsn_env"`
+	MinuteBarsRole     string `toml:"minute_bars_role"`
+	MinuteBarsCalendar string `toml:"minute_bars_calendar"`
+}
+
+// splitMinuteBarKeys removes every minute_bars key from the tape table and
+// returns them as their own table.
+func splitMinuteBarKeys(table map[string]any) map[string]any {
+	minute := map[string]any{}
+	for key, value := range table {
+		if key == "minute_bars" || strings.HasPrefix(key, "minute_bars_") {
+			minute[key] = value
+			delete(table, key)
+		}
+	}
+	return minute
+}
+
+// resolveMinuteBarSettings decodes and validates the keys without touching
+// files or the network. A wrong type or an unknown minute_bars_* key is an
+// error of the minute writer only.
+func resolveMinuteBarSettings(table map[string]any) (minuteBarSettings, error) {
+	var f minuteBarsFileConfig
+	encoded, err := toml.Marshal(table)
+	if err != nil {
+		return minuteBarSettings{}, errors.New("invalid minute_bars keys")
+	}
+	decoder := toml.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&f); err != nil {
+		return minuteBarSettings{}, errors.New("invalid or unknown minute_bars key (minute_bars, minute_bars_out, minute_bars_dsn_env, minute_bars_role and minute_bars_calendar are strings)")
+	}
 	mode, err := krcandles.ParseMode(strings.TrimSpace(f.MinuteBars))
 	if err != nil {
 		return minuteBarSettings{}, errors.New("minute_bars must be off, dry, shadow or write")

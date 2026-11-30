@@ -121,7 +121,7 @@ func TestReplayEmitsOnlyProvenBars(t *testing.T) {
 		got = append(got, describe(read.Bars[0]))
 	}
 	want := []string{
-		"000660 KRX KRX_REGULAR 00:01Z O50000 H50100 L50000 C50100 V3 val=649200",
+		"000660 KRX KRX_REGULAR 00:01Z O50000 H50100 L50000 C50100 V3 val=150200",
 		"005930 KRX KRX_REGULAR 00:01Z O101 H102 L99 C99 V20 val=2015",
 		"000660 KRX KRX_REGULAR 00:02Z O50200 H50200 L50200 C50200 V1 val=50200",
 		"005930 KRX KRX_REGULAR 00:05Z O103 H104 L103 C104 V3 val=null",
@@ -311,13 +311,18 @@ func TestStaleBusinessDateDropsTheChain(t *testing.T) {
 	}
 }
 
-// A cumulative value that falls inside a bar makes the value unproven, even
-// when it recovers above the predecessor; OHLCV is still written.
+// The value is proven only when every trade raises the cumulative value by
+// exactly price x quantity. A fall, an unreadable value or a rise that
+// disagrees with the trades leaves it NULL; OHLCV is still written.
 func TestValueDecreaseInsideABarIsNull(t *testing.T) {
 	cases := map[string][]string{
 		"fall then recover":     {"900", "1100"},
 		"fall below then equal": {"1000", "950", "1000"},
 		"unreadable inside":     {"1050", "x", "1100"},
+		// Rising, but not by price x quantity (100 x 1): the counter
+		// disagrees with the proven trades.
+		"rise disagrees with the trade": {"1200"},
+		"rises right then too much":     {"1100", "1300"},
 	}
 	for name, values := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -346,10 +351,10 @@ func TestValueDecreaseInsideABarIsNull(t *testing.T) {
 	a, _ := New(Config{Calendar: testCalendar(t), Writer: writer, Clock: func() time.Time { return kstClock("120000") }})
 	a.Handle("H0STCNT0", tradeFrame("005930", "100000", 1, 1, "1000", "20261130"), kstClock("100000"))
 	a.Handle("H0STCNT0", tradeFrame("005930", "100100", 1, 2, "1100", "20261130"), kstClock("100100"))
-	a.Handle("H0STCNT0", tradeFrame("005930", "100130", 1, 3, "1250", "20261130"), kstClock("100130"))
+	a.Handle("H0STCNT0", tradeFrame("005930", "100130", 1, 3, "1200", "20261130"), kstClock("100130"))
 	a.Handle("H0STCNT0", tradeFrame("005930", "100200", 1, 4, "1300", "20261130"), kstClock("100200"))
 	drain(t, a)
-	if len(writer.reads) != 1 || writer.reads[0].Bars[0].Value == nil || *writer.reads[0].Bars[0].Value != "250" {
+	if len(writer.reads) != 1 || writer.reads[0].Bars[0].Value == nil || *writer.reads[0].Bars[0].Value != "200" {
 		t.Fatalf("monotone value: %+v", writer.reads)
 	}
 }

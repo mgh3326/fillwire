@@ -103,7 +103,7 @@ func TestVenuesKRXForAKRXOnlyRun(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Contains(strings.Join(report.Reasons, ","), "one_sided_sessions"); got != oneSided {
+		if got := strings.Contains(strings.Join(report.Reasons, ","), "missing_sessions"); got != oneSided {
 			t.Fatalf("-venues %q: reasons %v", args, report.Reasons)
 		}
 	}

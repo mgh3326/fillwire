@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -439,5 +440,59 @@ func TestAssumeRoleForAGroupMemberLogin(t *testing.T) {
 	_ = assumeRole(context.Background(), quoted, `a"; DROP TABLE t; --`)
 	if quoted.execs[0] != `SET ROLE "a""; DROP TABLE t; --"` {
 		t.Fatalf("role is not quoted as an identifier: %q", quoted.execs[0])
+	}
+}
+
+// stuckDB models a connection that stops answering: every statement blocks
+// until its context ends. Rollback records the context it was given.
+type stuckDB struct {
+	mu              sync.Mutex
+	rollbackHasTime bool
+	rolledBack      bool
+}
+
+func (d *stuckDB) Begin(context.Context) (Tx, error) { return &stuckTx{db: d}, nil }
+
+type stuckTx struct{ db *stuckDB }
+
+func (t *stuckTx) Exec(ctx context.Context, _ string, _ ...any) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+func (t *stuckTx) Commit(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (t *stuckTx) Rollback(ctx context.Context) error {
+	t.db.mu.Lock()
+	defer t.db.mu.Unlock()
+	deadline, ok := ctx.Deadline()
+	t.db.rolledBack = true
+	t.db.rollbackHasTime = ok && ctx.Err() == nil && time.Until(deadline) > 0
+	return nil
+}
+
+// A stalled connection must not hold the caller: the read fails at the
+// client-side deadline and the rollback gets a fresh, bounded deadline.
+func TestStalledConnectionIsBoundedByAClientDeadline(t *testing.T) {
+	db := &stuckDB{}
+	w, _ := NewPGWriter(db, calendar(t), nil)
+	w.timeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	b := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
+	go func() {
+		// The caller's own context never ends, like the poller's.
+		_, err := w.WriteRead(context.Background(), Read{Bars: []marketminute.Bar{b}}, "b")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err %v, want a deadline error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("WriteRead blocked on a stalled connection")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if !db.rolledBack || !db.rollbackHasTime {
+		t.Fatalf("rollback %v with live bounded deadline %v", db.rolledBack, db.rollbackHasTime)
 	}
 }

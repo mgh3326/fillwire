@@ -57,7 +57,25 @@ type PGWriter struct {
 	db       DB
 	calendar *marketminute.Calendar
 	clock    func() time.Time
+	timeout  time.Duration
 }
+
+// Client-side deadlines. statement_timeout runs on the server and cannot
+// bound a connection that stops answering, so every database call carries
+// its own deadline: a stuck connection fails the read (or the lookup) and
+// the caller reports it and goes on, instead of holding the poll pass or
+// the websocket writer's queue.
+const (
+	// DefaultWriteTimeout bounds one read's whole transaction.
+	DefaultWriteTimeout = 20 * time.Second
+	// CleanupTimeout bounds the rollback, on a fresh deadline so a write
+	// that already ran out of time still releases its connection.
+	CleanupTimeout = 5 * time.Second
+	// ConnectTimeout bounds the start-up connection and role check.
+	ConnectTimeout = 15 * time.Second
+	// LookupTimeout bounds the nxt_eligible read.
+	LookupTimeout = 10 * time.Second
+)
 
 // NewPGWriter wires a writer. calendar decides the auction trading day; clock
 // nil takes time.Now.
@@ -71,7 +89,7 @@ func NewPGWriter(db DB, calendar *marketminute.Calendar, clock func() time.Time)
 	if clock == nil {
 		clock = time.Now
 	}
-	return &PGWriter{db: db, calendar: calendar, clock: clock}, nil
+	return &PGWriter{db: db, calendar: calendar, clock: clock, timeout: DefaultWriteTimeout}, nil
 }
 
 // WriteRead implements Writer. retrieved_at is read once per read, after the
@@ -89,13 +107,18 @@ func (w *PGWriter) WriteRead(ctx context.Context, read Read, batchID string) (re
 		window, revise = AuctionWindowAt(read.ObservedBefore, w.calendar)
 	}
 	retrieved := w.clock().UTC()
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, w.timeout)
+	defer cancel()
 	tx, err := w.db.Begin(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("krcandles: begin: %w", err)
 	}
 	defer func() {
 		if err != nil {
-			_ = tx.Rollback(context.WithoutCancel(ctx))
+			cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(parent), CleanupTimeout)
+			_ = tx.Rollback(cleanup)
+			cancelCleanup()
 		}
 	}()
 	for _, bar := range read.Bars {
@@ -210,7 +233,9 @@ func OpenPool(ctx context.Context, dsn, role string) (*Pool, error) {
 	}
 	// Open one connection now so a wrong role or an unreachable database is
 	// reported at start, not at the first write.
-	if err := pool.Ping(ctx); err != nil {
+	pingCtx, cancelPing := context.WithTimeout(ctx, ConnectTimeout)
+	defer cancelPing()
+	if err := pool.Ping(pingCtx); err != nil {
 		pool.Close()
 		if errors.Is(err, ErrRole) {
 			return nil, err
@@ -266,7 +291,9 @@ func (p *Pool) NXTEligible(ctx context.Context, symbols []string) (map[string]bo
 	if len(symbols) == 0 {
 		return out, nil
 	}
-	found, err := p.QueryStrings(ctx, NXTEligibleSQL, symbols)
+	lookupCtx, cancel := context.WithTimeout(ctx, LookupTimeout)
+	defer cancel()
+	found, err := p.QueryStrings(lookupCtx, NXTEligibleSQL, symbols)
 	if err != nil {
 		return nil, errors.New("krcandles: nxt_eligible read failed")
 	}

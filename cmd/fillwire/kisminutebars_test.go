@@ -44,6 +44,10 @@ func TestMinuteBarsSettings(t *testing.T) {
 		{"minute_bars = \"write\"\nminute_bars_calendar = \"/c\"\n", "minute_bars_dsn_env"},
 		{"minute_bars = \"write\"\nminute_bars_dsn_env = \"FILLWIRE_TEST_EMPTY\"\nminute_bars_calendar = \"/c\"\n", "unset"},
 		{"minute_bars_out = \"/x\"\n", "need minute_bars"},
+		// Wrong types and unknown minute keys disable only the writer.
+		{"minute_bars = true\n", "invalid or unknown minute_bars key"},
+		{"minute_bars = \"dry\"\nminute_bars_calendar = 7\n", "invalid or unknown minute_bars key"},
+		{"minute_bars_typo = \"x\"\n", "invalid or unknown minute_bars key"},
 	}
 	for _, tc := range cases {
 		settings := resolveKisTapeSettings(minuteBarsConfig(t, "/tmp/targets.json", tc.extra))

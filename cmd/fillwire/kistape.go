@@ -43,13 +43,6 @@ type kisTapeFileConfig struct {
 	RedisMirror       bool   `toml:"redis_mirror"`
 	MaxLen            int64  `toml:"max_len"`
 	Buffer            int    `toml:"buffer"`
-
-	// hk 7492 websocket minute bars (default off; see kisminutebars.go).
-	MinuteBars         string `toml:"minute_bars"`
-	MinuteBarsOut      string `toml:"minute_bars_out"`
-	MinuteBarsDSNEnv   string `toml:"minute_bars_dsn_env"`
-	MinuteBarsRole     string `toml:"minute_bars_role"`
-	MinuteBarsCalendar string `toml:"minute_bars_calendar"`
 }
 
 // kisTapeSettings is the resolved book-and-trade recorder. When err is set
@@ -101,6 +94,10 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	default:
 		return reject("enabled must be true or false")
 	}
+	// The optional minute writer's keys are split off and decoded on their
+	// own (kisminutebars.go), so even a wrongly typed minute_bars key only
+	// turns the minute writer off; the recorder's keys stay strict.
+	minuteTable := splitMinuteBarKeys(table)
 	encoded, err := toml.Marshal(table)
 	if err != nil {
 		return reject("invalid [kis_book_tape] table")
@@ -156,7 +153,7 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	if settings.buffer <= 0 {
 		return reject("buffer must be positive")
 	}
-	minuteBars, err := resolveMinuteBarSettings(f)
+	minuteBars, err := resolveMinuteBarSettings(minuteTable)
 	if err != nil {
 		settings.minuteBarsErr = errors.New("kis_book_tape: " + err.Error())
 		settings.minuteBars = minuteBarSettings{mode: krcandles.ModeOff}

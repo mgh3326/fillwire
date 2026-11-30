@@ -380,11 +380,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			krReport, _ := json.Marshal(struct {
-				Mode    krcandles.Mode   `json:"mode"`
-				Targets *krTargetsReport `json:"targets,omitempty"`
-				Result  krcandles.Result `json:"result"`
-			}{krMode, krTargets, kr.sink.Result()})
+				Mode     krcandles.Mode   `json:"mode"`
+				Targets  *krTargetsReport `json:"targets,omitempty"`
+				Result   krcandles.Result `json:"result"`
+				Failures int              `json:"failed_reads"`
+			}{krMode, krTargets, kr.sink.Result(), kr.sink.Failures()})
 			logger.Info("market-tap kr writer", "report", string(krReport))
+			// A one-shot run that did not write every read must not look
+			// successful; a continuous run retries them on its next poll.
+			if failed := kr.sink.Failures(); opts.once && failed > 0 {
+				fmt.Fprintf(stderr, "market-tap: %d KR reads were not written to %s\n", failed, krcandles.Table)
+				return 1
+			}
 		}
 		if writer.sink != nil {
 			written, err := writer.sink.StartBatch(time.Now())
