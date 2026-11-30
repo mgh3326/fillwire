@@ -77,6 +77,17 @@ type FetchResult struct {
 	Err         error
 }
 
+// ReadSink receives every closed bar of one target read, before the
+// watermark dedup that keeps the JSONL and Redis sinks from repeating rows,
+// together with the instant observed BEFORE the request went out. A database
+// writer needs both: re-read bars are what ON CONFLICT DO NOTHING and the KRX
+// auction revision rule are about. An error is recorded for that target only
+// (class from an error that has a Class() string method, else write_failed),
+// the way one symbol x venue failure never stops auto_trader's run.
+type ReadSink interface {
+	WriteRead(ctx context.Context, target Target, observedBefore time.Time, bars []Bar) error
+}
+
 // Reader performs exactly one minute-chart GET for a target.
 type Reader interface {
 	Fetch(context.Context, Target) FetchResult
@@ -122,10 +133,13 @@ type DayMarketReport struct {
 
 // Config wires one poll run.
 type Config struct {
-	Targets    []Target
-	Reader     Reader
-	Limiter    *ratebudget.Limiter
-	Sink       Sink
+	Targets []Target
+	Reader  Reader
+	Limiter *ratebudget.Limiter
+	Sink    Sink
+	// Reads, when set, receives each target's closed bars per read. Sink may
+	// be nil when Reads is set.
+	Reads      ReadSink
 	Calendar   *Calendar
 	Provider   string
 	AccountRef string
@@ -177,7 +191,7 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.Limiter == nil {
 		return nil, fmt.Errorf("%w: ratebudget limiter is required", ErrConfig)
 	}
-	if config.Sink == nil {
+	if config.Sink == nil && config.Reads == nil {
 		return nil, ErrNoSink
 	}
 	if config.Calendar == nil {
@@ -213,29 +227,46 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.DayMarketBudget < 0 {
 		return nil, fmt.Errorf("%w: day-market budget must not be negative", ErrConfig)
 	}
+	poller := &Poller{config: config, written: make(map[string]time.Time)}
+	if err := poller.SetTargets(config.Targets); err != nil {
+		return nil, err
+	}
+	return poller, nil
+}
+
+// SetTargets replaces the target list between runs (a refreshed auto_trader
+// target set). The list is validated as in NewPoller; on error the previous
+// list stays. Watermarks of targets that remain are kept.
+func (p *Poller) SetTargets(targets []Target) error {
 	var dayTargets []Target
-	for _, target := range config.Targets {
+	for _, target := range targets {
 		if err := target.validate(); err != nil {
-			return nil, err
+			return err
 		}
 		if isDayVenue(target.Venue) {
-			return nil, fmt.Errorf("%w: day-market venue %q is derived by the US day-market source and must not be listed", ErrConfig, target.Venue)
+			return fmt.Errorf("%w: day-market venue %q is derived by the US day-market source and must not be listed", ErrConfig, target.Venue)
 		}
-		if venue, ok := dayVenueOf[target.Venue]; ok && config.USDayMarket {
+		if venue, ok := dayVenueOf[target.Venue]; ok && p.config.USDayMarket {
 			dayTargets = append(dayTargets, Target{Market: target.Market, Symbol: target.Symbol, Venue: venue})
 		}
 	}
 	endpoints := make(map[string]string, 6)
-	for _, targets := range [][]Target{config.Targets, dayTargets} {
-		for _, target := range targets {
+	for _, list := range [][]Target{targets, dayTargets} {
+		for _, target := range list {
 			name, err := Endpoint(target.Venue)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			endpoints[target.Venue] = name
 		}
 	}
-	return &Poller{config: config, endpoint: endpoints, written: make(map[string]time.Time), dayTargets: dayTargets}, nil
+	p.config.Targets = targets
+	p.endpoint = endpoints
+	p.dayTargets = dayTargets
+	if len(dayTargets) == 0 || p.dayProbe >= len(dayTargets) {
+		p.dayProbe = 0
+	}
+	return nil
 }
 
 // Key is the ratebudget key for a target.
@@ -245,6 +276,7 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 
 type jobResult struct {
 	bars           []Bar
+	observedBefore time.Time
 	skippedForming int
 	skippedInvalid int
 	nullValue      int
@@ -325,6 +357,15 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
+		if p.config.Reads != nil && len(result.bars) > 0 {
+			if err := p.config.Reads.WriteRead(ctx, target, result.observedBefore, result.bars); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(err)})
+				continue
+			}
+		}
 		fresh := p.freshBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)
 		if err := p.write(ctx, fresh); err != nil {
@@ -355,11 +396,24 @@ func (p *Poller) freshBars(target Target, bars []Bar) []Bar {
 	return fresh
 }
 
+// readSinkClass names a ReadSink failure by a closed word: the error's own
+// Class() when it has one, else write_failed. The message is never reported.
+func readSinkClass(err error) string {
+	var classed interface{ Class() string }
+	if errors.As(err, &classed) {
+		return classed.Class()
+	}
+	return "write_failed"
+}
+
 func targetKey(target Target) string {
 	return target.Market + "|" + target.Venue + "|" + target.Symbol
 }
 
 func (p *Poller) write(ctx context.Context, bars []Bar) error {
+	if p.config.Sink == nil {
+		return nil
+	}
 	for _, bar := range bars {
 		if err := p.config.Sink.Write(ctx, bar); err != nil {
 			return err
@@ -494,6 +548,7 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 	}
 	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
 	result.bars = frame.Bars
+	result.observedBefore = observedBefore
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid
 	result.nullValue = frame.NullValue
