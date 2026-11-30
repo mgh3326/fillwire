@@ -24,8 +24,8 @@ var forbiddenDeps = []string{
 	"github.com/mgh3326/fillwire/internal/gatewayd",
 	"github.com/mgh3326/fillwire/internal/reader",
 	"github.com/mgh3326/fillwire/internal/sink",
-	"github.com/mgh3326/go-kis/kis/domestic",
-	"github.com/mgh3326/go-kis/kis/overseas",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/domestic",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/overseas",
 }
 
 // orderText matches KIS order REST paths and order transaction IDs of every
@@ -151,7 +151,7 @@ func TestLaneUsesNoDialingAPI(t *testing.T) {
 			if strings.Contains(path, "websocket") {
 				t.Errorf("%s imports %s", name, path)
 			}
-			if path == "github.com/mgh3326/go-kis/kis/ws" && imported.Name != nil {
+			if path == "github.com/mgh3326/fillwire/internal/gokis/kis/ws" && imported.Name != nil {
 				t.Errorf("%s renames the ws import; the check reads the name ws", name)
 			}
 		}

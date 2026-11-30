@@ -103,8 +103,8 @@ var forbiddenDeps = []string{
 	"github.com/mgh3326/fillwire/internal/alpaca",
 	"github.com/mgh3326/fillwire/internal/kiwoomws",
 	"github.com/mgh3326/fillwire/internal/nhplugws",
-	"github.com/mgh3326/go-kis/kis/domestic",
-	"github.com/mgh3326/go-kis/kis/overseas",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/domestic",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/overseas",
 }
 
 func TestImportClosureStaysReadOnly(t *testing.T) {

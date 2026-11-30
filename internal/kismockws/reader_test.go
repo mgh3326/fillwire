@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/recording"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 type unusedApproval struct{}

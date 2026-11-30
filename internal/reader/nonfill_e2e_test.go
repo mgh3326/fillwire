@@ -13,11 +13,11 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/decode"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	fillreader "github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/sink"
 	"github.com/mgh3326/fillwire/internal/stream"
 	"github.com/mgh3326/fillwire/internal/testutil"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 // h0stcni0 renders a real-shape 26-field H0STCNI0 frame. The order is for 5

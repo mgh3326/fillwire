@@ -3,7 +3,7 @@ package decode
 import (
 	"strings"
 
-	"github.com/mgh3326/go-kis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 )
 
 // Field indices of a decrypted KIS domestic execution notice (H0STCNI0 live,

@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/recording"
 	"github.com/mgh3326/fillwire/internal/testutil"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 // The fixture frames below are synthetic: their field layout matches the

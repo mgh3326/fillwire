@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 // errSilent is an unsubscribe that got no ACK on a live socket.
