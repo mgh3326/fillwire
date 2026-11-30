@@ -251,3 +251,14 @@ func TestRESTRowsWithNullZeroOrOffMinuteOpensAreUntimed(t *testing.T) {
 		t.Fatalf("%+v %v", page, err)
 	}
 }
+
+func TestRESTTopLevelNullIsNotAnEmptyPage(t *testing.T) {
+	for _, raw := range []string{"null", "{}", `"x"`} {
+		if _, err := ParseRESTKlines(Spot, "BTCUSDT", []byte(raw), time.Now()); !errors.Is(err, ErrFrame) {
+			t.Errorf("%s: err %v", raw, err)
+		}
+	}
+	if page, err := ParseRESTKlines(Spot, "BTCUSDT", []byte("[]"), time.Now()); err != nil || page.Rows != 0 {
+		t.Errorf("[]: %+v %v", page, err)
+	}
+}

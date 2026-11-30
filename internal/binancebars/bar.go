@@ -199,8 +199,10 @@ type RESTPage struct {
 // left absent (hk 7488 writer contract) and a malformed row is skipped; both
 // still advance Next so one bad row cannot stop recovery of later minutes.
 func ParseRESTKlines(venue Venue, symbol string, raw []byte, observedBefore time.Time) (RESTPage, error) {
+	// A top-level null (or anything but an array) is not an empty page:
+	// it would otherwise read as "no klines" and mark every minute empty.
 	var members []json.RawMessage
-	if err := json.Unmarshal(raw, &members); err != nil {
+	if err := json.Unmarshal(raw, &members); err != nil || members == nil {
 		return RESTPage{}, fmt.Errorf("%w: klines json", ErrFrame)
 	}
 	page := RESTPage{Rows: len(members)}

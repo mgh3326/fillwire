@@ -44,6 +44,10 @@ const (
 	stateWritten minuteState = iota + 1
 	// stateEmpty is a minute REST answered without a kline.
 	stateEmpty
+	// statePending is a traded bar this process holds but the sink has not
+	// acknowledged. It is never resolved by a later REST omission: the bar
+	// is kept in pendingBars and written again until the sink accepts it.
+	statePending
 )
 
 // Stats are cumulative counters of one run.
@@ -59,6 +63,8 @@ type Runner struct {
 	mu       sync.Mutex
 	frontier map[series]time.Time
 	state    map[Key]minuteState
+	// pendingBars holds the bars of statePending minutes.
+	pendingBars map[Key]Bar
 	// pinned, when set, fixes the fill window [pinFrom, pinTo) for RunOnce
 	// so a retry pass cannot slide past a minute the first pass missed.
 	pinned         bool
@@ -106,7 +112,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Runner{cfg: cfg, frontier: map[series]time.Time{}, state: map[Key]minuteState{}}, nil
+	return &Runner{cfg: cfg, frontier: map[series]time.Time{}, state: map[Key]minuteState{}, pendingBars: map[Key]Bar{}}, nil
 }
 
 // Stats returns the counters so far.
@@ -164,6 +170,10 @@ func (r *Runner) init(ctx context.Context) error {
 	return nil
 }
 
+// resolved reports whether a minute needs no more work: written, stored or
+// confirmed absent. A pending (fetched, unacknowledged) minute is not.
+func resolved(st minuteState) bool { return st == stateWritten || st == stateEmpty }
+
 // advance moves a series' frontier over minutes already written or known
 // empty and prunes state well behind it. Callers hold r.mu.
 func (r *Runner) advance(s series) time.Time {
@@ -171,13 +181,13 @@ func (r *Runner) advance(s series) time.Time {
 	if floor := r.floor(); f.Before(floor) {
 		f = floor
 	}
-	for r.state[Key{s.venue, s.symbol, f}] != 0 {
+	for resolved(r.state[Key{s.venue, s.symbol, f}]) {
 		f = f.Add(time.Minute)
 	}
 	r.frontier[s] = f
 	horizon := f.Add(-3 * time.Hour)
 	for k := range r.state {
-		if k.Venue == s.venue && k.Symbol == s.symbol && k.Time.Before(horizon) {
+		if k.Venue == s.venue && k.Symbol == s.symbol && k.Time.Before(horizon) && r.state[k] != statePending {
 			delete(r.state, k)
 		}
 	}
@@ -210,6 +220,17 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 				got[b.OpenTime] = true
 			}
 			r.mu.Lock()
+			// A fetched traded bar is held as pending until the sink
+			// acknowledges it, so a later response that omits the minute
+			// cannot turn it into "empty".
+			for _, b := range res.Bars {
+				if r.state[b.Key()] != stateWritten {
+					r.state[b.Key()] = statePending
+					if _, held := r.pendingBars[b.Key()]; !held {
+						r.pendingBars[b.Key()] = b
+					}
+				}
+			}
 			for _, m := range res.Retry {
 				got[m] = true
 				// REST now has a row here, so an earlier "empty" answer is
@@ -254,7 +275,9 @@ func (r *Runner) fill(ctx context.Context, venue Venue, slack time.Duration) ([]
 }
 
 // write drops bars already written, writes the rest and marks them written
-// only when the sink succeeded, so a failed batch is refilled by a sweep.
+// only when the sink succeeded. On failure they stay pending, with their
+// bars held, so a later pass or sweep writes them again; no REST answer can
+// resolve them meanwhile.
 func (r *Runner) write(ctx context.Context, bars []Bar) error {
 	r.mu.Lock()
 	fresh := bars[:0:0]
@@ -273,17 +296,45 @@ func (r *Runner) write(ctx context.Context, bars []Bar) error {
 		return nil
 	}
 	n, err := r.cfg.Sink.Write(ctx, fresh)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err != nil {
 		r.writeErrors.Add(1)
+		for _, b := range fresh {
+			r.state[b.Key()] = statePending
+			if _, held := r.pendingBars[b.Key()]; !held {
+				r.pendingBars[b.Key()] = b
+			}
+		}
 		return err
 	}
 	r.written.Add(int64(n))
-	r.mu.Lock()
 	for k := range batch {
 		r.state[k] = stateWritten
+		delete(r.pendingBars, k)
 	}
-	r.mu.Unlock()
 	return nil
+}
+
+// heldBars returns the bars still waiting for a sink acknowledgement.
+func (r *Runner) heldBars() []Bar {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Bar, 0, len(r.pendingBars))
+	for _, b := range r.pendingBars {
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Venue != b.Venue {
+			return a.Venue < b.Venue
+		}
+		if a.Symbol != b.Symbol {
+			return a.Symbol < b.Symbol
+		}
+		return a.OpenTime.Before(b.OpenTime)
+	})
+	return out
 }
 
 // ErrIncompleteFill marks a fill that left minutes unresolved (malformed or
@@ -309,13 +360,14 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	for attempt := 0; attempt < onceAttempts; attempt++ {
 		errs = errs[:0]
 		for _, venue := range r.venues() {
-			bars, err := r.fill(ctx, venue, 0)
-			if err != nil {
+			if _, err := r.fill(ctx, venue, 0); err != nil {
 				errs = append(errs, err)
 			}
-			if err := r.write(ctx, bars); err != nil {
-				errs = append(errs, err)
-			}
+		}
+		// Everything fetched is held until written: this pass writes the
+		// bars just read and retries every earlier failed write.
+		if err := r.write(ctx, r.heldBars()); err != nil {
+			errs = append(errs, err)
 		}
 		if len(r.unresolved()) == 0 || ctx.Err() != nil {
 			break
@@ -349,7 +401,7 @@ func (r *Runner) unresolved() []string {
 				}
 			}
 			for m := start; m.Before(r.pinTo); m = m.Add(time.Minute) {
-				if r.state[Key{venue, symbol, m}] == 0 {
+				if !resolved(r.state[Key{venue, symbol, m}]) {
 					if runFrom.IsZero() {
 						runFrom = m
 					}
@@ -414,6 +466,18 @@ func (r *Runner) Run(ctx context.Context) error {
 			wg.Wait()
 			return r.drain(pending, bars)
 		case <-sweep.C:
+			// Retry bars whose write failed; they stay pending until the
+			// sink accepts them.
+			if held := r.heldBars(); len(held) > 0 {
+				if err := r.write(ctx, held); err != nil {
+					if errors.Is(err, ErrSinkFatal) {
+						cancel()
+						wg.Wait()
+						return err
+					}
+					r.cfg.Logger.Warn("binance bars retry write failed; still held", "bars", len(held), "err", err)
+				}
+			}
 			for _, t := range triggers {
 				select {
 				case t <- struct{}{}:

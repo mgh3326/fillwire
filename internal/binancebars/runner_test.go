@@ -567,3 +567,48 @@ func TestShutdownDrainsTheInterruptedBatch(t *testing.T) {
 		t.Fatal("the interrupted batch was dropped at shutdown")
 	}
 }
+
+// A traded bar whose write failed is held, not dropped: a later REST answer
+// that omits it (an empty array, or a top-level null) cannot resolve the
+// minute. -once writes it on the next pass, or reports it if the sink keeps
+// failing (the two high findings on 31ab2e9).
+func TestFetchedBarIsHeldUntilTheSinkAcknowledgesIt(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 1, 30, 0, time.UTC)
+	m := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		later     string // REST body after the first answer
+		sinkFails int
+		wantErr   bool
+	}{
+		{"omitted then written", "[]", 1, false},
+		{"null then written", "null", 1, false},
+		{"omitted, sink keeps failing", "[]", 99, true},
+		{"null, sink keeps failing", "null", 99, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &klineServer{}
+			srv.after = func() { srv.fixed = []byte(tc.later) } // runs under srv.mu
+			sink := &memSink{fail: tc.sinkFails}
+			r, err := NewRunner(Config{
+				Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink,
+				REST:     map[Venue]*RESTClient{Spot: newTestREST(t, Spot, srv, fixedClock(now))},
+				Backfill: 90 * time.Second, Now: fixedClock(now), // window = 12:00 only
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = r.RunOnce(t.Context())
+			written := keysOf(sink.snapshot())[Key{Spot, "BTCUSDT", m}]
+			if tc.wantErr {
+				if !errors.Is(err, ErrIncompleteFill) || !strings.Contains(err.Error(), "spot BTCUSDT 2026-11-30T12:00:00Z..2026-11-30T12:00:00Z") || written != 0 {
+					t.Fatalf("err %v written %d; want the held 12:00 reported", err, written)
+				}
+				return
+			}
+			if err != nil || written != 1 {
+				t.Fatalf("err %v written %d; want 12:00 written from the held bar", err, written)
+			}
+		})
+	}
+}
