@@ -11,7 +11,13 @@
 // -us-day-market adds the KIS US day-market (주간거래) minute source, rows
 // labelled US_DAY (hk 6347; see internal/marketminute/daymarket.go).
 //
-// The command and that source are each off by default. noorder_test.go fails if
+// -db-writer (hk 7493) adds the research.us_candles_1m writer for the US
+// bars: dry, shadow (JSONL) or write (direct INSERT through the
+// at_marketdata_writer DSN). -targets-url reads auto_trader's targets API
+// (market=us) every poll instead of a static -targets file. "market-tap
+// compare" compares the writer's rows to the Python collector's.
+//
+// The command and each of those sources are off by default. noorder_test.go fails if
 // an order package, an order transaction or the go-kis broker client is linked
 // in.
 package markettapcmd
@@ -35,11 +41,12 @@ import (
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/tokenfetch"
+	"github.com/mgh3326/fillwire/internal/usminute"
 	"github.com/redis/go-redis/v9"
 )
 
 const (
-	usage = "usage: market-tap -enabled -targets FILE -calendar FILE (-out FILE | -redis URL) [options]\n"
+	usage = "usage: market-tap -enabled (-targets FILE | -targets-url URL) -calendar FILE (-out FILE | -redis URL | -db-writer MODE) [options]\n       market-tap compare -shadow FILE [-db-dsn-env NAME] [-python FILE] [-from RFC3339 -to RFC3339]\n"
 	// ExitConfiguration matches fillwire's configuration refusal.
 	ExitConfiguration = 78
 )
@@ -71,6 +78,16 @@ type options struct {
 	endpointRate  float64
 	endpointBurst int
 	researchShare float64
+
+	dbWriter     string
+	dbShadowOut  string
+	dbDSNEnv     string
+	dbRole       string
+	targetsURL   string
+	targetsToken string
+	targetsHdr   string
+	usVenues     string
+	usVenuesDB   bool
 }
 
 func parseFlags(args []string) (*options, error) {
@@ -102,6 +119,15 @@ func parseFlags(args []string) (*options, error) {
 	flags.Float64Var(&opts.endpointRate, "endpoint-rate", 20, "per-endpoint requests per second")
 	flags.IntVar(&opts.endpointBurst, "endpoint-burst", 20, "per-endpoint bucket capacity")
 	flags.Float64Var(&opts.researchShare, "research-share", 0.25, "fixed share of the provider bucket this process may use")
+	flags.StringVar(&opts.dbWriter, "db-writer", "off", "research.us_candles_1m writer: off, dry, shadow or write (default off)")
+	flags.StringVar(&opts.dbShadowOut, "db-shadow-out", "", "JSONL file of the rows the writer would insert (required for shadow, optional for write)")
+	flags.StringVar(&opts.dbDSNEnv, "db-dsn-env", "FILLWIRE_MARKETDATA_DSN", "environment variable holding the market-data writer DSN")
+	flags.StringVar(&opts.dbRole, "db-role", usminute.DefaultRole, "database role the DSN must connect as")
+	flags.StringVar(&opts.targetsURL, "targets-url", "", "auto_trader research-minutes targets URL, read with market=us every poll (instead of -targets)")
+	flags.StringVar(&opts.targetsToken, "targets-token-env", "", "environment variable holding the research-minutes ingest token for -targets-url")
+	flags.StringVar(&opts.targetsHdr, "targets-token-header", usminute.DefaultTargetsTokenHeader, "header carrying the -targets-url token")
+	flags.StringVar(&opts.usVenues, "us-venues", "", "JSON {symbol: NASD|NYSE|AMEX} exported from us_symbol_universe, for -targets-url")
+	flags.BoolVar(&opts.usVenuesDB, "us-venues-db", false, "resolve -targets-url venues from us_symbol_universe through the -db-dsn-env DSN")
 	if err := flags.Parse(args); err != nil {
 		return nil, err
 	}
@@ -109,6 +135,9 @@ func parseFlags(args []string) (*options, error) {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "compare" {
+		return runCompare(args[1:], stdout, stderr)
+	}
 	opts, err := parseFlags(args)
 	if err != nil {
 		fmt.Fprint(stderr, usage)
@@ -118,9 +147,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "market-tap: disabled (default off); nothing polled")
 		return 0
 	}
-	if opts.targets == "" || opts.calendar == "" || (opts.out == "" && opts.redisURL == "") {
+	writerMode, err := usminute.ParseMode(opts.dbWriter)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return 2
+	}
+	if (opts.targets == "") == (opts.targetsURL == "") || opts.calendar == "" ||
+		(opts.out == "" && opts.redisURL == "" && writerMode == usminute.ModeOff) {
 		fmt.Fprint(stderr, usage)
 		return 2
+	}
+	if code := checkWriterFlags(opts, writerMode, stderr); code != 0 {
+		return code
 	}
 	if opts.interval <= 0 || opts.workers <= 0 {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
@@ -141,10 +179,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 
-	targets, err := loadTargets(opts.targets)
-	if err != nil {
-		fmt.Fprintf(stderr, "market-tap: %v\n", err)
-		return ExitConfiguration
+	var targets []marketminute.Target
+	if opts.targets != "" {
+		targets, err = loadTargets(opts.targets)
+		if err != nil {
+			fmt.Fprintf(stderr, "market-tap: %v\n", err)
+			return ExitConfiguration
+		}
 	}
 	calendarData, err := os.ReadFile(opts.calendar)
 	if err != nil {
@@ -184,12 +225,25 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+
 	sink, flush, closeSink, err := newSink(opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap: %v\n", err)
 		return ExitConfiguration
 	}
 	defer closeSink()
+	writer, closeWriter, err := newWriter(ctx, opts, writerMode, logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
+	}
+	defer closeWriter()
+	if writer.sink != nil {
+		sink = append(sink, writer.sink)
+	}
 	poller, err := marketminute.NewPoller(marketminute.Config{
 		Targets:    targets,
 		Reader:     client,
@@ -210,10 +264,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	for {
+		if opts.targetsURL != "" {
+			if err := writer.refreshTargets(ctx, poller); err != nil {
+				// The previous list stays; a first failure polls nothing.
+				logger.Warn("market-tap targets refresh failed", "error", err.Error())
+			}
+		}
 		report, err := poller.Run(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(stderr, "market-tap: poll failed: %v\n", err)
@@ -225,6 +282,15 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 		encoded, _ := json.Marshal(report)
 		logger.Info("market-tap poll", "report", string(encoded))
+		if writer.sink != nil {
+			written, err := writer.sink.StartBatch(time.Now())
+			if err != nil {
+				fmt.Fprintf(stderr, "market-tap: %v\n", err)
+				return 1
+			}
+			encoded, _ := json.Marshal(written)
+			logger.Info("market-tap us_candles_1m", "report", string(encoded))
+		}
 		if opts.once || errors.Is(err, context.Canceled) {
 			return 0
 		}
@@ -278,7 +344,7 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 	})
 }
 
-func newSink(opts *options) (marketminute.Sink, func() error, func(), error) {
+func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error) {
 	var sinks marketminute.MultiSink
 	var jsonl *marketminute.JSONLSink
 	var file *os.File

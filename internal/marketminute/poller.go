@@ -213,29 +213,60 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.DayMarketBudget < 0 {
 		return nil, fmt.Errorf("%w: day-market budget must not be negative", ErrConfig)
 	}
+	dayTargets, endpoints, err := planTargets(config.Targets, config.USDayMarket)
+	if err != nil {
+		return nil, err
+	}
+	return &Poller{config: config, endpoint: endpoints, written: make(map[string]time.Time), dayTargets: dayTargets}, nil
+}
+
+// planTargets validates a listed target set and derives its day-market
+// targets and ratebudget endpoints.
+func planTargets(targets []Target, usDayMarket bool) ([]Target, map[string]string, error) {
 	var dayTargets []Target
-	for _, target := range config.Targets {
+	for _, target := range targets {
 		if err := target.validate(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if isDayVenue(target.Venue) {
-			return nil, fmt.Errorf("%w: day-market venue %q is derived by the US day-market source and must not be listed", ErrConfig, target.Venue)
+			return nil, nil, fmt.Errorf("%w: day-market venue %q is derived by the US day-market source and must not be listed", ErrConfig, target.Venue)
 		}
-		if venue, ok := dayVenueOf[target.Venue]; ok && config.USDayMarket {
+		if venue, ok := dayVenueOf[target.Venue]; ok && usDayMarket {
 			dayTargets = append(dayTargets, Target{Market: target.Market, Symbol: target.Symbol, Venue: venue})
 		}
 	}
 	endpoints := make(map[string]string, 6)
-	for _, targets := range [][]Target{config.Targets, dayTargets} {
-		for _, target := range targets {
+	for _, list := range [][]Target{targets, dayTargets} {
+		for _, target := range list {
 			name, err := Endpoint(target.Venue)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			endpoints[target.Venue] = name
 		}
 	}
-	return &Poller{config: config, endpoint: endpoints, written: make(map[string]time.Time), dayTargets: dayTargets}, nil
+	return dayTargets, endpoints, nil
+}
+
+// SetTargets replaces the listed targets between runs, for a target list that
+// is re-read every poll (auto_trader's targets API). The per-target watermarks
+// are kept, so a target that stays listed does not re-emit rows it already
+// wrote. An invalid list is refused and the current one stays. It must not be
+// called while Run is in progress.
+func (p *Poller) SetTargets(targets []Target) error {
+	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
+	if err != nil {
+		return err
+	}
+	p.config.Targets = append([]Target(nil), targets...)
+	p.endpoint = endpoints
+	p.dayTargets = dayTargets
+	if len(dayTargets) == 0 {
+		p.dayProbe = 0
+	} else {
+		p.dayProbe %= len(dayTargets)
+	}
+	return nil
 }
 
 // Key is the ratebudget key for a target.
@@ -492,7 +523,11 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		result.empty = true
 		return result
 	}
+	receivedAt := p.config.Clock()
 	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
+	for index := range frame.Bars {
+		frame.Bars[index].ReceivedAt = receivedAt
+	}
 	result.bars = frame.Bars
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid

@@ -1,0 +1,286 @@
+package markettapcmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/usminute"
+)
+
+// checkWriterFlags refuses writer and targets-API flag combinations that would
+// do something other than what was asked.
+func checkWriterFlags(opts *options, mode usminute.Mode, stderr io.Writer) int {
+	refuse := func(message string) int {
+		fmt.Fprintf(stderr, "market-tap: %s\n", message)
+		return 2
+	}
+	switch mode {
+	case usminute.ModeShadow:
+		if opts.dbShadowOut == "" {
+			return refuse("-db-writer shadow needs -db-shadow-out")
+		}
+	case usminute.ModeOff, usminute.ModeDry:
+		if opts.dbShadowOut != "" {
+			return refuse("-db-shadow-out applies only to -db-writer shadow or write")
+		}
+	}
+	if opts.targetsURL == "" {
+		if opts.targetsToken != "" || opts.usVenues != "" || opts.usVenuesDB {
+			return refuse("-targets-token-env, -us-venues and -us-venues-db apply only with -targets-url")
+		}
+		return 0
+	}
+	if opts.targetsToken == "" {
+		return refuse("-targets-url needs -targets-token-env (the research-minutes ingest token's variable)")
+	}
+	if (opts.usVenues == "") == !opts.usVenuesDB {
+		return refuse("-targets-url needs exactly one of -us-venues or -us-venues-db")
+	}
+	if err := usminute.ValidateTargetsURL(opts.targetsURL); err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
+	}
+	return 0
+}
+
+// writerRuntime holds the writer sink and the targets-API reader.
+type writerRuntime struct {
+	sink     *usminute.Sink
+	resolver usminute.VenueResolver
+	opts     *options
+	logger   *slog.Logger
+	http     *http.Client
+}
+
+// newWriter opens what the flags ask for: a database pool when the mode is
+// write or venues come from us_symbol_universe, the shadow file, and the
+// venue resolver. Off mode with no targets URL opens nothing.
+func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *slog.Logger) (*writerRuntime, func(), error) {
+	runtime := &writerRuntime{opts: opts, logger: logger}
+	var closers []func()
+	closeAll := func() {
+		for index := len(closers) - 1; index >= 0; index-- {
+			closers[index]()
+		}
+	}
+	fail := func(err error) (*writerRuntime, func(), error) {
+		closeAll()
+		return nil, func() {}, err
+	}
+	var store *usminute.PGStore
+	var pool *pgxpool.Pool
+	if mode == usminute.ModeWrite || opts.usVenuesDB {
+		dsn := os.Getenv(opts.dbDSNEnv)
+		if dsn == "" {
+			return fail(fmt.Errorf("database DSN variable %s is unset", opts.dbDSNEnv))
+		}
+		connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		opened, openedPool, err := usminute.OpenPGStore(connectCtx, dsn, opts.dbRole)
+		cancel()
+		if err != nil {
+			return fail(err)
+		}
+		store, pool = opened, openedPool
+		closers = append(closers, pool.Close)
+	}
+	if mode != usminute.ModeOff {
+		var shadow io.Writer
+		if opts.dbShadowOut != "" {
+			file, err := os.OpenFile(opts.dbShadowOut, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+			if err != nil {
+				return fail(errors.New("writer shadow output is not writable"))
+			}
+			closers = append(closers, func() { file.Close() })
+			shadow = file
+		}
+		config := usminute.Config{Mode: mode, Shadow: shadow, Logf: func(format string, args ...any) {
+			logger.Warn(fmt.Sprintf(format, args...))
+		}}
+		if store != nil && mode == usminute.ModeWrite {
+			config.Store = store
+		}
+		sink, err := usminute.NewSink(config)
+		if err != nil {
+			return fail(err)
+		}
+		runtime.sink = sink
+	}
+	switch {
+	case opts.usVenues != "":
+		venues, err := usminute.LoadStaticVenues(opts.usVenues)
+		if err != nil {
+			return fail(err)
+		}
+		runtime.resolver = venues
+	case opts.usVenuesDB:
+		runtime.resolver = usminute.UniverseVenues{DB: pool}
+	}
+	return runtime, closeAll, nil
+}
+
+// refreshTargets reads auto_trader's US targets and replaces the poller's
+// list. A failure keeps the previous list.
+func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute.Poller) error {
+	symbols, err := usminute.FetchUSSymbols(ctx, w.http, w.opts.targetsURL, w.opts.targetsHdr, os.Getenv(w.opts.targetsToken))
+	if err != nil {
+		return err
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	plan, err := usminute.PlanTargets(resolveCtx, symbols, w.resolver)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if len(plan.Unresolved) > 0 {
+		// resolve_us_exchanges reports these as UnresolvedSymbol; they are
+		// never put on a guessed venue.
+		w.logger.Warn("market-tap US symbols without a venue are skipped", "count", len(plan.Unresolved), "symbols", plan.Unresolved)
+	}
+	return poller.SetTargets(plan.Targets)
+}
+
+// runCompare is "market-tap compare": fillwire rows (the shadow JSONL, plus
+// any fillwire-batch rows already in the table) against the Python
+// collector's rows of the same symbols and minutes.
+func runCompare(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("market-tap compare", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	shadow := flags.String("shadow", "", "fillwire writer shadow JSONL (-db-shadow-out)")
+	pythonFile := flags.String("python", "", "Python rows as JSONL in the shadow shape, instead of reading the table")
+	dsnEnv := flags.String("db-dsn-env", "", "environment variable holding a DSN that can SELECT research.us_candles_1m")
+	role := flags.String("db-role", usminute.DefaultRole, "database role the DSN must connect as (empty: any)")
+	fromRaw := flags.String("from", "", "window start, RFC3339 (default: first fillwire minute)")
+	toRaw := flags.String("to", "", "window end, RFC3339, exclusive (default: after the last fillwire minute)")
+	examples := flags.Int("examples", 20, "example keys listed per finding")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if *shadow == "" || (*pythonFile == "") == (*dsnEnv == "") {
+		fmt.Fprint(stderr, "usage: market-tap compare -shadow FILE (-db-dsn-env NAME | -python FILE) [-from RFC3339 -to RFC3339]\n")
+		return 2
+	}
+	var from, to time.Time
+	for _, item := range []struct {
+		raw    string
+		target *time.Time
+	}{{*fromRaw, &from}, {*toRaw, &to}} {
+		if item.raw == "" {
+			continue
+		}
+		parsed, err := time.Parse(time.RFC3339, item.raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "market-tap compare: %q is not RFC3339\n", item.raw)
+			return 2
+		}
+		*item.target = parsed
+	}
+	fillwire, err := readRowsFile(*shadow)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
+		return 1
+	}
+	if len(fillwire) == 0 {
+		fmt.Fprintln(stderr, "market-tap compare: the shadow file has no rows")
+		return 1
+	}
+	var python []Row
+	if *pythonFile != "" {
+		python, err = readRowsFile(*pythonFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
+			return 1
+		}
+	} else {
+		dsn := os.Getenv(*dsnEnv)
+		if dsn == "" {
+			fmt.Fprintf(stderr, "market-tap compare: DSN variable %s is unset\n", *dsnEnv)
+			return ExitConfiguration
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, pool, err := usminute.OpenPGStore(ctx, dsn, *role)
+		if err != nil {
+			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
+			return ExitConfiguration
+		}
+		defer pool.Close()
+		lo, hi := from, to
+		if lo.IsZero() || hi.IsZero() {
+			first, last := rowSpan(fillwire)
+			if lo.IsZero() {
+				lo = first
+			}
+			if hi.IsZero() {
+				hi = last.Add(time.Minute)
+			}
+		}
+		stored, pythonRows, other, err := usminute.LoadStoredRows(ctx, pool, rowSymbols(fillwire), lo, hi)
+		if err != nil {
+			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
+			return 1
+		}
+		if other > 0 {
+			fmt.Fprintf(stderr, "market-tap compare: %d stored rows from other writers are not compared\n", other)
+		}
+		fillwire = append(fillwire, stored...)
+		python = pythonRows
+	}
+	report := usminute.Compare(fillwire, python, usminute.CompareOptions{From: from, To: to, Examples: *examples})
+	encoder := json.NewEncoder(stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(report); err != nil {
+		return 1
+	}
+	if !report.OK {
+		return 3
+	}
+	return 0
+}
+
+// Row is the writer's row, aliased for the compare helpers.
+type Row = usminute.Row
+
+func readRowsFile(path string) ([]Row, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s unreadable", path)
+	}
+	defer file.Close()
+	return usminute.ReadRows(file)
+}
+
+func rowSpan(rows []Row) (time.Time, time.Time) {
+	var lo, hi time.Time
+	for index, row := range rows {
+		if index == 0 || row.TimeUTC.Before(lo) {
+			lo = row.TimeUTC
+		}
+		if index == 0 || row.TimeUTC.After(hi) {
+			hi = row.TimeUTC
+		}
+	}
+	return lo, hi
+}
+
+func rowSymbols(rows []Row) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, row := range rows {
+		if !seen[row.Symbol] {
+			seen[row.Symbol] = true
+			out = append(out, row.Symbol)
+		}
+	}
+	return out
+}
