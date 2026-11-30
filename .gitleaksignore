@@ -1,5 +1,6 @@
 # Historical false positive (hk 7499, PR #79; auto_trader-design ESC answer 2026-11-30, option B).
-# Commit 76d23fd, nhchart_test.go:119 asserted the NH PLUG mock URL string
-# "https://moapi.nhplug.com:8443/krstock/quote/v1/period" (no credential). Later commits compare
-# against MockURL+PeriodPath instead.
+# The value is the NH PLUG mock period-route URL (host moapi.nhplug.com, port 8443), not a
+# credential. Commit 76d23fd asserted it in nhchart_test.go:119; commit cf3c834 quoted it in a
+# comment of this file. Current code compares against MockURL+PeriodPath and quotes nothing.
 76d23fd8d8bbe514d1035350c78623dd0f62fe5c:internal/sourcepool/nhchart/nhchart_test.go:generic-api-key:119
+cf3c8340db10befe4087d5bf6c15a654a36cd8c6:.gitleaksignore:generic-api-key:3
