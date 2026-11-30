@@ -337,15 +337,18 @@ func frameFromRow(target Target, row map[string]any) (FrameRow, bool) {
 		if isDayVenue(target.Venue) {
 			date, clock = "kymd", "khms"
 		}
-		label := joinLabel(text(row[date]), text(row[clock]))
+		// auto_trader's _validate_overseas_minute_chart_chunk zero-pads the
+		// time to HHMMSS and falls back to clos/tvol/tamt when last/evol/eamt
+		// are empty; the frame matches it.
+		label := joinLabel(text(row[date]), padClock(text(row[clock])))
 		return FrameRow{
 			DateTime: label,
 			Open:     number(row["open"]),
 			High:     number(row["high"]),
 			Low:      number(row["low"]),
-			Close:    number(row["last"]),
-			Volume:   number(row["evol"]),
-			Value:    number(row["eamt"]),
+			Close:    firstNumber(row, "last", "clos"),
+			Volume:   firstNumber(row, "evol", "tvol"),
+			Value:    firstNumber(row, "eamt", "tamt"),
 		}, label != ""
 	default:
 		return FrameRow{}, false
@@ -365,6 +368,25 @@ func text(value any) string {
 	}
 }
 
+// firstNumber is the first of keys whose value is not empty.
+func firstNumber(row map[string]any, keys ...string) *string {
+	for _, key := range keys {
+		if value := number(row[key]); value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+// padClock zero-pads a numeric time shorter than HHMMSS, as Python's
+// str(xhms).zfill(6) does, so 93000 reads as 09:30:00.
+func padClock(clock string) string {
+	if clock != "" && len(clock) < 6 && digits(clock) {
+		return strings.Repeat("0", 6-len(clock)) + clock
+	}
+	return clock
+}
+
 func number(value any) *string {
 	raw := text(value)
 	if raw == "" {
@@ -374,8 +396,8 @@ func number(value any) *string {
 }
 
 // joinLabel builds the frame label "YYYY-MM-DD HH:MM" from the two KIS fields.
-// A short overseas time (HHMMSS) is zero padded; seconds are kept so the parser
-// drops them like Python's minute truncation.
+// The overseas caller zero-pads a short time first (padClock); seconds are kept
+// so the parser drops them like Python's minute truncation.
 func joinLabel(date, clock string) string {
 	if len(date) != 8 || len(clock) < 4 {
 		return ""

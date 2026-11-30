@@ -1160,6 +1160,10 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 
 KIS·키움·KB·NH·Toss를 함께 1분봉 출처로 쓰는 라이브러리 계층입니다. 풀은 (시장, 거래소, 세션) 단위(KRX 정규장, NXT, 미국 정규장, 미국 주간거래)이고, KIS가 기준 출처입니다. 다른 출처는 KIS와의 겹침 실행 결과(보고서 파일)가 통과하고 운영자가 설정에 `passed`로 적은 풀에서만 쓰입니다. 작업은 남은 ratebudget에 비례해 출처별 고루틴으로 나누고, 실패·지연한 출처의 몫은 다른 출처로 넘깁니다. 모든 봉에는 실제 출처가 기록됩니다. 작은 표본을 KIS와 계속 대조해 불일치가 이어지는 출처는 내립니다. `fillwire serve`는 아직 이 계층을 켜지 않습니다(분봉 writer hk 7492/7493, 차트 API hk 7490에서 연결). 설계와 허용 오차, 출처별 근거는 [`docs/source-pool.md`](docs/source-pool.md)를 보세요.
 
+## 차트 read-through API `chart-api` (기본 비활성화)
+
+`fillwire chart-api serve -enabled` 는 loopback·토큰 전용 HTTP API(`GET /v1/bars`)입니다. DB 를 먼저 읽고 빈 구간은 출처 REST 로 채워 쓰기 계약대로(`dry`/`shadow`/`write`, 기본 `dry`) 기록한 뒤 봉마다 `confirmed`/`forming`/`no_trade`/`not_collected`, 출처, 최초 수신 시각을 답합니다. 첫 어댑터는 Upbit 1분봉·일봉입니다. `fillwire chart-api compare` 는 shadow 기록을 Python 이 쓴 행과 비교합니다. 자세한 내용은 [`docs/chart-api.md`](docs/chart-api.md)를 보세요.
+
 ## broker-edge 통합
 
 `broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
