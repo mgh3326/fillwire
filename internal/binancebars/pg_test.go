@@ -148,23 +148,29 @@ func TestPGSinkBatchesUnderTheBindCap(t *testing.T) {
 }
 
 func TestCheckWriterRole(t *testing.T) {
-	// Column-level UPDATE and TRUNCATE must count as mutation rights.
-	for _, want := range []string{"has_any_column_privilege('public.crypto_candles_1m', 'UPDATE')", "'DELETE'", "'TRUNCATE'"} {
+	// Column-level UPDATE and TRUNCATE must count as mutation rights, and the
+	// conflict target and RETURNING columns must be readable.
+	for _, want := range []string{
+		"has_any_column_privilege('public.crypto_candles_1m', 'UPDATE')", "'DELETE'", "'TRUNCATE'",
+		"has_column_privilege('public.crypto_candles_1m', 'instrument_id', 'SELECT')",
+		"has_column_privilege('public.crypto_candles_1m', 'time', 'SELECT')",
+	} {
 		if !strings.Contains(sqlRoleCheck, want) {
 			t.Errorf("role check does not ask %s", want)
 		}
 	}
 	for _, tc := range []struct {
-		member, insert, mutate bool
-		ok                     bool
+		member, insert, read, mutate bool
+		ok                           bool
 	}{
-		{true, true, false, true},
-		{false, true, false, false},
-		{true, false, false, false},
-		{true, true, true, false},
+		{true, true, true, false, true},
+		{false, true, true, false, false},
+		{true, false, true, false, false},
+		{true, true, false, false, false}, // INSERT without SELECT on the key columns
+		{true, true, true, true, false},
 	} {
 		db := &fakeDB{answer: func(string, []any) ([][]any, error) {
-			return [][]any{{tc.member, tc.insert, tc.mutate}}, nil
+			return [][]any{{tc.member, tc.insert, tc.read, tc.mutate}}, nil
 		}}
 		err := CheckWriterRole(t.Context(), db)
 		if (err == nil) != tc.ok {

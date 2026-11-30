@@ -70,6 +70,7 @@ AT `app/services/brokers/binance/ingest.py`(`BinanceCandleIngester`)와
 `write`는 시작 시 로그인 계정이 `at_marketdata_writer` 구성원이고 INSERT 권한이 있으며
 UPDATE·DELETE 권한은 없는지 확인한다. 아니면 78로 끝난다. DSN 값은 로그에 쓰지 않는다.
 `write`는 `has_any_column_privilege`로 열 단위 UPDATE도 보고, TRUNCATE 권한도 거부한다.
+`ON CONFLICT`와 `RETURNING`이 읽는 `instrument_id`·`time` 열의 SELECT 권한(표 또는 열 단위)이 없어도 78로 끝난다.
 `shadow`는 배치를 한 번에 덧붙이고, 쓰기가 한 번이라도 실패하면 더 쓰지 않고 종료한다(1).
 다시 시작할 때 파일 끝의 잘린 줄을 잘라 내고 이어 쓴다. 줄바꿈만 빠진 완전한 행은 지우지 않고
 줄바꿈을 붙인다. `-out` 파일에는 배타 잠금(`flock`)을 걸어, 같은 파일에 두 번째 프로세스가

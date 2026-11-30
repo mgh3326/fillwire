@@ -23,9 +23,13 @@ type Querier interface {
 const (
 	// has_table_privilege misses column-level grants, so UPDATE is checked
 	// with has_any_column_privilege; TRUNCATE erases rows without UPDATE or
-	// DELETE and is refused too.
+	// DELETE and is refused too. The insert's conflict target and RETURNING
+	// read instrument_id and time, so SELECT on those columns (a table or a
+	// column grant) is required as well.
 	sqlRoleCheck = `SELECT pg_has_role(current_user, '` + WriterRole + `', 'MEMBER'),
        has_table_privilege('public.crypto_candles_1m', 'INSERT'),
+       has_column_privilege('public.crypto_candles_1m', 'instrument_id', 'SELECT')
+         AND has_column_privilege('public.crypto_candles_1m', 'time', 'SELECT'),
        has_any_column_privilege('public.crypto_candles_1m', 'UPDATE')
          OR has_table_privilege('public.crypto_candles_1m', 'DELETE')
          OR has_table_privilege('public.crypto_candles_1m', 'TRUNCATE')`
@@ -81,9 +85,9 @@ const insertBatch = 500
 // cannot INSERT, or could UPDATE or DELETE the candle table: the writer must
 // run with the insert-only role and nothing broader.
 func CheckWriterRole(ctx context.Context, q Querier) error {
-	var member, insert, mutate bool
+	var member, insert, read, mutate bool
 	err := q.Query(ctx, sqlRoleCheck, nil, func(scan func(...any) error) error {
-		return scan(&member, &insert, &mutate)
+		return scan(&member, &insert, &read, &mutate)
 	})
 	if err != nil {
 		return fmt.Errorf("binancebars: role check failed: %w", err)
@@ -93,6 +97,8 @@ func CheckWriterRole(ctx context.Context, q Querier) error {
 		return fmt.Errorf("binancebars: DSN login is not a member of %s", WriterRole)
 	case !insert:
 		return errors.New("binancebars: DSN login cannot INSERT into public.crypto_candles_1m")
+	case !read:
+		return errors.New("binancebars: DSN login lacks SELECT on crypto_candles_1m.instrument_id/time, which ON CONFLICT and RETURNING read")
 	case mutate:
 		return errors.New("binancebars: DSN login can UPDATE, DELETE or TRUNCATE public.crypto_candles_1m; use the insert-only writer login")
 	}
