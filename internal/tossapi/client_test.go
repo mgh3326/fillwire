@@ -144,6 +144,7 @@ func TestUnsafeStandardTransportFailsBeforeLimiterTokenOrNetwork(t *testing.T) {
 		"time":                 {TLSClientConfig: &tls.Config{Time: time.Now}},
 		"session cache":        {TLSClientConfig: &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(1)}},
 		"old max TLS":          {TLSClientConfig: &tls.Config{MaxVersion: tls.VersionTLS11}},
+		"conflicting TLS name": {TLSClientConfig: &tls.Config{ServerName: "example.invalid"}},
 		"dial TLS hook":        {DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, nil }},
 		"TLS next proto":       {TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}},
 	}
@@ -174,7 +175,7 @@ func TestStandardTransportAndRootsAreOwned(t *testing.T) {
 	callerTransport.TLSClientConfig = &tls.Config{RootCAs: roots}
 	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "token", nil }), WithHTTPClient(&http.Client{Transport: callerTransport}))
 	owned := client.httpClient.Transport.(*http.Transport)
-	if client.setupErr != nil || owned == callerTransport || owned.TLSClientConfig == callerTransport.TLSClientConfig || owned.TLSClientConfig.RootCAs == roots {
+	if client.setupErr != nil || owned == callerTransport || owned.TLSClientConfig == callerTransport.TLSClientConfig || owned.TLSClientConfig.RootCAs == roots || owned.TLSClientConfig.ServerName != "openapi.tossinvest.com" {
 		t.Fatalf("standard transport/root pool was not independently owned")
 	}
 	callerTransport.MaxIdleConns = 987
@@ -192,6 +193,30 @@ func TestStandardTransportAndRootsAreOwned(t *testing.T) {
 	globalTransport.MaxIdleConns = 654
 	if implicit.setupErr != nil || implicitOwned == globalTransport || implicitOwned.MaxIdleConns == globalTransport.MaxIdleConns {
 		t.Fatal("implicit default transport remained mutable through http.DefaultTransport")
+	}
+}
+
+func TestInitializedHTTP2TransportIsAcceptedAfterClone(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: x509.NewCertPool()}
+	transport.TLSClientConfig.RootCAs.AddCert(server.Certificate())
+	response, err := (&http.Client{Transport: transport}).Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if len(transport.TLSNextProto) == 0 {
+		t.Fatal("fixture did not initialize the standard HTTP/2 protocol map")
+	}
+
+	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "token", nil }), WithHTTPClient(&http.Client{Transport: transport}))
+	if client.setupErr != nil {
+		t.Fatalf("initialized standard transport rejected after Clone: %v", client.setupErr)
 	}
 }
 

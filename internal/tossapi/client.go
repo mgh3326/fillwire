@@ -125,14 +125,20 @@ func safeTransport(client *http.Client) (http.RoundTripper, error) {
 }
 
 func ownedStandardTransport(source *http.Transport, implicit bool) (*http.Transport, error) {
-	if !implicit && unsafeStandardTransport(source) {
-		return nil, ErrUnsafeTransport
-	}
 	clone := source.Clone()
 	clone.Proxy = nil
 	if implicit {
 		clone.TLSNextProto = nil
 	}
+	if clone.TLSClientConfig == nil {
+		clone.TLSClientConfig = &tls.Config{}
+	}
+	if serverName := clone.TLSClientConfig.ServerName; serverName != "" && !strings.EqualFold(serverName, "openapi.tossinvest.com") {
+		return nil, ErrUnsafeTransport
+	}
+	// The request authority is pinned too, but pin TLS verification explicitly
+	// so an inherited ServerName can never authenticate a different host.
+	clone.TLSClientConfig.ServerName = "openapi.tossinvest.com"
 	if clone.TLSClientConfig != nil && clone.TLSClientConfig.RootCAs != nil {
 		// tls.Config.Clone retains CertPool identity; a separate pool prevents an
 		// in-place AddCert on the caller/global pool changing this client.

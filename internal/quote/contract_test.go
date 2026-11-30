@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -171,7 +172,7 @@ func TestTossAPIRemainsUnreferenced(t *testing.T) {
 			return err
 		}
 		for _, spec := range file.Imports {
-			if strings.Trim(spec.Path.Value, `"`) == importPath {
+			if isTossAPIImport(spec.Path.Value) {
 				t.Errorf("%s imports the isolated Toss API package", path)
 			}
 		}
@@ -179,6 +180,22 @@ func TestTossAPIRemainsUnreferenced(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func isTossAPIImport(literal string) bool {
+	const importPath = "github.com/mgh3326/fillwire/internal/" + "tossapi"
+	path, err := strconv.Unquote(literal)
+	return err == nil && path == importPath
+}
+
+func TestTossAPIImportGuardDecodesGoStringLiterals(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", `package fixture; import "github.com/mgh3326/fillwire/internal/toss\u0061pi"`, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Imports) != 1 || !isTossAPIImport(file.Imports[0].Path.Value) {
+		t.Fatalf("escaped import literal was not identified as internal/tossapi: %+v", file.Imports)
 	}
 }
 
