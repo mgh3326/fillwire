@@ -1,0 +1,9 @@
+# gitleaks reads this file: one finding fingerprint per line, commit:path:rule:line.
+# Each entry is a reviewed false positive. Never add a real credential here.
+#
+# hk 7495 / PR #77: dummy settings value in a test fixture's run instructions
+# (internal/dailycandle/testdata/gen_goldens.py at af1f2b4). It satisfies
+# auto_trader's settings validator offline and is not a secret. The line was
+# removed later in the branch; this commit stays reachable only to keep
+# mergewake's fix verification. Owner decision on the PR #77 round-3 ESC.
+af1f2b4f05bb25db2e160dc1fcb002e3238f4fb3:internal/dailycandle/testdata/gen_goldens.py:generic-api-key:9
