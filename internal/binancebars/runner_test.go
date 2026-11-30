@@ -3,6 +3,7 @@ package binancebars
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -324,3 +325,81 @@ func TestShutdownWritesHeldBarsOrReportsThem(t *testing.T) {
 		}
 	}
 }
+
+// spotStuckSink blocks every spot call until its context ends (a key held
+// by an open transaction); USD-M calls succeed at once.
+type spotStuckSink struct{ memSink }
+
+func (s *spotStuckSink) Write(ctx context.Context, bars []Bar) (int, error) {
+	if bars[0].Venue == Spot {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	return s.memSink.Write(ctx, bars)
+}
+
+// A blocked spot key neither delays USD-M nor uses up its deadline, live or
+// in the shutdown drain (the two high findings on 29edfda, first one).
+func TestBlockedVenueDoesNotStallTheOther(t *testing.T) {
+	spot, usdm := recordedBars(t)
+	sink := &spotStuckSink{}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT"}, USDM: {"BTCUSDT"}}, Sink: sink,
+		WriteTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.write(t.Context(), append(append([]Bar{}, spot...), usdm...)) }()
+	// USD-M lands while the spot call is still blocked.
+	waitFor(t, "USD-M rows", func() bool { return len(sink.snapshot()) == len(usdm) })
+	select {
+	case <-done:
+		t.Fatal("write returned before the spot deadline; the USD-M check proved nothing")
+	default:
+	}
+	if err := <-done; err == nil || r.Stats().Held != int64(len(spot)) {
+		t.Fatalf("err %v held %d", err, r.Stats().Held)
+	}
+
+	// Shutdown drain: both venues held; spot still blocked; USD-M flushes.
+	r2, _ := NewRunner(Config{Symbols: map[Venue][]string{Spot: {"BTCUSDT"}, USDM: {"BTCUSDT"}}, Sink: &spotStuckSink{}, WriteTimeout: 200 * time.Millisecond})
+	for _, b := range append(append([]Bar{}, spot...), usdm...) {
+		r2.hold(b)
+	}
+	sink2 := r2.cfg.Sink.(*spotStuckSink)
+	if err := r2.drain(make(chan Bar)); err == nil || len(sink2.snapshot()) != len(usdm) {
+		t.Fatalf("drain err %v usdm rows %d", err, len(sink2.snapshot()))
+	}
+}
+
+// A closed bar a stream parsed but could not hand off before shutdown is
+// passed on as unsent, not dropped (the second high finding on 29edfda).
+func TestStreamHandsOverAnUnsentBarAtShutdown(t *testing.T) {
+	var mu sync.Mutex
+	var unsent []Bar
+	st := &stream{
+		venue: Spot, symbols: []string{"BTCUSDT", "ETHUSDT"}, subscribed: both,
+		dial: func(context.Context, string) (Socket, error) {
+			return &chanSocket{frames: fixtureLines(t, "ws_spot_kline.jsonl")}, nil
+		},
+		now: time.Now, sleep: sleepContext, log: slogDiscard(),
+		bars:      make(chan Bar), // nobody receives: the handoff cannot happen
+		malformed: func() {}, noTrade: func() {},
+		unsent: func(b Bar) { mu.Lock(); unsent = append(unsent, b); mu.Unlock() },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { st.run(ctx); close(done) }()
+	time.Sleep(50 * time.Millisecond) // the stream is now blocked on its first closed bar
+	cancel()
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unsent) != 1 || unsent[0].Symbol != "BTCUSDT" {
+		t.Fatalf("unsent %v", unsent)
+	}
+}
+
+func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }

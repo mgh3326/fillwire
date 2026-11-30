@@ -50,6 +50,9 @@ type stream struct {
 	bars       chan<- Bar
 	malformed  func()
 	noTrade    func()
+	// unsent receives a closed bar that could not be handed off before the
+	// context ended, so shutdown never drops a parsed bar.
+	unsent func(Bar)
 }
 
 func (s *stream) run(ctx context.Context) {
@@ -110,6 +113,7 @@ func (s *stream) session(ctx context.Context) error {
 		select {
 		case s.bars <- bar:
 		case <-ctx.Done():
+			s.unsent(bar)
 			return ctx.Err()
 		}
 	}
