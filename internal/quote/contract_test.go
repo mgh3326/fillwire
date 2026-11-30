@@ -59,6 +59,18 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	if info, err := os.Stat(kiwoomIssuer); err != nil || info.IsDir() {
 		t.Fatalf("Kiwoom mock token issuer file %s not found", kiwoomIssuer)
 	}
+	// The KIS client's own token and approval-key requests (go-kis, folded
+	// into internal/gokis by hk 7577; linked into the binaries before that
+	// too) are KIS OAuth, file-scoped like the issuers above: they must hold
+	// no Toss marker, and every other gokis file stays fully scanned.
+	kisIssuers := map[string]bool{}
+	for _, rel := range []string{"internal/gokis/kis/auth.go", "internal/gokis/kis/request.go"} {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if info, err := os.Stat(path); err != nil || info.IsDir() {
+			t.Fatalf("KIS token issuer file %s not found", path)
+		}
+		kisIssuers[path] = true
+	}
 	forbidden := []string{"oauth2", "/oauth", "client_secret", "client_credentials", "grant_type", "openapi.tossinvest.com", "toss_api_client"}
 	restFiles := map[string]bool{}
 	for _, rel := range tossRESTFiles {
@@ -93,7 +105,7 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 		if hasTossTokenEndpoint(text) {
 			t.Errorf("%s can reach the Toss token endpoint", path)
 		}
-		if path == nhplugIssuer {
+		if path == nhplugIssuer || kisIssuers[path] {
 			for _, needle := range []string{"openapi.tossinvest.com", "toss_api_client"} {
 				if strings.Contains(text, needle) {
 					t.Errorf("%s contains Toss-specific marker %q", path, needle)
