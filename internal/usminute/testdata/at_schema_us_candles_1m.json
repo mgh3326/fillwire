@@ -1,0 +1,27 @@
+{
+  "_source": "auto_trader origin/main e6f8cd27b: alembic 20261124_hk6145_session_minutes (table), 20261125_hk6322_us_toss_venue (venue TOSS_INTEGRATED, value DROP NOT NULL), 20261127_hk7037_us_kis_day (venue KIS_DAY); session_minutes_collector._US_INSERT. Hand-copied until hk 7488 publishes the writer schema snapshot; replace with that file when it lands.",
+  "table": "research.us_candles_1m",
+  "columns": [
+    {"name": "time_utc", "type": "timestamptz", "nullable": false},
+    {"name": "session_date", "type": "date", "nullable": false},
+    {"name": "symbol", "type": "text", "nullable": false},
+    {"name": "venue", "type": "text", "nullable": false},
+    {"name": "session_segment", "type": "text", "nullable": false},
+    {"name": "source", "type": "text", "nullable": false},
+    {"name": "open", "type": "numeric", "nullable": false},
+    {"name": "high", "type": "numeric", "nullable": false},
+    {"name": "low", "type": "numeric", "nullable": false},
+    {"name": "close", "type": "numeric", "nullable": false},
+    {"name": "volume", "type": "numeric", "nullable": false},
+    {"name": "value", "type": "numeric", "nullable": true},
+    {"name": "retrieved_at", "type": "timestamptz", "nullable": false},
+    {"name": "batch_id", "type": "text", "nullable": false}
+  ],
+  "primary_key": ["time_utc", "symbol", "venue"],
+  "on_conflict": "DO NOTHING",
+  "checks": {
+    "venue": ["NASD", "NYSE", "AMEX", "TOSS_INTEGRATED", "KIS_DAY"],
+    "session_segment": ["US_PRE", "US_REGULAR", "US_POST", "US_DAY", "UNKNOWN"],
+    "source": ["KIS", "TOSS", "YAHOO", "UNKNOWN"]
+  }
+}
