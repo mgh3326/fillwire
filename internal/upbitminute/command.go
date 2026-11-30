@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -100,14 +99,13 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 			return 1
 		}
 		defer lock.Close()
-		f, err := os.OpenFile(*out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		f, err := recording.OpenJSONL(*out)
 		if err != nil {
 			fmt.Fprintln(stderr, "upbit-minute shadow:", err)
 			return 1
 		}
 		defer f.Close()
-		encoder := json.NewEncoder(f)
-		write = func(_ context.Context, bar Bar) error { return encoder.Encode(bar) }
+		write = func(_ context.Context, bar Bar) error { return f.Append(bar) }
 	case "write":
 		db, err := openDB(getenv("UPBIT_MINUTE_WRITER_DSN"))
 		if err != nil {

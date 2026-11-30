@@ -2,14 +2,12 @@
 """Compare a fillwire shadow JSONL to the Auto Trader Python writer in PostgreSQL."""
 
 import argparse
-import csv
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import os
 import re
 import statistics
-import subprocess
 import sys
 
 VALUES = ("open", "high", "low", "close", "base_volume", "quote_volume")
@@ -34,34 +32,32 @@ def python_rows(start, end, markets):
     dsn = os.environ.get("UPBIT_MINUTE_COMPARE_DSN")
     if not dsn:
         raise ValueError("UPBIT_MINUTE_COMPARE_DSN is required")
-    # Markets are validated and times are formatted from parsed datetime values.
-    selected = ", ".join(f"'{market}'" for market in markets)
-    query = f"""
-    BEGIN READ ONLY;
-    SELECT i.venue_symbol AS market, c.time, c.open, c.high, c.low, c.close,
-           c.base_volume, c.quote_volume, c.source_event_at AS received_at,
-           c.ingested_at AS published_at
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError:
+        raise ValueError("install psycopg 3 to compare against PostgreSQL") from None
+
+    query = """
+    SELECT i.venue_symbol AS market, c.time::text, c.open::text, c.high::text,
+           c.low::text, c.close::text, c.base_volume::text, c.quote_volume::text,
+           c.ingested_at::text AS published_at
     FROM public.crypto_candles_1m AS c
     JOIN public.crypto_instruments AS i ON i.id = c.instrument_id
     WHERE i.venue = 'upbit' AND i.product = 'spot'
-      AND i.venue_symbol IN ({selected})
+      AND i.venue_symbol = ANY(%s)
       AND c.is_closed AND c.source = 'upbit_rest_1m'
-      AND c.time >= '{start.isoformat()}' AND c.time < '{end.isoformat()}'
-    ORDER BY i.venue_symbol, c.time;
-    COMMIT;
+      AND c.time >= %s AND c.time < %s
+    ORDER BY i.venue_symbol, c.time
     """
-    result = subprocess.run(
-        ["psql", "-X", "--csv", "--quiet", "--no-password", "-v", "ON_ERROR_STOP=1"],
-        input=query,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PGDATABASE": dsn},
-        timeout=60,
-        check=False,
-    )
-    if result.returncode:
-        raise ValueError(f"Python candle query failed (psql exit {result.returncode})")
-    return csv.DictReader(result.stdout.splitlines())
+    try:
+        with psycopg.connect(dsn, connect_timeout=10, row_factory=dict_row) as conn:
+            conn.read_only = True
+            conn.execute("SET LOCAL statement_timeout = '60s'")
+            conn.execute("SET LOCAL DateStyle = 'ISO, YMD'")
+            return conn.execute(query, (markets, start, end)).fetchall()
+    except psycopg.Error:
+        raise ValueError("Python candle query failed") from None
 
 
 def shadow_rows(path, start, end, markets):
@@ -79,6 +75,10 @@ def shadow_rows(path, start, end, markets):
             ):
                 rows[key] = row
     return rows
+
+
+def candle_value(value):
+    return None if value is None else Decimal(value)
 
 
 def compare(shadow, python, markets):
@@ -104,7 +104,7 @@ def compare(shadow, python, markets):
             changes = {
                 field: {"shadow": left[field], "python": right[field]}
                 for field in VALUES
-                if Decimal(left[field]) != Decimal(right[field])
+                if candle_value(left[field]) != candle_value(right[field])
             }
             if changes:
                 item["ohlcv_differences"].append({"time": at.isoformat(), "values": changes})
@@ -142,7 +142,7 @@ def main():
             for row in python_rows(args.start, args.until, markets)
         }
         report = compare(shadow, python, markets)
-    except (OSError, ValueError, ArithmeticError, KeyError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, ArithmeticError, KeyError) as error:
         print(f"compare-upbit-minute: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2))

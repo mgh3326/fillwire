@@ -19,24 +19,26 @@ type tradeStream struct {
 	buckets     map[string]map[time.Time]*bucket
 }
 
-func (s *tradeStream) add(t trade) {
+func (s *tradeStream) add(t trade) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.since.IsZero() {
 		s.since = t.received
 	}
-	if t.received.After(s.confirmedAt) {
-		s.confirmedAt = t.received
+	stamp := time.UnixMilli(t.stamp).UTC()
+	at := stamp.Truncate(time.Minute)
+	// Allow a small exchange/local skew across a minute boundary. A larger
+	// future skew invalidates this connection's unsettled coverage immediately.
+	if stamp.After(t.received.Add(5 * time.Second)) {
+		s.since, s.confirmedAt = time.Time{}, time.Time{}
+		return errors.New("Upbit trade timestamp is too far ahead of the receive clock")
 	}
-	at := time.UnixMilli(t.stamp).UTC().Truncate(time.Minute)
-	// Older buckets can be recovered from REST. Bound state during failures
-	// and ignore implausibly future-dated data.
-	if at.Before(t.received.Add(-wsRetention)) || at.After(t.received.Truncate(time.Minute)) {
-		return
+	if at.Before(t.received.Add(-wsRetention)) {
+		return nil
 	}
 	buckets, ok := s.buckets[t.market]
 	if !ok {
-		return
+		return errors.New("Upbit sent a trade for an unsubscribed pair")
 	}
 	b := buckets[at]
 	if b == nil {
@@ -44,6 +46,7 @@ func (s *tradeStream) add(t trade) {
 		buckets[at] = b
 	}
 	b.add(t)
+	return nil
 }
 
 const wsRetention = 5 * time.Minute
@@ -65,29 +68,27 @@ func (s *tradeStream) prune(now time.Time) {
 func (s *tradeStream) snapshot(market string, from time.Time, now time.Time) (coverageTo time.Time, bar Bar, hasTrade, awaitingProof bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.since.IsZero() {
+	if _, subscribed := s.buckets[market]; s.since.IsZero() || !subscribed {
 		return now, Bar{}, false, false
 	}
 	firstPossible := now.Add(-wsRetention)
 	if s.since.After(firstPossible) {
 		firstPossible = s.since
 	}
-	first := firstPossible.Truncate(time.Minute)
-	if first.Before(firstPossible) {
-		first = first.Add(time.Minute)
-	}
+	first := minuteCeil(firstPossible)
 	if from.Before(first) {
 		return first, Bar{}, false, false
 	}
 	// Evidence must arrive through the socket after the close margin. A
 	// half-open connection otherwise looks like an illiquid market.
 	proofDue := from.Add(time.Minute + closeMargin)
+	// A pong proves read progress only back to the time its probe was sent.
 	if s.confirmedAt.Before(proofDue) {
 		return from.Add(time.Minute), Bar{}, false, now.Before(proofDue.Add(2 * time.Second))
 	}
 	if b := s.buckets[market][from]; b != nil {
 		if b.closed.IsZero() {
-			b.closed = now
+			b.closed = time.Now().UTC()
 		}
 		return from, b.bar(market, from), true, false
 	}
@@ -149,18 +150,14 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 				return
 			case <-timer.C:
 				pingCtx, stop := context.WithTimeout(sessionCtx, 10*time.Second)
+				probedAt := time.Now().UTC()
 				err := c.Ping(pingCtx)
 				stop()
 				if err != nil {
 					cancel()
 					return
 				}
-				now := time.Now().UTC()
-				s.mu.Lock()
-				if now.After(s.confirmedAt) {
-					s.confirmedAt = now
-				}
-				s.mu.Unlock()
+				s.confirmProbe(probedAt)
 				timer.Reset(untilPing())
 			}
 		}
@@ -193,10 +190,17 @@ func (s *tradeStream) session(ctx context.Context, endpoint string, markets []st
 		if err != nil {
 			return err
 		}
-		if _, subscribed := buckets[t.market]; !subscribed {
-			return errors.New("Upbit sent a trade for an unsubscribed pair")
+		if err := s.add(t); err != nil {
+			return err
 		}
-		s.add(t)
+	}
+}
+
+func (s *tradeStream) confirmProbe(sent time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.since.IsZero() && sent.After(s.confirmedAt) {
+		s.confirmedAt = sent
 	}
 }
 

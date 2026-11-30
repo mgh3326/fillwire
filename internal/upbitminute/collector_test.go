@@ -4,9 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,19 +52,22 @@ func TestRecordedTradesProduceExactOHLCV(t *testing.T) {
 		buckets:     map[string]map[time.Time]*bucket{"KRW-XRP": {}, "KRW-BTC": {}},
 	}
 	for i, frame := range frames {
-		trade, err := decodeTrade(frame, fixtureMinute.Add(time.Duration(i)*time.Second))
+		trade, err := decodeTrade(frame, fixtureMinute.Add(45*time.Second+time.Duration(i)*time.Millisecond))
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.add(trade)
+		if err := s.add(trade); err != nil {
+			t.Fatal(err)
+		}
 	}
+	before := time.Now().UTC()
 	_, bar, ok, _ := s.snapshot("KRW-XRP", fixtureMinute, fixtureMinute.Add(time.Minute+closeMargin))
 	want := Bar{
 		Market: "KRW-XRP", Time: fixtureMinute, Open: "1273", High: "1273", Low: "1272",
 		Close: "1272", BaseVolume: "5358.98854325", QuoteVolume: "6818708.08514731",
-		ReceivedAt: fixtureMinute.Add(time.Minute + closeMargin), Source: SourceWS,
+		ReceivedAt: bar.ReceivedAt, Source: SourceWS,
 	}
-	if !ok || bar != want {
+	if !ok || bar != want || bar.ReceivedAt.Before(before) || bar.ReceivedAt.After(time.Now()) {
 		t.Fatalf("recorded trades produced %+v, want %+v", bar, want)
 	}
 }
@@ -104,11 +108,19 @@ func TestReconnectRecoversPartialMinuteAndSkipsNoTrade(t *testing.T) {
 	s.add(tradeForRESTMinute(t, fixtureMinute.Add(-2*time.Minute)))
 	var written []Bar
 	sink := func(_ context.Context, b Bar) error { written = append(written, b); return nil }
-	logger := slog.New(slog.DiscardHandler)
 	ctx := t.Context()
 	state := marketProgress{next: from}
-	err = state.reconcile(ctx, &s, client.candles, sink, logger, "KRW-BTC", until, until.Add(closeMargin), true)
-	if err != nil || state.next != fixtureMinute.Add(-time.Minute) || len(written) != 5 {
+	sample := state.collect(&s, "KRW-BTC", until, until.Add(closeMargin))
+	req, ok := nextRESTRequest(map[string]*marketProgress{"KRW-BTC": &state}, []string{"KRW-BTC"}, "", sample)
+	if !ok || req.verify {
+		t.Fatal("expected recovery before verification")
+	}
+	rows, err := client.candles(ctx, req.market, req.window.from, req.window.until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.recovered(req.window, rows)
+	if err := state.flush(ctx, sink); err != nil || state.next != until || len(written) != 5 {
 		t.Fatalf("recovery cursor=%s, rows=%d, err=%v", state.next, len(written), err)
 	}
 	for i, bar := range written {
@@ -120,9 +132,12 @@ func TestReconnectRecoversPartialMinuteAndSkipsNoTrade(t *testing.T) {
 	if written[4].Open != "81534000" || written[4].BaseVolume != "0.68327164" {
 		t.Errorf("REST must replace the partial bucket: %+v", written[4])
 	}
-	err = state.reconcile(ctx, &s, client.candles, sink, logger, "KRW-BTC", until, until.Add(closeMargin), true)
-	if err != nil || state.next != until || requestCount != 2 || len(written) != 5 {
-		t.Fatalf("quiet minute cursor=%s, rows=%d, REST requests=%d, err=%v", state.next, len(written), requestCount, err)
+	if sample == nil || sample.hasTrades {
+		t.Fatal("fully covered quiet minute should only generate a verification sample")
+	}
+	rows, err = client.candles(ctx, sample.market, sample.window.from, sample.window.until)
+	if err != nil || len(rows) != 0 || requestCount != 2 || len(written) != 5 {
+		t.Fatalf("quiet minute wrote a row, REST requests=%d, err=%v", requestCount, err)
 	}
 }
 
@@ -147,33 +162,38 @@ func TestFailedWriteKeepsUncommittedCursor(t *testing.T) {
 	until := from.Add(time.Minute)
 	s := tradeStream{since: from, confirmedAt: until.Add(closeMargin), buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}}}
 	s.add(tradeForRESTMinute(t, from))
-	fetch := func(context.Context, string, time.Time, time.Time) (map[time.Time]Bar, error) {
-		t.Fatal("complete websocket minute should use websocket aggregation")
-		return nil, nil
-	}
 	failure := errors.New("sink unavailable")
-	sink := func(context.Context, Bar) error { return failure }
 	now := until.Add(closeMargin)
-	logger := slog.New(slog.DiscardHandler)
 	state := marketProgress{next: from}
-	err := state.reconcile(t.Context(), &s, fetch, sink, logger, "KRW-BTC", until, now, false)
-	if state.next != from || !errors.Is(err, failure) {
-		t.Fatalf("failed write advanced cursor to %s, error %v", state.next, err)
+	state.collect(&s, "KRW-BTC", until, now)
+	var receipt time.Time
+	err := state.flush(t.Context(), func(_ context.Context, b Bar) error {
+		receipt = b.ReceivedAt
+		return failure
+	})
+	if !errors.Is(err, failure) || len(state.pending) != 1 {
+		t.Fatalf("failed write discarded pending row, error %v", err)
 	}
-	s.since = time.Time{} // A reconnect cannot discard an already observed bar.
-	err = state.reconcile(t.Context(), &s, fetch, func(_ context.Context, b Bar) error {
-		if b.Source != SourceWS || b.Time != from {
+	s.since = time.Time{} // Reconnecting cannot discard an already observed bar.
+	state.collect(&s, "KRW-BTC", until, now)
+	err = state.flush(t.Context(), func(_ context.Context, b Bar) error {
+		if b.Source != SourceWS || b.Time != from || b.ReceivedAt != receipt {
 			t.Errorf("unexpected retried bar %+v", b)
 		}
 		return nil
-	}, logger, "KRW-BTC", until, now, false)
-	if state.next != until || err != nil {
+	})
+	if state.next != until || len(state.pending) != 0 || err != nil {
 		t.Fatalf("retried write ended at %s, error %v", state.next, err)
 	}
 }
 
 func TestRecordedFrameReadOverWebSocket(t *testing.T) {
-	frame := tradeFrames(t)[0]
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(tradeFrames(t)[0], &wire); err != nil {
+		t.Fatal(err)
+	}
+	wire["trade_timestamp"], _ = json.Marshal(time.Now().UnixMilli())
+	frame, _ := json.Marshal(wire)
 	received := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -252,31 +272,138 @@ func TestUnconfirmedSocketMinuteUsesREST(t *testing.T) {
 		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
 	}
 	s.add(tradeForRESTMinute(t, from))
-	requests := 0
-	fetch := func(_ context.Context, market string, start, end time.Time) (map[time.Time]Bar, error) {
-		requests++
-		if market != "KRW-BTC" || start != from || end != until {
-			t.Errorf("unexpected recovery window %s [%s, %s)", market, start, end)
-		}
-		return map[time.Time]Bar{start: {Source: SourceREST, BaseVolume: "123"}}, nil
+	state.collect(&s, "KRW-BTC", until, eligible)
+	if state.next != from || len(state.gaps) != 0 || len(state.pending) != 0 {
+		t.Fatalf("minute finalized while awaiting socket proof: %+v", state)
 	}
-	writes := 0
-	sink := func(_ context.Context, b Bar) error {
-		writes++
-		if b.Source != SourceREST || b.BaseVolume != "123" {
-			t.Errorf("unconfirmed websocket bucket was used: %+v", b)
-		}
+	state.collect(&s, "KRW-BTC", until, eligible.Add(2*time.Second))
+	if state.next != until || len(state.pending) != 0 || !slices.Equal(state.gaps, []minuteWindow{{from, until}}) {
+		t.Fatalf("unconfirmed minute was not scheduled for REST: %+v", state)
+	}
+}
+
+func TestPostMarginTradeDoesNotSealQueue(t *testing.T) {
+	from := fixtureMinute
+	cutoff := from.Add(time.Minute + closeMargin)
+	s := tradeStream{since: from, buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}}}
+	queued := tradeForRESTMinute(t, from)
+	queued.received = cutoff
+	s.add(queued)
+	if _, _, hasTrades, awaiting := s.snapshot("KRW-BTC", from, cutoff); hasTrades || !awaiting {
+		t.Fatal("a post-margin trade alone sealed a minute while more trades could be queued")
+	}
+	queued.seq++
+	s.add(queued)
+	// The session calls this only after the read loop processes the pong.
+	s.confirmProbe(cutoff)
+	_, bar, hasTrades, awaiting := s.snapshot("KRW-BTC", from, cutoff)
+	expected := new(big.Rat).Mul(queued.size, big.NewRat(2, 1))
+	if !hasTrades || awaiting || bar.BaseVolume != decimal(expected) {
+		t.Fatalf("expected both queued trades after the barrier, got %+v", bar)
+	}
+}
+
+func TestClockSkewPreservesOpeningTrade(t *testing.T) {
+	from := fixtureMinute
+	proof := from.Add(time.Minute + closeMargin)
+	s := tradeStream{
+		since: from.Add(-time.Minute), confirmedAt: proof,
+		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+	}
+	opening := tradeForRESTMinute(t, from)
+	opening.stamp = from.Add(10 * time.Millisecond).UnixMilli()
+	opening.received = from.Add(-10 * time.Millisecond)
+	s.add(opening)
+	_, bar, hasTrades, _ := s.snapshot("KRW-BTC", from, proof)
+	if !hasTrades || bar.BaseVolume != decimal(opening.size) {
+		t.Fatalf("opening trade dropped despite bounded clock skew: %+v", bar)
+	}
+	bad := opening
+	bad.stamp = from.Add(2 * time.Minute).UnixMilli()
+	s.add(bad)
+	now := proof.Add(time.Second)
+	recoverTo, _, hasTrades, _ := s.snapshot("KRW-BTC", from, now)
+	if hasTrades || !recoverTo.After(from) {
+		t.Fatal("implausible timestamp left websocket coverage valid")
+	}
+}
+
+func TestWebsocketPublishesWhileRESTIsBlocked(t *testing.T) {
+	from := fixtureMinute
+	closed := from.Add(time.Minute)
+	ready := make(chan struct{})
+	requests, _, stop := startREST(t.Context(), func(ctx context.Context, _ string, _, _ time.Time) (map[time.Time]Bar, error) {
+		close(ready)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	defer stop()
+
+	oldGap := minuteWindow{from.Add(-6 * time.Minute), from.Add(-5 * time.Minute)}
+	state := marketProgress{next: from, gaps: []minuteWindow{oldGap}}
+	requests <- restRequest{market: "KRW-BTC", window: oldGap}
+	<-ready
+	s := tradeStream{
+		since: from, confirmedAt: closed.Add(closeMargin),
+		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+	}
+	s.add(tradeForRESTMinute(t, from))
+	state.collect(&s, "KRW-BTC", closed, closed.Add(closeMargin))
+	wrote := false
+	if err := state.flush(t.Context(), func(_ context.Context, b Bar) error {
+		wrote = b.Source == SourceWS && b.Time == from
+		return nil
+	}); err != nil || !wrote || !slices.Equal(state.gaps, []minuteWindow{oldGap}) {
+		t.Fatalf("in-flight REST blocked current websocket publication: wrote=%v, gaps=%v, error=%v", wrote, state.gaps, err)
+	}
+}
+
+func TestRetiringMarketDrainsStagedAndBoundaryMinutes(t *testing.T) {
+	from := fixtureMinute
+	now := from.Add(time.Minute + time.Second)
+	before, boundary := from.Add(time.Minute), from.Add(2*time.Minute)
+	state := &marketProgress{next: before, pending: []Bar{{Time: from, Source: SourceWS}}}
+	states := map[string]*marketProgress{"KRW-BTC": state}
+	updateTargets(states, []string{"KRW-BTC"}, nil, now, 0)
+	if states["KRW-BTC"] != state || state.stopAt != boundary || state.finished() {
+		t.Fatalf("retirement lost pending work or boundary: %+v", state)
+	}
+	state.collect(&tradeStream{}, "KRW-BTC", before, now)
+	if len(state.gaps) != 0 {
+		t.Fatal("retirement requested a minute before its closing margin")
+	}
+	mature := boundary.Add(closeMargin)
+	state.collect(&tradeStream{}, "KRW-BTC", boundary, mature)
+	if !slices.Equal(state.gaps, []minuteWindow{{before, boundary}}) {
+		t.Fatalf("missing retiring market boundary: %+v", state)
+	}
+	seen := 0
+	deliver := func(_ context.Context, b Bar) error {
+		seen++
 		return nil
 	}
-	logger := slog.New(slog.DiscardHandler)
-	if err := state.reconcile(t.Context(), &s, fetch, sink, logger, "KRW-BTC", until, eligible, false); err != nil ||
-		state.next != from || requests != 0 || writes != 0 {
-		t.Fatalf("minute finalized while awaiting socket proof: cursor %s, fetches %d, writes %d, error %v",
-			state.next, requests, writes, err)
+	if err := state.flush(t.Context(), deliver); err != nil || state.finished() {
+		t.Fatalf("retired before boundary recovery: %v", err)
 	}
-	if err := state.reconcile(t.Context(), &s, fetch, sink, logger, "KRW-BTC", until, eligible.Add(2*time.Second), false); err != nil ||
-		state.next != until || requests != 1 || writes != 1 {
-		t.Fatalf("unconfirmed minute was not recovered: cursor %s, fetches %d, writes %d, error %v",
-			state.next, requests, writes, err)
+	state.recovered(state.gaps[0], map[time.Time]Bar{before: {Time: before, Source: SourceREST}})
+	if err := state.flush(t.Context(), deliver); err != nil || !state.finished() || seen != 2 {
+		t.Fatalf("retirement did not drain both staged and recovered bars: seen %d, err %v", seen, err)
+	}
+}
+
+func TestSocketReceiptUsesMaterializationClock(t *testing.T) {
+	from := fixtureMinute
+	tick := from.Add(time.Minute + closeMargin)
+	s := tradeStream{
+		since: from, confirmedAt: tick.Add(time.Second),
+		buckets: map[string]map[time.Time]*bucket{"KRW-BTC": {}},
+	}
+	s.add(tradeForRESTMinute(t, from))
+	before := time.Now().UTC()
+	_, first, hasTrades, _ := s.snapshot("KRW-BTC", from, tick)
+	_, retry, _, _ := s.snapshot("KRW-BTC", from, tick.Add(time.Second))
+	if !hasTrades || first.ReceivedAt.Before(before) || first.ReceivedAt.After(time.Now()) ||
+		first.ReceivedAt != retry.ReceivedAt {
+		t.Fatalf("receipt used stale tick or changed on retry: %s, %s", first.ReceivedAt, retry.ReceivedAt)
 	}
 }

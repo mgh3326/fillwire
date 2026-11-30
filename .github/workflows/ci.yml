@@ -105,6 +105,7 @@ jobs:
           UPBIT_MINUTE_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
           UPBIT_MINUTE_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/upbitminute -run 'Test(AutoTraderCandleSchema|PostgresInsertAgainstAutoTraderSnapshot)$'
+      - run: python3 scripts/test-compare-upbit-minute.py
 
   secrets:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'deploy' }}

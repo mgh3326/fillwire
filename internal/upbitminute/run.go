@@ -2,7 +2,6 @@ package upbitminute
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"slices"
 	"time"
@@ -26,6 +25,48 @@ type collector struct {
 	verify   bool
 }
 
+type minuteWindow struct{ from, until time.Time }
+
+type restRequest struct {
+	market    string
+	window    minuteWindow
+	verify    bool
+	ws        Bar
+	hasTrades bool
+}
+
+type restResult struct {
+	request restRequest
+	rows    map[time.Time]Bar
+	err     error
+}
+
+// A single worker owns the candle REST budget. Window classification and
+// websocket publication continue while an older candle request is in flight.
+func startREST(ctx context.Context, fetch candleSource) (chan<- restRequest, <-chan restResult, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	requests := make(chan restRequest)
+	results := make(chan restResult)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case req := <-requests:
+				rows, err := fetch(ctx, req.market, req.window.from, req.window.until)
+				select {
+				case <-ctx.Done():
+					return
+				case results <- restResult{req, rows, err}:
+				}
+			}
+		}
+	}()
+	return requests, results, func() { cancel(); <-done }
+}
+
 func (c collector) run(ctx context.Context) error {
 	var markets []string
 	var stream tradeStream
@@ -36,6 +77,14 @@ func (c collector) run(ctx context.Context) error {
 			stopStream()
 		}
 	}()
+
+	// Market/ticker and candle endpoints have separate Upbit rate groups.
+	selectionClient := *c.public
+	requests, results, stopREST := startREST(ctx, c.public.candles)
+	defer stopREST()
+	var restBusy bool
+	var lastMarket string
+	var verification *restRequest
 	var nextRefresh time.Time
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -46,25 +95,23 @@ func (c collector) run(ctx context.Context) error {
 			held, err := c.held(ctx)
 			var next []string
 			if err == nil {
-				next, err = c.public.targets(ctx, held, c.topN)
+				next, err = selectionClient.targets(ctx, held, c.topN)
 			}
+			now = time.Now().UTC()
 			if err != nil {
 				c.logger.Warn("Upbit target refresh failed", "error", err)
 				nextRefresh = now.Add(10 * time.Second)
 			} else {
 				if !slices.Equal(markets, next) {
+					// Preserve closed websocket evidence before changing
+					// subscriptions. Unproven boundary minutes use REST.
+					closedUntil := now.Add(-closeMargin).Truncate(time.Minute)
+					for _, m := range markets {
+						progress[m].collect(&stream, m, closedUntil, now)
+					}
+					updateTargets(progress, markets, next, now, c.lookback)
 					if stopStream != nil {
 						stopStream()
-					}
-					for _, m := range markets {
-						if !slices.Contains(next, m) {
-							delete(progress, m)
-						}
-					}
-					for _, m := range next {
-						if _, ok := progress[m]; !ok {
-							progress[m] = &marketProgress{next: now.Truncate(time.Minute).Add(-c.lookback)}
-						}
 					}
 					markets = next
 					streamCtx, cancel := context.WithCancel(ctx)
@@ -73,119 +120,206 @@ func (c collector) run(ctx context.Context) error {
 						defer close(done)
 						stream.run(streamCtx, c.endpoint, targets, c.logger)
 					}(markets)
-					stopStream = func() {
-						cancel()
-						<-done
-					}
+					stopStream = func() { cancel(); <-done }
 					c.logger.Info("Upbit minute targets refreshed", "count", len(markets))
 				}
 				nextRefresh = now.Add(c.refresh)
 			}
 		}
-		stream.prune(now)
-		availableUntil := now.Add(-closeMargin).Truncate(time.Minute)
+
+		until := now.Add(-closeMargin).Truncate(time.Minute)
 		var verifyMarket string
 		if c.verify && len(markets) > 0 {
-			// Select one pair for each closed minute across the target set.
-			verifyMarket = markets[(availableUntil.Unix()/60)%int64(len(markets))]
+			verifyMarket = markets[(until.Unix()/60)%int64(len(markets))]
 		}
-		for _, market := range markets {
-			state := progress[market]
-			err := state.reconcile(ctx, &stream, c.public.candles, c.write, c.logger,
-				market, availableUntil, now, market == verifyMarket)
-			if err != nil {
-				c.logger.Warn("Upbit minute reconciliation failed", "market", market, "from", state.next, "error", err)
+		names := make([]string, 0, len(progress))
+		for market, state := range progress {
+			sample := state.collect(&stream, market, until, now)
+			if market == verifyMarket && sample != nil {
+				verification = sample
+			}
+			if err := state.flush(ctx, c.write); err != nil && ctx.Err() == nil {
+				c.logger.Warn("Upbit minute delivery failed", "market", market, "error", err)
+			}
+			if state.finished() {
+				delete(progress, market)
+			} else {
+				names = append(names, market)
+			}
+		}
+		stream.prune(now)
+		if !restBusy {
+			if req, ok := nextRESTRequest(progress, names, lastMarket, verification); ok {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case requests <- req:
+					restBusy = true
+					if req.verify {
+						verification = nil
+					} else {
+						lastMarket = req.market
+					}
+				}
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
+		case result := <-results:
+			restBusy = false
+			req := result.request
+			if result.err != nil {
+				c.logger.Warn("Upbit candle REST request failed", "market", req.market, "from", req.window.from, "verify", req.verify, "error", result.err)
+				// A fast HTTP error must not turn into a tight retry loop.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-tick.C:
+				}
+			} else if req.verify {
+				verifyMinute(c.logger, req, result.rows)
+			} else {
+				progress[req.market].recovered(req.window, result.rows)
+			}
 		}
 	}
 	return ctx.Err()
 }
 
-// A staged page survives delivery failures, preserving the original local
-// receipt time. The cursor advances across each successful row or quiet minute.
+func updateTargets(states map[string]*marketProgress, previous, next []string, now time.Time, lookback time.Duration) {
+	boundary := minuteCeil(now)
+	for _, market := range previous {
+		if !slices.Contains(next, market) {
+			states[market].stopAt = boundary
+		}
+	}
+	for _, market := range next {
+		if state := states[market]; state != nil {
+			// If selected again during retirement, retain pending work.
+			state.stopAt = time.Time{}
+		} else {
+			states[market] = &marketProgress{next: now.Truncate(time.Minute).Add(-lookback)}
+		}
+	}
+}
+
+func minuteCeil(t time.Time) time.Time {
+	at := t.Truncate(time.Minute)
+	if at.Before(t) {
+		return at.Add(time.Minute)
+	}
+	return at
+}
+
+func nextRESTRequest(states map[string]*marketProgress, names []string, after string, verification *restRequest) (restRequest, bool) {
+	slices.Sort(names)
+	i, found := slices.BinarySearch(names, after)
+	if found {
+		i++
+	}
+	for n := range names {
+		market := names[(i+n)%len(names)]
+		state := states[market]
+		if len(state.gaps) == 0 || len(state.pending) != 0 {
+			continue
+		}
+		gap := state.gaps[0]
+		if maxUntil := gap.from.Add(pageSize * time.Minute); gap.until.After(maxUntil) {
+			gap.until = maxUntil
+		}
+		return restRequest{market: market, window: gap}, true
+	}
+	if verification != nil {
+		return *verification, true
+	}
+	return restRequest{}, false
+}
+
 type marketProgress struct {
-	next, pageEnd time.Time
-	page          map[time.Time]Bar
+	next, stopAt time.Time
+	gaps         []minuteWindow
+	pending      []Bar
+}
+
+func (p *marketProgress) finished() bool {
+	return !p.stopAt.IsZero() && !p.next.Before(p.stopAt) && len(p.gaps) == 0 && len(p.pending) == 0
 }
 
 func (p *marketProgress) flush(ctx context.Context, write candleSink) error {
-	for p.next.Before(p.pageEnd) {
+	for len(p.pending) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if bar, exists := p.page[p.next]; exists {
-			bar.PublishedAt = time.Now().UTC()
-			if err := write(ctx, bar); err != nil {
-				return err
-			}
+		bar := p.pending[0]
+		bar.PublishedAt = time.Now().UTC()
+		if err := write(ctx, bar); err != nil {
+			return err
 		}
-		p.next = p.next.Add(time.Minute)
+		p.pending[0] = Bar{}
+		p.pending = p.pending[1:]
 	}
-	p.page = nil
+	p.pending = nil
 	return nil
 }
 
-// REST is authoritative for uncovered spans and can certify quiet minutes.
-func (p *marketProgress) reconcile(ctx context.Context, stream *tradeStream, fetch candleSource, write candleSink, logger *slog.Logger, market string, until, now time.Time, verify bool) error {
-	if err := p.flush(ctx, write); err != nil {
-		return err
+// collect records coverage without waiting for historical gaps to be fetched.
+func (p *marketProgress) collect(stream *tradeStream, market string, until, now time.Time) *restRequest {
+	if !p.stopAt.IsZero() && p.stopAt.Before(until) {
+		until = p.stopAt
 	}
-	for p.next.Before(until) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	for p.next.Before(until) && len(p.pending) < pageSize {
 		from := p.next
-		coveredFrom, ws, hasTrades, awaitingProof := stream.snapshot(market, from, now)
-		if awaitingProof {
-			return nil
+		coveredFrom, bar, hasTrades, awaiting := stream.snapshot(market, from, now)
+		if awaiting {
+			break
 		}
 		if from.Before(coveredFrom) {
-			end := until
-			for _, boundary := range []time.Time{coveredFrom.Truncate(time.Minute), from.Add(pageSize * time.Minute)} {
-				if boundary.Before(end) {
-					end = boundary
-				}
+			end := coveredFrom.Truncate(time.Minute)
+			if end.After(until) {
+				end = until
 			}
-			if !from.Before(end) {
-				return errors.New("invalid Upbit recovery window")
+			if end.Before(from.Add(time.Minute)) {
+				end = from.Add(time.Minute)
 			}
-			rows, err := fetch(ctx, market, from, end)
-			if err != nil {
-				return err
+			last := len(p.gaps) - 1
+			if last >= 0 && p.gaps[last].until == from {
+				p.gaps[last].until = end
+			} else {
+				p.gaps = append(p.gaps, minuteWindow{from, end})
 			}
-			p.page, p.pageEnd = rows, end
-			// Yield after each recovery page so other markets make progress.
-			return p.flush(ctx, write)
+			p.next = end
+			continue
 		}
-		p.pageEnd = from.Add(time.Minute)
+		p.next = from.Add(time.Minute)
 		if hasTrades {
-			p.page = map[time.Time]Bar{from: ws}
+			p.pending = append(p.pending, bar)
 		}
-		if err := p.flush(ctx, write); err != nil {
-			return err
-		}
-		if verify && p.next == until {
-			verifyMinute(ctx, fetch, logger, market, from, p.next, ws, hasTrades)
+		if p.next == until {
+			return &restRequest{market, minuteWindow{from, p.next}, true, bar, hasTrades}
 		}
 	}
 	return nil
 }
 
-func verifyMinute(ctx context.Context, fetch candleSource, logger *slog.Logger, market string, from, until time.Time, ws Bar, hasTrades bool) {
-	rows, err := fetch(ctx, market, from, until)
-	if err != nil {
-		logger.Warn("Upbit REST verification failed", "market", market, "minute", from, "error", err)
-		return
+func (p *marketProgress) recovered(window minuteWindow, rows map[time.Time]Bar) {
+	for at := window.from; at.Before(window.until); at = at.Add(time.Minute) {
+		if bar, exists := rows[at]; exists {
+			p.pending = append(p.pending, bar)
+		}
 	}
-	rest, hasCandle := rows[from]
-	if hasCandle != hasTrades || hasCandle && !sameOHLCV(ws, rest) {
-		logger.Warn("Upbit websocket and REST candles differ", "market", market, "minute", from, "websocket", ws, "rest", rest)
+	p.gaps[0].from = window.until
+	if p.gaps[0].from == p.gaps[0].until {
+		p.gaps = p.gaps[1:]
+	}
+}
+
+func verifyMinute(logger *slog.Logger, req restRequest, rows map[time.Time]Bar) {
+	rest, hasCandle := rows[req.window.from]
+	if hasCandle != req.hasTrades || hasCandle && !sameOHLCV(req.ws, rest) {
+		logger.Warn("Upbit websocket and REST candles differ", "market", req.market, "minute", req.window.from, "websocket", req.ws, "rest", rest)
 	} else {
-		logger.Debug("Upbit websocket candle verified", "market", market, "minute", from, "has_trades", hasTrades)
+		logger.Debug("Upbit websocket candle verified", "market", req.market, "minute", req.window.from, "has_trades", req.hasTrades)
 	}
 }

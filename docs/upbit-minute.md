@@ -23,9 +23,11 @@ The target list refreshes every five minutes by default. A selection error
 leaves the last successfully loaded targets in service.
 
 The writer builds bars from realtime trades and makes a minute eligible
-two seconds after its close. A trade or pong confirms that the socket was
-active after the closing margin. REST recovers minutes with incomplete websocket
-coverage, including the minute interrupted by a reconnect. The default startup
+two seconds after its close. A pong to a probe sent after the closing margin
+confirms read progress through the socket. REST recovers incomplete minutes,
+including the minute interrupted by a reconnect, while websocket publication
+continues for subsequent covered minutes. A removed target drains its staged
+bars and recovers up to the end of the minute in which it was removed. The default startup
 lookback is five minutes. Use `-startup-lookback` to select a longer recovery
 window when restarting after an extended outage. Recovery cursors are
 in-memory. Quiet minutes produce no rows. A rotating sample of websocket minutes
@@ -39,6 +41,10 @@ instrument SELECT. An unregistered instrument is logged and its candle is
 skipped. Resolve registration in Auto Trader and use the startup lookback to
 recover the skipped minutes. The storage key is `(instrument_id, time)`.
 Conflict handling preserves the first committed candle and receipt timestamp.
+Keep Auto Trader’s Python `at-upbit-1m` job active until an equivalent
+producer supplies `public.upbit_minute_collection_coverage`. The squeeze-shadow
+recorder uses those coverage rows to select eligible bars and label windows.
+
 The minute's local first receipt is stored in `source_event_at`. This is the
 collector clock at closed-bar materialization for websocket bars or at response
 receipt for REST recovery. Source tags are `upbit_ws_1m` and
@@ -50,7 +56,8 @@ receipt for REST recovery. Source tags are `upbit_ws_1m` and
 Run shadow mode while Auto Trader's Python writer is producing
 `upbit_rest_1m` rows. Wait for Python to finish collecting the intended UTC
 interval. Set `UPBIT_MINUTE_COMPARE_DSN` to a reader for the candle and
-instrument tables and run the comparison with `psql` on PATH.
+instrument tables. Install Psycopg 3 in the Python environment used to run
+the comparison (for example, `python3 -m pip install "psycopg[binary]"`).
 
 ```sh
 python3 scripts/compare-upbit-minute.py /path/to/upbit-minute.jsonl \
