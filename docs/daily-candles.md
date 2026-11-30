@@ -64,9 +64,8 @@ DB 역할 `at_marketdata_writer`(auto_trader hk 7488, SELECT·INSERT 만)로 씁
 - 한 종목의 문장 오류(제약 위반, 권한)는 그 종목 실패, 연결·풀·종료 오류는 작업 실패입니다.
 
 SQL 원문은 `internal/dailycandle/testdata/insert_{kr,us,crypto}.sql` 에 고정되어 있습니다. 열
-이름·형식·키는 테스트가 `testdata/schema_snapshot.json` 과 대조합니다. 이 파일은 AT
-마이그레이션에서 옮긴 사본이며, hk 7488 의 `contracts/market-data/v1/tables.json` 이 나오면
-교체합니다.
+이름·형식·키·NOT NULL 열은 테스트가 auto_trader 의 시세 스키마 계약
+`contracts/market-data/v1/tables.json`(hk 7488)과 대조합니다.
 
 ## 실행
 

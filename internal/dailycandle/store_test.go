@@ -28,15 +28,19 @@ type snapshotTable struct {
 	} `json:"keys"`
 }
 
+// loadSnapshot reads auto_trader's market-data schema contract (hk 7488),
+// the snapshot fillwire CI checks every writer against.
 func loadSnapshot(t *testing.T) map[string]snapshotTable {
 	t.Helper()
-	var snapshot struct {
-		Tables map[string]snapshotTable `json:"tables"`
-	}
-	if err := json.Unmarshal(fixture(t, "schema_snapshot.json"), &snapshot); err != nil {
+	data, err := os.ReadFile(filepath.Join("..", "..", "contracts", "market-data", "v1", "tables.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	return snapshot.Tables
+	var tables map[string]snapshotTable
+	if err := json.Unmarshal(data, &tables); err != nil || len(tables) == 0 {
+		t.Fatalf("schema contract unreadable: %v", err)
+	}
+	return tables
 }
 
 var sqlTypes = map[string]string{
