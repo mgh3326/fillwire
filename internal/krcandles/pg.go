@@ -153,6 +153,10 @@ func revisionArgs(bar marketminute.Bar, observedBefore, revised time.Time) []any
 // SELECT and INSERT on market-data tables, no UPDATE or DELETE.
 const DefaultRole = "at_marketdata_writer"
 
+// ErrRole marks a connection whose current_user is not the expected writer
+// role: a configuration error, not a transient failure.
+var ErrRole = errors.New("krcandles: wrong database role")
+
 // Pool is a pgx pool behind the DB interface.
 type Pool struct{ pool *pgxpool.Pool }
 
@@ -179,7 +183,7 @@ func OpenPool(ctx context.Context, dsn, role string) (*Pool, error) {
 	}
 	if current != role {
 		pool.Close()
-		return nil, fmt.Errorf("krcandles: connected as role %q, want %q", current, role)
+		return nil, fmt.Errorf("%w: connected as role %q, want %q", ErrRole, current, role)
 	}
 	return &Pool{pool: pool}, nil
 }
