@@ -150,7 +150,7 @@ func TestVolumeAndValueDifferenceCountsInBoth(t *testing.T) {
 
 // With a calendar each session gets its expected labelled minutes: coverage
 // and the gaps no poll recovered. 2026-11-27 is a Friday trading day: KRX has
-// 390 KRX_REGULAR + 240 KRX_AFTER minutes, NTX 50 + 380 + 240.
+// 390 KRX_REGULAR + 240 KRX_AFTER minutes, NTX 50 + 380 + 260.
 func TestCoverageAgainstExpectedMinutes(t *testing.T) {
 	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
 	if err != nil {
@@ -166,7 +166,7 @@ func TestCoverageAgainstExpectedMinutes(t *testing.T) {
 		"KRX/KRX_AFTER":   {240, 0, 0},
 		"KRX/KRX_REGULAR": {390, 6, 6},
 		"NTX/NXT_OVERLAP": {380, 3, 2},
-		"NTX/NXT_POST":    {240, 0, 0},
+		"NTX/NXT_POST":    {260, 0, 0},
 		"NTX/NXT_PRE":     {50, 0, 0},
 	}
 	if len(got.Coverage) != len(want) {
