@@ -93,7 +93,10 @@ printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.im
 if BUILD_DIGEST=sha256:invalid "$script" broker-edge.service; then exit 1; fi
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image")" = "IMAGE=$digest_b" ]
 [ ! -e "$TEST_LOG/systemctl" ]
-! grep -q '^pull ' "$TEST_LOG/docker"
+if grep -q '^pull ' "$TEST_LOG/docker"; then
+  echo "invalid build digest reached docker pull" >&2
+  exit 1
+fi
 
 new_case failed-gate
 printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.image"
@@ -108,7 +111,10 @@ fi
 [ "$(cat "$BROKER_EDGE_STATE_DIR/broker-edge.service.image.previous")" = "IMAGE=$digest_c" ]
 grep -F "restart broker-edge.service IMAGE=$digest_b" "$TEST_LOG/systemctl" >/dev/null
 grep -F 'health gate failed; restored' "$TEST_LOG/output" >/dev/null
-! grep -q "imagetools create" "$TEST_LOG/docker"
+if grep -q 'imagetools create' "$TEST_LOG/docker"; then
+  echo "failed health gate reached tag promotion" >&2
+  exit 1
+fi
 
 new_case no-previous
 printf 'IMAGE=%s\n' "$digest_b" > "$BROKER_EDGE_STATE_DIR/broker-edge.service.image"
