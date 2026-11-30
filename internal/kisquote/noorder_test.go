@@ -14,8 +14,8 @@ var forbiddenDeps = []string{
 	"github.com/mgh3326/fillwire/internal/kislive",
 	"github.com/mgh3326/fillwire/internal/kismockedge",
 	"github.com/mgh3326/fillwire/internal/exec/",
-	"github.com/mgh3326/go-kis/kis/domestic",
-	"github.com/mgh3326/go-kis/kis/overseas",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/domestic",
+	"github.com/mgh3326/fillwire/internal/gokis/kis/overseas",
 }
 
 // orderEndpoint matches KIS order REST paths and order transaction IDs (order

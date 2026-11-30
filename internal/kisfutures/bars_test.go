@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kst"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 func kstAt(hour, minute, second int) time.Time {

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/book"
-	"github.com/mgh3326/go-kis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 )
 
 const (

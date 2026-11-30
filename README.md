@@ -2,7 +2,9 @@
 
 Fillwire listens to broker execution feeds, persists decoded fills to Redis Streams, and delivers them through independent consumer groups.
 
-Protocol code lives in libraries such as `go-kis`. The `fillwire run` and
+The KIS protocol code is go-kis, folded into this repository as
+[`internal/gokis`](internal/gokis/PROVENANCE.md) (hk 7577; the go-kis repository
+is archived). The `fillwire run` and
 `fillwire serve` runtimes listen, persist, and deliver. The operator command
 [`fillwire execmock`](docs/e3a-mock-runbook.md) can send approved KIS mock
 intents, with sending off by default.
@@ -14,7 +16,7 @@ PR1 implements the KIS execution reader, validation and normalization, a bounded
 The pipeline is deliberately single-consumer at the sink:
 
 ```text
-go-kis kis/ws
+internal/gokis/kis/ws
   -> reader drains Events()
   -> decode and normalize
   -> bounded channel (backpressure)
@@ -213,17 +215,17 @@ first connect (see failure handling below). The call goes to the same
   already holds; either answer is adopted. This covers every key reported
   through the websocket client's `Reissue` callback: that key is never presented
   again, and its hash stays pending across a failed or timed-out request.
-  **Limitation:** the pinned go-kis client calls `Reissue` once per rejection
+  **Limitation:** the go-kis client (`internal/gokis`) calls `Reissue` once per rejection
   code until a request is acknowledged. If KIS rejects key A with `OPSP0011`,
   gatewayd supplies B, and KIS rejects B with the same code before any
-  acknowledgement, go-kis does not call `Reissue` again and fillwire has no
+  acknowledgement, the client does not call `Reissue` again and fillwire has no
   signal for B. It keeps presenting B from memory while B has more than the
   margin left, so the fills stream stays disconnected and retrying until B
   nears expiry or the process restarts. A restart does not help by itself: its
   empty memory fetches without a hash, and gatewayd may return the same B.
   Treat repeated `OPSP0011` after a gatewayd-supplied key as an operator case
   (reissue at gatewayd). The first rejection at startup, before any
-  acknowledgement, is handled by the same go-kis rule and is not changed here.
+  acknowledgement, follows the same reissue rule.
 - **Failure.** A non-forced refresh failure (a timeout included) while the held key still has life
   keeps the stream, raises the transient alert and retries on the next connect.
   With no live key — and on every failed reissue, a timeout included — the failure is terminal
@@ -928,7 +930,7 @@ wired into the `fillwire` binary.
 ```go
 f, _ := book.OpenEvidence("005930-20261102.evidence.jsonl") // append-only
 rec, _ := book.NewRecorder(f, book.DefaultStaleAfter, time.Now())
-rec.Frame(event.Raw, event.ReceivedAt) // each go-kis ws.Event
+rec.Frame(event.Raw, event.ReceivedAt) // each KIS WebSocket event
 rec.Reconnect(info.At, info.Attempt)   // from ws.Config.OnReconnect
 rec.Tick(time.Now())                   // every 500 ms
 ```

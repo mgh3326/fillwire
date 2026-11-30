@@ -188,7 +188,7 @@ func TestBinaryLinksNoOrderPath(t *testing.T) {
 			d != "github.com/mgh3326/fillwire/internal/binancebars" && d != "github.com/mgh3326/fillwire/internal/binancebarscmd" {
 			t.Errorf("binance-bars links %s", d)
 		}
-		if strings.HasPrefix(d, "github.com/mgh3326/go-kis") {
+		if strings.HasPrefix(d, "github.com/mgh3326/fillwire/internal/gokis") {
 			t.Errorf("binance-bars links %s", d)
 		}
 	}

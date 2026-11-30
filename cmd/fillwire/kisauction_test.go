@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kistape"
 	"github.com/mgh3326/fillwire/internal/krauction"
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 func TestAuctionDefaultOff(t *testing.T) {
