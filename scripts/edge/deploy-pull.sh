@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pull a tagged broker-edge image, pin its resolved digest for a systemd unit,
+# Build the Fillwire edge image, pin its published digest for a systemd unit,
 # and only retain the pin when the unit's metrics endpoint is healthy.
 set -eu
 
@@ -31,7 +31,7 @@ case "$tag" in
 esac
 
 state_dir=${BROKER_EDGE_STATE_DIR:-/var/lib/broker-edge}
-repository=${BROKER_EDGE_IMAGE_REPOSITORY:?set the explicitly approved legacy image repository}
+repository=${BROKER_EDGE_IMAGE_REPOSITORY:?set the explicitly approved edge image repository}
 health_port=${BROKER_EDGE_HEALTH_PORT:-8080}
 health_url=${BROKER_EDGE_HEALTH_URL:-http://127.0.0.1:${health_port}/metrics}
 health_attempts=${BROKER_EDGE_HEALTH_ATTEMPTS:-10}
@@ -121,17 +121,18 @@ if "$rollback"; then
   fail "rollback health gate failed and restoration health gate also failed for $unit"
 fi
 
-docker pull "$repository:$tag"
-digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$repository:$tag" \
-  | awk -v prefix="$repository@sha256:" 'index($0, prefix) == 1 {
-      hash = substr($0, length(prefix) + 1)
-      if (length(hash) == 64 && hash !~ /[^0-9a-f]/) { print; exit }
-    }')
-[ -n "$digest" ] || fail "could not resolve a RepoDigest for $repository:$tag"
-new_image=IMAGE=$digest
-
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 backup_dir=$(mktemp -d "$state_dir/.${unit}.deploy.XXXXXX")
 trap 'rm -rf "$backup_dir"' EXIT HUP INT TERM
+
+docker buildx build --push --file "$source_dir/Dockerfile.edge" \
+  --tag "$repository:$tag" --metadata-file "$backup_dir/build.json" "$source_dir"
+hash=$(jq -er '."containerimage.digest" | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' \
+  "$backup_dir/build.json") || fail "could not read the published digest for $repository:$tag"
+digest=$repository@$hash
+docker pull "$digest"
+new_image=IMAGE=$digest
+
 copy_or_remove "$image_file" "$backup_dir/current"
 copy_or_remove "$previous_file" "$backup_dir/previous"
 
