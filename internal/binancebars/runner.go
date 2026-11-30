@@ -111,61 +111,83 @@ func (r *Runner) venues() []Venue {
 	return out
 }
 
-// write drops bars already written and writes the rest with one sink call
-// per venue. The venue calls run concurrently, each under its own
-// WriteTimeout, so a blocked key on one venue can neither delay nor use up
-// the deadline of the other. A venue's bars are remembered as written only
-// when its call succeeded; on failure they are held for the next retry. The
-// errors of all failed venues are returned together.
+// write groups bars by venue and writes each venue's share concurrently
+// with writeVenue, so one venue's failure or delay never affects the other.
+// The errors of all failed venues are returned together.
 func (r *Runner) write(ctx context.Context, bars []Bar) error {
-	r.mu.Lock()
 	byVenue := map[Venue][]Bar{}
-	batch := map[Key]bool{}
 	for _, b := range bars {
-		k := b.Key()
-		if _, done := r.written[k]; done || batch[k] {
-			r.duplicates.Add(1)
-			continue
-		}
-		batch[k] = true
 		byVenue[b.Venue] = append(byVenue[b.Venue], b)
 	}
-	r.mu.Unlock()
 	errs := make([]error, len(Venues))
 	var wg sync.WaitGroup
 	for i, venue := range Venues {
-		fresh := byVenue[venue]
-		if len(fresh) == 0 {
+		if len(byVenue[venue]) == 0 {
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			wctx, cancel := context.WithTimeout(ctx, r.cfg.WriteTimeout)
-			n, err := r.cfg.Sink.Write(wctx, fresh)
-			cancel()
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if err != nil {
-				r.writeErrors.Add(1)
-				for _, b := range fresh {
-					if _, already := r.held[b.Key()]; !already {
-						r.held[b.Key()] = b
-					}
-				}
+			if err := r.writeVenue(ctx, venue, byVenue[venue]); err != nil {
 				errs[i] = fmt.Errorf("%s: %w", venue, err)
-				return
-			}
-			r.writtenN.Add(int64(n))
-			now := r.cfg.Now()
-			for _, b := range fresh {
-				r.written[b.Key()] = now
-				delete(r.held, b.Key())
 			}
 		}()
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// writeVenue writes one venue's bars, skipping keys already written, in
+// chunks of at most insertBatch rows. Each chunk is one sink call (one
+// PostgreSQL INSERT) under its own WriteTimeout and is acknowledged as soon
+// as it commits, so a large backlog makes progress chunk by chunk and an
+// already committed chunk is never resent. A failed chunk is held for the
+// next retry; later chunks are still tried. It returns the first error.
+func (r *Runner) writeVenue(ctx context.Context, venue Venue, bars []Bar) error {
+	r.mu.Lock()
+	var fresh []Bar
+	seen := map[Key]bool{}
+	for _, b := range bars {
+		k := b.Key()
+		if _, done := r.written[k]; done || seen[k] || b.Venue != venue {
+			r.duplicates.Add(1)
+			continue
+		}
+		seen[k] = true
+		fresh = append(fresh, b)
+	}
+	r.mu.Unlock()
+	var first error
+	for start := 0; start < len(fresh); start += insertBatch {
+		chunk := fresh[start:min(start+insertBatch, len(fresh))]
+		wctx, cancel := context.WithTimeout(ctx, r.cfg.WriteTimeout)
+		n, err := r.cfg.Sink.Write(wctx, chunk)
+		cancel()
+		r.mu.Lock()
+		if err != nil {
+			r.writeErrors.Add(1)
+			for _, b := range chunk {
+				if _, already := r.held[b.Key()]; !already {
+					r.held[b.Key()] = b
+				}
+			}
+			if first == nil {
+				first = err
+			}
+		} else {
+			r.writtenN.Add(int64(n))
+			now := r.cfg.Now()
+			for _, b := range chunk {
+				r.written[b.Key()] = now
+				delete(r.held, b.Key())
+			}
+		}
+		r.mu.Unlock()
+		if errors.Is(err, ErrSinkFatal) {
+			return err
+		}
+	}
+	return first
 }
 
 // hold keeps a bar for the next write attempt unless it is already written.
@@ -177,13 +199,16 @@ func (r *Runner) hold(b Bar) {
 	}
 }
 
-// heldBars returns the bars still waiting for a successful write, in order.
-func (r *Runner) heldBars() []Bar {
+// heldBars returns the held bars of venue (all venues when venue is ""),
+// in order.
+func (r *Runner) heldBars(venue Venue) []Bar {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]Bar, 0, len(r.held))
 	for _, b := range r.held {
-		out = append(out, b)
+		if venue == "" || b.Venue == venue {
+			out = append(out, b)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -210,15 +235,22 @@ func (r *Runner) prune() {
 	}
 }
 
-// Run streams until ctx ends. A failed write is held and retried; it is
-// logged, not returned. Run returns ErrSinkFatal, and at shutdown any error
-// of the final drain, so a lost bar is never reported as success.
+// Run streams until ctx ends. Each venue is its own pipeline: a stream,
+// a queue and a writer loop with its own retries, so a blocked write on one
+// venue never keeps the other from reading, queueing or writing. A failed
+// write is held and retried; it is logged, not returned. Run returns
+// ErrSinkFatal, and at shutdown any error of the final drain, so a lost bar
+// is never reported as success.
 func (r *Runner) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	bars := make(chan Bar, 1024)
-	var wg sync.WaitGroup
-	for _, venue := range r.venues() {
+	venues := r.venues()
+	queues := make(map[Venue]chan Bar, len(venues))
+	fatal := make(chan error, len(venues))
+	var streams, writers sync.WaitGroup
+	for _, venue := range venues {
+		queue := make(chan Bar, 1024)
+		queues[venue] = queue
 		symbols := r.cfg.Symbols[venue]
 		subscribed := make(map[string]bool, len(symbols))
 		for _, s := range symbols {
@@ -227,88 +259,110 @@ func (r *Runner) Run(ctx context.Context) error {
 		st := &stream{
 			venue: venue, symbols: symbols, subscribed: subscribed,
 			dial: r.cfg.Dial, now: r.cfg.Now, sleep: r.cfg.Sleep, log: r.cfg.Logger,
-			bars: bars, malformed: func() { r.malformed.Add(1) }, noTrade: func() { r.noTrade.Add(1) },
+			bars: queue, malformed: func() { r.malformed.Add(1) }, noTrade: func() { r.noTrade.Add(1) },
 			// A bar parsed but not handed off before shutdown is held, so
 			// the drain (after the producers stop) writes it.
 			unsent: func(b Bar) { r.wsBars.Add(1); r.hold(b) },
 		}
-		wg.Add(1)
-		go func() { defer wg.Done(); st.run(runCtx) }()
+		streams.Add(1)
+		go func() { defer streams.Done(); st.run(runCtx) }()
+		writers.Add(1)
+		go func() { defer writers.Done(); r.writerLoop(runCtx, venue, queue, fatal) }()
 	}
 	stop := func() {
 		cancel()
-		wg.Wait()
+		streams.Wait()
+		writers.Wait()
 	}
-	retry := time.NewTicker(r.cfg.Retry)
-	defer retry.Stop()
 	report := time.NewTicker(5 * time.Minute)
 	defer report.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			stop()
-			return r.drain(bars)
-		case <-retry.C:
-			r.prune()
-			if held := r.heldBars(); len(held) > 0 {
-				if err := r.write(ctx, held); err != nil {
-					if errors.Is(err, ErrSinkFatal) {
-						stop()
-						return err
-					}
-					r.cfg.Logger.Warn("binance bars retry failed; still held", "bars", len(held), "err", err)
-				}
-			}
+			return r.drain(queues)
+		case err := <-fatal:
+			stop()
+			return err
 		case <-report.C:
 			r.cfg.Logger.Info("binance bars", "stats", r.Stats())
-		case b := <-bars:
+		}
+	}
+}
+
+// writerLoop writes one venue's queued bars and retries its held bars every
+// Retry. It stops when ctx ends; a write cut short then stays held for the
+// drain. A fatal sink error is sent to fatal and ends the loop.
+func (r *Runner) writerLoop(ctx context.Context, venue Venue, queue <-chan Bar, fatal chan<- error) {
+	retry := time.NewTicker(r.cfg.Retry)
+	defer retry.Stop()
+	handle := func(err error, bars int, what string) bool {
+		if err == nil {
+			return true
+		}
+		if errors.Is(err, ErrSinkFatal) {
+			fatal <- err
+			return false
+		}
+		if ctx.Err() == nil {
+			r.cfg.Logger.Warn("binance bars "+what+" failed; held for retry", "venue", venue, "bars", bars, "err", err)
+		}
+		return true
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-retry.C:
+			r.prune()
+			if held := r.heldBars(venue); len(held) > 0 {
+				if !handle(r.writeVenue(ctx, venue, held), len(held), "retry") {
+					return
+				}
+			}
+		case b := <-queue:
 			batch := []Bar{b}
 		more:
 			for len(batch) < insertBatch {
 				select {
-				case b := <-bars:
+				case b := <-queue:
 					batch = append(batch, b)
 				default:
 					break more
 				}
 			}
 			r.wsBars.Add(int64(len(batch)))
-			if err := r.write(ctx, batch); err != nil {
-				if errors.Is(err, ErrSinkFatal) {
-					stop()
-					return err
-				}
-				// Held for the next retry; a write cut short by shutdown is
-				// written again by the drain.
-				if ctx.Err() == nil {
-					r.cfg.Logger.Warn("binance bars write failed; held for retry", "bars", len(batch), "err", err)
-				}
+			if !handle(r.writeVenue(ctx, venue, batch), len(batch), "write") {
+				return
 			}
 		}
 	}
 }
 
-// drain writes the held bars (a write cut short by shutdown and a bar a
-// stream parsed but could not hand off included) and the bars still
-// buffered, each venue under its own WriteTimeout. It returns any write
-// error so a failed final write is not reported as success.
-func (r *Runner) drain(bars chan Bar) error {
-	for {
-		select {
-		case b := <-bars:
-			r.wsBars.Add(1)
-			r.hold(b)
-			continue
-		default:
+// drain runs after the streams and writer loops have stopped. For every
+// venue, concurrently, it writes the held bars (a write cut short by
+// shutdown and a bar a stream could not hand off included) and the bars
+// still queued, in acknowledged chunks under their own deadlines. It returns
+// any write error so a failed final write is not reported as success.
+func (r *Runner) drain(queues map[Venue]chan Bar) error {
+	for _, queue := range queues {
+		for {
+			select {
+			case b := <-queue:
+				r.wsBars.Add(1)
+				r.hold(b)
+				continue
+			default:
+			}
+			break
 		}
-		break
 	}
-	rest := r.heldBars()
+	rest := r.heldBars("")
 	if len(rest) == 0 {
 		return nil
 	}
 	if err := r.write(context.Background(), rest); err != nil {
-		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", len(rest), "err", err)
+		r.cfg.Logger.Warn("binance bars lost at shutdown", "bars", len(r.heldBars("")), "err", err)
 		return err
 	}
 	return nil

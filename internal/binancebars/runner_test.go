@@ -369,7 +369,7 @@ func TestBlockedVenueDoesNotStallTheOther(t *testing.T) {
 		r2.hold(b)
 	}
 	sink2 := r2.cfg.Sink.(*spotStuckSink)
-	if err := r2.drain(make(chan Bar)); err == nil || len(sink2.snapshot()) != len(usdm) {
+	if err := r2.drain(map[Venue]chan Bar{}); err == nil || len(sink2.snapshot()) != len(usdm) {
 		t.Fatalf("drain err %v usdm rows %d", err, len(sink2.snapshot()))
 	}
 }
@@ -403,3 +403,138 @@ func TestStreamHandsOverAnUnsentBarAtShutdown(t *testing.T) {
 }
 
 func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+// gatedSocket replays its frames only after open is closed.
+type gatedSocket struct {
+	open   <-chan struct{}
+	frames [][]byte
+}
+
+func (s *gatedSocket) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	select {
+	case <-s.open:
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	}
+	if len(s.frames) > 0 {
+		f := s.frames[0]
+		s.frames = s.frames[1:]
+		return websocket.MessageText, f, nil
+	}
+	<-ctx.Done()
+	return 0, nil, ctx.Err()
+}
+
+func (s *gatedSocket) CloseNow() error { return nil }
+
+// spotEnteredSink blocks spot writes until their deadline and signals when
+// the first one has entered the sink.
+type spotEnteredSink struct {
+	memSink
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (s *spotEnteredSink) Write(ctx context.Context, bars []Bar) (int, error) {
+	if bars[0].Venue == Spot {
+		s.once.Do(func() { close(s.entered) })
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	return s.memSink.Write(ctx, bars)
+}
+
+// A USD-M bar that arrives while a spot-only write is blocked in the sink is
+// still written at once (the second high finding on 9d17532).
+func TestRunKeepsVenuesIndependentAcrossBatches(t *testing.T) {
+	sink := &spotEnteredSink{entered: make(chan struct{})}
+	r, err := NewRunner(Config{
+		Symbols: map[Venue][]string{Spot: {"BTCUSDT", "ETHUSDT"}, USDM: {"BTCUSDT", "ETHUSDT"}},
+		Sink:    sink,
+		Dial: func(_ context.Context, url string) (Socket, error) {
+			if url == USDM.StreamURL([]string{"BTCUSDT", "ETHUSDT"}) {
+				return &gatedSocket{open: sink.entered, frames: fixtureLines(t, "ws_usdm_kline.jsonl")}, nil
+			}
+			return &chanSocket{frames: fixtureLines(t, "ws_spot_kline.jsonl")}, nil
+		},
+		Retry: time.Hour, WriteTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	<-sink.entered
+	started := time.Now()
+	waitFor(t, "USD-M rows", func() bool { return len(sink.snapshot()) == 2 })
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("USD-M waited %s behind the blocked spot write", waited)
+	}
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("the blocked spot bars were lost without an error")
+	}
+}
+
+// chunkSink commits each 500-row INSERT as it finishes, like PGSink, and
+// each INSERT takes 60 ms.
+type chunkSink struct {
+	memSink
+	calls int
+}
+
+func (s *chunkSink) Write(ctx context.Context, bars []Bar) (int, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	n := 0
+	for start := 0; start < len(bars); start += insertBatch {
+		select {
+		case <-ctx.Done():
+			return n, ctx.Err()
+		case <-time.After(60 * time.Millisecond):
+		}
+		chunk := bars[start:min(start+insertBatch, len(bars))]
+		if _, err := s.memSink.Write(ctx, chunk); err != nil {
+			return n, err
+		}
+		n += len(chunk)
+	}
+	return n, nil
+}
+
+// A backlog larger than one INSERT is sent in chunks under their own
+// deadlines and acknowledged chunk by chunk (the first high finding on
+// 9d17532): with a deadline that fits one INSERT but not two, all 1,000
+// bars are written, each once.
+func TestBacklogIsWrittenInAcknowledgedChunks(t *testing.T) {
+	spot, _ := closedFrames(t, Spot, "ws_spot_kline.jsonl")
+	var backlog []Bar
+	for i := 0; i < 1000; i++ {
+		b := spot[0]
+		b.OpenTime = b.OpenTime.Add(time.Duration(i) * time.Minute)
+		b.CloseTime = b.OpenTime.Add(time.Minute - time.Millisecond)
+		backlog = append(backlog, b)
+	}
+	sink := &chunkSink{}
+	r, err := NewRunner(Config{Symbols: map[Venue][]string{Spot: {"BTCUSDT"}}, Sink: sink, WriteTimeout: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range backlog {
+		r.hold(b)
+	}
+	if err := r.writeVenue(t.Context(), Spot, r.heldBars(Spot)); err != nil {
+		t.Fatal(err)
+	}
+	got := keysOf(sink.snapshot())
+	if len(got) != 1000 || r.Stats().Held != 0 || sink.calls != 2 {
+		t.Fatalf("rows %d held %d calls %d", len(got), r.Stats().Held, sink.calls)
+	}
+	for k, n := range got {
+		if n != 1 {
+			t.Fatalf("%v written %d times", k, n)
+		}
+	}
+}
