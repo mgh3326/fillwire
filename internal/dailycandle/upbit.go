@@ -44,9 +44,12 @@ func LastClosedUpbitDay(now time.Time) string {
 	return anchor.AddDate(0, 0, -1).Format("2006-01-02")
 }
 
-// Daily is upbit fetch_ohlcv(market, days=n, period="day"): one request of
-// min(max(n,1),200) candles, closed buckets only, sorted by date. The bar date
-// is candle_date_time_kst's date.
+// Daily is upbit fetch_ohlcv(market, days=n, period="day"): min(max(n,1),200)
+// closed candles, sorted by date. The bar date is candle_date_time_kst's
+// date. The closed-bucket cutoff is fixed before the request and sent as the
+// exclusive "to" bound (the open bucket's start), so a response that finishes
+// after the 09:00 KST roll can never carry the still-open day, and the open
+// bucket does not use up the requested count.
 func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, error) {
 	if err := ValidateHost(c.host()); err != nil {
 		return nil, err
@@ -55,10 +58,19 @@ func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, e
 	if err := c.Limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
+	now := time.Now()
+	if c.Now != nil {
+		now = c.Now()
+	}
+	lastClosed := LastClosedUpbitDay(now)
+	lastClosedDay, _ := time.Parse("2006-01-02", lastClosed)
+	// Bucket D starts at 09:00 KST D = 00:00 UTC D; the open bucket is D+1.
+	openStart := lastClosedDay.AddDate(0, 0, 1).UTC()
 	started := time.Now()
 	query := url.Values{}
 	query.Set("market", target.Symbol)
 	query.Set("count", strconv.Itoa(count))
+	query.Set("to", openStart.Format("2006-01-02T15:04:05Z"))
 	header := http.Header{}
 	header.Set("Accept", "application/json")
 	body, _, err := getJSON(ctx, c.HTTP, c.host()+"/v1/candles/days?"+query.Encode(), header)
@@ -69,11 +81,6 @@ func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, e
 	if err := decodeJSON(body, &list); err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	if c.Now != nil {
-		now = c.Now()
-	}
-	lastClosed := LastClosedUpbitDay(now)
 	rows := make([]rawBar, 0, len(list))
 	for _, row := range list {
 		label, err := requiredText(row, "candle_date_time_kst")

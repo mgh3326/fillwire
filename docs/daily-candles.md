@@ -16,7 +16,7 @@ hk 7495 / 결정 `decision/2026-11-30/at-market-data-to-fillwire` §1–8. auto_
 |---|---|---|
 | KR | KIS `FHKST03010100`(시장 `J`, 수정주가), 실패·빈 응답이면 Toss 1d(`source=toss`) | 실행 시각의 **KST 날짜와 같거나 뒤인 봉은 버림**(아직 거래 중). 16:30 실행은 D-1 까지, 다음 날 07:10 실행이 D 를 씀. venue 는 `KRX` 만 |
 | US | 레인 `[kis]` 또는 `[kis, toss]`. 첫 레인은 `sha256(symbol)[:8] mod 레인 수`, 오류·빈 응답이면 다음 레인, 끝으로 Yahoo | **한 실행에서 종목당 원천 하나**. 라벨 `kis`·`toss_fallback`(Toss 레인은 배정 레인이어도 이 라벨)·`yahoo_fallback`. 100 종목 단위 동시 수집, KIS 10 동시·10/s, Toss 15 동시·5/s, Yahoo 5 동시 |
-| crypto | Upbit `/v1/candles/days` | 닫힌 버킷만(KST 09:00 경계), `source=upbit`, `is_closed=TRUE`, `crypto_instruments.id` 로 저장. 파티션은 `KRW-`/`USDT-` 시장 코드에서만 유도 |
+| crypto | Upbit `/v1/candles/days` | 닫힌 버킷만(KST 09:00 경계). 경계는 요청 **전에** 정하고 열린 버킷의 시작을 `to`(배타)로 보내므로, 09:00 직전 요청의 응답이 09:00 뒤에 끝나도 열린 날은 들어오지 않고, 열린 봉이 요청 개수를 차지하지 않음, `source=upbit`, `is_closed=TRUE`, `crypto_instruments.id` 로 저장. 파티션은 `KRW-`/`USDT-` 시장 코드에서만 유도 |
 
 공통: 봉 시각은 봉 날짜의 00:00 UTC, 숫자는 Python `numeric_bind(float(x))` 가 보내는 텍스트
 (`repr(float)`, 예 `71200.0`)로 보내 저장되는 numeric 의 자릿수까지 같습니다. `value` 가 없는
@@ -78,9 +78,15 @@ KR 의 `in_progress_dropped`)에 `rows_fetched`·`rows_kept`·`source_counts`·`
 
 ## 비교 (`compare`)
 
-shadow JSONL 의 봉과 같은 종목·날짜 범위(`-from`/`-to`, 기본 JSONL 의 최소·최대 날짜)에서
-Python 이 저장한 행을 맞춥니다. 출력:
+`sync -out` 은 실행마다 봉 줄(`run_id` 포함) 뒤에 **실행 기록** 한 줄(`"kind":"run"`: 시도한
+대상 전부, 실패 종목, 상태, 작업 오류)을 덧붙입니다. `compare` 는 한 실행만 비교합니다. 기본은
+파일에서 그 시장의 마지막 완료 실행이고, `-run-id` 로 고를 수 있습니다. 같은 파일에 쌓인 예전
+실행의 봉은 쓰지 않으므로 오래된 관측이 최신 차이를 가리지 않습니다. 실행 기록이 없는(중단된)
+실행은 비교하지 않습니다. 저장 쪽은 그 실행이 **시도한 모든 대상**을 날짜 범위(`-from`/`-to`,
+기본 그 실행 봉의 최소·최대 날짜; 봉이 없으면 둘 다 필요, 거꾸로 된 범위는 실패)에서 읽습니다.
+따라서 실패했거나 봉이 0개인 대상의 저장 행도 `only_stored` 로 잡힙니다. 출력:
 
+- `run_id`·`run_status`·`targets_total`·`failed_targets`·`targets_without_bars`
 - `exact_text`(숫자 텍스트까지 같음), `numeric_equal`(자릿수만 다름), `float_equal`(numeric_bind
   이전에 저장된 float 이진 전개 행), `value_mismatch` 와 `mismatch_fields`
 - `source_mismatch`
@@ -90,7 +96,9 @@ Python 이 저장한 행을 맞춥니다. 출력:
   16:00 ET(조기 마감 미반영), crypto 다음 UTC 자정
 - `differences` 최대 50 건
 
-종료 코드: `0` 일치, `3` 차이 있음, `1` 비교 불가.
+종료 코드: `0` 일치(실행 상태 `ok`, 실패 대상 없음, 값·원천·빈 곳 차이 없음), `3` 차이 있음,
+`1` 비교 불가. crypto 는 `is_closed = TRUE` 인 저장 행만 읽습니다(Python 읽기와 같음). 열린 행은
+빈 곳으로 나옵니다.
 
 ## 전환 순서
 
@@ -101,10 +109,16 @@ Python 이 저장한 행을 맞춥니다. 출력:
    `-universe none -targets` 로 대상을 줍니다.
 2. **그림자**: Python Dagu 를 유지한 채 같은 일정으로 `-mode shadow` 를 돌리고, Python 실행 뒤
    `compare` 로 `value_mismatch`·`source_mismatch`·양쪽 빈 곳을 확인합니다.
-3. **병행 쓰기**: `-mode write -out ...` 로 바꿉니다. 먼저 쓰는 쪽이 행을 갖고 다른 쪽은
-   `DO NOTHING` 입니다. 요약의 `existing_differs`·`python_would_change` 를 봅니다.
-4. Python DAG 를 끕니다. 정산 확인 리비전과 값 변경 리비전이 더 이상 쌓이지 않는다는 점을
-   전환 기록에 남깁니다.
+3. **병행 쓰기**: `-mode write -out ...` 로 바꿉니다. 두 쓰기는 **비대칭**입니다. fillwire 는
+   충돌하면 아무것도 바꾸지 않습니다. Python 은 INSERT 뒤에 값 변경·정산 확인 문장을 실행합니다.
+   그래서 fillwire 가 먼저 쓴 봉을 Python 이 바꾸고 리비전을 남길 수 있는데, 이때 fillwire 요약에는
+   `inserted` 만 보입니다. fillwire 의 `existing_differs`·`python_would_change` 는 Python 이 먼저 쓴
+   경우만 잡습니다. 이 단계에서는 매 실행 뒤에 다음 두 가지를 확인합니다.
+   - Python 실행 뒤 `compare` (같은 실행의 JSONL 과 최종 저장 행)
+   - 그 실행 창의 `public.*_candles_1d_revisions` (`batch_id` 가 `daily-sync-` 로 시작하는 행, `kind`
+     별 수)
+4. 두 확인이 깨끗하면 Python DAG 를 끕니다. 그 뒤로는 정산 확인 리비전과 값 변경 리비전이 쌓이지
+   않는다는 점을 전환 기록에 남깁니다.
 
 Dagu 예시(일정은 기존 AT DAG 그대로, 이미지와 env 파일 경로는 자리표시자):
 
@@ -118,12 +132,25 @@ steps:
   - name: sync
     script: |
       rc=0
-      docker run --rm --network host --env-file /etc/fillwire/daily-candles.env "$(cat /var/lib/fillwire/daily-candles.image)" \
+      docker run --rm --network host --env-file /etc/fillwire/daily-candles.env \
+        --volume /var/lib/fillwire/daily:/var/lib/fillwire/daily \
+        "$(cat /var/lib/fillwire/daily-candles.image)" \
         daily-candles sync -market kr -mode shadow -out /var/lib/fillwire/daily/kr.jsonl || rc=$?
       if [ "$rc" -eq 3 ]; then logger -t fillwire-daily "market=kr status=attention" || true; exit 0; fi
       exit "$rc"
     timeout_sec: 1800
 ```
+
+출력 파일은 컨테이너 밖에 남아야 `compare` 가 읽습니다. 그래서 호스트 디렉터리를 같은 경로로
+마운트합니다. `-out` 은 상위 디렉터리를 만들지 않습니다. 이미지는 distroless `nonroot`(uid/gid
+65532)로 실행되므로 먼저 만들어 둡니다.
+
+```sh
+sudo install -d -o 65532 -g 65532 -m 0750 /var/lib/fillwire/daily
+```
+
+exit 3(일부 실패)은 위처럼 attention 으로 남기고 성공 처리합니다. 실패한 대상은 실행 기록에
+남으므로 `compare` 가 `failed_targets` 로 보고하고 0 이 아닌 값으로 끝납니다.
 
 US 는 `CRON_TZ=UTC 0 22 * * 1-5`(07:00 KST 화–토), crypto 는 `CRON_TZ=UTC 0 0 * * *`
 (09:00 KST) 입니다.

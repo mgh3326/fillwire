@@ -34,8 +34,21 @@ func (f *fakeStore) Insert(_ context.Context, _ dailycandle.Market, bars []daily
 	f.inserted = append(f.inserted, bars...)
 	return dailycandle.WriteResult{Inserted: len(bars)}, nil
 }
-func (f *fakeStore) Rows(context.Context, dailycandle.Market, []string, string, string) ([]dailycandle.StoredBar, error) {
-	return f.rows, nil
+
+// Rows answers only the queried symbols, as PGStore does, so a test proves
+// which targets compare asked for.
+func (f *fakeStore) Rows(_ context.Context, _ dailycandle.Market, symbols []string, _, _ string) ([]dailycandle.StoredBar, error) {
+	want := map[string]bool{}
+	for _, symbol := range symbols {
+		want[symbol] = true
+	}
+	var out []dailycandle.StoredBar
+	for _, row := range f.rows {
+		if want[row.Symbol] {
+			out = append(out, row)
+		}
+	}
+	return out, nil
 }
 func (f *fakeStore) Close() { f.closed = true }
 
@@ -146,9 +159,13 @@ func TestCryptoShadowRunWritesJSONLWithoutTheDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	bars, err := dailycandle.ReadShadow(file)
-	if err != nil || len(bars) != summary.RowsKept {
-		t.Fatalf("%d shadow rows, summary kept %d (%v)", len(bars), summary.RowsKept, err)
+	parsed, err := dailycandle.ReadShadow(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, bars, err := parsed.Run(dailycandle.MarketCrypto, "")
+	if err != nil || len(bars) != summary.RowsKept || run.Status != "ok" || len(run.Targets) != 1 || run.Targets[0].Symbol != "KRW-BTC" {
+		t.Fatalf("run %+v: %d shadow rows, summary kept %d (%v)", run, len(bars), summary.RowsKept, err)
 	}
 	today := dailycandle.LastClosedUpbitDay(time.Now())
 	for _, bar := range bars {
@@ -181,34 +198,118 @@ func TestSyncFailsWhenTheDatabaseIsUnreachable(t *testing.T) {
 	}
 }
 
-func TestCompareExitCodes(t *testing.T) {
-	bar := dailycandle.Bar{Market: dailycandle.MarketKR, Symbol: "005930", Partition: "KRX", Date: "2026-11-27",
-		Open: "1.0", High: "2.0", Low: "0.5", Close: "1.5", Volume: "10.0", Value: "15.0", Source: "kis",
-		FetchStartedAt: time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC)}
+var krBar = dailycandle.Bar{Market: dailycandle.MarketKR, Symbol: "005930", Partition: "KRX", Date: "2026-11-27",
+	Open: "1.0", High: "2.0", Low: "0.5", Close: "1.5", Volume: "10.0", Value: "15.0", Source: "kis",
+	FetchStartedAt: time.Date(2026, 11, 30, 7, 30, 0, 0, time.UTC)}
+
+type shadowRun struct {
+	id      string
+	bars    []dailycandle.Bar
+	targets []dailycandle.Target
+	failed  []dailycandle.Failure
+	status  string
+}
+
+// writeShadow appends runs to one JSONL file, the way repeated scheduled
+// sync runs do.
+func writeShadow(t *testing.T, runs ...shadowRun) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "kr.jsonl")
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sink := dailycandle.NewJSONLSink(file)
-	if err := sink.WriteBars([]dailycandle.Bar{bar}); err != nil || sink.Flush() != nil {
-		t.Fatal(err)
+	defer file.Close()
+	for _, run := range runs {
+		sink := dailycandle.NewJSONLSink(file, run.id)
+		if err := sink.WriteBars(run.bars); err != nil {
+			t.Fatal(err)
+		}
+		status := run.status
+		if status == "" {
+			status = "ok"
+		}
+		if err := sink.WriteRun(dailycandle.RunRecord{Market: dailycandle.MarketKR, Status: status,
+			Targets: run.targets, FailedSymbols: run.failed}); err != nil || sink.Flush() != nil {
+			t.Fatal(err)
+		}
 	}
-	file.Close()
+	return path
+}
+
+var (
+	samsung = dailycandle.Target{Market: dailycandle.MarketKR, Symbol: "005930", Partition: "KRX"}
+	hynix   = dailycandle.Target{Market: dailycandle.MarketKR, Symbol: "000660", Partition: "KRX"}
+)
+
+func storedRow(bar dailycandle.Bar) dailycandle.StoredBar {
 	received := time.Date(2026, 11, 30, 7, 31, 0, 0, time.UTC)
-	equal := &fakeStore{rows: []dailycandle.StoredBar{{Bar: bar, IngestedAt: received, FirstReceivedAt: &received}}}
+	return dailycandle.StoredBar{Bar: bar, IngestedAt: received, FirstReceivedAt: &received}
+}
+
+func TestCompareExitCodes(t *testing.T) {
+	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}})
+	equal := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
 	code, stdout, stderr := run(t, opener(equal), "compare", "-market", "kr", "-shadow", path)
-	if code != 0 || !strings.Contains(stdout, `"exact_text": 1`) {
+	if code != 0 || !strings.Contains(stdout, `"exact_text": 1`) || !strings.Contains(stdout, `"run_id": "r1"`) {
 		t.Fatalf("exit %d stdout %s stderr %s", code, stdout, stderr)
 	}
-	changed := bar
+	changed := krBar
 	changed.Close = "1.6"
-	differs := &fakeStore{rows: []dailycandle.StoredBar{{Bar: changed, IngestedAt: received}}}
+	differs := &fakeStore{rows: []dailycandle.StoredBar{storedRow(changed)}}
 	if code, _, _ := run(t, opener(differs), "compare", "-market", "kr", "-shadow", path); code != exitAttention {
 		t.Fatalf("differing compare exit %d", code)
 	}
 	if code, _, _ := run(t, opener(equal), "compare", "-market", "us", "-shadow", path); code != exitFailed {
-		t.Fatalf("a shadow file without the market's bars exit %d", code)
+		t.Fatalf("a shadow file without the market's run exit %d", code)
+	}
+}
+
+// A target that failed or produced no bar is still looked up on the stored
+// side, so its stored rows count as only_stored and the compare is not equal.
+func TestCompareCoversTargetsWithoutBars(t *testing.T) {
+	hynixBar := krBar
+	hynixBar.Symbol = "000660"
+	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar), storedRow(hynixBar)}}
+	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, status: "partial",
+		targets: []dailycandle.Target{samsung, hynix}, failed: []dailycandle.Failure{{Symbol: "000660", ErrorClass: "fetch_error"}}})
+	code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path)
+	if code != exitAttention || !strings.Contains(stdout, `"only_stored": 1`) || !strings.Contains(stdout, `"000660"`) {
+		t.Fatalf("exit %d stdout %s", code, stdout)
+	}
+	// Zero bars without a failure (an empty answer) is the same gap.
+	path = writeShadow(t, shadowRun{id: "r2", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung, hynix}})
+	if code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path); code != exitAttention || !strings.Contains(stdout, `"only_stored": 1`) {
+		t.Fatalf("exit %d stdout %s", code, stdout)
+	}
+}
+
+// Repeated runs append to one file; compare reads the newest run only, so an
+// older matching observation cannot hide a newer difference.
+func TestCompareUsesTheNewestRun(t *testing.T) {
+	changed := krBar
+	changed.Close = "1.6"
+	path := writeShadow(t,
+		shadowRun{id: "old", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}},
+		shadowRun{id: "new", bars: []dailycandle.Bar{changed}, targets: []dailycandle.Target{samsung}})
+	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
+	if code, stdout, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path); code != exitAttention || !strings.Contains(stdout, `"run_id": "new"`) {
+		t.Fatalf("exit %d stdout %s", code, stdout)
+	}
+	if code, _, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-run-id", "old"); code != 0 {
+		t.Fatalf("selected old run exit %d", code)
+	}
+}
+
+func TestCompareRefusesAnInvertedRange(t *testing.T) {
+	path := writeShadow(t, shadowRun{id: "r1", bars: []dailycandle.Bar{krBar}, targets: []dailycandle.Target{samsung}})
+	store := &fakeStore{rows: []dailycandle.StoredBar{storedRow(krBar)}}
+	code, _, stderr := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-from", "2026-11-28", "-to", "2026-11-27")
+	if code != exitFailed || !strings.Contains(stderr, "-from is after -to") {
+		t.Fatalf("exit %d stderr %s", code, stderr)
+	}
+	if code, _, _ := run(t, opener(store), "compare", "-market", "kr", "-shadow", path, "-to", "2026-11-26"); code != exitFailed {
+		t.Fatalf("a -to before the run's first bar exit %d", code)
 	}
 }
 

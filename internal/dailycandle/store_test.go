@@ -192,3 +192,10 @@ func TestJobWideDBFailureClassification(t *testing.T) {
 		}
 	}
 }
+
+// The compare read sees only closed crypto rows, as the Python reader does.
+func TestCryptoCompareReadsClosedRowsOnly(t *testing.T) {
+	if sql := writePlans[MarketCrypto].readSQL(); !strings.Contains(sql, "t.is_closed = TRUE") {
+		t.Fatalf("crypto compare read includes open rows:\n%s", sql)
+	}
+}

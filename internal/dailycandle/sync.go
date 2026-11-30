@@ -193,6 +193,16 @@ func (r *Runner) runDate() time.Time {
 // status=failed with an error): the database is unreachable, or the context
 // ended.
 func (r *Runner) Run(ctx context.Context, targets []Target) (Summary, error) {
+	summary, err := r.run(ctx, targets)
+	if err != nil {
+		// A job-wide failure is never reported as ok or partial, whatever
+		// the symbols before it did.
+		summary.Status = "failed"
+	}
+	return summary, err
+}
+
+func (r *Runner) run(ctx context.Context, targets []Target) (Summary, error) {
 	r.summary = Summary{
 		Market: r.cfg.Market, Mode: r.cfg.Mode, TargetsTotal: len(targets),
 		FailedSymbols: []Failure{}, SourceCounts: map[string]int{},

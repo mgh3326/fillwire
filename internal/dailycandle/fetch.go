@@ -147,7 +147,14 @@ func decodeJSON(body []byte, target any) error {
 	return nil
 }
 
+// optionalText is nil only for an absent or null value, which takes the
+// frame_to_rows default. A present string, even blank, is kept so that
+// numberText refuses it as Python's float("") does, and the lane fails over
+// instead of storing a synthetic value.
 func optionalText(value any) *string {
+	if typed, ok := value.(string); ok {
+		return &typed
+	}
 	text, ok := jsonText(value)
 	if !ok {
 		return nil
