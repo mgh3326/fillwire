@@ -13,10 +13,11 @@ import (
 // tossRESTFiles are the production files outside gatewayd that may name the
 // Toss REST host (operator decision decision/2026-11-30/fillwire-toss-rest-
 // allowed). Adding a file is a reviewed change to this list.
-var tossRESTFiles = []string{
-	"internal/dailycandle/toss.go",
-	"internal/sourcepool/tosschart/tosschart.go",
-}
+var tossRESTFiles = []string{"internal/sourcepool/tosschart/tosschart.go"}
+
+// The daily candle writer's US Toss lane (hk 7495) is the second Toss REST
+// file; it pins the same origin and path allowlist.
+func init() { tossRESTFiles = append(tossRESTFiles, "internal/dailycandle/toss.go") }
 
 // tossRESTPaths is the allowlist of Toss REST paths fillwire may call: GET
 // market-data reads only. No token issuance, account or order path is ever
