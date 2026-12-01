@@ -21,6 +21,10 @@ import (
 
 // levelPlansPath is the auto_trader read API v2 (contracts/level-plans/v2).
 // The token travels in levelPlansTokenHeader, never as a bearer credential.
+// errNoBatch is a successful "nothing stored yet" answer. It is not evidence
+// that a watched plan was withdrawn.
+var errNoBatch = errors.New("level plans: no batch stored for the market")
+
 const (
 	levelPlansPath        = "/trading/api/level-plans/v2"
 	levelPlansTokenHeader = "X-Level-Plans-Token"
@@ -213,7 +217,7 @@ func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err erro
 	}
 	if !resp.Success {
 		if resp.Error == "no_batch" && resp.Market == levelPlansMarket {
-			return nil, nil, nil
+			return nil, nil, errNoBatch
 		}
 		return nil, nil, errors.New("level plans response was not successful")
 	}
@@ -302,6 +306,9 @@ var krxZone = time.FixedZone("KST", 9*3600)
 // quoteUsable is the only gate between a book and a trigger: the quote must be
 // from the plan's venue, inside the plan's session, and younger than the
 // operator's maximum age (tightened by the plan's own maximum age).
+// `book:kis:<symbol>` carries only the KRX H0STASP0 book (docs/book-feed.md);
+// NXT books (H0NXASP0) go to the tape under venue NXT, and its windows
+// (08:00-08:50 and 15:40-20:00 KST) do not overlap the krx_regular window.
 func quoteUsable(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duration) bool {
 	if book == nil || book.Instrument != p.Instrument || !inSession(p.Session, book.At) {
 		return false

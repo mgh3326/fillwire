@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -107,7 +108,7 @@ func TestLevelPlanLoaderIsStrictAndSkipsUnsupportedRows(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	if plans, _, err := parseLevelPlans([]byte(`{"success":false,"error":"no_batch","market":"kr"}`)); err != nil || len(plans) != 0 {
+	if plans, _, err := parseLevelPlans([]byte(`{"success":false,"error":"no_batch","market":"kr"}`)); !errors.Is(err, errNoBatch) || len(plans) != 0 {
 		t.Fatalf("no_batch: %v %v", plans, err)
 	}
 	for name, edit := range map[string]func(r map[string]any){
@@ -557,5 +558,33 @@ func TestLevelDryReplayRanksPlansTriggeredTogether(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != "91001" || got[1] != "91002" {
 		t.Fatalf("entries for plans %v, want 91001 (score 5) then 91002 (score 3); children %+v", got, children)
+	}
+}
+
+func TestLevelNoBatchOnRefreshDoesNotSupersede(t *testing.T) {
+	_, books := levelFixtures(t)
+	p, _ := levelFixtures(t)
+	e := testLevelExecutor(p, &scriptedLevelGateway{})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "plans.json")
+	if err := os.WriteFile(path, []byte(`{"success":false,"error":"no_batch","market":"kr"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var warn bytes.Buffer
+	r := newLevelRefresher(options{plansRefresh: time.Second, plansFixture: path}, []*levelExecutor{e}, &warn)
+	r.poll(context.Background(), books[1].At)
+	var res levelRefreshResult
+	select {
+	case res = <-r.results:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh did not answer")
+	}
+	if !errors.Is(res.err, errNoBatch) {
+		t.Fatalf("no_batch refresh result = %+v", res)
+	}
+	r.results <- res
+	r.poll(context.Background(), books[1].At)
+	if e.state.Superseded || e.state.Done {
+		t.Fatal("an empty answer withdrew a watched plan")
 	}
 }

@@ -337,7 +337,7 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		return errors.New("unknown mode")
 	}
 	plans, skipped, err := loadLevelPlans(ctx, opts)
-	if err != nil {
+	if err != nil && !errors.Is(err, errNoBatch) {
 		return err
 	}
 	for _, reason := range skipped {
