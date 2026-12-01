@@ -35,9 +35,12 @@ auto_trader 규칙의 출발점은 origin/main `128fbad`입니다.
    dsac001이 list.json보다 먼저 올릴 수 있어서 바로 버리지 않습니다. 새 접수가 없는 주기에는 키
    호출이 없습니다.
 5. **쓰기.** 공식 행에 접수 시각을 붙여(`join_receipt_times`) 그 응답 시각으로 행을 한 번 만들고
-   넣습니다. 쓰기가 실패하면 그 행을 그대로 들고 다음 주기에 다시 씁니다. 키 호출을 다시 하지
-   않고, `first_received_at`은 처음 응답 시각으로 남습니다. 공식 응답이 돌려준 접수는 누락으로
-   세지 않으므로, DB 장애가 길어도 버려지지 않습니다.
+   넣습니다. 쓰기가 실패하면 그 행은 쓰기 대기열에 남습니다. 대기열은 날짜와 상관없이 유지되고,
+   매 주기 dsac001을 읽기 **전에** 먼저 다시 씁니다. 그래서 dsac001이 실패해도, 날짜가 바뀌어도
+   (19:59에 받고 다음 날 07:00에 쓰기) 그대로 들어갑니다. 키 호출을 다시 하지 않고,
+   `first_received_at`은 처음 응답 시각으로 남습니다. 공식 응답이 돌려준 접수는 누락으로 세지
+   않으므로, DB 장애가 길어도 버려지지 않습니다. 대기열은 프로세스 메모리에 있으므로, 재시작하면
+   그 행은 auto_trader daily 실행이 맡습니다.
 
 ## 행 (auto_trader `normalize_dart_disclosure_row`와 같음)
 
@@ -82,7 +85,10 @@ SELECT·INSERT와 `market_events_id_seq` USAGE입니다(hk 7715). 그 권한이 
 - `020`(요청 제한)은 1초, 2초 뒤 두 번 재시도합니다(auto_trader `_request`).
 - 키 호출 사이 최소 0.2초이고, KST 하루 `-daily-calls`(기본 3000) HTTP 시도까지입니다(재시도 포함).
   횟수는 `-budget-file`(필수)에 KST 날짜와 키 지문(키 해시의 앞 16자, 키 자체는 아님)별로 남습니다.
-  매 시도 전에 `<파일>.lock` flock을 잡고 읽고 늘린 뒤 원자적으로 바꿔 씁니다. 그래서 같은 날 재시작해도
+  매 시도 전에 `<파일>.lock` flock을 잡은 **뒤** 시계를 읽고, 파일을 읽고 늘려서 원자적으로
+  바꿔 씁니다. 파일에 이미 더 늦은 KST 날짜가 있으면(프로세스 사이 시계 차이) 그 날짜로 셉니다.
+  날짜를 앞으로 되돌리지 않습니다. 파일 형식은 `{"format":"fillwire-kr-disclosures-budget/1","keys":{...}}`입니다.
+  이 형식이 아닌 파일(다른 프로그램의 JSON, 빈 파일, 모르는 필드)은 건드리지 않고 호출을 거절합니다. 그래서 같은 날 재시작해도
   횟수가 이어지고, 같은 파일을 쓰는 fillwire 프로세스끼리 한도를 나눠 씁니다. 파일을 읽거나 쓰지
   못하면 호출하지 않습니다(`failures.budget`). 컨테이너에서는 재시작에도 남는 볼륨에 두어야 합니다.
   auto_trader 쪽 호출은 이 파일에 들어가지 않습니다.
@@ -108,7 +114,7 @@ KR_DISCLOSURES_WRITER_DSN=... fillwire kr-disclosures -mode write -budget-file S
 | `-corp-lookups` | `10` | 주기당 회사 조회 수(1–50) |
 | `-max-misses` | `10` | 공식 목록에 없는 접수를 버리기까지의 주기(1–60) |
 | `-daily-calls` | `3000` | KST 하루 키 HTTP 시도(1–10000) |
-| `-budget-file` | (필수) | KST 하루 시도 횟수를 재시작·프로세스 사이에 잇는 파일 |
+| `-budget-file` | (필수) | KST 하루 시도 횟수를 재시작·프로세스 사이에 잇는 파일. `-out`과 같은 파일이거나 그 `.lock`이면 거부 |
 
 주기마다 `DART intraday cycle` 로그에 요약(`scraped`, `new`, `inserted`, `already_present`,
 `already_stored`, `timed`, `date_only`, `other_day`, `before_window`, `not_in_official_list`,

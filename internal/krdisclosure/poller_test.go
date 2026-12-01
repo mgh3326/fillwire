@@ -98,7 +98,7 @@ func newTestPoller(t *testing.T, receipts receiptSource, filings filingSource, o
 		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:            func() time.Time { return *now },
 		startCutoff:    time.Date(2026, 12, 1, 8, 30, 0, 0, kst),
-		corpCallsCycle: 10, maxMisses: 3, budget: &memBudget{limit: 100},
+		corpCallsCycle: 10, maxMisses: 3, budget: &memBudget{limit: 100, now: func() time.Time { return *now }},
 	}
 }
 
@@ -196,7 +196,7 @@ func TestCycleRetriesAFailedWrite(t *testing.T) {
 	out := &fakeSink{failN: 1}
 	p := newTestPoller(t, &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}}}, filings, out, &now)
 	sum, err := p.cycle(context.Background())
-	if err != nil || sum.Failures["store"] != 1 || len(out.written) != 0 || len(p.pending) != 1 || sum.Unwritten != 1 {
+	if err != nil || sum.Failures["store"] != 1 || len(out.written) != 0 || len(p.queue) != 1 || sum.Unwritten != 1 {
 		t.Fatalf("summary %+v, err %v", sum, err)
 	}
 	now = now.Add(time.Minute)
@@ -258,6 +258,44 @@ func TestFailingFilerDoesNotStarveOlderReceipts(t *testing.T) {
 	}
 }
 
+// A row fetched in the last cycle of a day whose write fails is written on the
+// next day with its original first_received_at.
+func TestQueuedRowSurvivesTheDayChange(t *testing.T) {
+	now := time.Date(2026, 12, 1, 19, 59, 0, 0, kst)
+	first := now
+	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "19:58", "00182696"}}}
+	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
+	out := &fakeSink{failN: 1}
+	p := newTestPoller(t, receipts, filings, out, &now)
+	if _, err := p.cycle(context.Background()); err != nil || len(out.written) != 0 {
+		t.Fatalf("written %d, err %v", len(out.written), err)
+	}
+	now = time.Date(2026, 12, 2, 7, 0, 0, 0, kst)
+	receipts.rows = nil
+	sum, err := p.cycle(context.Background())
+	if err != nil || len(out.written) != 1 || !out.written[0].FirstReceivedAt.Equal(first) || sum.Day != "2026-12-02" || sum.Unwritten != 0 {
+		t.Fatalf("summary %+v, written %+v, err %v", sum, out.written, err)
+	}
+}
+
+// Queued rows reach a recovered store even while the receipt scrape fails.
+func TestQueuedRowIsWrittenWhenTheScrapeFails(t *testing.T) {
+	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}}}
+	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
+	out := &fakeSink{failN: 1}
+	p := newTestPoller(t, receipts, filings, out, &now)
+	if _, err := p.cycle(context.Background()); err != nil || len(out.written) != 0 {
+		t.Fatalf("written %d, err %v", len(out.written), err)
+	}
+	now = now.Add(time.Minute)
+	receipts.rows, receipts.err = nil, failure(codeHTTP5xx, "receipt page HTTP 503")
+	sum, err := p.cycle(context.Background())
+	if err != nil || len(out.written) != 1 || sum.Failures[codeHTTP5xx] != 1 || sum.Inserted != 1 {
+		t.Fatalf("summary %+v, written %d, err %v", sum, len(out.written), err)
+	}
+}
+
 func TestCycleProviderFailureIsCountedNotFatal(t *testing.T) {
 	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
 	p := newTestPoller(t, &fakeReceipts{err: failure(codeHTTP5xx, "receipt page HTTP 503")}, &fakeFilings{}, &fakeSink{}, &now)
@@ -295,7 +333,7 @@ func TestDailyBudgetAndDayRollover(t *testing.T) {
 	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}, {"20261201000999", "08:42", "09999999"}}}
 	out := &fakeSink{}
 	p := newTestPoller(t, receipts, nil, out, &now)
-	p.budget = &memBudget{limit: 2}
+	p.budget = &memBudget{limit: 2, now: func() time.Time { return now }}
 	lc := newListClient(testKey, p.spend)
 	lc.base, lc.sleep = srv.URL, func(context.Context, time.Duration) error { return nil }
 	p.filings = lc

@@ -31,18 +31,15 @@ type filingSource interface {
 }
 
 // callBudget reserves one keyed HTTP attempt against the KST-day allowance and
-// returns the day's count after the reservation.
+// returns the day's count after the reservation. It reads its own clock.
 type callBudget interface {
-	reserve(now time.Time) (int, error)
+	reserve() (int, error)
 }
 
-// pendingReceipt is a new receipt not yet stored. Once an official response
-// carries it, event holds the row normalized at that first response, and the
-// receipt stays queued until the store accepts or already holds it.
+// pendingReceipt is a new receipt no official response has returned yet.
 type pendingReceipt struct {
 	Receipt
 	misses int
-	event  *Event
 }
 
 // poller is the minute loop's state for one KST day.
@@ -59,6 +56,11 @@ type poller struct {
 	startCutoff    time.Time
 	corpCallsCycle int // filer lookups per cycle
 	maxMisses      int // cycles a receipt may be absent from the official list
+
+	// queue holds rows an official response returned, normalized at that
+	// first response, until the store accepts or already holds them. It is not
+	// day-scoped: a day change never drops a fetched filing.
+	queue map[string]*Event
 
 	day         time.Time
 	done        map[string]bool
@@ -103,7 +105,7 @@ func (s *cycleSummary) fail(err error) {
 }
 
 func (p *poller) spend() error {
-	n, err := p.budget.reserve(p.now())
+	n, err := p.budget.reserve()
 	if err != nil {
 		return err
 	}
@@ -128,16 +130,20 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 		p.day, p.done, p.pending, p.calls = day, map[string]bool{}, map[string]*pendingReceipt{}, 0
 		p.cycleNo, p.corpTriedAt = 0, map[string]int{}
 	}
+	if p.queue == nil {
+		p.queue = map[string]*Event{}
+	}
 	p.cycleNo++
 	sum = cycleSummary{Day: day.Format("2006-01-02")}
-	defer func() {
-		sum.Pending, sum.ListCalls = len(p.pending), p.calls
-		for _, pr := range p.pending {
-			if pr.event != nil {
-				sum.Unwritten++
-			}
+	defer func() { sum.Pending, sum.ListCalls, sum.Unwritten = len(p.pending), p.calls, len(p.queue) }()
+
+	// Fetched rows first, whatever the scrape below does: the first response
+	// time stays first_received_at and no keyed call is needed.
+	for _, no := range sortedKeys(p.queue) {
+		if err := p.store(ctx, p.queue[no], &sum); err != nil {
+			return sum, err
 		}
-	}()
+	}
 
 	scraped, err := p.receipts.readNewest(ctx, day, p.known)
 	if err != nil {
@@ -186,16 +192,7 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 		}
 	}
 
-	// Rows an official response already returned are retried as they were
-	// first normalized: the first response time stays first_received_at.
-	for _, pr := range p.pendingNewestFirst() {
-		if pr.event != nil {
-			if err := p.store(ctx, pr, &sum); err != nil {
-				return sum, err
-			}
-		}
-	}
-	if len(p.lookups()) == 0 {
+	if len(p.pending) == 0 {
 		return sum, nil
 	}
 
@@ -216,7 +213,7 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 	// whose lookup keeps failing cannot hold the whole queue.
 	var corps []string
 	seenCorp := map[string]bool{}
-	for _, pr := range p.lookups() {
+	for _, pr := range p.pendingNewestFirst() {
 		if pr.CorpCode != "" && !seenCorp[pr.CorpCode] {
 			seenCorp[pr.CorpCode] = true
 			corps = append(corps, pr.CorpCode)
@@ -248,8 +245,9 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 	// A miss is a receipt absent from a successful official read of its filer
 	// (or with no filer code, absent from the day page). DART can list a
 	// filing on dsac001 before list.json carries it, so it is not dropped at
-	// once. A receipt an official response returned is never a miss.
-	for _, pr := range p.lookups() {
+	// once. A receipt an official response returned has left pending for the
+	// write queue and is never a miss.
+	for _, pr := range p.pendingNewestFirst() {
 		if pr.CorpCode != "" && !read[pr.CorpCode] {
 			continue
 		}
@@ -263,67 +261,64 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 	return sum, nil
 }
 
-// lookups are the pending receipts no official response has returned yet,
-// newest first.
-func (p *poller) lookups() []*pendingReceipt {
-	var out []*pendingReceipt
-	for _, pr := range p.pendingNewestFirst() {
-		if pr.event == nil {
-			out = append(out, pr)
-		}
-	}
-	return out
-}
-
 // emitRows normalizes every pending receipt found in rows once, at this
-// response, and stores it.
+// response, moves it to the write queue and stores it.
 func (p *poller) emitRows(ctx context.Context, day time.Time, rows []map[string]any, receivedAt time.Time, sum *cycleSummary) error {
 	for _, row := range rows {
 		no := field(row, "rcept_no")
 		pr := p.pending[no]
-		if pr == nil || pr.event != nil {
+		if pr == nil {
 			continue
 		}
+		p.finish(no)
 		joined, _ := joinReceiptTime(row, day, pr.Time)
 		ev, err := normalize(joined, receivedAt)
 		if err != nil {
-			p.finish(no)
 			sum.Unparseable++
 			p.logger.Warn("unparseable DART list row", "rcept_no", no, "error", err.Error())
 			continue
 		}
-		pr.event = &ev
-		if err := p.store(ctx, pr, sum); err != nil {
+		p.queue[no] = &ev
+		if err := p.store(ctx, &ev, sum); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// store writes a normalized receipt. A failed write keeps it queued with its
-// event for the next cycle.
-func (p *poller) store(ctx context.Context, pr *pendingReceipt, sum *cycleSummary) error {
-	inserted, err := p.out.write(ctx, *pr.event)
+// store writes a queued row. A failed write leaves it queued for the next
+// cycle.
+func (p *poller) store(ctx context.Context, ev *Event, sum *cycleSummary) error {
+	inserted, err := p.out.write(ctx, *ev)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		sum.fail(err)
-		p.logger.Warn("DART filing write failed; retrying next cycle", "rcept_no", pr.No, "error", err.Error())
+		p.logger.Warn("DART filing write failed; retrying next cycle", "rcept_no", ev.SourceEventID, "error", err.Error())
 		return nil
 	}
-	p.finish(pr.No)
+	delete(p.queue, ev.SourceEventID)
 	if inserted {
 		sum.Inserted++
 	} else {
 		sum.Present++
 	}
-	if pr.event.Timed() {
+	if ev.Timed() {
 		sum.Timed++
 	} else {
 		sum.DateOnly++
 	}
 	return nil
+}
+
+func sortedKeys(m map[string]*Event) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (p *poller) pendingNumbers() []string {

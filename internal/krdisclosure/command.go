@@ -89,6 +89,10 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		fmt.Fprintln(stderr, "kr-disclosures: -budget-file is required")
 		return 2
 	}
+	if *out != "" && aliases(*out, *budgetFile, *budgetFile+".lock") {
+		fmt.Fprintln(stderr, "kr-disclosures: -out must not be the budget file or its lock")
+		return 2
+	}
 	key := getenv(keyEnv)
 	if key == "" {
 		fmt.Fprintln(stderr, "kr-disclosures: "+keyEnv+" is required")
@@ -147,4 +151,26 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		return 1
 	}
 	return 0
+}
+
+// aliases reports whether path names any of others: the same cleaned absolute
+// path, or the same existing file (a link or another spelling).
+func aliases(path string, others ...string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return true
+	}
+	info, statErr := os.Stat(path)
+	for _, other := range others {
+		o, err := filepath.Abs(other)
+		if err != nil || o == abs {
+			return true
+		}
+		if statErr == nil {
+			if oi, err := os.Stat(other); err == nil && os.SameFile(info, oi) {
+				return true
+			}
+		}
+	}
+	return false
 }
