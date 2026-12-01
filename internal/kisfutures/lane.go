@@ -29,8 +29,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
-	"github.com/mgh3326/go-kis/kis/ws"
 )
 
 // Registrations is the number of session registrations the lane reserves:

@@ -1,0 +1,337 @@
+{
+  "research.toss_investor_ranking_rows": {
+    "columns": {
+      "amount_krw": {
+        "nullable": false,
+        "type": "numeric"
+      },
+      "currency": {
+        "nullable": false,
+        "type": "text"
+      },
+      "rank": {
+        "nullable": false,
+        "type": "integer"
+      },
+      "snapshot_id": {
+        "nullable": false,
+        "type": "bigint"
+      },
+      "symbol": {
+        "nullable": false,
+        "type": "text"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "snapshot_id"
+        ],
+        "kind": "foreign_key",
+        "references": {
+          "columns": [
+            "id"
+          ],
+          "table": "research.toss_investor_ranking_snapshots"
+        }
+      },
+      {
+        "columns": [
+          "snapshot_id",
+          "rank"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  },
+  "research.toss_investor_ranking_snapshots": {
+    "columns": {
+      "first_received_at": {
+        "nullable": false,
+        "type": "timestamp with time zone"
+      },
+      "id": {
+        "nullable": false,
+        "type": "bigint"
+      },
+      "investor": {
+        "nullable": false,
+        "type": "text"
+      },
+      "market": {
+        "nullable": false,
+        "type": "text"
+      },
+      "provisional": {
+        "nullable": false,
+        "type": "boolean"
+      },
+      "ranked_at": {
+        "nullable": false,
+        "type": "timestamp with time zone"
+      },
+      "row_count": {
+        "nullable": false,
+        "type": "integer"
+      },
+      "side": {
+        "nullable": false,
+        "type": "text"
+      },
+      "source": {
+        "nullable": false,
+        "type": "text"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "investor",
+          "side",
+          "ranked_at"
+        ],
+        "kind": "unique"
+      },
+      {
+        "columns": [
+          "id"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  },
+  "research.toss_sector_members": {
+    "columns": {
+      "sector_id": {
+        "nullable": false,
+        "type": "text"
+      },
+      "symbol": {
+        "nullable": false,
+        "type": "text"
+      },
+      "version_id": {
+        "nullable": false,
+        "type": "bigint"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "version_id",
+          "sector_id"
+        ],
+        "kind": "foreign_key",
+        "references": {
+          "columns": [
+            "version_id",
+            "sector_id"
+          ],
+          "table": "research.toss_sectors"
+        }
+      },
+      {
+        "columns": [
+          "version_id",
+          "sector_id",
+          "symbol"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  },
+  "research.toss_sector_ranking_rows": {
+    "columns": {
+      "change_rate": {
+        "nullable": true,
+        "type": "numeric"
+      },
+      "currency": {
+        "nullable": false,
+        "type": "text"
+      },
+      "market_cap": {
+        "nullable": true,
+        "type": "numeric"
+      },
+      "name": {
+        "nullable": false,
+        "type": "text"
+      },
+      "rank": {
+        "nullable": false,
+        "type": "integer"
+      },
+      "sector_id": {
+        "nullable": false,
+        "type": "text"
+      },
+      "snapshot_id": {
+        "nullable": false,
+        "type": "bigint"
+      },
+      "trading_amount": {
+        "nullable": true,
+        "type": "numeric"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "snapshot_id"
+        ],
+        "kind": "foreign_key",
+        "references": {
+          "columns": [
+            "id"
+          ],
+          "table": "research.toss_sector_ranking_snapshots"
+        }
+      },
+      {
+        "columns": [
+          "snapshot_id",
+          "rank"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  },
+  "research.toss_sector_ranking_snapshots": {
+    "columns": {
+      "content_sha256": {
+        "nullable": false,
+        "type": "text"
+      },
+      "duration": {
+        "nullable": false,
+        "type": "text"
+      },
+      "first_received_at": {
+        "nullable": false,
+        "type": "timestamp with time zone"
+      },
+      "id": {
+        "nullable": false,
+        "type": "bigint"
+      },
+      "market": {
+        "nullable": false,
+        "type": "text"
+      },
+      "provider_time": {
+        "nullable": true,
+        "type": "timestamp with time zone"
+      },
+      "provider_time_reason": {
+        "nullable": true,
+        "type": "text"
+      },
+      "ranking_type": {
+        "nullable": false,
+        "type": "text"
+      },
+      "source": {
+        "nullable": false,
+        "type": "text"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "id"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  },
+  "research.toss_sector_tree_versions": {
+    "columns": {
+      "content_sha256": {
+        "nullable": false,
+        "type": "text"
+      },
+      "fetched_at": {
+        "nullable": false,
+        "type": "timestamp with time zone"
+      },
+      "id": {
+        "nullable": false,
+        "type": "bigint"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "content_sha256"
+        ],
+        "kind": "unique"
+      },
+      {
+        "columns": [
+          "id"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  },
+  "research.toss_sectors": {
+    "columns": {
+      "level": {
+        "nullable": false,
+        "type": "smallint"
+      },
+      "name": {
+        "nullable": false,
+        "type": "text"
+      },
+      "parent_id": {
+        "nullable": true,
+        "type": "text"
+      },
+      "sector_id": {
+        "nullable": false,
+        "type": "text"
+      },
+      "version_id": {
+        "nullable": false,
+        "type": "bigint"
+      }
+    },
+    "keys": [
+      {
+        "columns": [
+          "version_id"
+        ],
+        "kind": "foreign_key",
+        "references": {
+          "columns": [
+            "id"
+          ],
+          "table": "research.toss_sector_tree_versions"
+        }
+      },
+      {
+        "columns": [
+          "version_id",
+          "parent_id"
+        ],
+        "kind": "foreign_key",
+        "references": {
+          "columns": [
+            "version_id",
+            "sector_id"
+          ],
+          "table": "research.toss_sectors"
+        }
+      },
+      {
+        "columns": [
+          "version_id",
+          "sector_id"
+        ],
+        "kind": "primary_key"
+      }
+    ]
+  }
+}

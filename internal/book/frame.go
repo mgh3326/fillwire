@@ -15,8 +15,9 @@ import (
 
 // KIS transaction IDs this package records.
 const (
-	TRBook  = "H0STASP0"
-	TRTrade = "H0STCNT0"
+	TRNXTBook = "H0NXASP0"
+	TRBook    = "H0STASP0"
+	TRTrade   = "H0STCNT0"
 )
 
 // Depth is the number of price levels on each side of an H0STASP0 record.
@@ -43,6 +44,8 @@ const (
 	tradePrice    = 2
 	tradeQty      = 12
 	tradeAcmlVol  = 13
+	tradeAcmlVal  = 14 // ACML_TR_PBMN
+	tradeBsopDate = 33 // BSOP_DATE, YYYYMMDD (KIS open-trading-api ccnl_krx columns @ b0a0d33)
 	tradeSideCode = 21
 	tradeMinWidth = tradeSideCode + 1
 )
@@ -82,10 +85,18 @@ type TradeRecord struct {
 	Symbol  string
 	Hour    string // exchange time, HHMMSS (KST)
 	Price   int64
-	Qty     int64  // CNTG_VOL, this trade's volume
-	AcmlVol int64  // ACML_VOL, the day's cumulative volume including this trade
-	Side    string // "buy", "sell" or "auction" (CCLD_DVSN 1, 5, 3)
-	text    string
+	Qty     int64 // CNTG_VOL, this trade's volume
+	AcmlVol int64 // ACML_VOL, the day's cumulative volume including this trade
+	// AcmlValue is ACML_TR_PBMN, the day's cumulative trade value including
+	// this trade, verbatim. It is not validated here: book and trade
+	// recording never read it, and a malformed value must not drop a trade.
+	AcmlValue string
+	// BsopDate is BSOP_DATE, the exchange business date YYYYMMDD, verbatim
+	// and unvalidated for the same reason; empty when the record is too
+	// short to carry it.
+	BsopDate string
+	Side     string // "buy", "sell" or "auction" (CCLD_DVSN 1, 5, 3)
+	text     string
 }
 
 // Frame is one parsed realtime frame. Exactly one of Books and Trades is set.
@@ -101,6 +112,35 @@ type Frame struct {
 //
 // whose payload holds count records of equal width separated by '^'.
 func ParseFrame(raw []byte) (Frame, error) {
+	return parseFrame(raw, false)
+}
+
+// NXT book record widths. The official KIS sample defines a 65-field record:
+// https://github.com/koreainvestment/open-trading-api/blob/f098dc73cd418042d74f3c09c8dc6b80ee50f6a0/examples_llm/domestic_stock/asking_price_nxt/asking_price_nxt.py
+// Live H0NXASP0 frames (production, 2026-12-01) carry 62 fields per record.
+// Both share the KRX depth offsets for fields 0..44 (symbol, hour, hour
+// class, ten ask and ten bid prices, ten ask and ten bid sizes, total ask
+// and total bid); the trailing fields are not parsed and stay in the raw
+// frame.
+const (
+	nxtBookWidthLive   = 62
+	nxtBookWidthSample = 65
+)
+
+// ParseNXTFrame parses only the NXT order book, whose depth fields share the
+// KRX offsets. Records of 62 (live) or 65 (official sample) fields are
+// accepted; any other width is malformed.
+func ParseNXTFrame(raw []byte) (Frame, error) {
+	return parseFrame(raw, true)
+}
+
+func parseFrame(raw []byte, nxtOnly bool) (Frame, error) {
+	recorded := func(tr string) bool {
+		if nxtOnly {
+			return tr == TRNXTBook
+		}
+		return tr == TRBook || tr == TRTrade
+	}
 	text := strings.TrimRight(string(raw), "\r\n")
 	if strings.HasPrefix(strings.TrimLeft(text, " \t\r\n"), "{") {
 		return Frame{}, ErrNotRealtime
@@ -109,13 +149,13 @@ func ParseFrame(raw []byte) (Frame, error) {
 	if len(parts) < 4 || (parts[0] != "0" && parts[0] != "1") || parts[1] == "" {
 		// A damaged header that still names a recorded transaction is a
 		// malformed frame, kept as evidence, not noise to ignore.
-		if len(parts) > 1 && (parts[1] == TRBook || parts[1] == TRTrade) {
+		if len(parts) > 1 && recorded(parts[1]) {
 			return Frame{TR: parts[1]}, fmt.Errorf("%w: header %q", ErrMalformed, text)
 		}
 		return Frame{}, ErrNotRealtime
 	}
 	tr := parts[1]
-	if tr != TRBook && tr != TRTrade {
+	if !recorded(tr) {
 		return Frame{TR: tr}, ErrUnsupportedTR
 	}
 	if parts[0] == "1" {
@@ -130,10 +170,13 @@ func ParseFrame(raw []byte) (Frame, error) {
 		return Frame{TR: tr}, fmt.Errorf("%w: %d fields do not split into %d records", ErrMalformed, len(fields), count)
 	}
 	width := len(fields) / count
+	if nxtOnly && width != nxtBookWidthLive && width != nxtBookWidthSample {
+		return Frame{TR: tr}, fmt.Errorf("%w: NXT book has %d fields per record, want %d or %d", ErrMalformed, width, nxtBookWidthLive, nxtBookWidthSample)
+	}
 	frame := Frame{TR: tr}
 	for i := 0; i < count; i++ {
 		record := fields[i*width : (i+1)*width]
-		if tr == TRBook {
+		if tr != TRTrade {
 			parsed, err := parseBook(record)
 			if err != nil {
 				return Frame{TR: tr}, fmt.Errorf("%w: record %d: %v", ErrMalformed, i, err)
@@ -180,6 +223,11 @@ func parseTrade(f []string) (TradeRecord, error) {
 		Qty:     p.int(tradeQty),
 		AcmlVol: p.int(tradeAcmlVol),
 		text:    strings.Join(f, "^"),
+
+		AcmlValue: f[tradeAcmlVal],
+	}
+	if len(f) > tradeBsopDate {
+		r.BsopDate = f[tradeBsopDate]
 	}
 	switch code := f[tradeSideCode]; code {
 	case "1":

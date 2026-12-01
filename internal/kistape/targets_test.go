@@ -23,14 +23,14 @@ func writeTargets(t *testing.T, body string) string {
 
 func TestLoadTargetsFile(t *testing.T) {
 	path := writeTargets(t, `{"targets":[
-		{"market":"kr","symbol":"005930","venue":"KRX"},
+		{"market":"kr","symbol":"005930","venue":"KRX","nxt_eligible":true},
 		{"market":"us","symbol":"BRK-B","venue":"NYSE"}
 	]}`)
 	targets, err := LoadTargetsFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 2 || targets[1].Symbol != "BRK.B" {
+	if len(targets) != 2 || !targets[0].NXTEligible || targets[1].Symbol != "BRK.B" {
 		t.Fatalf("targets = %+v", targets)
 	}
 	if key := targets[1].registrations()[0][1]; key != "DNYSBRK/B" {
@@ -44,7 +44,7 @@ func TestLoadTargetsRejects(t *testing.T) {
 		"nxt venue":   `{"targets":[{"market":"kr","symbol":"005930","venue":"NTX"}]}`,
 		"bad symbol":  `{"targets":[{"market":"kr","symbol":"00593","venue":"KRX"}]}`,
 		"unknown key": `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX","note":"x"}]}`,
-		"duplicate":   `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},{"market":"kr","symbol":"005930","venue":"KRX"}]}`,
+		"duplicate":   `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},{"market":"kr","symbol":"005930","venue":"KRX","nxt_eligible":true}]}`,
 		"not json":    `nope`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -79,7 +79,7 @@ func TestFetchTargetsEndpointContract(t *testing.T) {
 		headers = append(headers, r.Header.Get(DefaultTargetsTokenHeader))
 		switch r.URL.Query().Get("market") {
 		case "kr":
-			w.Write([]byte(`{"targeted_symbols":["005930","000660"],"targets_by_origin":{"kis_holdings":2},"targets_tiers":[],"targets_cuts":[],"market":"kr","generated_at":"2026-11-29T00:00:00+00:00","errors":[]}`))
+			w.Write([]byte(`{"targeted_symbols":["005930","000660"],"nxt_eligible":["005930","035420"],"targets_by_origin":{"kis_holdings":2},"targets_tiers":[],"targets_cuts":[],"market":"kr","generated_at":"2026-11-29T00:00:00+00:00","errors":[]}`))
 		case "us":
 			w.Write([]byte(`{"targeted_symbols":["NVDA","BRK.B","TSLA"],"targets_by_origin":{"kis_holdings":3},"market":"us","errors":[]}`))
 		default:
@@ -98,8 +98,8 @@ func TestFetchTargetsEndpointContract(t *testing.T) {
 	if len(targets) != 4 {
 		t.Fatalf("targets = %+v", targets)
 	}
-	for _, target := range targets[:2] {
-		if target.Market != "kr" || target.Venue != "KRX" {
+	for i, target := range targets[:2] {
+		if target.Market != "kr" || target.Venue != "KRX" || target.NXTEligible != (i == 0) {
 			t.Fatalf("kr target = %+v", target)
 		}
 	}

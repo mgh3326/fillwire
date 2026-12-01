@@ -3,7 +3,7 @@
 //
 // The lane never dials a websocket and never places an order. It adds
 // subscriptions on the KIS session fillwire already owns: domestic
-// H0STASP0/H0STCNT0 (KRX) and, for US targets, overseas HDFSASP0/HDFSCNT0.
+// H0STASP0/H0STCNT0 (KRX), H0NXASP0 (NXT), and overseas HDFSASP0/HDFSCNT0.
 // Registration capacity is the shared session subscription budget in
 // internal/ratebudget: the fixed consumers (fill notices, the [books] lane,
 // the safety margin) reserve their slots first, and the recorder admits at
@@ -31,9 +31,9 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/book"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/recording"
-	"github.com/mgh3326/go-kis/kis/ws"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -290,12 +290,14 @@ func (l *Lane) Attach(ctx context.Context, session Session) AttachResult {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	l.session, l.cancel = session, cancel
+	l.workers.Add(4)
 	l.mu.Unlock()
 
-	l.workers.Add(4)
+	regularAttached := make(chan struct{})
+	defer close(regularAttached)
 	go func() { defer l.workers.Done(); l.writeLoop(runCtx) }()
 	go func() { defer l.workers.Done(); l.statsLoop(runCtx) }()
-	go func() { defer l.workers.Done(); l.demoteLoop(runCtx) }()
+	go func() { defer l.workers.Done(); l.subscriptionLoop(runCtx, session, regularAttached) }()
 	go func() { defer l.workers.Done(); l.mirrorLoop(runCtx) }()
 
 	for _, t := range l.cfg.Targets {
@@ -338,7 +340,11 @@ func (l *Lane) log() *slog.Logger {
 // session so the budget never treats a live registration as free.
 func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key string) error {
 	id := slotID(tr, key)
-	if _, err := l.cfg.Slots.Admit(id, 0); err != nil {
+	priority := 0
+	if tr == TRNXTBook {
+		priority = -1
+	}
+	if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
 		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
@@ -363,6 +369,9 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	}
 	stream, market, _ := streamOf(tr)
 	venue := t.Venue
+	if tr == TRNXTBook {
+		venue = "NXT"
+	}
 	l.mu.Lock()
 	if l.evicted[id] {
 		// The shared budget demoted this slot while the wire subscribe was
@@ -417,14 +426,18 @@ func (l *Lane) Handle(ev ws.Event) {
 	}
 	switch ev.TR {
 	case TRKRBook, TRKRTrade:
-		l.handleDomestic(ev, received)
+		l.handleDomestic(ev, received, book.ParseFrame)
+	case TRNXTBook:
+		if active, _ := nxtSession(received); active {
+			l.handleDomestic(ev, received, book.ParseNXTFrame)
+		}
 	case TRUSBook, TRUSTrade:
 		l.handleOverseas(ev, received)
 	}
 }
 
-func (l *Lane) handleDomestic(ev ws.Event, received time.Time) {
-	frame, err := book.ParseFrame(ev.Raw)
+func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte) (book.Frame, error)) {
+	frame, err := parse(ev.Raw)
 	if err != nil {
 		if !errors.Is(err, book.ErrNotRealtime) && !errors.Is(err, book.ErrUnsupportedTR) {
 			l.writeFrameError(ev.TR, received, err, ev.Raw)
@@ -502,10 +515,13 @@ func (l *Lane) writeFrameError(tr string, received time.Time, err error, raw []b
 	if serr != nil {
 		return
 	}
-	reg := &registration{tr: tr, stream: stream, market: market, venue: "", id: ""}
+	reg := &registration{tr: tr, stream: stream, market: market}
+	if tr == TRNXTBook {
+		reg.venue = "NXT"
+	}
 	l.enqueue(reg, received, recordLine{
 		Kind: "frame_error", ReceivedAt: received, Session: l.cfg.Session,
-		Market: market, TR: tr, Reason: err.Error(), Raw: string(raw),
+		Market: market, Venue: reg.venue, TR: tr, Reason: err.Error(), Raw: string(raw),
 	})
 }
 
@@ -610,7 +626,6 @@ func (l *Lane) statsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			l.reconcile(ctx)
 			stats := l.Stats()
 			var staleNames []string
 			for key, s := range stats.Symbols {
@@ -639,14 +654,44 @@ func (l *Lane) writeLoop(ctx context.Context) {
 	}
 }
 
-// demoteLoop removes wire registrations the shared budget demoted. The
-// OnDemote hook only queues the id; the unsubscribe runs here, off the budget
-// lock.
-func (l *Lane) demoteLoop(ctx context.Context) {
+// subscriptionLoop serializes scheduled changes with budget demotions.
+func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAttached <-chan struct{}) {
+	recheck := time.NewTicker(statsInterval)
+	defer recheck.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var boundary <-chan time.Time
+	updateNXT := func() {
+		_, next := nxtSession(l.now())
+		l.updateNXT(ctx, session)
+		delay := next.Sub(l.now())
+		if timer == nil {
+			timer = time.NewTimer(delay)
+			boundary = timer.C
+		} else {
+			timer.Reset(delay)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-regularAttached:
+			regularAttached = nil
+			for _, target := range l.cfg.Targets {
+				if target.NXTEligible {
+					updateNXT()
+					break
+				}
+			}
+		case <-boundary:
+			updateNXT()
+		case <-recheck.C:
+			l.reconcile(ctx)
 		case id := <-l.demote:
 			l.evictDemoted(ctx, id)
 		}
@@ -688,7 +733,8 @@ func (l *Lane) evictDemoted(ctx context.Context, id string) {
 		}
 	}
 	if reg == nil {
-		if strings.HasPrefix(id, "tape-") {
+		// Only regular Attach can have a wire subscribe in flight here.
+		if strings.HasPrefix(id, "tape-") && !strings.HasPrefix(id, "tape-"+TRNXTBook+"-") {
 			l.evicted[id] = true
 		}
 		l.mu.Unlock()

@@ -1,0 +1,277 @@
+package kistape
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/book"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/kst"
+)
+
+func nxtAt(hour, minute int) time.Time {
+	return time.Date(2026, 11, 30, hour, minute, 0, 0, kst.Zone)
+}
+
+// nxtBookRecord builds the field groups in KIS's 65-column asking_price_nxt
+// sample (pinned in book.ParseNXTFrame). Prices, quantities and totals differ
+// across the groups. The six midpoint fields distinguish it from KRX's layout.
+func nxtBookRecord(symbol, hour string) string {
+	fields := []string{symbol, hour, "0"}
+	for _, base := range []int{71000, 70000, 100, 200} {
+		for level := range 10 {
+			fields = append(fields, strconv.Itoa(base+level))
+		}
+	}
+	fields = append(fields, "1045", "2045")
+	for range 14 {
+		fields = append(fields, "0")
+	}
+	fields = append(fields, "70500", "11", "1", "70550", "22", "2")
+	return strings.Join(fields, "^")
+}
+
+// liveNXTFrame is a production H0NXASP0 frame (pi, received
+// 2026-11-30T23:00:01.335Z): 62 fields per record, not the sample's 65.
+const liveNXTFrame = "0|H0NXASP0|001|000660^080001^0^1259000^1260000^1262000^1263000^1264000^1265000^1266000^1268000^1269000^1270000^1250000^1249000^1248000^1247000^1246000^1245000^1244000^1243000^1241000^1240000^80^23^70^12^37^122^25^1^64^5^348^136^1^1^412^451^1000^105^296^153^439^2903^0^0^0^0^0^-1237000^5^-100.00^1075^-41^616^0^0^^0^0^0"
+
+// preOpenNXTRecord builds a 62-field pre-open record like the production
+// 08:00:00 frame for 000270: every price and size is 0 and only the expected
+// price (ANTC_CNPR, field 47) is set.
+func preOpenNXTRecord(symbol, hour string) string {
+	fields := []string{symbol, hour, "0"}
+	for range 42 {
+		fields = append(fields, "0")
+	}
+	fields = append(fields, "0", "0", "98500", "0", "0", "0", "3", "0.00", "0", "0", "0", "0", "0", "", "0", "0", "0")
+	return strings.Join(fields, "^")
+}
+
+func TestNXTSessionBoundaries(t *testing.T) {
+	for _, testcase := range []struct {
+		at, next time.Time
+		active   bool
+	}{
+		{nxtAt(7, 59), nxtAt(8, 0), false},
+		{nxtAt(8, 0), nxtAt(8, 50), true},
+		{nxtAt(8, 50), nxtAt(15, 40), false},
+		{nxtAt(15, 39), nxtAt(15, 40), false},
+		{nxtAt(15, 40), nxtAt(20, 0), true},
+		{nxtAt(20, 0), nxtAt(8, 0).AddDate(0, 0, 1), false},
+		{nxtAt(20, 0).AddDate(0, 0, 4), nxtAt(8, 0).AddDate(0, 0, 7), false},
+	} {
+		active, next := nxtSession(testcase.at.UTC())
+		if active != testcase.active || !next.Equal(testcase.next) {
+			t.Errorf("%v: active=%v next=%v, want %v %v", testcase.at, active, next, testcase.active, testcase.next)
+		}
+	}
+}
+
+func TestNXTBookFrame(t *testing.T) {
+	record := nxtBookRecord("005930", "154000")
+	raw := []byte("0|H0NXASP0|001|" + record)
+	frame, err := book.ParseNXTFrame(raw)
+	if err != nil || len(frame.Books) != 1 {
+		t.Fatalf("frame = %+v, error = %v", frame, err)
+	}
+	snapshot := frame.Books[0]
+	if snapshot.Asks[0] != (book.Level{Price: 71000, Qty: 100}) ||
+		snapshot.Bids[9] != (book.Level{Price: 70009, Qty: 209}) ||
+		snapshot.TotalAsk != 1045 || snapshot.TotalBid != 2045 {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+	if _, err := book.ParseFrame(raw); !errors.Is(err, book.ErrUnsupportedTR) {
+		t.Fatalf("KRX parser accepted NXT: %v", err)
+	}
+	short := []byte("0|H0NXASP0|001|" + strings.Join(strings.Split(record, "^")[:59], "^"))
+	if _, err := book.ParseNXTFrame(short); !errors.Is(err, book.ErrMalformed) {
+		t.Fatalf("short NXT record error = %v", err)
+	}
+}
+
+func TestNXTLiveBookFrame(t *testing.T) {
+	frame, err := book.ParseNXTFrame([]byte(liveNXTFrame))
+	if err != nil || len(frame.Books) != 1 {
+		t.Fatalf("frame = %+v, error = %v", frame, err)
+	}
+	snapshot := frame.Books[0]
+	// The ten ask sizes sum to the total ask (439) and the ten bid sizes to
+	// the total bid (2903), which fixes the size offsets.
+	if snapshot.Symbol != "000660" || snapshot.Hour != "080001" ||
+		snapshot.Asks[0] != (book.Level{Price: 1259000, Qty: 80}) ||
+		snapshot.Bids[0] != (book.Level{Price: 1250000, Qty: 348}) ||
+		snapshot.Asks[9] != (book.Level{Price: 1270000, Qty: 5}) ||
+		snapshot.Bids[9] != (book.Level{Price: 1240000, Qty: 153}) ||
+		snapshot.TotalAsk != 439 || snapshot.TotalBid != 2903 {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+
+	preOpen, err := book.ParseNXTFrame([]byte("0|H0NXASP0|001|" + preOpenNXTRecord("000270", "080000")))
+	if err != nil || len(preOpen.Books) != 1 {
+		t.Fatalf("pre-open frame = %+v, error = %v", preOpen, err)
+	}
+	if empty := preOpen.Books[0]; empty.Symbol != "000270" || empty.Asks[0] != (book.Level{}) ||
+		empty.Bids[0] != (book.Level{}) || empty.TotalAsk != 0 || empty.TotalBid != 0 {
+		t.Fatalf("pre-open snapshot = %+v", empty)
+	}
+
+	fields := strings.Split(strings.SplitN(liveNXTFrame, "|", 4)[3], "^")
+	for _, width := range []int{61, 63, 64, 66} {
+		record := slices.Clone(fields)
+		for len(record) < width {
+			record = append(record, "0")
+		}
+		raw := "0|H0NXASP0|001|" + strings.Join(record[:width], "^")
+		if _, err := book.ParseNXTFrame([]byte(raw)); !errors.Is(err, book.ErrMalformed) {
+			t.Errorf("%d-field NXT record error = %v", width, err)
+		}
+	}
+}
+
+func TestNXTLiveBookTape(t *testing.T) {
+	at := nxtAt(8, 0).UTC()
+	targets := []Target{
+		{Market: MarketKR, Symbol: "000660", Venue: "KRX", NXTEligible: true},
+		{Market: MarketKR, Symbol: "000270", Venue: "KRX", NXTEligible: true},
+	}
+	session := &fakeSession{}
+	slots := sharedBudget(t, 9, "fills")
+	lane, sink, dir := newLane(t, targets, slots, func() time.Time { return at })
+	defer lane.Close()
+	lane.Attach(context.Background(), session)
+	waitForNXT(t, func() bool {
+		stats := lane.Stats().Symbols
+		return stats["H0NXASP0:000660"] != nil && stats["H0NXASP0:000270"] != nil
+	})
+	preOpen := "0|H0NXASP0|001|" + preOpenNXTRecord("000270", "080000")
+	lane.Handle(ws.Event{TR: TRNXTBook, Raw: []byte(preOpen), ReceivedAt: at})
+	lane.Handle(ws.Event{TR: TRNXTBook, Raw: []byte(liveNXTFrame), ReceivedAt: at.Add(time.Second)})
+	lane.Close()
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lines := readDayFile(t, dir, StreamBook, at.Format(time.DateOnly), MarketKR)
+	if len(lines) != 2 {
+		t.Fatalf("lines = %+v", lines)
+	}
+	for i, want := range []struct{ symbol, hour, raw string }{
+		{"000270", "080000", preOpen},
+		{"000660", "080001", liveNXTFrame},
+	} {
+		line := lines[i]
+		if line.Kind != "book" || line.Venue != "NXT" || line.Market != "kr" || line.TR != "H0NXASP0" ||
+			line.Symbol != want.symbol || line.ProviderTime["hour"] != want.hour || line.Raw != want.raw {
+			t.Errorf("line %d = %+v", i, line)
+		}
+	}
+}
+
+func TestNXTBookTape(t *testing.T) {
+	at := nxtAt(8, 0).UTC()
+	targets := []Target{
+		{Market: MarketKR, Symbol: "005930", Venue: "KRX", NXTEligible: true},
+		{Market: MarketKR, Symbol: "000660", Venue: "KRX"},
+	}
+	for _, capacity := range []int{7, 8} {
+		t.Run(strconv.Itoa(capacity), func(t *testing.T) {
+			session := &fakeSession{}
+			slots := sharedBudget(t, capacity, "fills")
+			lane, sink, dir := newLane(t, targets, slots, func() time.Time { return at })
+			defer lane.Close()
+			if result := lane.Attach(context.Background(), session); result != (AttachResult{Admitted: 4}) {
+				t.Fatalf("attach = %+v", result)
+			}
+			want := []string{"H0STASP0:005930", "H0STCNT0:005930", "H0STASP0:000660", "H0STCNT0:000660"}
+			if capacity == 7 {
+				waitForNXT(t, func() bool { return lane.Stats().Refused == 1 })
+				if got := session.calls(); !slices.Equal(got, want) || len(session.unsubs()) != 0 {
+					t.Fatalf("subscribe = %v, unsubscribe = %v", got, session.unsubs())
+				}
+				return
+			}
+			want = append(want, "H0NXASP0:005930")
+			waitForNXT(t, func() bool { return lane.Stats().Symbols["H0NXASP0:005930"] != nil })
+			if got := session.calls(); !slices.Equal(got, want) {
+				t.Fatalf("subscribe = %v, want %v", got, want)
+			}
+			raw := "0|H0NXASP0|002|" + nxtBookRecord("005930", "080000") + "^" + nxtBookRecord("000660", "080001")
+			lane.Handle(ws.Event{TR: TRNXTBook, Raw: []byte(raw), ReceivedAt: at})
+			lane.Handle(ws.Event{TR: TRNXTBook, Raw: []byte(raw), ReceivedAt: nxtAt(8, 50).UTC()})
+			lane.Close()
+			if err := sink.Close(); err != nil {
+				t.Fatal(err)
+			}
+			lines := readDayFile(t, dir, StreamBook, at.Format(time.DateOnly), MarketKR)
+			if len(lines) != 1 {
+				t.Fatalf("lines = %+v", lines)
+			}
+			line := lines[0]
+			if line.Kind != "book" || line.Venue != "NXT" || line.Market != "kr" || line.Session != "live" ||
+				line.Symbol != "005930" || line.TR != "H0NXASP0" || line.Raw != raw ||
+				line.ProviderTime["hour"] != "080000" || !line.ReceivedAt.Equal(at) {
+				t.Fatalf("book line = %+v", line)
+			}
+		})
+	}
+}
+
+func waitForNXT(t *testing.T, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("NXT subscription did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestNXTBookWindowReleasesSharedSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		beforeOpen := nxtAt(8, 0).Add(-time.Second)
+		now := func() time.Time { return beforeOpen.Add(time.Since(start)) }
+		slots := sharedBudget(t, 6, "fills")
+		targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX", NXTEligible: true}}
+		lane, _, _ := newLane(t, targets, slots, now)
+		defer lane.Close()
+		session := &fakeSession{}
+		lane.Attach(context.Background(), session)
+		synctest.Wait()
+		if len(session.calls()) != 2 {
+			t.Fatalf("subscriptions before open = %v", session.calls())
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := session.calls(); len(got) != 3 || got[2] != "H0NXASP0:005930" {
+			t.Fatalf("subscriptions at open = %v", got)
+		}
+
+		time.Sleep(50 * time.Minute)
+		synctest.Wait()
+		if got := session.unsubs(); !slices.Equal(got, []string{"H0NXASP0:005930"}) || len(slots.Held()) != 5 {
+			t.Fatalf("at end: unsubscriptions = %v, slots = %v", got, slots.Held())
+		}
+
+		time.Sleep(6*time.Hour + 50*time.Minute)
+		synctest.Wait()
+		if got := session.calls(); len(got) != 4 || got[3] != "H0NXASP0:005930" {
+			t.Fatalf("subscriptions at afternoon open = %v", got)
+		}
+		victim, err := slots.Admit("existing-lane", 0)
+		if err != nil || victim != slotID(TRNXTBook, "005930") {
+			t.Fatalf("priority-0 admission evicted %q, error = %v", victim, err)
+		}
+		synctest.Wait()
+		if got := session.unsubs(); !slices.Equal(got, []string{"H0NXASP0:005930", "H0NXASP0:005930"}) {
+			t.Fatalf("unsubscriptions after demotion = %v", got)
+		}
+	})
+}

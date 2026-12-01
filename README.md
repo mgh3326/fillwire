@@ -2,7 +2,13 @@
 
 Fillwire listens to broker execution feeds, persists decoded fills to Redis Streams, and delivers them through independent consumer groups.
 
-Protocol code lives in libraries such as `go-kis`. The `fillwire run` and
+The KIS protocol code is go-kis, folded into this repository as
+[`internal/gokis`](internal/gokis/PROVENANCE.md) (hk 7577; the go-kis repository
+is archived). The copied read-only Toss Open API client and its notes are in
+[`internal/tossapi`](internal/tossapi/README.md). Existing Toss REST readers
+(`internal/dailycandle` and
+`internal/sourcepool/tosschart`) and websocket code (`internal/tossws` and
+`internal/quote`) remain separate. The `fillwire run` and
 `fillwire serve` runtimes listen, persist, and deliver. The operator command
 [`fillwire execmock`](docs/e3a-mock-runbook.md) can send approved KIS mock
 intents, with sending off by default.
@@ -14,7 +20,7 @@ PR1 implements the KIS execution reader, validation and normalization, a bounded
 The pipeline is deliberately single-consumer at the sink:
 
 ```text
-go-kis kis/ws
+internal/gokis/kis/ws
   -> reader drains Events()
   -> decode and normalize
   -> bounded channel (backpressure)
@@ -48,12 +54,14 @@ pi 배포 사본과 전환 순서는 [serve 전환 런북](docs/serve-cutover.md
 | `[kis_fills]` | KIS 체결 기록과 ingest. `[kis]`, `[redis]`, `[stream]`, `[ingest]`, `[channel]`, `[retry]`를 사용합니다. |
 | `[kis_quotes]` 또는 `[books]` | KIS 승격 종목 체결·호가 또는 고정 종목 호가. `[recording]`을 활성화하면 고정 종목 KIS 호가도 JSONL로 기록합니다. `fillwire bookrec`는 표준 입력 기록과 파일 재생을 제공합니다. |
 | `[kis_futures]` | KIS 지수선물 웹소켓 분봉. live 세션에서만 동작합니다. |
-| `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. |
+| `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. 부가 기능으로 KRX 분봉(`minute_bars`, [docs/kr-minute-writer.md](docs/kr-minute-writer.md))과 동시호가 예상체결(`auction`, `research.kr_auction_observations`, [docs/kr-auction-writer.md](docs/kr-auction-writer.md))을 기록합니다(기본 꺼짐). |
 | `[upbit]` | Upbit 공개 호가·체결 웹소켓 기록. |
 | `[toss_ws]` | Toss `personal:order` 그림자 기록. |
 | `[upbit_fills]` | Upbit 개인 체결 그림자 기록. |
 | `[alpaca]` | Alpaca paper 체결 및 IEX 시세 기록. |
 | `[binance_demo]` | Binance Spot Demo 시장·사용자 스트림 기록. |
+| (명령) `toss-flows` | Toss 투자자 순매수·순매도 랭킹과 섹터 트리·랭킹을 수집한다. [docs/toss-flows.md](docs/toss-flows.md) |
+| (명령) `binance-bars` | Binance 현물·USD-M 선물 1분봉을 `crypto_candles_1m`에 적재(기본 꺼짐, dry/shadow/write)하고 Python 행과 비교한다. `serve` 모듈이 아니라 별도 명령이다. [docs/binance-bars.md](docs/binance-bars.md)를 보세요. |
 | `[quotes]` | 기존 Toss 해외 종목 시세 피드. |
 
 KIS 체결·호가·선물은 `[kis]`에 설정한 웹소켓 세션을 공유합니다. 호가 또는 선물만
@@ -77,6 +85,20 @@ Toss 개인 스트림의 인증 중단은 재시도하지 않습니다. gatewayd
 `kis_session`은 KIS 모듈이 사용하는 공유 세션입니다. 실행 상태는 프로세스 내부의
 모듈 상태를 나타냅니다. 시세 신선도와 업스트림 API 가용성은 기존 모듈 로그를 확인합니다.
 모듈이 종료되면 해당 모듈을 1초부터 최대 1분까지 지수 백오프로 다시 시작합니다.
+
+## Upbit KRW minute candles
+
+`fillwire upbit-minute` collects closed OHLCV bars from websocket trades and
+uses REST for recovery. It defaults to off and supports log, shadow JSONL and
+Auto Trader PostgreSQL output. See the [Upbit minute writer runbook](docs/upbit-minute.md).
+
+## KR intraday disclosures
+
+`fillwire kr-disclosures` reads the market-wide DART day list every minute:
+the public `dsac001` page for new receipt numbers and HH:MM receipt times,
+and OpenDART `list.json` for the official row. It inserts each new filing once
+into Auto Trader `public.market_events` and never updates a stored row. It defaults to off and supports log,
+shadow JSONL and write output. See the [KR disclosures runbook](docs/kr-disclosures.md).
 
 ## Configuration
 
@@ -206,17 +228,17 @@ first connect (see failure handling below). The call goes to the same
   already holds; either answer is adopted. This covers every key reported
   through the websocket client's `Reissue` callback: that key is never presented
   again, and its hash stays pending across a failed or timed-out request.
-  **Limitation:** the pinned go-kis client calls `Reissue` once per rejection
+  **Limitation:** the go-kis client (`internal/gokis`) calls `Reissue` once per rejection
   code until a request is acknowledged. If KIS rejects key A with `OPSP0011`,
   gatewayd supplies B, and KIS rejects B with the same code before any
-  acknowledgement, go-kis does not call `Reissue` again and fillwire has no
+  acknowledgement, the client does not call `Reissue` again and fillwire has no
   signal for B. It keeps presenting B from memory while B has more than the
   margin left, so the fills stream stays disconnected and retrying until B
   nears expiry or the process restarts. A restart does not help by itself: its
   empty memory fetches without a hash, and gatewayd may return the same B.
   Treat repeated `OPSP0011` after a gatewayd-supplied key as an operator case
   (reissue at gatewayd). The first rejection at startup, before any
-  acknowledgement, is handled by the same go-kis rule and is not changed here.
+  acknowledgement, follows the same reissue rule.
 - **Failure.** A non-forced refresh failure (a timeout included) while the held key still has life
   keeps the stream, raises the transient alert and retries on the next connect.
   With no live key — and on every failed reissue, a timeout included — the failure is terminal
@@ -921,7 +943,7 @@ wired into the `fillwire` binary.
 ```go
 f, _ := book.OpenEvidence("005930-20261102.evidence.jsonl") // append-only
 rec, _ := book.NewRecorder(f, book.DefaultStaleAfter, time.Now())
-rec.Frame(event.Raw, event.ReceivedAt) // each go-kis ws.Event
+rec.Frame(event.Raw, event.ReceivedAt) // each KIS WebSocket event
 rec.Reconnect(info.At, info.Attempt)   // from ws.Config.OnReconnect
 rec.Tick(time.Now())                   // every 500 ms
 ```
@@ -1089,7 +1111,7 @@ PR1 exposes a named in-process counter snapshot for validation drops, duplicate 
 
 ## broker-edge now lives here
 
-The `broker-edge` repository (`mgh3326/broker-edge` @ `0bdec8e`) was imported into this repository with its history (hk 5872). Its commands are `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`; the packages are under `internal/{canary,gatewayd,kislive,kismockedge,kismockread}` plus `execution_contracts/`. Behaviour and flags are unchanged. `Dockerfile.edge` builds the same four-binary image that `broker-edge` published, until the deploy cut-over (hk 5874).
+The `broker-edge` repository (`mgh3326/broker-edge` @ `0bdec8e`) was imported into this repository with its history (hk 5872). Its commands are `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`; the packages are under `internal/{canary,gatewayd,kislive,kismockedge,kismockread}` plus `execution_contracts/`. `Dockerfile.edge` builds the four standalone binaries used by the legacy edge image. The [digest-pinned deployment runbook](docs/edge/digest-pin-deploy.md) covers building and installing the image from Fillwire.
 
 Its documents moved:
 
@@ -1152,13 +1174,25 @@ Trading stream의 인증, `trade_updates` 구독 및 fill 이벤트 형식은 [A
 
 `[reconcile] enabled = true`로 켜면 KIS 최초 구독 직후, 재연결 성공 직후, 그리고 `interval`(설정 시)마다 auto_trader의 `reconcile/trigger` 엔드포인트를 호출해 수 초의 체결 통지 공백을 바로 메웁니다. 토큰은 `[ingest]`와 같은 것을 쓰며 로그에 남지 않습니다. 호출은 체결 처리 경로와 분리되어 있어 느리거나 실패해도 처리·종료에 영향이 없습니다. 기본값 `dry_run = true`는 보고만 하며, `dry_run = false`(커밋) 전환과 auto_trader의 30분 TaskIQ 크론 해제는 별도 승인 후의 환경 변경입니다.
 
+## 일봉 적재기 `daily-candles` (기본 비활성화)
+
+`fillwire daily-candles sync -market kr|us|crypto -mode dry|shadow|write` 는 auto_trader 의 Dagu 일봉 동기화(`at-batch2-daily-candles-*`)를 대체합니다. 원천은 KR 이 KIS 만, US 가 KIS·Toss(`ratebudget` 안의 GET 시세 읽기)·Yahoo, crypto 가 Upbit 닫힌 버킷입니다. `public.*_candles_1d` 에 `INSERT ... ON CONFLICT DO NOTHING` 만 합니다. DSN 은 환경변수(`FILLWIRE_MARKETDATA_DSN`, 역할 `at_marketdata_writer`)로 받습니다. `-mode` 없이는 아무 요청도 보내지 않습니다. `daily-candles compare` 는 sync 실행 하나의 품질(기대 봉 대비 커버리지, 마감 후 지연, 저장 행과의 정확성, 누락 복구)을 보고합니다. 규칙, 플래그, 전환 순서는 [`docs/daily-candles.md`](docs/daily-candles.md)를 보세요.
+
 ## 분봉 shadow 폴러 `market-tap` (기본 비활성화)
 
 `market-tap` 은 KIS 국내(KRX `J`·NTX `NX`)·해외 1분봉 GET 만 호출하는 shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream(`minute:kis:<venue>:<symbol>`)에만 쓰고 research 표에는 ingest 하지 않습니다. 주문·원장 경로와 KIS 토큰 발급 경로를 링크하지 않으며, 토큰은 Redis 또는 gatewayd `/fetch` 에서 읽기만 합니다. `-enabled` 없이는 아무 요청도 보내지 않습니다. 미국 주간거래 분봉(`US_DAY`)은 `-us-day-market` 을 따로 켜야 읽습니다(기본 off). 실행 플래그, 대상 목록·달력 파일 형식, 행 규칙과 검증 방법은 [`docs/market-tap.md`](docs/market-tap.md)를 보세요.
 
+## 분봉 출처 풀 `internal/sourcepool` (기본 비활성화)
+
+KIS·키움·KB·NH·Toss를 함께 1분봉 출처로 쓰는 라이브러리 계층입니다. 풀은 (시장, 거래소, 세션) 단위(KRX 정규장, NXT, 미국 정규장, 미국 주간거래)이고, KIS가 기준 출처입니다. 다른 출처는 KIS와의 겹침 실행 결과(보고서 파일)가 통과하고 운영자가 설정에 `passed`로 적은 풀에서만 쓰입니다. 작업은 남은 ratebudget에 비례해 출처별 고루틴으로 나누고, 실패·지연한 출처의 몫은 다른 출처로 넘깁니다. 모든 봉에는 실제 출처가 기록됩니다. 작은 표본을 KIS와 계속 대조해 불일치가 이어지는 출처는 내립니다. `fillwire serve`는 아직 이 계층을 켜지 않습니다(분봉 writer hk 7492/7493, 차트 API hk 7490에서 연결). 설계와 허용 오차, 출처별 근거는 [`docs/source-pool.md`](docs/source-pool.md)를 보세요.
+
+## 차트 read-through API `chart-api` (기본 비활성화)
+
+`fillwire chart-api serve -enabled` 는 loopback·토큰 전용 HTTP API(`GET /v1/bars`)입니다. DB 를 먼저 읽고 빈 구간은 출처 REST 로 채워 쓰기 계약대로(`dry`/`shadow`/`write`, 기본 `dry`) 기록한 뒤 봉마다 `confirmed`/`forming`/`no_trade`/`not_collected`, 출처, 최초 수신 시각을 답합니다. 첫 어댑터는 Upbit 1분봉·일봉입니다. `fillwire chart-api compare` 는 shadow 기록을 Python 이 쓴 행과 비교합니다. 자세한 내용은 [`docs/chart-api.md`](docs/chart-api.md)를 보세요.
+
 ## broker-edge 통합
 
-`broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있고 동작과 플래그는 바뀌지 않았습니다. 배포 전환(hk 5874) 전까지 `Dockerfile.edge`가 `broker-edge`가 게시하던 것과 같은 4개 바이너리 이미지를 만듭니다. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
+`broker-edge` 저장소(`mgh3326/broker-edge` @ `0bdec8e`)를 이력째 이 저장소로 들여왔습니다(hk 5872). 명령은 `cmd/{edge-canary,gatewayd,kis-mock-edge,kis-mock-read,market-tap}`, 패키지는 `internal/{canary,gatewayd,kislive,kismockedge,kismockread}`와 `execution_contracts/`에 있습니다. `Dockerfile.edge`는 기존 edge 이미지의 독립 실행 바이너리 4개를 빌드합니다. Fillwire에서 이미지를 빌드하고 설치하는 절차는 [다이제스트 고정 배포 문서](docs/edge/digest-pin-deploy.md)를 참고하세요. 문서는 [`docs/edge/README.md`](docs/edge/README.md)와 `docs/edge/`, `deploy/edge/`, `scripts/edge/`, `fixtures/edge/`로 옮겼습니다. 예약 이름이던 `market-tap` 은 hk 6344에서 분봉 shadow 폴러로 구현되었습니다(위 절 참조).
 
 ## Strategy runner
 

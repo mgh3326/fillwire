@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/mgh3326/go-kis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/redis/go-redis/v9"
 )
 

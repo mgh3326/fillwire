@@ -97,7 +97,7 @@ func TestBinaryHasNoOrderCode(t *testing.T) {
 
 // The scanners must catch the shapes they claim to catch.
 func TestOrderScannersCatchOrderCode(t *testing.T) {
-	nm := "  4a1f20 T github.com/mgh3326/go-kis/kis/domestic.PlaceOrder\n  4a2000 T main.run\n  4a3000 T example.com/broker.(*OrderClient).Do\n"
+	nm := "  4a1f20 T github.com/mgh3326/fillwire/internal/gokis/kis/domestic.PlaceOrder\n  4a2000 T main.run\n  4a3000 T example.com/broker.(*OrderClient).Do\n"
 	if got := orderSymbols(nm); len(got) != 2 {
 		t.Fatalf("orderSymbols = %v, want PlaceOrder and OrderClient", got)
 	}

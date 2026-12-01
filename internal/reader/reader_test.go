@@ -19,11 +19,11 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/mgh3326/fillwire/internal/decode"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	fillreader "github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/sink"
 	"github.com/mgh3326/fillwire/internal/stream"
 	"github.com/mgh3326/fillwire/internal/testutil"
-	"github.com/mgh3326/go-kis/kis/ws"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -870,6 +870,44 @@ func TestFuturesTradesNeverReachTheFillsChannel(t *testing.T) {
 	// fill arrived.
 	if len(futures) != 2 || (<-futures).TR != "H0IFCNT0" || (<-futures).TR != "H0MFCNT0" {
 		t.Fatal("futures frames not routed to OnFutures")
+	}
+}
+
+// Auction and NXT book frames go to OnTape on the fills connection.
+func TestTapeFramesNeverReachTheFillsChannel(t *testing.T) {
+	transport := newFakeTransport(func(tr *fakeTransport, raw []byte) {
+		successfulSubscribe(tr, raw)
+		if bytes.Contains(raw, []byte(ws.TRExecutionLive)) {
+			tr.push("0|H0STANC0|001|005930^085959^71000")
+			tr.push("0|H0NXANC0|001|005930^085959^71000")
+			tr.push("0|H0NXASP0|001|005930^084959^0")
+			tr.push(kisExecutionFrame)
+		}
+	})
+	cfg := readerConfig(transport, &fakeApproval{})
+	tape := make(chan ws.Event, 3)
+	cfg.OnTape = func(ev ws.Event) { tape <- ev }
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out := make(chan ws.Event, 3)
+	done := make(chan error, 1)
+	go func() { done <- fillreader.New(cfg).Run(ctx, out) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case ev := <-out:
+		if ev.TR != ws.TRExecutionLive {
+			t.Fatalf("fills path received %q", ev.TR)
+		}
+	case <-ctx.Done():
+		t.Fatal("fills not delivered")
+	}
+	if len(tape) != 3 || (<-tape).TR != "H0STANC0" || (<-tape).TR != "H0NXANC0" || (<-tape).TR != "H0NXASP0" {
+		t.Fatal("tape frames not routed to OnTape")
 	}
 }
 

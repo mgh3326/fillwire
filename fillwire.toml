@@ -214,6 +214,19 @@ directory = "/var/lib/fillwire/recordings"
 redis_mirror = false
 max_len = 100000
 buffer = 1024
+# hk 7492: 체결로 만든 KRX 분봉을 research.kr_candles_1m 에 기록(기본 off). docs/kr-minute-writer.md
+# minute_bars = "off"                       # off/dry/shadow/write
+# minute_bars_calendar = "/etc/fillwire/market-tap-calendar.json"
+# minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
+# minute_bars_dsn_env = "AT_MARKETDATA_WRITER_DSN"         # write 만
+# minute_bars_role = "at_marketdata_writer"
+# hk 7544: 동시호가 예상체결(H0STANC0/H0NXANC0)을 research.kr_auction_observations 에 기록(기본 off). docs/kr-auction-writer.md
+# auction = "off"                            # off/dry/shadow/write
+# auction_calendar = "/etc/fillwire/market-tap-calendar.json"
+# auction_registrations = 10                 # 창 하나가 공유 예산에 요청할 최대 구독 수 (1..40)
+# auction_out = "/var/lib/fillwire/kr-auction.jsonl"    # shadow 만
+# auction_dsn_env = "AT_MARKETDATA_WRITER_DSN"          # write 필수, dry/shadow 선택(우선주·NXT)
+# auction_role = "at_marketdata_writer"
 
 # KIS 모의(VTS) 국내 시세와 해외/선물옵션 체결통보를 기록만 합니다.
 # `fillwire kis-mock-ws`로 실행하며 [kis] endpoint/account_mode는 모두 mock이어야 합니다.

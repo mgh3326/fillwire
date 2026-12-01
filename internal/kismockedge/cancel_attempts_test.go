@@ -2,7 +2,6 @@ package kismockedge
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -333,14 +332,26 @@ func TestLegacyCancelAttemptTableMigratesMarkerToAttemptOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen after legacy table: %v", err)
 	}
-	t.Cleanup(func() { _ = reopened.Close() })
-	latest, found, err := reopened.FindLatestCancelAttempt(context.Background(), "broker-edge-canary:legacy-1")
-	if err != nil || !found || latest.AttemptNo != 1 || latest.State != CancelStateUnknown || latest.ErrorCode != ErrorBroker5xx {
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Open the migrated on-disk file again and replay the original outcome
+	// through the command boundary without configuring a broker.
+	reopened = openTestStore(t, path)
+	ctx := context.Background()
+	const commandID = "broker-edge-canary:legacy-1"
+	latest, found, err := reopened.FindLatestCancelAttempt(ctx, commandID)
+	if err != nil || !found || latest.AttemptNo != 1 || latest.State != CancelStateUnknown ||
+		latest.ErrorCode != ErrorBroker5xx || latest.RecordedAt != "2026-11-27T00:13:00Z" {
 		t.Fatalf("migrated marker = %+v found=%t err=%v", latest, found, err)
 	}
-	// A reopen after migration is a no-op: the attempt row is still the only one.
+	replayed, err := (&Service{Store: reopened}).Cancel(ctx, commandID)
+	if err != nil || replayed.State != CancelStateUnknown || replayed.ErrorCode != ErrorBroker5xx ||
+		replayed.RecordedAt != latest.RecordedAt {
+		t.Fatalf("legacy cancel replay = %+v err=%v", replayed, err)
+	}
 	var rows int
-	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM cancel_attempts`).Scan(&rows); err != nil && err != sql.ErrNoRows {
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM cancel_attempts`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != 1 {

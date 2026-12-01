@@ -1,0 +1,474 @@
+{
+ "timezone": "UTC",
+ "serverTime": 1796040000000,
+ "futuresType": "U_MARGINED",
+ "rateLimits": [
+  {
+   "rateLimitType": "REQUEST_WEIGHT",
+   "interval": "MINUTE",
+   "intervalNum": 1,
+   "limit": 2400
+  }
+ ],
+ "exchangeFilters": [],
+ "assets": [
+  {
+   "asset": "USDT",
+   "marginAvailable": true,
+   "autoAssetExchange": "-10000"
+  }
+ ],
+ "symbols": [
+  {
+   "symbol": "BTCUSDT",
+   "pair": "BTCUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "BTC",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "ETHUSDT",
+   "pair": "ETHUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "ETH",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "LINKUSDT",
+   "pair": "LINKUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "LINK",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "pair": "XRPUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "XRP",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "ADAUSDT",
+   "pair": "ADAUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "ADA",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "SOLUSDT",
+   "pair": "SOLUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "SOL",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "DOGEUSDT",
+   "pair": "DOGEUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "DOGE",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "1000PEPEUSDT",
+   "pair": "1000PEPEUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "1000PEPE",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "OLDUSDT",
+   "pair": "OLDUSDT",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "SETTLING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "OLD",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "BTCUSDT_261225",
+   "pair": "BTCUSDT",
+   "contractType": "CURRENT_QUARTER",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "BTC",
+   "quoteAsset": "USDT",
+   "marginAsset": "USDT",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  },
+  {
+   "symbol": "ETHUSDC",
+   "pair": "ETHUSDC",
+   "contractType": "PERPETUAL",
+   "deliveryDate": 4133404800000,
+   "onboardDate": 1569398400000,
+   "status": "TRADING",
+   "maintMarginPercent": "2.5000",
+   "requiredMarginPercent": "5.0000",
+   "baseAsset": "ETH",
+   "quoteAsset": "USDC",
+   "marginAsset": "USDC",
+   "pricePrecision": 2,
+   "quantityPrecision": 3,
+   "baseAssetPrecision": 8,
+   "quotePrecision": 8,
+   "underlyingType": "COIN",
+   "underlyingSubType": [],
+   "settlePlan": 0,
+   "triggerProtect": "0.0500",
+   "filters": [
+    {
+     "filterType": "PRICE_FILTER",
+     "minPrice": "0.10",
+     "maxPrice": "4529764",
+     "tickSize": "0.10"
+    }
+   ],
+   "OrderType": [
+    "LIMIT",
+    "MARKET"
+   ],
+   "timeInForce": [
+    "GTC",
+    "IOC",
+    "FOK",
+    "GTX"
+   ],
+   "liquidationFee": "0.012500",
+   "marketTakeBound": "0.05"
+  }
+ ]
+}

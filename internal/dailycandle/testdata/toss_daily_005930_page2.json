@@ -1,0 +1,79 @@
+{
+ "result": {
+  "candles": [
+   {
+    "timestamp": "2026-11-25T00:00:00.000+09:00",
+    "openPrice": "70500",
+    "highPrice": "70900",
+    "lowPrice": "70200",
+    "closePrice": "70600",
+    "volume": "10500000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-24T00:00:00.000+09:00",
+    "openPrice": "70200",
+    "highPrice": "70600",
+    "lowPrice": "69900",
+    "closePrice": "70300",
+    "volume": "9900000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-21T00:00:00.000+09:00",
+    "openPrice": "69900",
+    "highPrice": "70300",
+    "lowPrice": "69600",
+    "closePrice": "70000",
+    "volume": "9800000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-20T00:00:00.000+09:00",
+    "openPrice": "69600",
+    "highPrice": "70000",
+    "lowPrice": "69300",
+    "closePrice": "69700",
+    "volume": "9700000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-19T00:00:00.000+09:00",
+    "openPrice": "69300",
+    "highPrice": "69700",
+    "lowPrice": "69000",
+    "closePrice": "69400",
+    "volume": "9600000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-18T00:00:00.000+09:00",
+    "openPrice": "69000",
+    "highPrice": "69400",
+    "lowPrice": "68700",
+    "closePrice": "69100",
+    "volume": "9500000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-17T00:00:00.000+09:00",
+    "openPrice": "68700",
+    "highPrice": "69100",
+    "lowPrice": "68400",
+    "closePrice": "68800",
+    "volume": "9400000",
+    "currency": "KRW"
+   },
+   {
+    "timestamp": "2026-11-14T00:00:00.000+09:00",
+    "openPrice": "68400",
+    "highPrice": "68800",
+    "lowPrice": "68100",
+    "closePrice": "68500",
+    "volume": "9300000",
+    "currency": "KRW"
+   }
+  ],
+  "nextBefore": null
+ }
+}

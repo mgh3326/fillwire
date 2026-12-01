@@ -8,7 +8,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/bookfeed"
 	"github.com/mgh3326/fillwire/internal/exec"
-	"github.com/mgh3326/go-kis/kis"
+	"github.com/mgh3326/fillwire/internal/gokis/kis"
 )
 
 type brokerView struct {
