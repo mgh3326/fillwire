@@ -37,6 +37,10 @@ type levelState struct {
 	Superseded bool
 }
 
+// errChildUnknown is the gateway's explicit "no such child key": the reserved
+// child never reached it.
+var errChildUnknown = errors.New("level gateway does not know the reserved child")
+
 type levelGateway interface {
 	lookup(context.Context, int, exec.Child) (exec.Outcome, error)
 	send(int, exec.Child) (exec.Outcome, error)
@@ -102,7 +106,13 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 			return errors.New("invalid level pending reservation")
 		}
 		outcome, err := e.gateway.lookup(ctx, index, child)
-		if err != nil {
+		if errors.Is(err, errChildUnknown) {
+			// The reservation never reached the gateway (a crash before the
+			// POST, or a refused transport). Sending the same reserved key
+			// again is idempotent; the gateway decides.
+			outcome, err = e.gateway.send(index, child)
+		}
+		if err != nil || outcome.Key != child.Key || (outcome.Status != exec.StatusAccepted && outcome.Status != exec.StatusRefused) {
 			e.warning("waiting for definitive gateway outcome for " + child.Key)
 			return nil
 		}
@@ -336,18 +346,9 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 	default:
 		return errors.New("unknown mode")
 	}
-	plans, skipped, err := loadLevelPlans(ctx, opts)
-	if err != nil && !errors.Is(err, errNoBatch) {
+	plans, retained, unconfirmed, err := startupLevelPlans(ctx, opts, stderr)
+	if err != nil {
 		return err
-	}
-	for _, reason := range skipped {
-		fmt.Fprintf(stderr, "stratrun: level plan %s\n", reason)
-	}
-	retained := map[string]bool{}
-	if opts.mode != "dry" {
-		if plans, retained, err = resolveLevelJournals(opts.journal, plans, stderr); err != nil {
-			return err
-		}
 	}
 	if len(plans) == 0 {
 		return nil
@@ -378,7 +379,10 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 					return err
 				}
 			}
-			if opts.plansRefresh > 0 {
+			switch {
+			case unconfirmed:
+				e.currentUntil = time.Now() // no entry until a refresh confirms the version
+			case opts.plansRefresh > 0:
 				e.currentUntil = time.Now().Add(3 * opts.plansRefresh)
 			}
 		}
@@ -468,4 +472,37 @@ func (e *levelExecutor) tick(ctx context.Context, now time.Time) error {
 		book = nil
 	}
 	return e.step(ctx, now, book)
+}
+
+// startupLevelPlans loads the plan batch and joins it with the journals. In
+// mock and shadow a plan source failure must not stop the management of
+// journaled orders and positions: the journaled plans then run unconfirmed
+// (exits, cancels and expiry continue; no new entry until a refresh confirms
+// the version). With nothing journaled the failure is returned.
+func startupLevelPlans(ctx context.Context, opts options, stderr io.Writer) ([]levelPlan, map[string]bool, bool, error) {
+	plans, skipped, err := loadLevelPlans(ctx, opts)
+	var fetchErr error
+	switch {
+	case err == nil:
+	case errors.Is(err, errNoBatch):
+	case opts.mode == "dry":
+		return nil, nil, false, err
+	default:
+		fetchErr, plans, skipped = err, nil, nil
+		fmt.Fprintf(stderr, "stratrun: level plans unavailable, managing journaled plans only: %v\n", err)
+	}
+	for _, reason := range skipped {
+		fmt.Fprintf(stderr, "stratrun: level plan %s\n", reason)
+	}
+	retained := map[string]bool{}
+	if opts.mode != "dry" {
+		var resolveErr error
+		if plans, retained, resolveErr = resolveLevelJournals(opts.journal, plans, fetchErr == nil, stderr); resolveErr != nil {
+			return nil, nil, false, resolveErr
+		}
+		if fetchErr != nil && len(plans) == 0 {
+			return nil, nil, false, fetchErr
+		}
+	}
+	return plans, retained, fetchErr != nil, nil
 }

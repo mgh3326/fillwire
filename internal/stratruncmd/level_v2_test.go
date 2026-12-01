@@ -588,3 +588,94 @@ func TestLevelNoBatchOnRefreshDoesNotSupersede(t *testing.T) {
 		t.Fatal("an empty answer withdrew a watched plan")
 	}
 }
+
+func TestLevelReservationUnknownToGatewayIsResentWithSameKey(t *testing.T) {
+	p, books := levelFixtures(t)
+	ctx := context.Background()
+	g := &scriptedLevelGateway{uncertain: true}
+	e := testLevelExecutor(p, g)
+	if err := e.stepSolo(ctx, books[1].At, &books[1]); err != nil || e.state.Pending == nil {
+		t.Fatalf("setup: pending=%v err=%v", e.state.Pending, err)
+	}
+	key := e.state.Pending.Key
+	// The first POST never recorded anything: lookup answers "unknown key".
+	g.unknown = true
+	if err := e.step(ctx, books[2].At, &books[2]); err != nil || e.state.Pending == nil || len(g.sent) != 2 {
+		t.Fatalf("still failing transport must keep the reservation: pending=%v sent=%d err=%v", e.state.Pending, len(g.sent), err)
+	}
+	g.uncertain = false
+	if err := e.step(ctx, books[3].At, &books[3]); err != nil {
+		t.Fatal(err)
+	}
+	if e.state.Pending != nil || e.state.Entry.Working != key || len(g.sent) != 3 {
+		t.Fatalf("reservation stuck: pending=%v working=%q sent=%d", e.state.Pending, e.state.Entry.Working, len(g.sent))
+	}
+	for _, c := range g.sent {
+		if c.Key != key {
+			t.Fatalf("resend used a new key: %+v", g.sent)
+		}
+	}
+	// A pending cancel is delivered the same way, so expiry is not blocked.
+	g.unknown, g.uncertain = false, true
+	if err := e.step(ctx, p.Expires, nil); err != nil || e.state.Pending == nil || e.state.Pending.Action != exec.ActCancel {
+		t.Fatalf("expiry cancel did not reserve: %+v %v", e.state.Pending, err)
+	}
+	cancelKey := e.state.Pending.Key
+	g.unknown, g.uncertain = true, false
+	if err := e.step(ctx, p.Expires.Add(time.Second), nil); err != nil || e.state.Pending != nil || !e.state.Entry.CancelSent {
+		t.Fatalf("pending cancel never delivered: pending=%v state=%+v err=%v", e.state.Pending, e.state.Entry, err)
+	}
+	if last := g.sent[len(g.sent)-1]; last.Key != cancelKey || last.Action != exec.ActCancel {
+		t.Fatalf("cancel resend = %+v", last)
+	}
+}
+
+func TestLevelStartupKeepsJournaledPlansDuringPlanOutage(t *testing.T) {
+	p, _ := levelFixtures(t)
+	dir := t.TempDir()
+	closeJournal, err := openLevelJournal(testLevelExecutor(p, &scriptedLevelGateway{}), dir, [3]string{"entry", "target", "stop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeJournal()
+	missing := filepath.Join(dir, "absent.json")
+	var warn bytes.Buffer
+	opts := options{mode: "mock", plansFixture: missing, journal: dir}
+	plans, retained, unconfirmed, err := startupLevelPlans(context.Background(), opts, &warn)
+	if err != nil || len(plans) != 1 || plans[0].key() != p.key() || !unconfirmed || retained[p.Symbol] {
+		t.Fatalf("outage dropped the journaled plan: plans=%+v retained=%v unconfirmed=%v err=%v", plans, retained, unconfirmed, err)
+	}
+	if !strings.Contains(warn.String(), "managing journaled plans only") {
+		t.Fatalf("no warning: %q", &warn)
+	}
+	// Nothing journaled: the failure is the answer. Dry never hides it.
+	if _, _, _, err := startupLevelPlans(context.Background(), options{mode: "mock", plansFixture: missing, journal: t.TempDir()}, &warn); err == nil {
+		t.Fatal("plan outage with no journal was hidden")
+	}
+	opts.mode = "dry"
+	if _, _, _, err := startupLevelPlans(context.Background(), opts, &warn); err == nil {
+		t.Fatal("dry mode hid a plan source failure")
+	}
+}
+
+func TestLevelRankingIsATotalOrder(t *testing.T) {
+	a := levelPlan{ID: "30", Symbol: "A", Rank: 1}
+	b := levelPlan{ID: "20", Symbol: "B"}
+	c := levelPlan{ID: "10", Symbol: "C", Rank: 2}
+	plans := []levelPlan{a, b, c}
+	for _, x := range plans {
+		if rankBefore(x, x) {
+			t.Fatalf("%s before itself", x.Symbol)
+		}
+		for _, y := range plans {
+			for _, z := range plans {
+				if rankBefore(x, y) && rankBefore(y, z) && !rankBefore(x, z) {
+					t.Fatalf("not transitive: %s < %s < %s", x.Symbol, y.Symbol, z.Symbol)
+				}
+			}
+		}
+	}
+	if !rankBefore(a, c) || !rankBefore(c, b) || !rankBefore(a, b) {
+		t.Fatal("ranked plans must precede the unranked one, by rank")
+	}
+}

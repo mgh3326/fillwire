@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"os"
@@ -338,8 +339,16 @@ func rankBefore(a, b levelPlan) bool {
 	case (sa == nil) != (sb == nil):
 		return sa != nil
 	}
-	if a.Rank != b.Rank && a.Rank > 0 && b.Rank > 0 {
-		return a.Rank < b.Rank
+	// An unranked plan sorts after every ranked one, keeping the order total.
+	ra, rb := a.Rank, b.Rank
+	if ra == 0 {
+		ra = math.MaxInt64
+	}
+	if rb == 0 {
+		rb = math.MaxInt64
+	}
+	if ra != rb {
+		return ra < rb
 	}
 	ia, _ := strconv.ParseInt(a.ID, 10, 64)
 	ib, _ := strconv.ParseInt(b.ID, 10, 64)

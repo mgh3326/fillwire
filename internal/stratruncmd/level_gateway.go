@@ -64,7 +64,11 @@ func readLevelMandates(path string) ([]levelMandate, error) {
 type levelE1 [3]*e1.Client
 
 func (g levelE1) lookup(ctx context.Context, i int, child exec.Child) (exec.Outcome, error) {
-	return g[i].LevelChild(ctx, child)
+	out, err := g[i].LevelChild(ctx, child)
+	if errors.Is(err, e1.ErrNotFound) {
+		return out, errChildUnknown
+	}
+	return out, err
 }
 
 func (g levelE1) send(i int, child exec.Child) (exec.Outcome, error) {
@@ -209,8 +213,10 @@ func saveLevelState(dir, path string, state levelState) error {
 // orders and filled shares stay managed under the original mandate. When the
 // batch serves a newer version, that version waits and the journaled one is
 // retained as superseded: it manages exits but never enters again. The same
-// holds when the batch no longer carries the symbol.
-func resolveLevelJournals(dir string, plans []levelPlan, warn io.Writer) ([]levelPlan, map[string]bool, error) {
+// holds when the batch no longer carries the symbol. When the batch could not
+// be read at all (batchRead is false) nothing is known about supersession: the
+// journaled plans stay as they are and the caller holds back new entries.
+func resolveLevelJournals(dir string, plans []levelPlan, batchRead bool, warn io.Writer) ([]levelPlan, map[string]bool, error) {
 	names, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil, err
@@ -247,9 +253,11 @@ func resolveLevelJournals(dir string, plans []levelPlan, warn io.Writer) ([]leve
 			fmt.Fprintf(warn, "stratrun: level %s: served version %d is older than journaled %d; keeping the journaled plan\n", kept.Symbol, served.Version, kept.Version)
 			bySymbol[kept.Symbol] = kept
 		default:
-			fmt.Fprintf(warn, "stratrun: level %s: journaled version %d is superseded or no longer served; managing it without new entries\n", kept.Symbol, kept.Version)
 			bySymbol[kept.Symbol] = kept
-			retained[kept.Symbol] = true
+			if batchRead {
+				fmt.Fprintf(warn, "stratrun: level %s: journaled version %d is superseded or no longer served; managing it without new entries\n", kept.Symbol, kept.Version)
+				retained[kept.Symbol] = true
+			}
 		}
 	}
 	out := make([]levelPlan, 0, len(bySymbol))

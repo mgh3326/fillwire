@@ -20,6 +20,7 @@ type scriptedLevelGateway struct {
 	views          [3]exec.View
 	terminal       [3]bool
 	uncertain      bool
+	unknown        bool // the gateway has no record of any reserved child
 }
 
 func (g *scriptedLevelGateway) send(i int, child exec.Child) (exec.Outcome, error) {
@@ -40,6 +41,9 @@ func (g *scriptedLevelGateway) send(i int, child exec.Child) (exec.Outcome, erro
 }
 
 func (g *scriptedLevelGateway) lookup(_ context.Context, i int, child exec.Child) (exec.Outcome, error) {
+	if g.unknown {
+		return exec.Outcome{}, errChildUnknown
+	}
 	if !g.recovered {
 		return exec.Outcome{}, errors.New("not yet recorded")
 	}
@@ -285,30 +289,30 @@ func TestLevelOmittedUnsettledJournalStaysManaged(t *testing.T) {
 	}
 	closeJournal()
 	var warn bytes.Buffer
-	plans, retained, err := resolveLevelJournals(dir, nil, &warn)
+	plans, retained, err := resolveLevelJournals(dir, nil, true, &warn)
 	if err != nil || len(plans) != 1 || plans[0].key() != p.key() || !retained[p.Symbol] {
 		t.Fatalf("omitted journal was dropped: plans=%+v retained=%v err=%v", plans, retained, err)
 	}
 	// A newer served version waits; the journaled version is kept without new entries.
 	newer := p
 	newer.ID, newer.Version = "90002", p.Version+1
-	plans, retained, err = resolveLevelJournals(dir, []levelPlan{newer}, &warn)
+	plans, retained, err = resolveLevelJournals(dir, []levelPlan{newer}, true, &warn)
 	if err != nil || len(plans) != 1 || plans[0].key() != p.key() || !retained[p.Symbol] {
 		t.Fatalf("newer version displaced the journal: plans=%+v retained=%v err=%v", plans, retained, err)
 	}
 	// An older served version never replaces the journaled one.
 	older := p
 	older.ID, older.Version = "90000", p.Version-1
-	plans, retained, err = resolveLevelJournals(dir, []levelPlan{older}, &warn)
+	plans, retained, err = resolveLevelJournals(dir, []levelPlan{older}, true, &warn)
 	if err != nil || len(plans) != 1 || plans[0].key() != p.key() || retained[p.Symbol] {
 		t.Fatalf("older version displaced the journal: plans=%+v retained=%v err=%v", plans, retained, err)
 	}
 	same := p
 	same.ID = "90009"
-	if _, _, err = resolveLevelJournals(dir, []levelPlan{same}, &warn); err == nil {
+	if _, _, err = resolveLevelJournals(dir, []levelPlan{same}, true, &warn); err == nil {
 		t.Fatal("two plan ids with one version were accepted")
 	}
-	plans, _, err = resolveLevelJournals(dir, []levelPlan{p}, &warn)
+	plans, _, err = resolveLevelJournals(dir, []levelPlan{p}, true, &warn)
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("matching plan: %+v err=%v", plans, err)
 	}

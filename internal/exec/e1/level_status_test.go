@@ -2,6 +2,7 @@ package e1_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -82,5 +83,19 @@ func TestLevelChildRecoveryRequiresExactTerms(t *testing.T) {
 	delta.Store(1)
 	if _, err := client.LevelChild(context.Background(), child); err == nil {
 		t.Fatal("accepted different quantity")
+	}
+}
+
+func TestLevelChildUnknownKeyIsExplicit(t *testing.T) {
+	in := fixtureIntent(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	defer srv.Close()
+	client, err := e1.New(e1.Config{Account: e1.MockAccount, SendEnabled: true, URL: srv.URL + "/execution-intents/children"}, in, e1.Options{Token: func() (string, error) { return "fixture", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Child{IntentID: in.IntentID, Key: "level:fixture:0:1", Action: exec.ActSubmit, Qty: 2, Price: 70300}
+	if _, err := client.LevelChild(context.Background(), child); !errors.Is(err, e1.ErrNotFound) {
+		t.Fatalf("404 = %v, want ErrNotFound", err)
 	}
 }

@@ -57,6 +57,9 @@ func strict(data []byte, out any) error {
 	return nil
 }
 
+// ErrNotFound is the gateway's explicit answer that the read target is unknown.
+var ErrNotFound = errors.New("e1: read target not found")
+
 func (c *Client) read(ctx context.Context, suffix string, out any) error {
 	return c.readPath(ctx, "/intents/"+c.intent.IntentID+suffix, out)
 }
@@ -76,6 +79,9 @@ func (c *Client) readPath(ctx context.Context, path string, out any) error {
 		return errors.New("e1: read transport failed")
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return ErrNotFound
+	}
 	if response.StatusCode != 200 {
 		return errors.New("e1: read HTTP failure")
 	}
