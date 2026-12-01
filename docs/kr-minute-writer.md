@@ -73,6 +73,8 @@ market-tap -enabled -kr-writer write \
   `public.kr_symbol_universe` 를 조회합니다(hk 7488 역할에 SELECT 권한, ESC 답변 Q1 A). 둘 다 없으면 NTX 를
   읽지 않고 `nxt_source: unavailable` 로 보고합니다.
 - 응답의 `backfill`(장중 신규 종목의 이전 페이지) 은 아직 읽지 않고 `backfill_skipped` 로 셉니다.
+- `-kr-discovery`(기본 off)를 켜면 KIS 등락률 순위로 찾은 ±3% 종목을 대상 뒤에 붙입니다
+  (`targets.discovered`). [kr-discovery.md](kr-discovery.md)
 - KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-db-writer`(US 기록기)·`-targets-url`(US 대상)·`-us-day-market`
   을 함께 주면 기동을 거부합니다. 한 프로세스는 한 시장만 씁니다.
 - `-targets` 파일의 NTX 대상도 폴마다 `nxt_eligible` 을 DSN 으로 확인해, 해당하지 않으면 NX 를 읽지 않습니다.

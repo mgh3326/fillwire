@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/krdiscovery"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -27,6 +28,9 @@ type krWriter struct {
 	// static is the -targets file list. Its NTX entries are checked against
 	// nxt_eligible before every poll, like the URL list.
 	static []marketminute.Target
+	// discovered, when set, is the hk 7713 promoted set; prepare appends it
+	// after the auto_trader (or file) targets every poll.
+	discovered func() []krdiscovery.Promoted
 }
 
 // krTargetsReport says where this poll's KR targets came from.
@@ -39,6 +43,10 @@ type krTargetsReport struct {
 	// BackfillSkipped counts movers the payload asked to page back for; the
 	// earlier-page read is not implemented here (hk 7492 ESC answer Q1 A).
 	BackfillSkipped int `json:"backfill_skipped,omitempty"`
+	// Discovered counts promoted symbols (hk 7713) appended after the list;
+	// a promoted symbol already on the list is not counted again.
+	Discovered        int `json:"discovered,omitempty"`
+	DiscoveredTargets int `json:"discovered_targets,omitempty"`
 }
 
 // validateKRWriterOptions checks the writer flags without touching the
@@ -111,10 +119,11 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 	return w, 0, nil
 }
 
-// prepare refreshes the targets from auto_trader (when a URL is set) and
-// opens this poll's batch.
+// prepare refreshes the targets from auto_trader (when a URL is set),
+// appends the discovered movers, and opens this poll's batch.
 func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now time.Time) (*krTargetsReport, error) {
 	var report *krTargetsReport
+	var plan []marketminute.Target
 	if w.targetsURL != "" {
 		set, err := krcandles.FetchTargets(ctx, nil, w.targetsURL, w.targetsHeader, w.targetsToken)
 		if err != nil {
@@ -148,16 +157,19 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 				report.NXT++
 			}
 		}
-		plan := krcandles.PlanTargets(set.Symbols, nxt)
+		plan = krcandles.PlanTargets(set.Symbols, nxt)
 		report.Targets = len(plan)
-		if err := poller.SetTargets(plan); err != nil {
-			return report, err
-		}
+	} else {
+		report, plan = w.checkStaticNTX(ctx)
 	}
-	if w.targetsURL == "" {
-		var err error
-		report, err = w.checkStaticNTX(ctx, poller)
-		if err != nil {
+	if w.discovered != nil {
+		if report == nil {
+			report = &krTargetsReport{Targets: len(plan)}
+		}
+		plan = w.appendDiscovered(ctx, plan, report)
+	}
+	if plan != nil {
+		if err := poller.SetTargets(plan); err != nil {
 			return report, err
 		}
 	}
@@ -165,10 +177,48 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 	return report, nil
 }
 
+// appendDiscovered adds the promoted symbols that are not already on the
+// plan, strongest first, after every listed target: auto_trader's targets
+// keep their place and order. A promoted symbol reads NTX when the
+// discovery loop saw it on an NXT ranking, or when the symbol universe says
+// it is nxt_eligible.
+func (w *krWriter) appendDiscovered(ctx context.Context, plan []marketminute.Target, report *krTargetsReport) []marketminute.Target {
+	listed := make(map[string]bool, len(plan))
+	for _, target := range plan {
+		listed[target.Symbol] = true
+	}
+	var symbols, unknown []string
+	nxt := map[string]bool{}
+	for _, promoted := range w.discovered() {
+		if listed[promoted.Symbol] {
+			continue
+		}
+		listed[promoted.Symbol] = true
+		symbols = append(symbols, promoted.Symbol)
+		if promoted.NXT {
+			nxt[promoted.Symbol] = true
+		} else {
+			unknown = append(unknown, promoted.Symbol)
+		}
+	}
+	if len(unknown) > 0 && w.pool != nil {
+		if found, err := w.pool.NXTEligible(ctx, unknown); err == nil {
+			for symbol, eligible := range found {
+				nxt[symbol] = nxt[symbol] || eligible
+			}
+		}
+	}
+	added := krcandles.PlanTargets(symbols, nxt)
+	report.Discovered, report.DiscoveredTargets = len(symbols), len(added)
+	report.Targets += len(added)
+	return append(plan, added...)
+}
+
 // checkStaticNTX keeps a file-backed list's NTX targets only for symbols the
 // database marks nxt_eligible, so a stale file never sends an NX request for
-// an ineligible symbol. Without an answer no NTX target is read.
-func (w *krWriter) checkStaticNTX(ctx context.Context, poller *marketminute.Poller) (*krTargetsReport, error) {
+// an ineligible symbol. Without an answer no NTX target is read. A list
+// without NTX targets is returned as it is, with no report.
+func (w *krWriter) checkStaticNTX(ctx context.Context) (*krTargetsReport, []marketminute.Target) {
 	var ntx []string
 	for _, target := range w.static {
 		if target.Venue == krcandles.VenueNTX {
@@ -176,7 +226,7 @@ func (w *krWriter) checkStaticNTX(ctx context.Context, poller *marketminute.Poll
 		}
 	}
 	if len(ntx) == 0 {
-		return nil, nil
+		return nil, append([]marketminute.Target(nil), w.static...)
 	}
 	report := &krTargetsReport{NXTSource: "unavailable"}
 	eligible := map[string]bool{}
@@ -198,7 +248,7 @@ func (w *krWriter) checkStaticNTX(ctx context.Context, poller *marketminute.Poll
 		kept = append(kept, target)
 	}
 	report.Symbols, report.Targets = len(symbols), len(kept)
-	return report, poller.SetTargets(kept)
+	return report, kept
 }
 
 func (w *krWriter) flush() error {
