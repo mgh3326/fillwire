@@ -48,11 +48,15 @@ type RateLimitError struct{ *ResponseError }
 //   - non-JSON responses return a typed ResponseError with code non-json-response.
 //   - HTTP 429 is a RateLimitError in either JSON case.
 func ParseResponse(response *http.Response) (json.RawMessage, error) {
+	return parseResponse(response, responseBodyLimit)
+}
+
+func parseResponse(response *http.Response, bodyLimit int64) (json.RawMessage, error) {
 	if response == nil {
 		return nil, &ResponseError{Envelope: ErrorEnvelope{Code: "non-json-response", Message: "nil HTTP response"}}
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, responseBodyLimit+1))
-	if err != nil || len(body) > responseBodyLimit {
+	body, err := io.ReadAll(io.LimitReader(response.Body, bodyLimit+1))
+	if err != nil || int64(len(body)) > bodyLimit {
 		return nil, responseError(response, ErrorEnvelope{Code: "non-json-response", Message: "response body unavailable"})
 	}
 	var payload json.RawMessage

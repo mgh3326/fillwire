@@ -1,0 +1,61 @@
+{
+  "result": {
+    "foreigner": {
+      "rankedAt": "2026-10-20T10:34:28+09:00",
+      "netBuyRankings": [
+        {
+          "rank": 1,
+          "symbol": "005930",
+          "currency": "KRW",
+          "netBuyAmount": "65951120500"
+        }
+      ],
+      "netSellRankings": [
+        {
+          "rank": 1,
+          "symbol": "000660",
+          "currency": "KRW",
+          "netSellAmount": "243714573500"
+        }
+      ]
+    },
+    "institution": {
+      "rankedAt": "2026-10-20T10:00:00+09:00",
+      "netBuyRankings": [
+        {
+          "rank": 1,
+          "symbol": "105560",
+          "currency": "KRW",
+          "netBuyAmount": "2103023000"
+        }
+      ],
+      "netSellRankings": [
+        {
+          "rank": 1,
+          "symbol": "000660",
+          "currency": "KRW",
+          "netSellAmount": "93376868000"
+        }
+      ]
+    },
+    "individual": {
+      "rankedAt": "2026-10-19T20:17:53+09:00",
+      "netBuyRankings": [
+        {
+          "rank": 1,
+          "symbol": "122630",
+          "currency": "KRW",
+          "netBuyAmount": "86500000000"
+        }
+      ],
+      "netSellRankings": [
+        {
+          "rank": 1,
+          "symbol": "005930",
+          "currency": "KRW",
+          "netSellAmount": "120400000000"
+        }
+      ]
+    }
+  }
+}

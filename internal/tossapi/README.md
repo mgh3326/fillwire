@@ -3,7 +3,7 @@
 Minimal, read-only Go client for the Toss Securities Open API.
 
 This package is deliberately a protocol client: it contains OAuth client-
-credentials issuance and two read endpoints, but no order API, credential
+credentials issuance and market-data endpoints, but no order API, credential
 storage, retry policy, or rate-limit policy.
 
 The code and tests are copied from `github.com/mgh3326/go-toss` at commit
@@ -41,6 +41,7 @@ This prevents a Bearer token or OAuth secret being sent to another authority.
 | `TokenProvider`, `NewClient` | Caller-owned usable-token retrieval |
 | `Client.Prices` | `GET /api/v1/prices` (1–200 symbols) |
 | `Client.MarketCalendar` | `GET /api/v1/market-calendar/KR` or `/US` |
+| `NewFlowClient`, `FlowClient` | Investor rankings, sectors, KR constituents, and KR 1d sector rankings for the gatewayd-backed collector |
 | `Limiter`, `WithLimiter` | Pre-request hook; default is no-op |
 | `ParseResponse`, `ResponseError`, `RateLimitError` | Toss envelope and non-JSON response errors |
 | `ErrUnsafeTransport` | Unsafe standard transport configuration rejection |
