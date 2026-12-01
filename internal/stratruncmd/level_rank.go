@@ -14,6 +14,10 @@ import (
 type levelRanker struct {
 	limit     int64 // account notional limit in won; 0 means no limit
 	executors []*levelExecutor
+	// clock, when set, is read again before every submission, so a slow
+	// earlier send cannot carry a later candidate past its quote age,
+	// expiry or confirmation. Replay leaves it nil and uses the group time.
+	clock func() time.Time
 }
 
 func (r *levelRanker) admit(ctx context.Context, now time.Time) error {
@@ -43,13 +47,20 @@ func (r *levelRanker) admit(ctx context.Context, now time.Time) error {
 		if r.limit > 0 && committed+n > r.limit {
 			continue
 		}
+		at := now
+		if r.clock != nil {
+			at = r.clock()
+		}
+		if !e.entryValid(at) {
+			continue // no longer eligible: it does not use the account limit
+		}
 		committed += n
-		if err := e.submitEntry(ctx, now); err != nil {
+		if err := e.submitEntry(ctx, at); err != nil {
 			return err
 		}
 	}
 	for _, e := range r.executors {
-		e.wants = false
+		e.wants, e.wantBook = false, nil
 	}
 	return nil
 }
@@ -69,6 +80,7 @@ type levelRefresher struct {
 type levelRefreshResult struct {
 	plans []levelPlan
 	err   error
+	at    time.Time // when the fetch finished; the confirmation window starts here
 }
 
 func newLevelRefresher(opts options, executors []*levelExecutor, warn io.Writer) *levelRefresher {
@@ -85,7 +97,7 @@ func (r *levelRefresher) poll(ctx context.Context, now time.Time) {
 		if res.err != nil {
 			fmt.Fprintf(r.warn, "stratrun: level plan refresh failed: %v\n", res.err)
 		} else {
-			r.apply(res.plans, now)
+			r.apply(res.plans, res.at)
 		}
 	default:
 	}
@@ -97,7 +109,7 @@ func (r *levelRefresher) poll(ctx context.Context, now time.Time) {
 		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		plans, _, err := loadLevelPlans(fetchCtx, r.opts)
-		r.results <- levelRefreshResult{plans, err}
+		r.results <- levelRefreshResult{plans, err, time.Now()}
 	}()
 }
 
@@ -118,7 +130,14 @@ func (r *levelRefresher) apply(plans []levelPlan, now time.Time) {
 			}
 			e.warning(fmt.Sprintf("plan version %d is superseded; no new entry", cur.Version))
 		case sp.Version == cur.Version && sp.ID == cur.ID:
-			e.currentUntil = now.Add(3 * r.opts.plansRefresh)
+			e.currentUntil = laterOf(e.currentUntil, now.Add(3*r.opts.plansRefresh))
 		}
 	}
+}
+
+func laterOf(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

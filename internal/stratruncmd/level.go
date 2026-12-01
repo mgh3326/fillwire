@@ -69,7 +69,16 @@ type levelExecutor struct {
 	// ranker decides which wanting plans send. currentUntil is when the plan
 	// version stops being confirmed as the newest; zero means no refresh.
 	wants        bool
+	wantBook     *Book // the quote that set wants
 	currentUntil time.Time
+}
+
+// entryValid rechecks, at the moment of submission, everything that made the
+// entry wanted: the observed quote, the plan expiry and the plan confirmation.
+func (e *levelExecutor) entryValid(now time.Time) bool {
+	s := e.state
+	return e.wants && s.Entry.Seq == 0 && s.Pending == nil && !s.Done && !s.Superseded &&
+		now.Before(s.Plan.Expires) && e.planCurrent(now) && e.usable(e.wantBook, now)
 }
 
 func (e *levelExecutor) usable(book *Book, ref time.Time) bool {
@@ -209,6 +218,9 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 		// A quote at or through the invalidation price voids the plan's
 		// buy zone; a version not confirmed as newest never triggers.
 		e.wants = fresh && ask <= p.TriggerPrice && ask > p.Invalidation && e.planCurrent(now)
+		if e.wants {
+			e.wantBook = book
+		}
 	case s.Entry.Working == "" && s.Target.Working == "" && s.Stop.Working == "" && open == 0:
 		s.Done = true
 		return e.save(*s)
@@ -391,6 +403,9 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		streams = append(streams, "book:kis:"+p.Symbol)
 	}
 	ranker := &levelRanker{limit: opts.accountLimit, executors: ordered}
+	if opts.redisURL != "" {
+		ranker.clock = time.Now
+	}
 	var groupAt time.Time
 	handle := func(event feedEvent) error {
 		book := event.book
@@ -430,17 +445,7 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 			}
 			return e.step(ctx, received, book)
 		}
-		if event.bookEmpty {
-			e.book = nil
-			return nil
-		}
-		now := time.Now()
-		if !e.usable(book, now) {
-			e.book = nil
-			return nil
-		}
-		e.book = book
-		return e.step(ctx, now, book)
+		return e.redisBook(ctx, event, time.Now())
 	}
 	if opts.redisURL == "" {
 		if err := readJSONL(ctx, input, handle); err != nil {
@@ -452,7 +457,7 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 	refresh := newLevelRefresher(opts, ordered, stderr)
 	return runLevelRedis(ctx, opts.redisURL, streams, handle, func() {
 		for _, e := range ordered {
-			e.book = nil
+			e.dropBook()
 		}
 	}, func() error {
 		now := time.Now()
@@ -464,6 +469,20 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		}
 		return ranker.admit(ctx, now)
 	}, func() error { return ranker.admit(ctx, time.Now()) })
+}
+
+// dropBook invalidates the cached quote and any entry it made wanted.
+func (e *levelExecutor) dropBook() { e.book, e.wants, e.wantBook = nil, false, nil }
+
+// redisBook applies one live book: an empty or unusable book invalidates the
+// cache and a pending entry signal; a usable one is stepped.
+func (e *levelExecutor) redisBook(ctx context.Context, event feedEvent, now time.Time) error {
+	if event.bookEmpty || !e.usable(event.book, now) {
+		e.dropBook()
+		return nil
+	}
+	e.book = event.book
+	return e.step(ctx, now, event.book)
 }
 
 func (e *levelExecutor) tick(ctx context.Context, now time.Time) error {

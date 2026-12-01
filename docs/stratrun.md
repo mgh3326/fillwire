@@ -159,6 +159,14 @@ that symbol waits, the runner continues work for other symbols. A definitive
 cancel refusal can be retried up to twice, at least five seconds apart, after
 gateway status confirms the same child is still working.
 
+An unresolved reservation (a child saved before its POST) is settled by reading
+the exact reserved key. A definitive row applies its outcome. A 404 means the
+gateway never recorded the child, so the same child is sent again under the
+same key and the gateway's idempotency decides. Any other read failure leaves
+the outcome unknown: that symbol holds, including its stop, and warns on stderr
+until the read answers, because a stop must first cancel a target that may or
+may not be live. Other symbols keep running.
+
 A terminal partial order requires E1 to report the broker's final cumulative
 fill for that order in `cancel_evidence.broker_final_filled_qty`. Dependent
 orders wait until the committed fills match that quantity. The current KRX

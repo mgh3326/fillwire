@@ -679,3 +679,120 @@ func TestLevelRankingIsATotalOrder(t *testing.T) {
 		t.Fatal("ranked plans must precede the unranked one, by rank")
 	}
 }
+
+func TestLevelInvalidatedBookCancelsWantedEntry(t *testing.T) {
+	p, books := levelFixtures(t)
+	ctx := context.Background()
+	for name, invalidate := range map[string]func(*levelExecutor, time.Time) error{
+		"empty book": func(e *levelExecutor, now time.Time) error {
+			return e.redisBook(ctx, feedEvent{book: &books[1], bookEmpty: true}, now)
+		},
+		"disconnect": func(e *levelExecutor, _ time.Time) error { e.dropBook(); return nil },
+	} {
+		g := &scriptedLevelGateway{}
+		e := testLevelExecutor(p, g)
+		e.maxAge = 3 * time.Second
+		now := books[1].At.Add(100 * time.Millisecond)
+		if err := e.redisBook(ctx, feedEvent{book: &books[1]}, now); err != nil || !e.wants {
+			t.Fatalf("%s: eligible book did not want an entry: %v", name, err)
+		}
+		if err := invalidate(e, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&levelRanker{executors: []*levelExecutor{e}}).admit(ctx, now); err != nil || len(g.sent) != 0 {
+			t.Fatalf("%s: an invalidated quote still sent: %+v %v", name, g.sent, err)
+		}
+		// A later eligible book can set the signal again.
+		if err := e.redisBook(ctx, feedEvent{book: &books[2]}, books[2].At); err != nil || !e.wants {
+			t.Fatalf("%s: later book did not want an entry: %v", name, err)
+		}
+	}
+}
+
+func TestLevelRankerRechecksBeforeEachEntry(t *testing.T) {
+	p, books := levelFixtures(t)
+	ctx := context.Background()
+	mk := func(symbol, id, score string) *levelExecutor {
+		q := p
+		q.Symbol, q.ID, q.Score = symbol, id, score
+		g := &scriptedLevelGateway{}
+		e := testLevelExecutor(q, g)
+		e.maxAge = time.Second
+		book := books[1]
+		book.Instrument = q.Instrument
+		if err := e.step(ctx, book.At, &book); err != nil || !e.wants {
+			t.Fatalf("%s did not want an entry: %v", symbol, err)
+		}
+		return e
+	}
+	first, second := mk("000010", "11", "9"), mk("000020", "12", "1")
+	calls := 0
+	r := &levelRanker{executors: []*levelExecutor{first, second}, clock: func() time.Time {
+		calls++
+		return books[1].At.Add(time.Duration(calls) * 600 * time.Millisecond) // the second send is 1.2s after the quote
+	}}
+	if err := r.admit(ctx, books[1].At); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.gateway.(*scriptedLevelGateway).sent) != 1 || len(second.gateway.(*scriptedLevelGateway).sent) != 0 {
+		t.Fatal("the second candidate was sent with a quote past its age limit")
+	}
+	// A skipped candidate does not use the account limit.
+	a, b, c := mk("000030", "13", "9"), mk("000040", "14", "5"), mk("000050", "15", "1")
+	calls = 0
+	r = &levelRanker{limit: 2 * p.notional(), executors: []*levelExecutor{a, b, c}, clock: func() time.Time {
+		calls++
+		if calls == 2 {
+			return books[1].At.Add(5 * time.Second)
+		}
+		return books[1].At.Add(100 * time.Millisecond)
+	}}
+	if err := r.admit(ctx, books[1].At); err != nil {
+		t.Fatal(err)
+	}
+	sent := func(e *levelExecutor) int { return len(e.gateway.(*scriptedLevelGateway).sent) }
+	if sent(a) != 1 || sent(b) != 0 || sent(c) != 1 {
+		t.Fatalf("sent a=%d b=%d c=%d, want the stale candidate skipped and the budget kept for the next", sent(a), sent(b), sent(c))
+	}
+}
+
+func TestLevelStaleRefreshResultDoesNotReenableEntry(t *testing.T) {
+	p, books := levelFixtures(t)
+	e := testLevelExecutor(p, &scriptedLevelGateway{})
+	r := newLevelRefresher(options{plansRefresh: time.Second}, []*levelExecutor{e}, &bytes.Buffer{})
+	fetched := books[1].At
+	consumed := fetched.Add(4 * time.Second)
+	r.next = consumed.Add(time.Hour)
+	r.inflight = true
+	r.results <- levelRefreshResult{plans: []levelPlan{p}, at: fetched}
+	r.poll(context.Background(), consumed)
+	if e.planCurrent(consumed) {
+		t.Fatalf("a result fetched 4s earlier extended confirmation to %v", e.currentUntil)
+	}
+	if !e.planCurrent(fetched.Add(2 * time.Second)) {
+		t.Fatal("the confirmation window did not start at the fetch time")
+	}
+}
+
+func TestLevelFeedServesTimerUnderContinuousBooks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	book := &Book{}
+	ticks := 0
+	err := runLevelFeed(ctx, func(ctx context.Context, deliver func(feedEvent) error) error {
+		for {
+			if err := deliver(feedEvent{book: book}); err != nil {
+				return err
+			}
+		}
+	}, func(feedEvent) error { time.Sleep(50 * time.Microsecond); return nil }, func() {}, func() error {
+		ticks++
+		if ticks == 4 {
+			cancel()
+		}
+		return nil
+	}, func() error { return nil }, time.Millisecond)
+	if !errors.Is(err, context.Canceled) || ticks < 4 {
+		t.Fatalf("timer starved under continuous books: ticks=%d err=%v", ticks, err)
+	}
+}

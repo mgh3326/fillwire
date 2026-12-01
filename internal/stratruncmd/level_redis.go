@@ -18,6 +18,9 @@ func runLevelRedis(ctx context.Context, raw string, streams []string, handle fun
 	}, handle, disconnect, tick, flush, time.Second)
 }
 
+// maxLevelBatch bounds the events handled before the timer is served again.
+const maxLevelBatch = 64
+
 func runLevelFeed(ctx context.Context, read func(context.Context, func(feedEvent) error) error, handle func(feedEvent) error, disconnect func(), tick, flush func() error, interval time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
 	events := make(chan *feedEvent, 64)
@@ -63,10 +66,12 @@ func runLevelFeed(ctx context.Context, read func(context.Context, func(feedEvent
 			} else if err := handle(*event); err != nil {
 				return err
 			}
-			// Events already queued belong to the same decision pass; rank
-			// the plans they triggered together once the queue is empty.
+			// Events already queued belong to the same decision pass; rank the
+			// plans they triggered together. The batch is bounded and a due
+			// tick is served between batches, so steady book traffic cannot
+			// starve expiry, reconciliation or the plan refresh.
 		drain:
-			for {
+			for n := 0; n < maxLevelBatch; n++ {
 				select {
 				case next := <-events:
 					if next == nil {
@@ -80,6 +85,13 @@ func runLevelFeed(ctx context.Context, read func(context.Context, func(feedEvent
 			}
 			if err := flush(); err != nil {
 				return err
+			}
+			select {
+			case <-ticker.C:
+				if err := tick(); err != nil {
+					return err
+				}
+			default:
 			}
 		case <-ticker.C:
 			if err := tick(); err != nil {
