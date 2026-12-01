@@ -1,8 +1,8 @@
 # Fixtures (hk 7714)
 
-- `dsac001_20261201_p1.html`, `dsac001_20261201_p2_empty.html`: unmodified responses of
+- `dsac001_20261201_p1.html`, `dsac001_20261201_p2_empty.html`: responses of
   `GET https://dart.fss.or.kr/dsac001/search.ax?selectDate=2026.12.01&pageGrouping=A&currentPage={1,2}`,
-  recorded 2026-12-01 09:47 KST. Page 1 declares 68 rows and holds all of them; page 2 is the
+  recorded 2026-12-01 09:47 KST, unmodified except that git stores the CRLF line endings as LF. Page 1 declares 68 rows and holds all of them; page 2 is the
   "검색된 자료가 없습니다" fragment. It includes the hk 7714 evidence filing, 대한조선
   단일판매ㆍ공급계약체결 `20261201800134` at 08:42.
 - `list_*.json`: OpenDART `list.json` responses in the documented shape
