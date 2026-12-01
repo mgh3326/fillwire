@@ -1,6 +1,7 @@
 package quote
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -48,8 +49,8 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	issuerDirs := map[string]bool{
 		filepath.Join(root, "internal", "gatewayd"): true,
 		filepath.Join(root, "cmd", "gatewayd"):      true,
-		// The copied go-toss package is an isolated library; it must have no
-		// consumers until the shared-token policy explicitly permits one.
+		// Check consumers of the copied go-toss library separately. Its
+		// OAuth API remains isolated from fillwire.
 		filepath.Join(root, "internal", "tossapi"): true,
 	}
 	for dir := range issuerDirs {
@@ -133,7 +134,7 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 					t.Errorf("%s contains %q", path, needle)
 				}
 			}
-			for _, violation := range tossRESTViolations(text) {
+			for _, violation := range tossRESTViolations(text, tossRESTPaths) {
 				t.Errorf("%s: %s", path, violation)
 			}
 			restHosts += strings.Count(text, "openapi.tossinvest.com")
@@ -161,14 +162,31 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	}
 }
 
-// TestTossAPIRemainsUnreferenced keeps the copied OAuth-capable client inert:
-// only gatewayd may issue Toss tokens until the shared-token policy changes.
-func TestTossAPIRemainsUnreferenced(t *testing.T) {
+// TestTossAPIRestrictedToFlowReads keeps the copied OAuth client isolated.
+// Only the collector may import its narrow, read-only FlowClient.
+func TestTossAPIRestrictedToFlowReads(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const importPath = "github.com/mgh3326/fillwire/internal/" + "tossapi"
+	flowProtocol := filepath.Join(root, "internal", "tossapi", "flows.go")
+	raw, err := os.ReadFile(flowProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.ToLower(string(raw))
+	if strings.Contains(text, "oauth") {
+		t.Errorf("%s refers to OAuth issuance", flowProtocol)
+	}
+	paths := []string{"/api/v1/rankings/investor-trading", "/api/v1/sectors", "/api/v1/sectors/", "/stocks", "/api/v1/sectors/rankings"}
+	for _, violation := range tossRESTViolations(text, paths) {
+		t.Errorf("%s: %s", flowProtocol, violation)
+	}
+	flowUses := map[string][]string{
+		"collector.go":      {"FlowClient"},
+		"main.go":           {"FlowClient", "NewFlowClient", "TokenProvider", "WithLimiter"},
+		"collector_test.go": {"NewFlowClient", "WithHTTPClient"},
+	}
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -179,14 +197,34 @@ func TestTossAPIRemainsUnreferenced(t *testing.T) {
 		if entry.IsDir() || !strings.HasSuffix(path, ".go") {
 			return nil
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		allowed := flowUses[entry.Name()]
+		collectorFile := filepath.Dir(path) == filepath.Join(root, "internal", "tossflows") && allowed != nil
+		mode := parser.ImportsOnly
+		if collectorFile {
+			mode = 0
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, mode)
 		if err != nil {
 			return err
 		}
 		for _, spec := range file.Imports {
-			if isTossAPIImport(spec.Path.Value) {
-				t.Errorf("%s imports the isolated Toss API package", path)
+			if !isTossAPIImport(spec.Path.Value) {
+				continue
 			}
+			if !collectorFile || (spec.Name != nil && spec.Name.Name != "tossapi") {
+				t.Errorf("%s imports the isolated Toss API package", path)
+				continue
+			}
+			ast.Inspect(file, func(node ast.Node) bool {
+				selector, ok := node.(*ast.SelectorExpr)
+				if ok {
+					pkg, qualified := selector.X.(*ast.Ident)
+					if qualified && pkg.Name == "tossapi" && !slices.Contains(allowed, selector.Sel.Name) {
+						t.Errorf("%s uses non-allowlisted Toss API symbol %s", path, selector.Sel.Name)
+					}
+				}
+				return true
+			})
 		}
 		return nil
 	})
@@ -222,10 +260,10 @@ var (
 // tossRESTViolations checks one lower-cased Toss REST file: every path
 // literal is an allowlisted GET market-data path, no non-GET method is named,
 // and no token, account or order vocabulary appears.
-func tossRESTViolations(text string) []string {
+func tossRESTViolations(text string, paths []string) []string {
 	var violations []string
 	for _, match := range tossPathLiteral.FindAllStringSubmatch(text, -1) {
-		if !slices.Contains(tossRESTPaths, match[1]) {
+		if !slices.Contains(paths, match[1]) {
 			violations = append(violations, "path "+match[1]+" is not an allowlisted Toss market-data path")
 		}
 	}
@@ -240,7 +278,7 @@ func tossRESTViolations(text string) []string {
 
 func TestTossRESTViolationsCatchesForbiddenCalls(t *testing.T) {
 	allowed := `const host = "https://openapi.tossinvest.com"; const p = "/api/v1/candles"; getjson(ctx, host+p)`
-	if got := tossRESTViolations(allowed); len(got) != 0 {
+	if got := tossRESTViolations(allowed, tossRESTPaths); len(got) != 0 {
 		t.Fatalf("allowed reader flagged: %v", got)
 	}
 	for name, code := range map[string]string{
@@ -252,7 +290,7 @@ func TestTossRESTViolationsCatchesForbiddenCalls(t *testing.T) {
 		"post literal":    `req.method = "post"`,
 		"client secret":   `form.set("client_secret", s)`,
 	} {
-		if got := tossRESTViolations(strings.ToLower(code)); len(got) == 0 {
+		if got := tossRESTViolations(strings.ToLower(code), tossRESTPaths); len(got) == 0 {
 			t.Errorf("%s: not flagged", name)
 		}
 	}

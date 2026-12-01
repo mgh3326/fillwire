@@ -41,7 +41,7 @@ type sink interface {
 }
 
 type collector struct {
-	investors, sectors, rankings *tossapi.Client
+	investors, sectors, rankings *tossapi.FlowClient
 	sink                         sink
 	calendar                     map[string]bool
 	now                          func() time.Time

@@ -32,7 +32,7 @@ func TestCollectorSpecExamples(t *testing.T) {
 	rankings := fixture(t, "rankings")
 	status := http.StatusOK
 	calls := make(map[string]int)
-	client := tossapi.NewClient(tokenSource(func(_ context.Context) (string, error) { return "test-token", nil }),
+	client := tossapi.NewFlowClient(tokenSource(func(_ context.Context) (string, error) { return "test-token", nil }),
 		tossapi.WithHTTPClient(&http.Client{Transport: testutil.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			calls[r.URL.Path]++
 			var body string
