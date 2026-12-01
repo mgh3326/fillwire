@@ -73,6 +73,20 @@ type levelExecutor struct {
 	currentUntil time.Time
 }
 
+// mayResend reports whether an unrecorded reservation may still be sent: a
+// cancel always; a submit while the leg's mandate is live and, for the entry,
+// the plan is unexpired, current and not superseded.
+func (e *levelExecutor) mayResend(index int, child exec.Child, now time.Time) bool {
+	if child.Action == exec.ActCancel {
+		return true
+	}
+	if !now.Before(e.mandates[index].ExpiresAt) {
+		return false
+	}
+	s := e.state
+	return index != entryLeg || (now.Before(s.Plan.Expires) && e.planCurrent(now) && !s.Superseded)
+}
+
 // entryValid rechecks, at the moment of submission, everything that made the
 // entry wanted: the observed quote, the plan expiry and the plan confirmation.
 func (e *levelExecutor) entryValid(now time.Time) bool {
@@ -115,18 +129,31 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 			return errors.New("invalid level pending reservation")
 		}
 		outcome, err := e.gateway.lookup(ctx, index, child)
+		unsent := false
 		if errors.Is(err, errChildUnknown) {
-			// The reservation never reached the gateway (a crash before the
-			// POST, or a refused transport). Sending the same reserved key
-			// again is idempotent; the gateway decides.
-			outcome, err = e.gateway.send(index, child)
+			// The gateway never recorded the reservation (a crash before the
+			// POST, or a refused transport). A cancel is always sent again
+			// under its reserved key; a submit only while every gate that
+			// allowed it still holds. Otherwise the child is dropped unrecorded
+			// and its sequence number stays consumed, so the key is never reused.
+			if e.mayResend(index, child, now) {
+				outcome, err = e.gateway.send(index, child)
+			} else {
+				e.warning("dropping unsent reservation " + child.Key + ": no longer allowed")
+				s.Pending, unsent, err = nil, true, nil
+				if err := e.save(*s); err != nil {
+					return err
+				}
+			}
 		}
-		if err != nil || outcome.Key != child.Key || (outcome.Status != exec.StatusAccepted && outcome.Status != exec.StatusRefused) {
-			e.warning("waiting for definitive gateway outcome for " + child.Key)
-			return nil
-		}
-		if err := e.record(index, child, outcome.Status, now); err != nil {
-			return err
+		if !unsent {
+			if err != nil || outcome.Key != child.Key || (outcome.Status != exec.StatusAccepted && outcome.Status != exec.StatusRefused) {
+				e.warning("waiting for definitive gateway outcome for " + child.Key)
+				return nil
+			}
+			if err := e.record(index, child, outcome.Status, now); err != nil {
+				return err
+			}
 		}
 	}
 	legs := e.legs()
@@ -500,14 +527,17 @@ func (e *levelExecutor) tick(ctx context.Context, now time.Time) error {
 // the version). With nothing journaled the failure is returned.
 func startupLevelPlans(ctx context.Context, opts options, stderr io.Writer) ([]levelPlan, map[string]bool, bool, error) {
 	plans, skipped, err := loadLevelPlans(ctx, opts)
-	var fetchErr error
+	var unread error
 	switch {
 	case err == nil:
-	case errors.Is(err, errNoBatch):
+	case opts.mode == "dry" && errors.Is(err, errNoBatch):
+		err = nil
 	case opts.mode == "dry":
 		return nil, nil, false, err
 	default:
-		fetchErr, plans, skipped = err, nil, nil
+		// An empty answer (no_batch) proves nothing about a watched plan, so
+		// like an outage it leaves journaled plans running, unconfirmed.
+		unread, plans, skipped = err, nil, nil
 		fmt.Fprintf(stderr, "stratrun: level plans unavailable, managing journaled plans only: %v\n", err)
 	}
 	for _, reason := range skipped {
@@ -516,12 +546,15 @@ func startupLevelPlans(ctx context.Context, opts options, stderr io.Writer) ([]l
 	retained := map[string]bool{}
 	if opts.mode != "dry" {
 		var resolveErr error
-		if plans, retained, resolveErr = resolveLevelJournals(opts.journal, plans, fetchErr == nil, stderr); resolveErr != nil {
+		if plans, retained, resolveErr = resolveLevelJournals(opts.journal, plans, unread == nil, stderr); resolveErr != nil {
 			return nil, nil, false, resolveErr
 		}
-		if fetchErr != nil && len(plans) == 0 {
-			return nil, nil, false, fetchErr
+		if unread != nil && len(plans) == 0 {
+			if errors.Is(unread, errNoBatch) {
+				return nil, nil, false, nil // nothing stored yet and nothing journaled
+			}
+			return nil, nil, false, unread
 		}
 	}
-	return plans, retained, fetchErr != nil, nil
+	return plans, retained, unread != nil, nil
 }

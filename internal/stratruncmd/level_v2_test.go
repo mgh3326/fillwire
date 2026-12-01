@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -794,5 +795,79 @@ func TestLevelFeedServesTimerUnderContinuousBooks(t *testing.T) {
 	}, func() error { return nil }, time.Millisecond)
 	if !errors.Is(err, context.Canceled) || ticks < 4 {
 		t.Fatalf("timer starved under continuous books: ticks=%d err=%v", ticks, err)
+	}
+}
+
+func TestLevelUnknownReservationIsResentOnlyWhileAllowed(t *testing.T) {
+	p, books := levelFixtures(t)
+	ctx := context.Background()
+	reserve := func() (*levelExecutor, *scriptedLevelGateway) {
+		g := &scriptedLevelGateway{uncertain: true}
+		e := testLevelExecutor(p, g)
+		if err := e.stepSolo(ctx, books[1].At, &books[1]); err != nil || e.state.Pending == nil {
+			t.Fatalf("setup: %v %v", e.state.Pending, err)
+		}
+		g.unknown, g.uncertain = true, false
+		return e, g
+	}
+	for name, c := range map[string]struct {
+		prepare func(*levelExecutor)
+		at      time.Time
+	}{
+		"plan expired":    {func(*levelExecutor) {}, p.Expires},
+		"superseded":      {func(e *levelExecutor) { e.state.Superseded = true }, books[2].At},
+		"unconfirmed":     {func(e *levelExecutor) { e.currentUntil = books[1].At }, books[2].At},
+		"mandate expired": {func(e *levelExecutor) { e.mandates[entryLeg].ExpiresAt = books[1].At }, books[2].At},
+	} {
+		e, g := reserve()
+		c.prepare(e)
+		if err := e.step(ctx, c.at, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(g.sent) != 1 || e.state.Pending != nil || e.state.Entry.Working != "" || e.state.Entry.Seq != 1 {
+			t.Errorf("%s: sent=%d pending=%v working=%q seq=%d, want the unsent buy dropped with its sequence consumed",
+				name, len(g.sent), e.state.Pending, e.state.Entry.Working, e.state.Entry.Seq)
+		}
+	}
+	// A reserved exit is not an entry: plan expiry does not stop it, an expired mandate does.
+	e, g := reserve()
+	g.uncertain = false
+	e.state.Pending = &exec.Child{Action: exec.ActSubmit, IntentID: "target", Key: "level:x:1:1", Qty: 1, Price: p.Target}
+	e.state.Target.Seq = 1
+	e.state.Entry = levelLeg{Seq: 1, Filled: 1}
+	g.sent = nil
+	if err := e.step(ctx, p.Expires.Add(time.Second), nil); err != nil || len(g.sent) != 1 || g.sent[0].Key != "level:x:1:1" {
+		t.Fatalf("an exit reservation after plan expiry: sent=%+v err=%v", g.sent, err)
+	}
+	e, g = reserve()
+	e.state.Pending = &exec.Child{Action: exec.ActSubmit, IntentID: "target", Key: "level:x:1:1", Qty: 1, Price: p.Target}
+	e.state.Entry = levelLeg{Seq: 1, Filled: 1}
+	e.mandates[targetLeg].ExpiresAt = books[1].At
+	g.sent = nil
+	if err := e.step(ctx, books[2].At, nil); err != nil || len(g.sent) != 0 || e.state.Pending != nil {
+		t.Fatalf("an exit past its mandate was resent: sent=%+v pending=%v err=%v", g.sent, e.state.Pending, err)
+	}
+}
+
+func TestLevelStartupNoBatchKeepsUnenteredJournal(t *testing.T) {
+	p, _ := levelFixtures(t)
+	dir := t.TempDir()
+	closeJournal, err := openLevelJournal(testLevelExecutor(p, &scriptedLevelGateway{}), dir, [3]string{"entry", "target", "stop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeJournal()
+	empty := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(empty, []byte(`{"success":false,"error":"no_batch","market":"kr"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plans, retained, unconfirmed, err := startupLevelPlans(context.Background(), options{mode: "mock", plansFixture: empty, journal: dir}, io.Discard)
+	if err != nil || len(plans) != 1 || plans[0].key() != p.key() || retained[p.Symbol] || !unconfirmed {
+		t.Fatalf("no_batch withdrew the journaled plan: plans=%+v retained=%v unconfirmed=%v err=%v", plans, retained, unconfirmed, err)
+	}
+	// Nothing journaled: an empty batch is simply no work.
+	plans, _, _, err = startupLevelPlans(context.Background(), options{mode: "mock", plansFixture: empty, journal: t.TempDir()}, io.Discard)
+	if err != nil || len(plans) != 0 {
+		t.Fatalf("empty batch with no journal: %+v %v", plans, err)
 	}
 }

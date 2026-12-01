@@ -162,7 +162,11 @@ gateway status confirms the same child is still working.
 An unresolved reservation (a child saved before its POST) is settled by reading
 the exact reserved key. A definitive row applies its outcome. A 404 means the
 gateway never recorded the child, so the same child is sent again under the
-same key and the gateway's idempotency decides. Any other read failure leaves
+same key and the gateway's idempotency decides, but only while the gates that
+allowed it still hold (a cancel always; an entry only before plan expiry, while
+the version is current and unsuperseded; any submit only before its mandate
+expires). Otherwise the unsent child is dropped and its sequence number stays
+consumed. Any other read failure leaves
 the outcome unknown: that symbol holds, including its stop, and warns on stderr
 until the read answers, because a stop must first cancel a target that may or
 may not be live. Other symbols keep running.
