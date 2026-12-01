@@ -104,6 +104,11 @@ type Config struct {
 	// attached and subscribes the movers at DiscoveredPriority
 	// (discovery.go). An error drops every discovered registration.
 	Discovered func() ([]Target, error)
+	// Headroom, when set, is the number of free slots discovered movers
+	// must leave for other lanes that admit only into free capacity (the
+	// [kis_quotes] promotions not yet held). Discovery never takes them and
+	// gives back slots when the headroom grows.
+	Headroom func() int
 }
 
 // SymbolStats is the per-symbol health view.

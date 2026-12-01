@@ -64,6 +64,22 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 		target  Target
 		tr, key string
 	}
+	// allowed is how many discovered registrations fit: the ones held now
+	// plus the free slots, minus the headroom other lanes still need. The
+	// strongest movers keep their registrations; the rest are let go.
+	l.mu.Lock()
+	held := 0
+	for _, reg := range l.regs {
+		if reg.origin == OriginDiscovery {
+			held++
+		}
+	}
+	held += len(l.unsubPending)
+	l.mu.Unlock()
+	allowed := held + l.cfg.Slots.Free()
+	if l.cfg.Headroom != nil {
+		allowed -= l.cfg.Headroom()
+	}
 	var desired []wanted
 	want := map[regKey]bool{}
 	symbols := 0
@@ -74,6 +90,9 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 		fixed[t.Symbol] = true // dedup
 		symbols++
 		for _, reg := range discoveredRegistrations(t, nxtActive) {
+			if len(desired) >= allowed {
+				break
+			}
 			desired = append(desired, wanted{t, reg[0], reg[1]})
 			want[regKey{reg[0], reg[1]}] = true
 		}

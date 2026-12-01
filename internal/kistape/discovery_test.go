@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -78,7 +79,8 @@ func TestDiscoveredMoversUseTheLeftoverBudget(t *testing.T) {
 		if held["tape-H0STASP0-005930"] != 0 {
 			t.Fatalf("fixed slot changed: %v", held)
 		}
-		if stats := lane.Stats(); stats.Discovered != 2 || stats.Refused != 3 {
+		// 439260 does not fit the free slots and is not even attempted.
+		if stats := lane.Stats(); stats.Discovered != 2 || stats.Refused != 0 {
 			t.Fatalf("stats discovered %d refused %d", stats.Discovered, stats.Refused)
 		}
 
@@ -201,6 +203,63 @@ func TestDiscoveredUnsubscribeFailureIsRetried(t *testing.T) {
 		}
 		if got := sorted(session.unsubs()); !slices.Equal(got, []string{"H0STASP0:454910", "H0STCNT0:454910"}) {
 			t.Fatalf("unsubscriptions %v", got)
+		}
+	})
+}
+
+// od-193adbd2f1 / od-3adc89b2bb: the [kis_quotes] lane admits only into free
+// capacity, so discovered movers leave its unheld slots free, and give
+// slots back when that headroom grows.
+func TestDiscoveredMoversLeaveQuoteHeadroom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		at := nxtAt(8, 9)
+		now := func() time.Time { return at.Add(time.Since(start)) }
+		// 3 session reservations + 2 for 005930 leave 5 free slots.
+		slots := sharedBudget(t, 10, "fills")
+		feed := &discoveredFeed{}
+		feed.set(nil,
+			Target{Market: MarketKR, Symbol: "034020", Venue: "KRX", NXTEligible: true},
+			Target{Market: MarketKR, Symbol: "439260", Venue: "KRX", NXTEligible: true},
+		)
+		var headroom atomic.Int32
+		headroom.Store(2) // one quote symbol, book and trade, not held yet
+		lane, _, _ := newLane(t, []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}, slots, now)
+		lane.cfg.Discovered = feed.read
+		lane.cfg.Headroom = func() int { return int(headroom.Load()) }
+		defer lane.Close()
+		lane.Attach(context.Background(), &fakeSession{})
+		synctest.Wait()
+		if free := slots.Free(); free != 2 {
+			t.Fatalf("free slots %d, want the 2 the quote lane needs", free)
+		}
+		// The quote lane attaches: both its registrations fit.
+		for _, id := range []string{"H0STCNT0|000660", "H0STASP0|000660"} {
+			if victim, err := slots.Admit(id, 1); err != nil || victim != "" {
+				t.Fatalf("quote admission %s: victim %q err %v", id, victim, err)
+			}
+		}
+		headroom.Store(0)
+		// The quote lane lets go and needs its room back later: discovery
+		// shrinks to leave it.
+		slots.Release("H0STCNT0|000660")
+		slots.Release("H0STASP0|000660")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if free := slots.Free(); free != 0 {
+			t.Fatalf("free %d after headroom 0, want discovery to use all 5", free)
+		}
+		headroom.Store(2)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if free := slots.Free(); free != 2 {
+			t.Fatalf("free %d after headroom grew, want 2 given back", free)
+		}
+		held := priorities(t, lane)
+		for _, id := range []string{"tape-H0NXASP0-034020", "tape-H0STASP0-034020", "tape-H0STCNT0-034020"} {
+			if _, ok := held[id]; !ok {
+				t.Fatalf("strongest mover lost %s: %v", id, held)
+			}
 		}
 	})
 }

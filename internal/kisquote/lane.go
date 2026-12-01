@@ -737,3 +737,22 @@ func (l *Lane) send(ctx context.Context, t tick) {
 }
 
 func slotID(tr, symbol string) string { return tr + "|" + symbol }
+
+// SlotIDs returns the shared-budget slot ids a lane configured with symbols
+// and fixedSymbols holds once every symbol is promoted: the trade stream of
+// each symbol, and the book stream of each symbol the fixed lane does not
+// already own (Promote's choice). Other lanes use it to keep that room.
+func SlotIDs(symbols, fixedSymbols []string) []string {
+	fixed := make(map[string]bool, len(fixedSymbols))
+	for _, symbol := range fixedSymbols {
+		fixed[symbol] = true
+	}
+	ids := make([]string, 0, 2*len(symbols))
+	for _, symbol := range symbols {
+		ids = append(ids, slotID(book.TRTrade, symbol))
+		if !fixed[symbol] {
+			ids = append(ids, slotID(book.TRBook, symbol))
+		}
+	}
+	return ids
+}

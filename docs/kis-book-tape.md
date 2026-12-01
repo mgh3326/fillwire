@@ -132,7 +132,7 @@ buffer = 1024                     # 기록 큐 상한
 
 `discovery_file` 키에 market-tap `-kr-discovery-state` 파일을 주면 1분마다 승격된 KR 종목을 읽어 고정 대상
 뒤에 우선순위 −2(고정 0, NXT −1 보다 낮음)로 등록합니다. 아무 등록도 밀어내지 못하고 남은 예산만 쓰며, 강등된
-종목과 오래된(5분) 파일의 종목은 해제합니다. 기록 줄에는 `"origin":"discovery"` 가 붙습니다.
+종목과 오래된(5분) 파일의 종목은 해제합니다. `[kis_quotes]` 가 설정했지만 아직 잡지 못한 슬롯은 비워 둡니다. 기록 줄에는 `"origin":"discovery"` 가 붙습니다.
 [kr-discovery.md](kr-discovery.md) 를 보세요.
 
 ## 동시호가 예상체결 (hk 7544, 기본 off)

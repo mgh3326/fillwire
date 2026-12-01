@@ -197,6 +197,29 @@ type sessionBudget struct {
 	limit int
 	mu    sync.Mutex
 	err   error
+	// quoteSlots are the slot ids the [kis_quotes] lane holds once its
+	// configured symbols are promoted. That lane admits only into free
+	// capacity, so the tape's discovered movers leave room for the ones it
+	// does not hold yet (hk 7713).
+	quoteSlots []string
+}
+
+// quoteHeadroom is the number of quote slots configured but not held now.
+func (b *sessionBudget) quoteHeadroom() int {
+	if b == nil || b.slots == nil || len(b.quoteSlots) == 0 {
+		return 0
+	}
+	held := map[string]bool{}
+	for _, h := range b.slots.Held() {
+		held[h.ID] = true
+	}
+	missing := 0
+	for _, id := range b.quoteSlots {
+		if !held[id] {
+			missing++
+		}
+	}
+	return missing
 }
 
 // sharedSessionBudget builds the budget the tape module and the other KIS
@@ -244,7 +267,21 @@ func sharedSessionBudget(contents []byte, tape, books, futures bool, endpoint st
 			}
 		}
 	}
-	return &sessionBudget{slots: slots, limit: settings.limit}
+	budget := &sessionBudget{slots: slots, limit: settings.limit}
+	if quotes := resolveKisQuoteSettings(contents); quotes.enabled && quotes.err == nil {
+		var bookDoc struct {
+			Books struct {
+				Symbol string `toml:"symbol"`
+			} `toml:"books"`
+		}
+		_ = toml.Unmarshal(contents, &bookDoc)
+		var fixedSymbols []string
+		if books && strings.TrimSpace(bookDoc.Books.Symbol) != "" {
+			fixedSymbols = []string{strings.TrimSpace(bookDoc.Books.Symbol)}
+		}
+		budget.quoteSlots = kisquote.SlotIDs(quotes.symbols, fixedSymbols)
+	}
+	return budget
 }
 
 // fail marks the shared budget dead: the recorder can no longer run, so the
@@ -399,6 +436,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		Buffer:     settings.buffer,
 		Logger:     logger,
 		Discovered: discoveredTargets(settings.discoveryFile),
+		Headroom:   budget.quoteHeadroom,
 	})
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)

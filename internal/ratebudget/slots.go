@@ -116,6 +116,16 @@ func (s *Slots) Release(id string) bool {
 	return true
 }
 
+// Free returns the number of unoccupied slots.
+func (s *Slots) Free() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if free := s.capacity - len(s.entries); free > 0 {
+		return free
+	}
+	return 0
+}
+
 // Held returns the occupied slots, highest priority first, ties by id.
 func (s *Slots) Held() []Held {
 	s.mu.Lock()

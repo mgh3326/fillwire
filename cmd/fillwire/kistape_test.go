@@ -128,3 +128,40 @@ func TestKisTapeDiscoveryFileReadsMarketTapState(t *testing.T) {
 		t.Fatal("no discovery_file must leave the lane without discovered movers")
 	}
 }
+
+// od-193adbd2f1 / od-3adc89b2bb: the tape's headroom is the [kis_quotes]
+// slots configured but not held, with the [books] symbol's book stream
+// already owned by the fixed lane.
+func TestSessionBudgetQuoteHeadroom(t *testing.T) {
+	dir := t.TempDir()
+	targets := filepath.Join(dir, "targets.json")
+	if err := os.WriteFile(targets, []byte(tapeTestTargets), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := append(tapeTestConfig(t, targets), []byte(`
+[books]
+enabled = true
+symbol = "005930"
+
+[kis_quotes]
+enabled = true
+symbols = ["000660", "005930"]
+access_token_source = "redis"
+`)...)
+	budget := sharedSessionBudget(config, true, true, false, "live")
+	if budget == nil || budget.slotsOrNil() == nil {
+		t.Fatal("expected a live shared budget")
+	}
+	if got := budget.quoteHeadroom(); got != 3 {
+		t.Fatalf("headroom %d, want 3 (000660 book+trade, 005930 trade)", got)
+	}
+	if _, err := budget.slots.Admit("H0STCNT0|000660", 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := budget.quoteHeadroom(); got != 2 {
+		t.Fatalf("headroom %d after one quote slot is held, want 2", got)
+	}
+	if got := sharedSessionBudget(tapeTestConfig(t, targets), true, false, false, "live").quoteHeadroom(); got != 0 {
+		t.Fatalf("headroom %d without [kis_quotes], want 0", got)
+	}
+}
