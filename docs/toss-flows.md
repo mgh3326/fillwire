@@ -35,7 +35,9 @@ when the file is omitted in dry mode, skip investor collection with a reason.
   provider time and keeps the first receipt time. Amounts remain decimal
   strings in dry output and exact PostgreSQL numerics in the writer.
 
-Write mode is disabled until the hk 7826 migration is merged and deployed. Its startup settings
-require `-calendar` and a DSN in `FILLWIRE_MARKETDATA_DSN` by default, with a
-login that belongs to `at_marketdata_writer`. The `-dsn-env` flag can select
-a different environment variable.
+Write mode requires the hk 7826 `research.toss_*` tables and a DSN in
+`FILLWIRE_MARKETDATA_DSN` by default. The login must belong to
+`at_marketdata_writer`; startup verifies `research` schema USAGE, INSERT-only
+access on all seven tables, identity `id` reads, and the latest-ranking column
+reads. `-calendar` is required in write mode, and `-dsn-env` can select a
+different environment variable.

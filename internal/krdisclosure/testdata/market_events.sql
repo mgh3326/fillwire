@@ -1,9 +1,8 @@
 -- public.market_events as auto_trader app/models/market_events.py declares it
--- (origin/main 128fbad). Used only by the CI PostgreSQL test until the hk 7488
--- schema export carries this table (hk 7715); TestColumnsMatchSnapshotWhenExported
--- then checks the writer against the export.
+-- (origin/main 128fbad). Used by the CI PostgreSQL test; the vendored hk 7715
+-- export in contracts/market-data/v1/tables.json is the schema reference.
 CREATE TABLE public.market_events (
-  id BIGSERIAL PRIMARY KEY,
+  id bigserial PRIMARY KEY,
   event_uuid uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
   category text NOT NULL,
   market text NOT NULL,

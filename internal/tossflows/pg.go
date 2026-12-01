@@ -12,10 +12,6 @@ import (
 	"github.com/mgh3326/fillwire/internal/binancebars"
 )
 
-// Temporary (auto_trader-design 2026-12-01, hk 7827): remove after the hk 7826
-// migration (auto_trader PR #2854) merges and is deployed.
-const writerEnabled = false
-
 var writerTables = []string{
 	"research.toss_investor_ranking_snapshots",
 	"research.toss_investor_ranking_rows",
@@ -26,14 +22,40 @@ var writerTables = []string{
 	"research.toss_sector_ranking_rows",
 }
 
+const (
+	investorSnapshotsInsertSQL = `INSERT INTO research.toss_investor_ranking_snapshots
+		(market, investor, side, ranked_at, first_received_at, provisional, row_count, source)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id`
+	investorRowsInsertSQL = `INSERT INTO research.toss_investor_ranking_rows
+		(snapshot_id, rank, symbol, amount_krw, currency)
+		SELECT $1, rank, symbol, amount_krw, currency
+		FROM jsonb_to_recordset($2::jsonb) AS r(rank int, symbol text, amount_krw numeric, currency text)`
+	sectorTreeVersionsInsertSQL = `INSERT INTO research.toss_sector_tree_versions (fetched_at, content_sha256)
+		VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING id`
+	sectorsInsertSQL = `INSERT INTO research.toss_sectors
+		(version_id, sector_id, name, parent_id, level)
+		SELECT $1, sector_id, name, parent_id, level
+		FROM jsonb_to_recordset($2::jsonb) AS s(sector_id text, name text, parent_id text, level smallint)`
+	sectorMembersInsertSQL = `INSERT INTO research.toss_sector_members
+		(version_id, sector_id, symbol)
+		SELECT $1, sector_id, symbol
+		FROM jsonb_to_recordset($2::jsonb) AS s(sector_id text, members jsonb)
+		CROSS JOIN LATERAL jsonb_array_elements_text(s.members) AS m(symbol)`
+	sectorRankingSnapshotsInsertSQL = `INSERT INTO research.toss_sector_ranking_snapshots
+		(market, ranking_type, duration, provider_time, provider_time_reason, first_received_at, content_sha256, source)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`
+	sectorRankingRowsInsertSQL = `INSERT INTO research.toss_sector_ranking_rows
+		(snapshot_id, rank, sector_id, name, change_rate, trading_amount, market_cap, currency)
+		SELECT $1, rank, sector_id, name, change_rate, trading_amount, market_cap, currency
+		FROM jsonb_to_recordset($2::jsonb) AS r(rank int, sector_id text, name text,
+			change_rate numeric, trading_amount numeric, market_cap numeric, currency text)`
+)
+
 type pgWriter struct {
 	pool *pgxpool.Pool
 }
 
 func openWriter(ctx context.Context, dsn string) (*pgWriter, error) {
-	if !writerEnabled {
-		return nil, errors.New("write mode is disabled until the hk 7826 migration is merged and deployed")
-	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, errors.New("invalid writer DSN")
@@ -100,9 +122,7 @@ func (w *pgWriter) investors(ctx context.Context, at time.Time, snapshots []inve
 			var id int64
 			// The unique provider timestamp covers repeats and replays across
 			// collector restarts while retaining the original receipt time.
-			err := tx.QueryRow(ctx, `INSERT INTO research.toss_investor_ranking_snapshots
-				(market, investor, side, ranked_at, first_received_at, provisional, row_count, source)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id`,
+			err := tx.QueryRow(ctx, investorSnapshotsInsertSQL,
 				market, s.Investor, s.Side, s.RankedAt, at, s.Provisional, len(s.Rows), source).Scan(&id)
 			if errors.Is(err, pgx.ErrNoRows) {
 				continue
@@ -110,10 +130,7 @@ func (w *pgWriter) investors(ctx context.Context, at time.Time, snapshots []inve
 			if err != nil {
 				return err
 			}
-			if err := insertJSONRows(ctx, tx, id, s.Rows, `INSERT INTO research.toss_investor_ranking_rows
-				(snapshot_id, rank, symbol, amount_krw, currency)
-				SELECT $1, rank, symbol, amount_krw, currency
-				FROM jsonb_to_recordset($2::jsonb) AS r(rank int, symbol text, amount_krw numeric, currency text)`); err != nil {
+			if err := insertJSONRows(ctx, tx, id, s.Rows, investorRowsInsertSQL); err != nil {
 				return err
 			}
 		}
@@ -124,8 +141,7 @@ func (w *pgWriter) investors(ctx context.Context, at time.Time, snapshots []inve
 func (w *pgWriter) tree(ctx context.Context, at time.Time, tree sectorTree) error {
 	return w.transact(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var id int64
-		err := tx.QueryRow(ctx, `INSERT INTO research.toss_sector_tree_versions (fetched_at, content_sha256)
-			VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING id`, at, tree.Hash).Scan(&id)
+		err := tx.QueryRow(ctx, sectorTreeVersionsInsertSQL, at, tree.Hash).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -133,18 +149,11 @@ func (w *pgWriter) tree(ctx context.Context, at time.Time, tree sectorTree) erro
 			return err
 		}
 		// A single statement supplies every parent and child to the self FK.
-		err = insertJSONRows(ctx, tx, id, tree.Sectors, `INSERT INTO research.toss_sectors
-			(version_id, sector_id, name, parent_id, level)
-			SELECT $1, sector_id, name, parent_id, level
-			FROM jsonb_to_recordset($2::jsonb) AS s(sector_id text, name text, parent_id text, level smallint)`)
+		err = insertJSONRows(ctx, tx, id, tree.Sectors, sectorsInsertSQL)
 		if err != nil {
 			return err
 		}
-		return insertJSONRows(ctx, tx, id, tree.Sectors, `INSERT INTO research.toss_sector_members
-			(version_id, sector_id, symbol)
-			SELECT $1, sector_id, symbol
-			FROM jsonb_to_recordset($2::jsonb) AS s(sector_id text, members jsonb)
-			CROSS JOIN LATERAL jsonb_array_elements_text(s.members) AS m(symbol)`)
+		return insertJSONRows(ctx, tx, id, tree.Sectors, sectorMembersInsertSQL)
 	})
 }
 
@@ -173,18 +182,12 @@ func (w *pgWriter) rankings(ctx context.Context, at time.Time, s sectorRanking) 
 			return err
 		}
 		var id int64
-		err = tx.QueryRow(ctx, `INSERT INTO research.toss_sector_ranking_snapshots
-			(market, ranking_type, duration, provider_time, provider_time_reason, first_received_at, content_sha256, source)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+		err = tx.QueryRow(ctx, sectorRankingSnapshotsInsertSQL,
 			market, s.Type, s.Duration, s.ProviderTime, s.ProviderTimeReason, at, hash, source).Scan(&id)
 		if err != nil {
 			return err
 		}
-		return insertJSONRows(ctx, tx, id, s.Rows, `INSERT INTO research.toss_sector_ranking_rows
-			(snapshot_id, rank, sector_id, name, change_rate, trading_amount, market_cap, currency)
-			SELECT $1, rank, sector_id, name, change_rate, trading_amount, market_cap, currency
-			FROM jsonb_to_recordset($2::jsonb) AS r(rank int, sector_id text, name text,
-				change_rate numeric, trading_amount numeric, market_cap numeric, currency text)`)
+		return insertJSONRows(ctx, tx, id, s.Rows, sectorRankingRowsInsertSQL)
 	})
 }
 
