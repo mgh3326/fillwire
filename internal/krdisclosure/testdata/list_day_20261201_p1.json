@@ -1,0 +1,6 @@
+{"status":"000","message":"정상","page_no":1,"page_count":100,"total_count":4,"total_page":1,"list":[
+{"corp_code":"00121288","corp_name":"모나미","stock_code":"005360","corp_cls":"Y","report_nm":"임원ㆍ주요주주특정증권등소유상황보고서","rcept_no":"20261201000057","flr_nm":"송하윤","rcept_dt":"20261201","rm":""},
+{"corp_code":"01549472","corp_name":"대진첨단소재","stock_code":"393970","corp_cls":"K","report_nm":"분기보고서 (2026.09)","rcept_no":"20261201000055","flr_nm":"대진첨단소재","rcept_dt":"20261201","rm":""},
+{"corp_code":"02061555","corp_name":"롯데오토리스제이차유동화전문유한회사","stock_code":"","corp_cls":"E","report_nm":"증권발행실적보고서","rcept_no":"20261201000044","flr_nm":"롯데오토리스제이차유동화전문유한회사","rcept_dt":"20261201","rm":""},
+{"corp_code":"00182696","corp_name":"대한조선","stock_code":"439260","corp_cls":"Y","report_nm":"단일판매ㆍ공급계약체결","rcept_no":"20261201800134","flr_nm":"대한조선","rcept_dt":"20261201","rm":"유"}
+]}

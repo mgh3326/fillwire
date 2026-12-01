@@ -10,6 +10,7 @@ require (
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/prometheus/client_golang v1.23.2
 	github.com/redis/go-redis/v9 v9.17.1
+	golang.org/x/crypto v0.34.0
 	modernc.org/sqlite v1.44.3
 )
 
