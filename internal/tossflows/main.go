@@ -203,7 +203,10 @@ func (b groupBudget) Wait(ctx context.Context) error {
 
 func clients(token tossapi.TokenProvider) (investors, sectors, rankings *tossapi.FlowClient, err error) {
 	const provider, account = "toss", "live-readonly"
-	const investorGroup, treeGroup, rankingGroup = "RANKING", "SECTOR", "SECTOR_RANKING"
+	const investorGroup = "RANKING|/api/v1/rankings/investor-trading"
+	// The tree and every constituent request spend from the same group.
+	const treeGroup = "SECTOR|/api/v1/sectors"
+	const rankingGroup = "SECTOR_RANKING|/api/v1/sectors/rankings"
 	// Four per second with no burst leaves headroom below each official 5/s ceiling.
 	limit := ratebudget.Limit{Rate: 4, Burst: 1}
 	budget, err := ratebudget.New(ratebudget.Config{

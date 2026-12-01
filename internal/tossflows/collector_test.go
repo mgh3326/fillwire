@@ -166,3 +166,24 @@ func TestModesRefusePartialConfiguration(t *testing.T) {
 		t.Fatalf("write without calendar: %v", err)
 	}
 }
+
+func TestDryModeStartsWithCompleteConfiguration(t *testing.T) {
+	options, err := parseOptions([]string{
+		"-gatewayd-url", "http://127.0.0.1:1",
+		"-gatewayd-token-env", "GATEWAY_TEST_TOKEN",
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	getenv := func(name string) string {
+		if name == "GATEWAY_TEST_TOKEN" {
+			return "test-token"
+		}
+		return ""
+	}
+	if err := run(ctx, options, getenv, io.Discard, io.Discard); err != nil {
+		t.Fatalf("dry mode startup: %v", err)
+	}
+}
