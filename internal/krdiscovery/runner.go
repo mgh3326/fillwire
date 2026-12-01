@@ -13,12 +13,18 @@ import (
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
-// Fetcher reads one ranking surface. RankClient is the production one.
+// Fetcher reads one page of a ranking surface; next asks for the
+// continuation page. RankClient is the production one.
 type Fetcher interface {
-	Fetch(ctx context.Context, s Surface) RankResult
+	Fetch(ctx context.Context, s Surface, next bool) RankResult
 }
 
-// RunnerConfig wires one discovery loop.
+// maxPages bounds the continuation pages read for one surface.
+const maxPages = 10
+
+// maxPending bounds the events kept for a record writer that keeps failing.
+const maxPending = 10000
+
 type RunnerConfig struct {
 	Fetcher Fetcher
 	// Limiter and Key are the process's shared KIS budget; Key.Endpoint is
@@ -47,9 +53,11 @@ type SurfaceReport struct {
 	Status  string `json:"status"`
 	Error   string `json:"error,omitempty"`
 	Rows    int    `json:"rows"`
+	Pages   int    `json:"pages,omitempty"`
 	Skipped int    `json:"skipped,omitempty"`
-	// Saturated means the page's last row still crossed the threshold: more
-	// movers may sit past the page, and a finer band would reach them.
+	// Saturated means the last row read still crossed the threshold (against
+	// the previous close or the open) and KIS offered no further page: more
+	// movers may sit past it, and a finer band would reach them.
 	Saturated bool `json:"saturated,omitempty"`
 }
 
@@ -63,6 +71,11 @@ type PassReport struct {
 	Events   int             `json:"events"`
 	Promoted int             `json:"promoted"`
 	Complete bool            `json:"complete"`
+	// Pending counts records not yet written (a failing record writer);
+	// promotions among them are not published until they are written.
+	Pending int `json:"pending_records,omitempty"`
+	// DroppedRecords counts records given up after maxPending.
+	DroppedRecords int `json:"dropped_records,omitempty"`
 }
 
 // Runner runs the discovery loop. Active is safe to call from other
@@ -73,6 +86,11 @@ type Runner struct {
 
 	mu     sync.Mutex
 	active []Promoted
+
+	// pending are events whose record line is not written yet, oldest
+	// first; unrecorded are symbols whose promote event is among them.
+	pending    []Event
+	unrecorded map[string]bool
 }
 
 // NewRunner validates the wiring.
@@ -92,7 +110,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.Sleep == nil {
 		cfg.Sleep = ctxwait.Sleep
 	}
-	return &Runner{cfg: cfg, promoter: NewPromoter(cfg.Rule)}, nil
+	return &Runner{cfg: cfg, promoter: NewPromoter(cfg.Rule), unrecorded: map[string]bool{}}, nil
 }
 
 // Active returns the promoted set of the last pass, strongest first.
@@ -104,9 +122,12 @@ func (r *Runner) Active() []Promoted {
 
 // Run passes once at every minute boundary (plus two seconds, so the
 // ranking reflects the minute that just closed) until ctx ends. A pass
-// failure is reported through report and does not stop the loop.
+// failure is reported through report and does not stop the loop. The next
+// pass is scheduled from this pass's start, so a slow pass never shifts the
+// cadence; PassBudget keeps a pass inside its minute.
 func (r *Runner) Run(ctx context.Context, report func(PassReport, error)) error {
 	for {
+		start := r.cfg.Now()
 		pass, err := r.Pass(ctx)
 		if ctx.Err() != nil {
 			return nil
@@ -115,11 +136,21 @@ func (r *Runner) Run(ctx context.Context, report func(PassReport, error)) error 
 			report(pass, err)
 		}
 		now := r.cfg.Now()
-		next := now.Truncate(time.Minute).Add(time.Minute + 2*time.Second)
+		next := nextPass(start, now)
 		if err := r.cfg.Sleep(ctx, next.Sub(now)); err != nil {
 			return nil
 		}
 	}
+}
+
+// nextPass is the first minute boundary (+2s) after start that is not yet
+// past at now.
+func nextPass(start, now time.Time) time.Time {
+	next := start.Truncate(time.Minute).Add(time.Minute + 2*time.Second)
+	for !next.After(now) {
+		next = next.Add(time.Minute)
+	}
+	return next
 }
 
 // Pass reads every surface of the current window, applies the promotion
@@ -131,30 +162,22 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 	window := WindowAt(start, r.cfg.Calendar)
 	report := PassReport{Kind: "pass", At: start.UTC(), Window: window.Label, Complete: true}
 	deadline := start.Add(r.cfg.PassBudget)
+	// Every request of the pass, token lookup and HTTP included, ends by
+	// the pass budget.
+	passCtx, cancel := context.WithTimeout(ctx, r.cfg.PassBudget)
+	defer cancel()
 	threshold := r.promoter.Config().Threshold
 	var movers []Mover
 	distinct := map[string]bool{}
+	failed := map[Venue]bool{}
 	for _, surface := range Surfaces(window, r.cfg.Bands) {
-		line := SurfaceReport{Surface: surface.String()}
-		result := r.read(ctx, surface, deadline)
-		if result.Err != nil {
-			line.Status, line.Error = "error", errorClass(result.Err)
+		line, parsed := r.readSurface(passCtx, surface, deadline, threshold)
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		if line.Status == "error" {
 			report.Complete = false
-			report.Surfaces = append(report.Surfaces, line)
-			if ctx.Err() != nil {
-				return report, ctx.Err()
-			}
-			continue
-		}
-		parsed, skipped := ParseRows(surface, result.Rows)
-		line.Rows, line.Skipped = len(result.Rows), skipped
-		line.Status = "ok"
-		if len(result.Rows) == 0 {
-			line.Status = "empty"
-		}
-		if n := len(parsed); n > 0 {
-			last := parsed[n-1].ChangePrev
-			line.Saturated = (surface.Direction == Up && last >= threshold) || (surface.Direction == Down && last <= -threshold)
+			failed[surface.Venue] = true
 		}
 		for _, m := range parsed {
 			distinct[m.Symbol] = true
@@ -163,22 +186,17 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 		report.Surfaces = append(report.Surfaces, line)
 	}
 	report.Movers = len(distinct)
-	events := r.promoter.Observe(start, window.Label, movers, report.Complete)
-	active := r.promoter.Active()
+	events := r.promoter.Observe(start, window, movers, failed)
+	report.Events = len(events)
+
+	writeErr := r.record(events, &report)
+	active := r.publishable()
 	r.mu.Lock()
 	r.active = active
 	r.mu.Unlock()
-	report.Events, report.Promoted = len(events), len(active)
-
-	var writeErr error
+	report.Promoted = len(active)
 	if r.cfg.Records != nil {
-		encoder := json.NewEncoder(r.cfg.Records)
-		for _, event := range events {
-			if err := encoder.Encode(event); err != nil && writeErr == nil {
-				writeErr = err
-			}
-		}
-		if err := encoder.Encode(report); err != nil && writeErr == nil {
+		if err := json.NewEncoder(r.cfg.Records).Encode(report); err != nil && writeErr == nil {
 			writeErr = err
 		}
 	}
@@ -191,9 +209,102 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 	return report, writeErr
 }
 
+// readSurface reads a surface and its continuation pages. Rows of the pages
+// read are kept even when a later page fails; the surface is then an error,
+// which holds quiet demotions on its venue.
+func (r *Runner) readSurface(ctx context.Context, surface Surface, deadline time.Time, threshold float64) (SurfaceReport, []Mover) {
+	line := SurfaceReport{Surface: surface.String(), Status: "ok"}
+	var rows []map[string]any
+	for page := 0; ; page++ {
+		if page == maxPages {
+			line.Status, line.Error = "error", "page_limit"
+			break
+		}
+		result := r.read(ctx, surface, page > 0, deadline)
+		if result.Err != nil {
+			line.Status, line.Error = "error", errorClass(result.Err)
+			break
+		}
+		line.Pages++
+		rows = append(rows, result.Rows...)
+		if !result.More {
+			break
+		}
+	}
+	parsed, skipped := ParseRows(surface, rows)
+	line.Rows, line.Skipped = len(rows), skipped
+	if line.Status == "ok" && len(rows) == 0 {
+		line.Status = "empty"
+	}
+	if n := len(parsed); n > 0 && line.Status == "ok" {
+		last := parsed[n-1]
+		crosses := func(change float64) bool {
+			return (surface.Direction == Up && change >= threshold) || (surface.Direction == Down && change <= -threshold)
+		}
+		line.Saturated = crosses(last.ChangePrev) || (last.HasOpen && crosses(last.ChangeOpen))
+	}
+	return line, parsed
+}
+
+// record appends the pending events, then this pass's, in order. On the
+// first failed write the rest stay pending for the next pass, so every
+// promotion and demotion is recorded with its own time and reason once the
+// writer recovers.
+func (r *Runner) record(events []Event, report *PassReport) error {
+	if r.cfg.Records == nil {
+		return nil
+	}
+	for _, event := range events {
+		if event.Kind == KindPromote {
+			r.unrecorded[event.Symbol] = true
+		}
+	}
+	r.pending = append(r.pending, events...)
+	encoder := json.NewEncoder(r.cfg.Records)
+	var err error
+	written := 0
+	for _, event := range r.pending {
+		if err = encoder.Encode(event); err != nil {
+			break
+		}
+		if event.Kind == KindPromote {
+			delete(r.unrecorded, event.Symbol)
+		}
+		written++
+	}
+	r.pending = r.pending[written:]
+	if over := len(r.pending) - maxPending; over > 0 {
+		for _, dropped := range r.pending[:over] {
+			if dropped.Kind == KindPromote {
+				delete(r.unrecorded, dropped.Symbol)
+			}
+		}
+		r.pending = r.pending[over:]
+		report.DroppedRecords = over
+	}
+	report.Pending = len(r.pending)
+	return err
+}
+
+// publishable is the promoted set without promotions whose record is not
+// written yet.
+func (r *Runner) publishable() []Promoted {
+	active := r.promoter.Active()
+	out := active[:0]
+	for _, p := range active {
+		if !r.unrecorded[p.Symbol] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // read takes a budget slot, waiting out refusals until deadline, then reads.
-func (r *Runner) read(ctx context.Context, surface Surface, deadline time.Time) RankResult {
+func (r *Runner) read(ctx context.Context, surface Surface, next bool, deadline time.Time) RankResult {
 	for {
+		if !r.cfg.Now().Before(deadline) {
+			return RankResult{Err: errBudget}
+		}
 		err := r.cfg.Limiter.Acquire(r.cfg.Key)
 		if err == nil {
 			break
@@ -214,7 +325,7 @@ func (r *Runner) read(ctx context.Context, surface Surface, deadline time.Time) 
 			return RankResult{Err: err}
 		}
 	}
-	result := r.cfg.Fetcher.Fetch(ctx, surface)
+	result := r.cfg.Fetcher.Fetch(ctx, surface, next)
 	if result.Err != nil && localFailure(result.Err) {
 		// A missing token is this process's failure, not KIS's: it must not
 		// open the endpoint circuit.
@@ -240,7 +351,7 @@ func localFailure(err error) bool {
 }
 
 func errorClass(err error) string {
-	if errors.Is(err, errBudget) {
+	if errors.Is(err, errBudget) || errors.Is(err, context.DeadlineExceeded) {
 		return "budget"
 	}
 	if code := ratebudget.CodeOf(err); code != "" {

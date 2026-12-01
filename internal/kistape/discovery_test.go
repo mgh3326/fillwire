@@ -138,3 +138,69 @@ func sorted(in []string) []string {
 	slices.Sort(out)
 	return out
 }
+
+// r4747816575: a failed unsubscribe on demotion keeps the slot charged only
+// until a retry succeeds; a symbol promoted again meanwhile is taken back.
+func TestDiscoveredUnsubscribeFailureIsRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		at := nxtAt(10, 0)
+		now := func() time.Time { return at.Add(time.Since(start)) }
+		slots := sharedBudget(t, 10, "fills")
+		feed := &discoveredFeed{}
+		mover := Target{Market: MarketKR, Symbol: "454910", Venue: "KRX"}
+		feed.set(nil, mover)
+		lane, _, _ := newLane(t, []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}, slots, now)
+		lane.cfg.Discovered = feed.read
+		defer lane.Close()
+		session := &fakeSession{}
+		lane.Attach(context.Background(), session)
+		synctest.Wait()
+		held := func(id string) bool { _, ok := priorities(t, lane)[id]; return ok }
+		if !held("tape-H0STASP0-454910") {
+			t.Fatal("mover not admitted")
+		}
+
+		// Demoted while the session refuses unsubscribes: the slots stay charged.
+		session.mu.Lock()
+		session.unsubscribeErr = errors.New("socket busy")
+		session.mu.Unlock()
+		feed.set(nil)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if !held("tape-H0STASP0-454910") || !held("tape-H0STCNT0-454910") {
+			t.Fatal("slot released although the wire registration may be live")
+		}
+
+		// Promoted again before the retry: taken back, no new subscribe.
+		feed.set(nil, mover)
+		calls := len(session.calls())
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if len(session.calls()) != calls {
+			t.Fatalf("re-promoted mover subscribed again: %v", session.calls()[calls:])
+		}
+		lane.Handle(ws.Event{TR: TRKRTrade, Raw: krTradeFrame(t, "454910", "100130"), ReceivedAt: now()})
+		synctest.Wait()
+		if lane.Stats().Written == 0 {
+			t.Fatal("taken-back registration does not record")
+		}
+
+		// Demoted again; the first unsubscribe fails, the retry succeeds and
+		// releases the slots.
+		feed.set(nil)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.mu.Lock()
+		session.unsubscribeErr = nil
+		session.mu.Unlock()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if held("tape-H0STASP0-454910") || held("tape-H0STCNT0-454910") {
+			t.Fatalf("slots still charged after a successful retry: %v", priorities(t, lane))
+		}
+		if got := sorted(session.unsubs()); !slices.Equal(got, []string{"H0STASP0:454910", "H0STCNT0:454910"}) {
+			t.Fatalf("unsubscriptions %v", got)
+		}
+	})
+}

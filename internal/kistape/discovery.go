@@ -79,6 +79,8 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 		}
 	}
 
+	l.retryUnsubscribes(ctx, session, want)
+
 	l.mu.Lock()
 	var drop []*registration
 	for k, reg := range l.regs {
@@ -93,18 +95,7 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 	l.discoveredSymbols = symbols
 	l.mu.Unlock()
 	for _, reg := range drop {
-		id := slotID(reg.tr, reg.key)
-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
-		err := session.Unsubscribe(callCtx, reg.tr, reg.key)
-		cancel()
-		if err != nil {
-			l.mu.Lock()
-			l.stale[id] = true
-			l.mu.Unlock()
-			l.log().Warn("KIS 기록 발굴 구독 해제 실패", "tr", reg.tr, "key", reg.key, "reason", err.Error())
-			continue
-		}
-		l.cfg.Slots.Release(id)
+		l.unsubscribeDiscovered(ctx, session, reg)
 	}
 
 	refused := 0
@@ -132,5 +123,50 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 	if refused > 0 {
 		l.refused.Add(uint64(refused))
 		l.log().Info("KIS 기록 발굴 구독 일부가 예산 부족으로 대기합니다", "refused", refused, "symbols", symbols)
+	}
+}
+
+// unsubscribeDiscovered removes a discovered registration from the wire and
+// releases its slot. A failed unsubscribe keeps the slot charged (the
+// broker may still hold the registration) and is retried next minute.
+func (l *Lane) unsubscribeDiscovered(ctx context.Context, session Session, reg *registration) {
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+	err := session.Unsubscribe(callCtx, reg.tr, reg.key)
+	cancel()
+	if err != nil {
+		l.mu.Lock()
+		l.unsubPending[regKey{reg.tr, reg.key}] = reg
+		l.mu.Unlock()
+		l.log().Warn("KIS 기록 발굴 구독 해제 실패, 다음 분에 다시 시도합니다", "tr", reg.tr, "key", reg.key, "reason", err.Error())
+		return
+	}
+	l.cfg.Slots.Release(slotID(reg.tr, reg.key))
+}
+
+// retryUnsubscribes settles the registrations whose unsubscribe failed. One
+// that is wanted again is taken back as it is (the wire registration is
+// still live) when its slot can be held; the others are unsubscribed again.
+func (l *Lane) retryUnsubscribes(ctx context.Context, session Session, want map[regKey]bool) {
+	l.mu.Lock()
+	pending := make([]*registration, 0, len(l.unsubPending))
+	for k, reg := range l.unsubPending {
+		pending = append(pending, reg)
+		delete(l.unsubPending, k)
+	}
+	l.mu.Unlock()
+	for _, reg := range pending {
+		key := regKey{reg.tr, reg.key}
+		if want[key] {
+			if _, err := l.cfg.Slots.Admit(slotID(reg.tr, reg.key), DiscoveredPriority); err == nil {
+				l.mu.Lock()
+				l.regs[key] = reg
+				if stat := l.stats[statKey(reg.tr, reg.key)]; stat != nil {
+					stat.subscribed = true
+				}
+				l.mu.Unlock()
+				continue
+			}
+		}
+		l.unsubscribeDiscovered(ctx, session, reg)
 	}
 }

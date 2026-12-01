@@ -32,8 +32,8 @@ func validateDiscoveryOptions(opts *options, krOn bool) ([]krdiscovery.Band, err
 	if opts.krDiscoveryOut == "" {
 		return nil, errors.New("-kr-discovery needs -kr-discovery-out (the promotion record)")
 	}
-	if opts.krDiscoveryState != "" && filepath.Clean(opts.krDiscoveryState) == filepath.Clean(opts.krDiscoveryOut) {
-		return nil, errors.New("-kr-discovery-state and -kr-discovery-out must be different files")
+	if err := checkDiscoveryPaths(opts); err != nil {
+		return nil, err
 	}
 	if opts.krDiscoveryThreshold <= 0 || opts.krDiscoveryThreshold >= 30 {
 		return nil, errors.New("-kr-discovery-threshold must be above 0 and below 30 (percent)")
@@ -45,6 +45,52 @@ func validateDiscoveryOptions(opts *options, krOn bool) ([]krdiscovery.Band, err
 		return nil, errors.New("-kr-discovery-max must be 1..200")
 	}
 	return parseBands(opts.krDiscoveryBands)
+}
+
+// checkDiscoveryPaths refuses a discovery record or state path that is the
+// same file as another input or output of the run. The state file is
+// replaced by rename, so on another file it would unlink an input after
+// startup read it, or a log whose open descriptor then writes to the
+// unlinked file. Paths are compared absolute with symlinks resolved.
+func checkDiscoveryPaths(opts *options) error {
+	others := []struct{ flag, path string }{
+		{"-out", opts.out}, {"-kr-writer-out", opts.krWriterOut}, {"-db-shadow-out", opts.dbShadowOut},
+		{"-targets", opts.targets}, {"-calendar", opts.calendar}, {"-us-venues", opts.usVenues},
+	}
+	mine := []struct{ flag, path string }{{"-kr-discovery-out", opts.krDiscoveryOut}, {"-kr-discovery-state", opts.krDiscoveryState}}
+	canonical := map[string]string{}
+	for _, entry := range append(others, mine...) {
+		if entry.path != "" {
+			canonical[entry.flag] = canonicalPath(entry.path)
+		}
+	}
+	for i, own := range mine {
+		if own.path == "" {
+			continue
+		}
+		for _, other := range append(others, mine[i+1:]...) {
+			if other.path != "" && canonical[own.flag] == canonical[other.flag] {
+				return fmt.Errorf("%s and %s must be different files", own.flag, other.flag)
+			}
+		}
+	}
+	return nil
+}
+
+// canonicalPath is path made absolute with every symlink resolved: the
+// whole path when it exists, else its directory (a file not created yet).
+func canonicalPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(dir, filepath.Base(abs))
+	}
+	return abs
 }
 
 // parseBands turns ascending KRW cut points "5000,20000,100000" into the

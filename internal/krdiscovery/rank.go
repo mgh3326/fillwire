@@ -117,7 +117,11 @@ func (s Surface) query() url.Values {
 // RankResult is one ranking GET. Err is a closed class; StatusCode,
 // RetryAfter and RateLimited are what the limiter records.
 type RankResult struct {
-	Rows        []map[string]any
+	Rows []map[string]any
+	// More reports a continuation page: the answer's tr_cont header was M
+	// (or F). The official sample then sends the same query with request
+	// tr_cont N (fluctuation.py, "tr_cont == 'M'").
+	More        bool
 	StatusCode  int
 	RetryAfter  time.Duration
 	RateLimited bool
@@ -144,8 +148,9 @@ type RankClient struct {
 	HTTP      *http.Client
 }
 
-// Fetch reads one surface, retrying once after a token-expired answer.
-func (c *RankClient) Fetch(ctx context.Context, s Surface) RankResult {
+// Fetch reads one page of a surface, retrying once after a token-expired
+// answer. next asks for the continuation page (request tr_cont N).
+func (c *RankClient) Fetch(ctx context.Context, s Surface, next bool) RankResult {
 	host := c.Host
 	if host == "" {
 		host = marketminute.DefaultHost
@@ -154,7 +159,7 @@ func (c *RankClient) Fetch(ctx context.Context, s Surface) RankResult {
 		return RankResult{Err: err}
 	}
 	for attempt := range 2 {
-		result, presented := c.fetchOnce(ctx, host, s)
+		result, presented := c.fetchOnce(ctx, host, s, next)
 		if attempt == 0 && errors.Is(result.Err, errTokenExpired) {
 			if c.Reject != nil {
 				if err := c.Reject(ctx, presented); err != nil {
@@ -171,7 +176,7 @@ func (c *RankClient) Fetch(ctx context.Context, s Surface) RankResult {
 	return RankResult{Err: marketminute.ErrTokenUnavailable}
 }
 
-func (c *RankClient) fetchOnce(ctx context.Context, host string, s Surface) (RankResult, string) {
+func (c *RankClient) fetchOnce(ctx context.Context, host string, s Surface, next bool) (RankResult, string) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(host, "/")+RankPath+"?"+s.query().Encode(), nil)
 	if err != nil {
 		return RankResult{Err: marketminute.ErrMalformedResponse}, ""
@@ -189,6 +194,9 @@ func (c *RankClient) fetchOnce(ctx context.Context, host string, s Surface) (Ran
 	request.Header.Set("appsecret", c.AppSecret)
 	request.Header.Set("tr_id", RankTR)
 	request.Header.Set("custtype", "P")
+	if next {
+		request.Header.Set("tr_cont", "N")
+	}
 	client := http.Client{Timeout: 10 * time.Second}
 	if c.HTTP != nil {
 		client = *c.HTTP
@@ -237,7 +245,8 @@ func (c *RankClient) fetchOnce(ctx context.Context, host string, s Surface) (Ran
 		}
 		return result, token
 	}
-	return RankResult{StatusCode: response.StatusCode, Rows: envelope.Output}, token
+	more := strings.TrimSpace(response.Header.Get("tr_cont"))
+	return RankResult{StatusCode: response.StatusCode, Rows: envelope.Output, More: more == "M" || more == "F"}, token
 }
 
 // Mover is one ranking row with its changes computed. Prices are KRW.
@@ -254,7 +263,9 @@ type Mover struct {
 	// price; Nextrade takes the KRX previous close as its base price, which
 	// makes both venues' changes relative to the previous KRX close
 	// [unverified against a live NX answer].
-	PrevClose  float64
+	PrevClose float64
+	// ChangePrev and ChangeOpen are exact percentages: the threshold is
+	// compared against them, and records round them for display only.
 	ChangePrev float64
 	// HasOpen is false when the row carries no 시가 대비; Open is then zero.
 	HasOpen    bool
@@ -315,8 +326,11 @@ func parseRow(s Surface, rank int, row map[string]any) (Mover, bool) {
 }
 
 func percent(price, base float64) float64 {
-	return math.Round((price-base)/base*100*100) / 100
+	return (price - base) / base * 100
 }
+
+// round2 rounds a percentage or price for records.
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
 
 // signed reads a KIS difference with its sign code: 1 상한, 2 상승 are
 // positive, 3 보합 is zero, 4 하한, 5 하락 are negative. Without a sign code

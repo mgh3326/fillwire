@@ -54,14 +54,18 @@ JSON)는 fillwire 에 클라이언트도 허용도 없고, auto_trader 도 NXT �
 | 09:00–15:20 | KRX, NXT | `regular` |
 | 15:20–15:30 | KRX | `regular` |
 | 15:40–20:00 | NXT | `after` |
-| 16:00–18:00 | KRX(시간외 단일가) | `after` |
+| 16:00–20:00 | KRX(시간외) | `after` |
 
+KRX 시간외 창은 KR 기록기의 `KRX_AFTER` 라벨(`internal/marketminute` krSegment, 16:00–20:00)과 같습니다.
 주말과 `-calendar` 의 `kr_closed` 날은 읽지 않습니다. 매 분 :02 초에 한 패스를 돌고, 패스마다 시장 수 ×
 상승·하락 × 가격대 수만큼 GET 합니다(정규장 기본 16건/분). 기본 `-research-share 0.25` 에서 이
 프로세스의 몫은 초당 5건이므로 한 패스가 약 3초를 쓰고, 그동안 분봉 폴의 읽기는 같은 몫을 기다립니다
 (로그의 `refusals.rate_limited`). 요청은 market-tap 의 provider 전역 버킷을 함께
 쓰고, 순위 endpoint 는 자기 버킷·회로를 따로 가지며 `Isolated` 라서 분봉 읽기의 provider 회로를 열지
-않습니다. 한 패스는 예산 대기를 40초 안에서만 하고 넘으면 그 면을 `budget` 오류로 남깁니다. KIS 가 질의를
+않습니다. 한 패스는 40초 안에 끝납니다. 토큰 조회와 HTTP 를 포함한 모든 읽기가 이 기한을 공유하고, 기한을 넘긴 면은
+`budget` 오류로 남습니다. 다음 패스는 이번 패스가 시작한 분의 다음 분 :02 초에 돌므로 느린 패스가 주기를
+밀지 않습니다. 응답 헤더 `tr_cont` 가 `M`(또는 `F`)이면 공식 샘플처럼 요청 `tr_cont: N` 으로 다음 페이지를 읽고
+(면당 최대 10페이지, 페이지마다 예산 차감), 다음 페이지를 읽지 못한 면은 오류로 남되 이미 읽은 행은 씁니다. KIS 가 질의를
 거절한 응답(rt_cd≠0, 한도 초과·토큰 만료 제외)은 회로 실패로 세지 않습니다. 매 분 거절되는 시장 하나가
 다른 시장의 읽기를 늦추지 않게 하기 위해서입니다.
 
@@ -73,8 +77,10 @@ JSON)는 fillwire 에 클라이언트도 허용도 없고, auto_trader 도 NXT �
 - 둘 중 하나라도 절댓값이 `-kr-discovery-threshold`(기본 3%) 이상이면 **승격**합니다. 사유는
   `crossed_prev_close`, `crossed_open`, `crossed_prev_close_and_open`.
 - 승격 종목이 다시 넘으면 마지막 교차 시각만 갱신합니다. `-kr-discovery-quiet`(기본 30분) 동안 넘지 않으면
-  **강등**(`quiet`)합니다. 한 면이라도 읽기에 실패한 패스에서는 강등하지 않습니다(실패는 조용하다는 증거가
-  아님). KST 날짜가 바뀌면 모두 강등(`session_day`)합니다. 창 밖 시간의 패스는 읽을 것이 없으므로 완료된
+  **강등**(`quiet`)합니다. 읽기 실패는 조용하다는 증거가 아니므로, 그 종목이 오늘 순위에 나온 시장 중 지금 열려
+  있는 시장의 읽기가 이번 패스에서 실패했으면 강등을 미룹니다. 다른 시장의 실패는 미루지 않습니다(NXT 순위가
+  거절되어도 KRX 에서만 나온 종목은 제때 내려감). 미뤄진 종목도 `quiet` 의 두 배가 지나면 `quiet_uncovered` 로
+  강등합니다. KST 날짜가 바뀌면 모두 강등(`session_day`)합니다. 창 밖 시간의 패스는 읽을 것이 없으므로 완료된
   패스로 보고, 20:00 이후 30분이면 모두 내려갑니다.
 - 동시에 `-kr-discovery-max`(기본 30) 종목까지만 승격합니다. 넘친 종목은 `capped`(`max_promoted`)로 한 번
   기록하고, 자리가 나면 다음 교차 때 승격합니다.
@@ -90,6 +96,8 @@ JSON)는 fillwire 에 클라이언트도 허용도 없고, auto_trader 도 NXT �
 {"kind":"pass","at":"2026-12-01T00:00:02Z","window":"regular","surfaces":[{"surface":"KRX:up:0-5000","status":"ok","rows":30,"saturated":true}],"movers":212,"events":4,"promoted":7,"complete":true}
 ```
 
+- 기록 쓰기에 실패한 줄은 다음 패스에서 원래 시각·사유 그대로 다시 씁니다. **승격은 그 기록이 쓰인 뒤에야**
+  기록기 대상과 상태 파일에 나타납니다(`pending_records`).
 - `pass` 는 매 분 한 줄입니다. 면별 `status` 는 `ok`/`empty`/`error`(`error` 에 분류어: `rate_limited`,
   `token_unavailable`, `fetch_error`, `budget` …)입니다.
 - `saturated: true` 는 그 페이지의 마지막 행도 기준을 넘었다는 뜻입니다. 페이지 밖에 기준을 넘은 종목이 더
@@ -130,7 +138,8 @@ discovery_file = "/discovery/state.json"
 - 우선순위는 **−2** 입니다. 고정 등록(0)과 고정 대상의 NXT 호가(−1)보다 낮습니다. 공유 예산의 `Admit` 은
   자기보다 엄격히 낮은 항목만 밀어내므로 발굴 등록은 어떤 등록도 밀어내지 못하고, 다른 모든 등록은 발굴
   등록을 밀어낼 수 있습니다. 예산이 모자란 등록은 `refused` 로 세고 다음 분에 다시 시도합니다.
-- 강등된 종목(파일에서 빠진 종목)과 창이 닫힌 NXT 호가는 다음 분에 해제하고 슬롯을 돌려줍니다.
+- 강등된 종목(파일에서 빠진 종목)과 창이 닫힌 NXT 호가는 다음 분에 해제하고 슬롯을 돌려줍니다. 해제가 실패하면
+  슬롯을 계속 잡은 채 매 분 다시 해제하고, 그 사이 다시 승격되면 살아 있는 등록을 그대로 되찾습니다.
 - 파일이 없거나, 읽을 수 없거나, `generated_at` 이 5분보다 오래되면(발굴 루프가 멈춤) 발굴 등록을 모두
   내립니다. 이 오류는 바뀔 때만 한 번 로그에 남습니다.
 - 발굴 종목의 기록 줄에는 `"origin":"discovery"` 가 붙습니다. 상태 로그에 `discovered`(원하는 종목 수)가
@@ -151,7 +160,9 @@ discovery_file = "/discovery/state.json"
      -kr-discovery -kr-discovery-out /data/discovery/records.jsonl -kr-discovery-state /data/discovery/state.json
    ```
 
-   `/var/lib/quote-collector/discovery` 디렉터리를 먼저 만듭니다. 상태 파일을 쓸 수 없으면 기동 거부(exit 78)입니다.
+   `/var/lib/quote-collector/discovery` 디렉터리를 먼저 만듭니다. 상태 파일을 쓸 수 없거나, 기록·상태 경로가
+   다른 입력·출력(`-out`, `-kr-writer-out`, `-db-shadow-out`, `-targets`, `-calendar`, `-us-venues`, 상대 경로·심볼릭
+   링크 포함)과 같은 파일이면 기동 거부(exit 78)입니다.
    한 번만 확인하려면 `-once -kr-writer dry` 로 돌리면 패스 한 번 뒤 폴 한 번을 하고 끝납니다.
 2. **fillwire serve** — 유닛에 `--volume /var/lib/quote-collector/discovery:/discovery:ro` 를 더하고
    `[kis_book_tape] discovery_file = "/discovery/state.json"` 을 넣어 재시작합니다. `registration_limit` 에서

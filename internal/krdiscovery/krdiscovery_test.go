@@ -57,17 +57,17 @@ func TestParseRowsComputesBothChanges(t *testing.T) {
 	if doosan.Symbol != "034020" || doosan.Name != "두산에너빌리티" || doosan.Venue != VenueNXT || doosan.Rank != 1 {
 		t.Fatalf("first row %+v", doosan)
 	}
-	if doosan.PrevClose != 73300 || doosan.ChangePrev != 5.18 || doosan.KISRate != "5.18" {
+	if doosan.PrevClose != 73300 || round2(doosan.ChangePrev) != 5.18 || doosan.KISRate != "5.18" {
 		t.Fatalf("previous close %v change %v (KIS %s)", doosan.PrevClose, doosan.ChangePrev, doosan.KISRate)
 	}
-	if !doosan.HasOpen || doosan.Open != 75600 || doosan.ChangeOpen != 1.98 {
+	if !doosan.HasOpen || doosan.Open != 75600 || round2(doosan.ChangeOpen) != 1.98 {
 		t.Fatalf("open %v change %v", doosan.Open, doosan.ChangeOpen)
 	}
 	if doosan.Surface != "NXT:up:0-5000" {
 		t.Fatalf("surface %q", doosan.Surface)
 	}
 	openOnly := movers[3]
-	if openOnly.ChangePrev != 1 || openOnly.ChangeOpen != 3.59 {
+	if openOnly.ChangePrev != 1 || round2(openOnly.ChangeOpen) != 3.59 {
 		t.Fatalf("open-only row %+v", openOnly)
 	}
 }
@@ -78,7 +78,7 @@ func TestParseRowsReadsSignCodeAndNegativeValue(t *testing.T) {
 		t.Fatalf("movers %d", len(movers))
 	}
 	kakao := movers[0]
-	if kakao.PrevClose != 49950 || kakao.ChangePrev != -3.4 || kakao.Open != 48650 || kakao.ChangeOpen != -0.82 {
+	if kakao.PrevClose != 49950 || round2(kakao.ChangePrev) != -3.4 || kakao.Open != 48650 || round2(kakao.ChangeOpen) != -0.82 {
 		t.Fatalf("falling row %+v", kakao)
 	}
 	// Without a sign code the value's own sign is used; an unknown code is refused.
@@ -111,7 +111,9 @@ func TestWindowAt(t *testing.T) {
 		{"15:35:02", "closed", nil},
 		{"15:40:02", "after", []Venue{VenueNXT}},
 		{"16:30:02", "after", []Venue{VenueNXT, VenueKRX}},
-		{"19:59:02", "after", []Venue{VenueNXT}},
+		// The KRX after-market runs to 20:00 (marketminute KRX_AFTER).
+		{"18:00:02", "after", []Venue{VenueNXT, VenueKRX}},
+		{"19:59:02", "after", []Venue{VenueNXT, VenueKRX}},
 		{"20:00:00", "closed", nil},
 	} {
 		got := WindowAt(kstTime(day, tc.clock), nil)
@@ -154,12 +156,12 @@ func kinds(events []Event) []string {
 func TestPromoterRule(t *testing.T) {
 	p := NewPromoter(Config{Threshold: 3, QuietAfter: 10 * time.Minute, Max: 2})
 	start := kstTime("2026-12-01", "08:09:02")
-	events := p.Observe(start, "nxt_pre", []Mover{
+	events := p.Observe(start, Window{Label: "nxt_pre", Venues: []Venue{VenueNXT}}, []Mover{
 		mover("034020", VenueNXT, 5.18, 1.98),
 		mover("010140", VenueNXT, 1, 3.59),
 		mover("011200", VenueNXT, 2.99, 2.99),
 		mover("439260", VenueNXT, -3, 0),
-	}, true)
+	}, nil)
 	want := []string{"promote:034020:crossed_prev_close", "promote:010140:crossed_open", "capped:439260:max_promoted"}
 	if got := kinds(events); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("events %v, want %v", got, want)
@@ -172,28 +174,29 @@ func TestPromoterRule(t *testing.T) {
 		t.Fatalf("active %+v", active)
 	}
 	// Capped is recorded once, not every minute.
-	if events := p.Observe(start.Add(time.Minute), "nxt_pre", []Mover{mover("439260", VenueNXT, -3.5, 0)}, true); len(events) != 0 {
+	if events := p.Observe(start.Add(time.Minute), Window{Label: "nxt_pre", Venues: []Venue{VenueNXT}}, []Mover{mover("439260", VenueNXT, -3.5, 0)}, nil); len(events) != 0 {
 		t.Fatalf("repeated capped %v", kinds(events))
 	}
-	// A failed pass never demotes, however quiet.
-	if events := p.Observe(start.Add(20*time.Minute), "regular", nil, false); len(events) != 0 {
+	// A failed read of the venue the symbols were listed on never demotes
+	// them, however quiet (until twice QuietAfter).
+	if events := p.Observe(start.Add(19*time.Minute), Window{Label: "regular", Venues: []Venue{VenueKRX, VenueNXT}}, nil, map[Venue]bool{VenueNXT: true}); len(events) != 0 {
 		t.Fatalf("incomplete pass demoted %v", kinds(events))
 	}
 	// 034020 crosses again at +8m, so only 010140 is quiet for 10 minutes.
-	if events := p.Observe(start.Add(8*time.Minute), "regular", []Mover{mover("034020", VenueKRX, 4, 1)}, true); len(events) != 0 {
+	if events := p.Observe(start.Add(8*time.Minute), Window{Label: "regular", Venues: []Venue{VenueKRX, VenueNXT}}, []Mover{mover("034020", VenueKRX, 4, 1)}, nil); len(events) != 0 {
 		t.Fatalf("early demotion %v", kinds(events))
 	}
-	events = p.Observe(start.Add(12*time.Minute), "regular", nil, true)
+	events = p.Observe(start.Add(12*time.Minute), Window{Label: "regular", Venues: []Venue{VenueKRX, VenueNXT}}, nil, nil)
 	if got := kinds(events); len(got) != 1 || got[0] != "demote:010140:quiet" || events[0].QuietMinutes != 12 {
 		t.Fatalf("demotion %v %+v", got, events)
 	}
 	// Room again: the capped symbol is promoted when it crosses.
-	events = p.Observe(start.Add(22*time.Minute), "regular", []Mover{mover("439260", VenueKRX, 3, 0)}, true)
+	events = p.Observe(start.Add(22*time.Minute), Window{Label: "regular", Venues: []Venue{VenueKRX, VenueNXT}}, []Mover{mover("439260", VenueKRX, 3, 0)}, nil)
 	if got := kinds(events); len(got) != 2 || got[0] != "promote:439260:crossed_prev_close" || got[1] != "demote:034020:quiet" {
 		t.Fatalf("after room %v", got)
 	}
 	// The next KST day drops everything.
-	events = p.Observe(kstTime("2026-12-02", "08:00:02"), "nxt_pre", nil, true)
+	events = p.Observe(kstTime("2026-12-02", "08:00:02"), Window{Label: "nxt_pre", Venues: []Venue{VenueNXT}}, nil, nil)
 	if got := kinds(events); len(got) != 1 || got[0] != "demote:439260:session_day" {
 		t.Fatalf("day change %v", got)
 	}
@@ -419,7 +422,7 @@ func TestRankClientRetriesAnExpiredTokenOnce(t *testing.T) {
 		Reject: func(_ context.Context, presented string) error { rejected, token = presented, "new"; return nil },
 		AppKey: "k", AppSecret: "s", Host: server.URL,
 	}
-	result := client.Fetch(context.Background(), Surface{Venue: VenueKRX, Direction: Up})
+	result := client.Fetch(context.Background(), Surface{Venue: VenueKRX, Direction: Up}, false)
 	if result.Err != nil || len(result.Rows) != 4 || calls != 2 || rejected != "old" {
 		t.Fatalf("result %+v calls %d rejected %q", result, calls, rejected)
 	}
@@ -431,11 +434,11 @@ func TestRankClientRefusesRedirectsAndCleartextHosts(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &RankClient{Token: func(context.Context) (string, error) { return "t", nil }, AppKey: "k", AppSecret: "s", Host: server.URL}
-	if result := client.Fetch(context.Background(), Surface{Venue: VenueKRX, Direction: Up}); result.StatusCode != http.StatusFound || result.Err == nil {
+	if result := client.Fetch(context.Background(), Surface{Venue: VenueKRX, Direction: Up}, false); result.StatusCode != http.StatusFound || result.Err == nil {
 		t.Fatalf("redirect followed: %+v", result)
 	}
 	client.Host = "http://kis.example.invalid"
-	if result := client.Fetch(context.Background(), Surface{}); !errors.Is(result.Err, marketminute.ErrCredentialHost) {
+	if result := client.Fetch(context.Background(), Surface{}, false); !errors.Is(result.Err, marketminute.ErrCredentialHost) {
 		t.Fatalf("cleartext host %+v", result)
 	}
 }
@@ -522,11 +525,11 @@ func TestRankClientReportsRateLimits(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &RankClient{Token: func(context.Context) (string, error) { return "t", nil }, AppKey: "k", AppSecret: "s", Host: server.URL}
-	if result := client.Fetch(context.Background(), Surface{}); !result.RateLimited || !errors.Is(result.Err, marketminute.ErrRateLimited) {
+	if result := client.Fetch(context.Background(), Surface{}, false); !result.RateLimited || !errors.Is(result.Err, marketminute.ErrRateLimited) {
 		t.Fatalf("EGW00201 %+v", result)
 	}
 	status = http.StatusTooManyRequests
-	if result := client.Fetch(context.Background(), Surface{}); !result.RateLimited || result.RetryAfter != 3*time.Second {
+	if result := client.Fetch(context.Background(), Surface{}, false); !result.RateLimited || result.RetryAfter != 3*time.Second {
 		t.Fatalf("429 %+v", result)
 	}
 }

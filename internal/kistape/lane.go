@@ -213,10 +213,14 @@ type Lane struct {
 	// discoveryErr is the last promoted-set read error, logged once.
 	discoveredSymbols int
 	discoveryErr      string
-	closed            bool
-	queue             chan writeItem
-	mirror            chan writeItem
-	demote            chan string
+	// unsubPending are discovered registrations whose unsubscribe failed:
+	// their slots stay charged and applyDiscovered retries them (or takes
+	// them back if the symbol is promoted again).
+	unsubPending map[regKey]*registration
+	closed       bool
+	queue        chan writeItem
+	mirror       chan writeItem
+	demote       chan string
 
 	cancel   context.CancelFunc
 	workers  sync.WaitGroup
@@ -271,16 +275,17 @@ func New(cfg Config) (*Lane, error) {
 		now = time.Now
 	}
 	l := &Lane{
-		cfg:        cfg,
-		now:        now,
-		regs:       make(map[regKey]*registration),
-		stats:      make(map[string]*symbolStat),
-		stale:      make(map[string]bool),
-		evicted:    make(map[string]bool),
-		fixedSlots: fixedSlots,
-		queue:      make(chan writeItem, cfg.Buffer),
-		mirror:     make(chan writeItem, cfg.Buffer),
-		demote:     make(chan string, cfg.Buffer),
+		cfg:          cfg,
+		now:          now,
+		regs:         make(map[regKey]*registration),
+		stats:        make(map[string]*symbolStat),
+		stale:        make(map[string]bool),
+		evicted:      make(map[string]bool),
+		fixedSlots:   fixedSlots,
+		unsubPending: make(map[regKey]*registration),
+		queue:        make(chan writeItem, cfg.Buffer),
+		mirror:       make(chan writeItem, cfg.Buffer),
+		demote:       make(chan string, cfg.Buffer),
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -925,6 +930,13 @@ func (l *Lane) Close() {
 		seen[[2]string{reg.tr, reg.key}] = true
 		removals = append(removals, removal{reg.tr, reg.key, slotID(reg.tr, reg.key)})
 	}
+	for _, reg := range l.unsubPending {
+		if !seen[[2]string{reg.tr, reg.key}] {
+			seen[[2]string{reg.tr, reg.key}] = true
+			removals = append(removals, removal{reg.tr, reg.key, slotID(reg.tr, reg.key)})
+		}
+	}
+	l.unsubPending = make(map[regKey]*registration)
 	l.regs = make(map[regKey]*registration)
 	session := l.session
 	l.mu.Unlock()

@@ -142,3 +142,41 @@ func TestParseBands(t *testing.T) {
 		}
 	}
 }
+
+// r4747816556 / r4747963000: a discovery path that is another input or
+// output of the run (also through a relative alias or a symlinked
+// directory) is refused before anything is opened or replaced.
+func TestKRDiscoveryPathsMustNotCollide(t *testing.T) {
+	f := newKRFixture(t, `{}`)
+	targets := filepath.Join(f.dir, "targets.json")
+	body := `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
+	writeFile(t, targets, body)
+	shadow := filepath.Join(f.dir, "shadow.jsonl")
+	writeFile(t, shadow, "existing history\n")
+	link := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(f.dir, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(f.dir)
+	out := filepath.Join(f.dir, "d.jsonl")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"state on the shadow log", []string{"-kr-writer", "shadow", "-kr-writer-out", shadow, "-kr-discovery-out", out, "-kr-discovery-state", shadow}, "-kr-discovery-state and -kr-writer-out"},
+		{"state on targets, relative", []string{"-kr-writer", "dry", "-kr-discovery-out", out, "-kr-discovery-state", "./targets.json"}, "-kr-discovery-state and -targets"},
+		{"state on calendar, symlinked dir", []string{"-kr-writer", "dry", "-kr-discovery-out", out, "-kr-discovery-state", filepath.Join(link, "calendar.json")}, "-kr-discovery-state and -calendar"},
+		{"record on targets", []string{"-kr-writer", "dry", "-kr-discovery-out", filepath.Join(link, "targets.json")}, "-kr-discovery-out and -targets"},
+	} {
+		code, _, stderr := f.run(t, append([]string{"-targets", targets, "-kr-discovery"}, tc.args...)...)
+		if code != ExitConfiguration || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%s: exit %d stderr %q, want 78 and %q", tc.name, code, stderr, tc.want)
+		}
+	}
+	for path, want := range map[string]string{targets: body, shadow: "existing history\n", f.calendar: "{}"} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Errorf("%s changed: %q %v", path, data, err)
+		}
+	}
+}

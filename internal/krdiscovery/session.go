@@ -32,7 +32,11 @@ type window struct {
 //	09:00-15:30 KRX regular               KRX
 //	09:00-15:20 NXT main market           NXT
 //	15:40-20:00 NXT after-market          NXT
-//	16:00-18:00 KRX after-hours single    KRX
+//	16:00-20:00 KRX after-market          KRX
+//
+// The KRX after-market bounds are marketminute's KRX_AFTER segment
+// (calendar.go krSegment: 16:00-20:00), so a symbol the KR writer labels
+// KRX_AFTER is also one discovery can find.
 //
 // NXT's main market opens 09:00:30; the 09:00 read finds the NXT ranking
 // as it stands, which is harmless.
@@ -41,7 +45,7 @@ var windows = []window{
 	{9 * time.Hour, 15*time.Hour + 30*time.Minute, VenueKRX, "regular"},
 	{9 * time.Hour, 15*time.Hour + 20*time.Minute, VenueNXT, "regular"},
 	{15*time.Hour + 40*time.Minute, 20 * time.Hour, VenueNXT, "after"},
-	{16 * time.Hour, 18 * time.Hour, VenueKRX, "after"},
+	{16 * time.Hour, 20 * time.Hour, VenueKRX, "after"},
 }
 
 // WindowAt returns the venues to read at the given time. Outside every

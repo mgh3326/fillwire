@@ -62,8 +62,12 @@ const (
 	ReasonOpen          = "crossed_open"
 	ReasonPrevCloseOpen = "crossed_prev_close_and_open"
 	ReasonQuiet         = "quiet"
-	ReasonSessionDay    = "session_day"
-	ReasonMax           = "max_promoted"
+	// ReasonQuietUncovered demotes a symbol quiet for twice QuietAfter
+	// whose venue reads kept failing, so a broken surface cannot hold a
+	// promotion (and its tape slots) for the rest of the day.
+	ReasonQuietUncovered = "quiet_uncovered"
+	ReasonSessionDay     = "session_day"
+	ReasonMax            = "max_promoted"
 )
 
 // Event is one promotion, demotion or capped symbol: a record line.
@@ -99,11 +103,14 @@ type Promoter struct {
 	active map[string]*Promoted
 	capped map[string]bool
 	nxt    map[string]bool
+	// seen is, per symbol, every venue whose ranking listed it today: the
+	// reads that can show whether it is still moving.
+	seen map[string]map[Venue]bool
 }
 
 // NewPromoter builds an empty promoter.
 func NewPromoter(cfg Config) *Promoter {
-	return &Promoter{cfg: cfg.withDefaults(), active: map[string]*Promoted{}, capped: map[string]bool{}, nxt: map[string]bool{}}
+	return &Promoter{cfg: cfg.withDefaults(), active: map[string]*Promoted{}, capped: map[string]bool{}, nxt: map[string]bool{}, seen: map[string]map[Venue]bool{}}
 }
 
 // Config returns the effective rule.
@@ -115,17 +122,23 @@ type crossing struct {
 	reason   string
 }
 
-// Observe applies one pass. movers are every row the pass read; complete is
-// false when any read failed, and then no symbol is demoted for being quiet:
-// a failed read is not evidence that a symbol stopped moving.
-func (p *Promoter) Observe(now time.Time, window string, movers []Mover, complete bool) []Event {
+// Observe applies one pass over window w. movers are every row the pass
+// read; failed names the venues with a read that failed or was cut short.
+//
+// A failed read is not evidence that a symbol stopped moving, so a quiet
+// symbol is kept while a venue it was listed on today is open and failed
+// this pass. Reads of other venues do not hold it: a KRX-only mover is
+// demoted on schedule while the NXT ranking is refused. A symbol held this
+// way is demoted anyway (quiet_uncovered) after twice QuietAfter.
+func (p *Promoter) Observe(now time.Time, w Window, movers []Mover, failed map[Venue]bool) []Event {
+	window := w.Label
 	var events []Event
 	if day := sessionDay(now); p.day != day {
 		if p.day != "" {
 			for _, symbol := range p.sortedActive() {
 				events = append(events, p.demote(now, symbol, ReasonSessionDay))
 			}
-			p.capped, p.nxt = map[string]bool{}, map[string]bool{}
+			p.capped, p.nxt, p.seen = map[string]bool{}, map[string]bool{}, map[string]map[Venue]bool{}
 		}
 		p.day = day
 	}
@@ -134,6 +147,10 @@ func (p *Promoter) Observe(now time.Time, window string, movers []Mover, complet
 		if m.Venue == VenueNXT {
 			p.nxt[m.Symbol] = true
 		}
+		if p.seen[m.Symbol] == nil {
+			p.seen[m.Symbol] = map[Venue]bool{}
+		}
+		p.seen[m.Symbol][m.Venue] = true
 		c, ok := p.cross(m)
 		if !ok {
 			continue
@@ -155,7 +172,7 @@ func (p *Promoter) Observe(now time.Time, window string, movers []Mover, complet
 	for _, c := range order {
 		symbol := c.mover.Symbol
 		if entry := p.active[symbol]; entry != nil {
-			entry.LastCross, entry.Strength = now, c.strength
+			entry.LastCross, entry.Strength = now, round2(c.strength)
 			if c.mover.Name != "" {
 				entry.Name = c.mover.Name
 			}
@@ -171,20 +188,35 @@ func (p *Promoter) Observe(now time.Time, window string, movers []Mover, complet
 			continue
 		}
 		delete(p.capped, symbol)
-		p.active[symbol] = &Promoted{Symbol: symbol, Name: c.mover.Name, PromotedAt: now, LastCross: now, Strength: c.strength}
+		p.active[symbol] = &Promoted{Symbol: symbol, Name: c.mover.Name, PromotedAt: now, LastCross: now, Strength: round2(c.strength)}
 		events = append(events, p.crossEvent(now, window, KindPromote, c))
 	}
 	for symbol, entry := range p.active {
 		entry.NXT = entry.NXT || p.nxt[symbol]
 	}
-	if complete {
-		for _, symbol := range p.sortedActive() {
-			if now.Sub(p.active[symbol].LastCross) >= p.cfg.QuietAfter {
-				events = append(events, p.demote(now, symbol, ReasonQuiet))
-			}
+	for _, symbol := range p.sortedActive() {
+		quiet := now.Sub(p.active[symbol].LastCross)
+		if quiet < p.cfg.QuietAfter {
+			continue
+		}
+		if !p.uncovered(symbol, w, failed) {
+			events = append(events, p.demote(now, symbol, ReasonQuiet))
+		} else if quiet >= 2*p.cfg.QuietAfter {
+			events = append(events, p.demote(now, symbol, ReasonQuietUncovered))
 		}
 	}
 	return events
+}
+
+// uncovered reports whether a venue that listed symbol today is open in w
+// and failed this pass.
+func (p *Promoter) uncovered(symbol string, w Window, failed map[Venue]bool) bool {
+	for _, venue := range w.Venues {
+		if failed[venue] && p.seen[symbol][venue] {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Promoter) cross(m Mover) (crossing, bool) {
@@ -209,7 +241,7 @@ func (p *Promoter) cross(m Mover) (crossing, bool) {
 
 func (p *Promoter) crossEvent(now time.Time, window, kind string, c crossing) Event {
 	m := c.mover
-	price, prev, change := m.Price, m.PrevClose, m.ChangePrev
+	price, prev, change := round2(m.Price), round2(m.PrevClose), round2(m.ChangePrev)
 	event := Event{
 		Kind: kind, At: now.UTC(), Symbol: m.Symbol, Name: m.Name, Reason: c.reason, Window: window,
 		Venue: m.Venue, Surface: m.Surface, Rank: m.Rank,
@@ -217,7 +249,7 @@ func (p *Promoter) crossEvent(now time.Time, window, kind string, c crossing) Ev
 		Threshold: p.cfg.Threshold,
 	}
 	if m.HasOpen {
-		open, changeOpen := m.Open, m.ChangeOpen
+		open, changeOpen := round2(m.Open), round2(m.ChangeOpen)
 		event.Open, event.ChangeVsOpen = &open, &changeOpen
 	}
 	return event
