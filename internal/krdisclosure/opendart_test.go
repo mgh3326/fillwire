@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const testKey = "test-key-0123456789abcdef"
+const testKey = "fake-opendart-key-for-tests"
 
 type listResponder func(w http.ResponseWriter, r *http.Request)
 
