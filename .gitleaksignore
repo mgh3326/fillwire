@@ -14,3 +14,9 @@ cf3c8340db10befe4087d5bf6c15a654a36cd8c6:.gitleaksignore:generic-api-key:3
 # removed later in the branch; this commit stays reachable only to keep
 # mergewake's fix verification. Owner decision on the PR #77 round-3 ESC.
 af1f2b4f05bb25db2e160dc1fcb002e3238f4fb3:internal/dailycandle/testdata/gen_goldens.py:generic-api-key:9
+#
+# hk 7714 / PR #91 (auto_trader-design ESC answer 2026-12-01, option A): a made-up OpenDART
+# key constant in internal/krdisclosure/opendart_test.go:14 at ab106b1, used only to check
+# that the key never reaches errors or logs. It is not a credential. 573c6f2 replaced it with a
+# value gitleaks does not flag; no history rewrite.
+ab106b1caa5a21849c554d9631c498686266c07d:internal/krdisclosure/opendart_test.go:generic-api-key:14
