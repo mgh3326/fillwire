@@ -261,6 +261,10 @@ func newTestRunner(t *testing.T, server *httptest.Server, now *time.Time, dir st
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { records.Close() })
+	sink, err := NewFileSink(records)
+	if err != nil {
+		t.Fatal(err)
+	}
 	runner, err := NewRunner(RunnerConfig{
 		Fetcher: &RankClient{
 			Token:  func(context.Context) (string, error) { return "token", nil },
@@ -269,7 +273,7 @@ func newTestRunner(t *testing.T, server *httptest.Server, now *time.Time, dir st
 		Limiter:   limiter,
 		Key:       ratebudget.Key{Provider: "kis", AccountRef: "live", Endpoint: RankEndpoint},
 		Rule:      Config{Threshold: 3, QuietAfter: 30 * time.Minute},
-		Records:   records,
+		Records:   sink,
 		StatePath: filepath.Join(dir, "state.json"),
 		Now:       func() time.Time { return *now },
 		Sleep:     func(_ context.Context, d time.Duration) error { *now = now.Add(d); return nil },

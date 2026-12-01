@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"sync"
 	"time"
 
@@ -23,7 +22,7 @@ type Fetcher interface {
 const maxPages = 10
 
 // maxPending bounds the events kept for a record writer that keeps failing.
-const maxPending = 10000
+var maxPending = 10000
 
 type RunnerConfig struct {
 	Fetcher Fetcher
@@ -36,7 +35,8 @@ type RunnerConfig struct {
 	Bands []Band
 	Rule  Config
 	// Records receives one JSON line per event and per pass; nil discards.
-	Records io.Writer
+	// FileSink is the production one.
+	Records RecordSink
 	// StatePath, when set, is rewritten after every pass.
 	StatePath string
 	// PassBudget bounds one pass's waiting for the budget (default 40s), so
@@ -88,9 +88,12 @@ type Runner struct {
 	active []Promoted
 
 	// pending are events whose record line is not written yet, oldest
-	// first; unrecorded are symbols whose promote event is among them.
+	// first. unrecorded maps a symbol to the promotion (gen) whose promote
+	// line is not written: that promotion is not published. An entry stays
+	// when its event is dropped at maxPending, so a promotion without a
+	// record is never published.
 	pending    []Event
-	unrecorded map[string]bool
+	unrecorded map[string]uint64
 }
 
 // NewRunner validates the wiring.
@@ -110,7 +113,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.Sleep == nil {
 		cfg.Sleep = ctxwait.Sleep
 	}
-	return &Runner{cfg: cfg, promoter: NewPromoter(cfg.Rule), unrecorded: map[string]bool{}}, nil
+	return &Runner{cfg: cfg, promoter: NewPromoter(cfg.Rule), unrecorded: map[string]uint64{}}, nil
 }
 
 // Active returns the promoted set of the last pass, strongest first.
@@ -170,14 +173,15 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 	var movers []Mover
 	distinct := map[string]bool{}
 	failed := map[Venue]bool{}
-	for _, surface := range Surfaces(window, r.cfg.Bands) {
-		line, parsed := r.readSurface(passCtx, surface, deadline, threshold)
-		if ctx.Err() != nil {
-			return report, ctx.Err()
-		}
+	reads := r.readSurfaces(passCtx, Surfaces(window, r.cfg.Bands), deadline)
+	if ctx.Err() != nil {
+		return report, ctx.Err()
+	}
+	for _, read := range reads {
+		line, parsed := read.finish(threshold)
 		if line.Status == "error" {
 			report.Complete = false
-			failed[surface.Venue] = true
+			failed[read.surface.Venue] = true
 		}
 		for _, m := range parsed {
 			distinct[m.Symbol] = true
@@ -196,7 +200,7 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 	r.mu.Unlock()
 	report.Promoted = len(active)
 	if r.cfg.Records != nil {
-		if err := json.NewEncoder(r.cfg.Records).Encode(report); err != nil && writeErr == nil {
+		if err := r.appendLine(report); err != nil && writeErr == nil {
 			writeErr = err
 		}
 	}
@@ -209,37 +213,68 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 	return report, writeErr
 }
 
-// readSurface reads a surface and its continuation pages. Rows of the pages
-// read are kept even when a later page fails; the surface is then an error,
-// which holds quiet demotions on its venue.
-func (r *Runner) readSurface(ctx context.Context, surface Surface, deadline time.Time, threshold float64) (SurfaceReport, []Mover) {
-	line := SurfaceReport{Surface: surface.String(), Status: "ok"}
-	var rows []map[string]any
-	for page := 0; ; page++ {
-		if page == maxPages {
-			line.Status, line.Error = "error", "page_limit"
-			break
+// surfaceRead is one surface's pages so far.
+type surfaceRead struct {
+	surface Surface
+	rows    []map[string]any
+	pages   int
+	more    bool
+	err     string
+}
+
+// readSurfaces reads the first page of every surface before any
+// continuation page, then the continuations one page per surface per round,
+// so a slow or long surface early in the order cannot starve the others of
+// the pass deadline. A surface whose next page cannot be read keeps the rows
+// it has and is an error, which holds quiet demotions on its venue.
+func (r *Runner) readSurfaces(ctx context.Context, surfaces []Surface, deadline time.Time) []*surfaceRead {
+	reads := make([]*surfaceRead, len(surfaces))
+	for i, surface := range surfaces {
+		reads[i] = &surfaceRead{surface: surface, more: true}
+	}
+	for page := 0; page < maxPages; page++ {
+		progressed := false
+		for _, read := range reads {
+			if !read.more || read.err != "" {
+				continue
+			}
+			result := r.read(ctx, read.surface, page > 0, deadline)
+			if result.Err != nil {
+				read.err = errorClass(result.Err)
+				continue
+			}
+			progressed = true
+			read.pages++
+			read.rows = append(read.rows, result.Rows...)
+			read.more = result.More
 		}
-		result := r.read(ctx, surface, page > 0, deadline)
-		if result.Err != nil {
-			line.Status, line.Error = "error", errorClass(result.Err)
-			break
-		}
-		line.Pages++
-		rows = append(rows, result.Rows...)
-		if !result.More {
+		if !progressed {
 			break
 		}
 	}
-	parsed, skipped := ParseRows(surface, rows)
-	line.Rows, line.Skipped = len(rows), skipped
-	if line.Status == "ok" && len(rows) == 0 {
+	for _, read := range reads {
+		if read.err == "" && read.more {
+			read.err = "page_limit"
+		}
+	}
+	return reads
+}
+
+// finish turns a surface's pages into its pass line and movers.
+func (read *surfaceRead) finish(threshold float64) (SurfaceReport, []Mover) {
+	line := SurfaceReport{Surface: read.surface.String(), Status: "ok", Pages: read.pages}
+	if read.err != "" {
+		line.Status, line.Error = "error", read.err
+	}
+	parsed, skipped := ParseRows(read.surface, read.rows)
+	line.Rows, line.Skipped = len(read.rows), skipped
+	if line.Status == "ok" && len(read.rows) == 0 {
 		line.Status = "empty"
 	}
 	if n := len(parsed); n > 0 && line.Status == "ok" {
 		last := parsed[n-1]
 		crosses := func(change float64) bool {
-			return (surface.Direction == Up && change >= threshold) || (surface.Direction == Down && change <= -threshold)
+			return (read.surface.Direction == Up && change >= threshold) || (read.surface.Direction == Down && change <= -threshold)
 		}
 		line.Saturated = crosses(last.ChangePrev) || (last.HasOpen && crosses(last.ChangeOpen))
 	}
@@ -256,29 +291,25 @@ func (r *Runner) record(events []Event, report *PassReport) error {
 	}
 	for _, event := range events {
 		if event.Kind == KindPromote {
-			r.unrecorded[event.Symbol] = true
+			r.unrecorded[event.Symbol] = event.gen
 		}
 	}
 	r.pending = append(r.pending, events...)
-	encoder := json.NewEncoder(r.cfg.Records)
 	var err error
 	written := 0
 	for _, event := range r.pending {
-		if err = encoder.Encode(event); err != nil {
+		if err = r.appendLine(event); err != nil {
 			break
 		}
-		if event.Kind == KindPromote {
+		if event.Kind == KindPromote && r.unrecorded[event.Symbol] == event.gen {
 			delete(r.unrecorded, event.Symbol)
 		}
 		written++
 	}
 	r.pending = r.pending[written:]
 	if over := len(r.pending) - maxPending; over > 0 {
-		for _, dropped := range r.pending[:over] {
-			if dropped.Kind == KindPromote {
-				delete(r.unrecorded, dropped.Symbol)
-			}
-		}
+		// The dropped events' promotions stay in unrecorded: unpublished
+		// until a later promotion of the symbol is recorded.
 		r.pending = r.pending[over:]
 		report.DroppedRecords = over
 	}
@@ -286,13 +317,21 @@ func (r *Runner) record(events []Event, report *PassReport) error {
 	return err
 }
 
-// publishable is the promoted set without promotions whose record is not
-// written yet.
+func (r *Runner) appendLine(v any) error {
+	line, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return r.cfg.Records.Append(append(line, '\n'))
+}
+
+// publishable is the promoted set without promotions whose own promote
+// record is not written.
 func (r *Runner) publishable() []Promoted {
 	active := r.promoter.Active()
 	out := active[:0]
 	for _, p := range active {
-		if !r.unrecorded[p.Symbol] {
+		if gen, unrecorded := r.unrecorded[p.Symbol]; !unrecorded || gen != p.gen {
 			out = append(out, p)
 		}
 	}

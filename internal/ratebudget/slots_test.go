@@ -191,3 +191,28 @@ func TestSlotBudgetEdgeCases(t *testing.T) {
 		t.Fatalf("empty id error = %v, want ErrConfig", err)
 	}
 }
+
+func TestAdmitLeavingKeepsRoomAndNeverDemotes(t *testing.T) {
+	s, _ := ratebudget.NewSlots(4)
+	s.Admit("low", -5)
+	keep := []string{"q1", "q2"}
+	if err := s.AdmitLeaving("d1", -2, keep); err != nil {
+		t.Fatalf("first admission: %v", err)
+	}
+	if err := s.AdmitLeaving("d2", -2, keep); ratebudget.CodeOf(err) != ratebudget.CodeBudgetCut {
+		t.Fatalf("admission into kept room: %v", err)
+	}
+	if _, err := s.Admit("q1", 1); err != nil {
+		t.Fatal(err)
+	}
+	// q1 is held now; only q2 needs room, and the budget is full but for it.
+	if err := s.AdmitLeaving("d2", -2, keep); ratebudget.CodeOf(err) != ratebudget.CodeBudgetCut {
+		t.Fatalf("admission into q2's room: %v", err)
+	}
+	if len(s.Held()) != 3 {
+		t.Fatalf("held %v", s.Held())
+	}
+	if err := s.AdmitLeaving("d1", -3, keep); err != nil {
+		t.Fatalf("re-admitting a held id: %v", err)
+	}
+}

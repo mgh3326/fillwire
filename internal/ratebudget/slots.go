@@ -116,6 +116,35 @@ func (s *Slots) Release(id string) bool {
 	return true
 }
 
+// AdmitLeaving gives id a free slot only if, after it, the budget still has
+// a free slot for every id in keep that is not held yet. It never demotes
+// anything. The check and the admission happen under the budget lock, so a
+// concurrent admission of a kept id cannot be overtaken. Admitting an id
+// already held updates its priority.
+func (s *Slots) AdmitLeaving(id string, priority int, keep []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" {
+		return configf("slot id must not be empty")
+	}
+	if e, ok := s.entries[id]; ok {
+		e.priority = priority
+		s.entries[id] = e
+		return nil
+	}
+	missing := 0
+	for _, k := range keep {
+		if _, held := s.entries[k]; !held && k != id {
+			missing++
+		}
+	}
+	if s.capacity-len(s.entries)-1 < missing {
+		return &Refusal{Code: CodeBudgetCut}
+	}
+	s.entries[id] = slotEntry{priority: priority}
+	return nil
+}
+
 // Free returns the number of unoccupied slots.
 func (s *Slots) Free() int {
 	s.mu.Lock()

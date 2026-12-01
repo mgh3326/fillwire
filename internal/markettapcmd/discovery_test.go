@@ -180,3 +180,45 @@ func TestKRDiscoveryPathsMustNotCollide(t *testing.T) {
 		}
 	}
 }
+
+// r4748055789 / r4748063294 / r4748055796: a hard link to an input, a
+// dangling symlink onto the other discovery path, and a NaN threshold are
+// refused before anything is opened.
+func TestKRDiscoveryRefusesAliasesAndNaN(t *testing.T) {
+	f := newKRFixture(t, `{}`)
+	targets := filepath.Join(f.dir, "targets.json")
+	body := `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
+	writeFile(t, targets, body)
+	hard := filepath.Join(t.TempDir(), "records.jsonl")
+	if err := os.Link(targets, hard); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state.json")
+	dangling := filepath.Join(dir, "records.jsonl")
+	if err := os.Symlink("state.json", dangling); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(f.dir, "d.jsonl")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"hard link to targets", []string{"-kr-discovery-out", hard}, "-kr-discovery-out and -targets"},
+		{"dangling symlink onto state", []string{"-kr-discovery-out", dangling, "-kr-discovery-state", state}, "-kr-discovery-out and -kr-discovery-state"},
+		{"NaN threshold", []string{"-kr-discovery-out", out, "-kr-discovery-threshold", "NaN"}, "-kr-discovery-threshold"},
+		{"NaN threshold with state", []string{"-kr-discovery-out", out, "-kr-discovery-state", filepath.Join(f.dir, "s.json"), "-kr-discovery-threshold", "NaN"}, "-kr-discovery-threshold"},
+	} {
+		code, _, stderr := f.run(t, append([]string{"-targets", targets, "-kr-writer", "dry", "-kr-discovery"}, tc.args...)...)
+		if code != ExitConfiguration || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%s: exit %d stderr %q, want 78 and %q", tc.name, code, stderr, tc.want)
+		}
+	}
+	if data, _ := os.ReadFile(targets); string(data) != body {
+		t.Fatalf("targets changed: %q", data)
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatalf("state target created through the dangling link: %v", err)
+	}
+}

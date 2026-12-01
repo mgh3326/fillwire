@@ -204,22 +204,12 @@ type sessionBudget struct {
 	quoteSlots []string
 }
 
-// quoteHeadroom is the number of quote slots configured but not held now.
-func (b *sessionBudget) quoteHeadroom() int {
-	if b == nil || b.slots == nil || len(b.quoteSlots) == 0 {
-		return 0
+// quoteKeep returns the quote lane's slot ids, for the tape's Keep.
+func (b *sessionBudget) quoteKeep() []string {
+	if b == nil {
+		return nil
 	}
-	held := map[string]bool{}
-	for _, h := range b.slots.Held() {
-		held[h.ID] = true
-	}
-	missing := 0
-	for _, id := range b.quoteSlots {
-		if !held[id] {
-			missing++
-		}
-	}
-	return missing
+	return b.quoteSlots
 }
 
 // sharedSessionBudget builds the budget the tape module and the other KIS
@@ -436,7 +426,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		Buffer:     settings.buffer,
 		Logger:     logger,
 		Discovered: discoveredTargets(settings.discoveryFile),
-		Headroom:   budget.quoteHeadroom,
+		Keep:       budget.quoteKeep,
 	})
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)

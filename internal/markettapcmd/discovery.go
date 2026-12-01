@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,7 +36,8 @@ func validateDiscoveryOptions(opts *options, krOn bool) ([]krdiscovery.Band, err
 	if err := checkDiscoveryPaths(opts); err != nil {
 		return nil, err
 	}
-	if opts.krDiscoveryThreshold <= 0 || opts.krDiscoveryThreshold >= 30 {
+	// NaN fails every comparison, so it is refused by name.
+	if math.IsNaN(opts.krDiscoveryThreshold) || opts.krDiscoveryThreshold <= 0 || opts.krDiscoveryThreshold >= 30 {
 		return nil, errors.New("-kr-discovery-threshold must be above 0 and below 30 (percent)")
 	}
 	if opts.krDiscoveryQuiet <= 0 {
@@ -59,9 +61,16 @@ func checkDiscoveryPaths(opts *options) error {
 	}
 	mine := []struct{ flag, path string }{{"-kr-discovery-out", opts.krDiscoveryOut}, {"-kr-discovery-state", opts.krDiscoveryState}}
 	canonical := map[string]string{}
+	identity := map[string]os.FileInfo{}
 	for _, entry := range append(others, mine...) {
-		if entry.path != "" {
-			canonical[entry.flag] = canonicalPath(entry.path)
+		if entry.path == "" {
+			continue
+		}
+		canonical[entry.flag] = canonicalPath(entry.path)
+		// An existing file is also compared by identity, which catches hard
+		// links that no path comparison can.
+		if info, err := os.Stat(canonical[entry.flag]); err == nil {
+			identity[entry.flag] = info
 		}
 	}
 	for i, own := range mine {
@@ -69,7 +78,14 @@ func checkDiscoveryPaths(opts *options) error {
 			continue
 		}
 		for _, other := range append(others, mine[i+1:]...) {
-			if other.path != "" && canonical[own.flag] == canonical[other.flag] {
+			if other.path == "" {
+				continue
+			}
+			same := canonical[own.flag] == canonical[other.flag]
+			if a, b := identity[own.flag], identity[other.flag]; a != nil && b != nil && os.SameFile(a, b) {
+				same = true
+			}
+			if same {
 				return fmt.Errorf("%s and %s must be different files", own.flag, other.flag)
 			}
 		}
@@ -77,18 +93,31 @@ func checkDiscoveryPaths(opts *options) error {
 	return nil
 }
 
-// canonicalPath is path made absolute with every symlink resolved: the
-// whole path when it exists, else its directory (a file not created yet).
+// canonicalPath is path made absolute with every symlink resolved,
+// including a terminal symlink whose target does not exist yet (opening it
+// would create that target): the directory part is resolved by
+// EvalSymlinks, then the final name is followed link by link.
 func canonicalPath(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return filepath.Clean(path)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved
-	}
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Join(dir, filepath.Base(abs))
+	for range 40 {
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			abs = filepath.Join(dir, filepath.Base(abs))
+		}
+		info, err := os.Lstat(abs)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return abs
+		}
+		target, err := os.Readlink(abs)
+		if err != nil {
+			return abs
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(abs), target)
+		}
+		abs = filepath.Clean(target)
 	}
 	return abs
 }
@@ -133,6 +162,11 @@ func newDiscovery(opts *options, bands []krdiscovery.Band, limiter *ratebudget.L
 			return nil, nil, errors.New("-kr-discovery-state is not writable")
 		}
 	}
+	sink, err := krdiscovery.NewFileSink(records)
+	if err != nil {
+		records.Close()
+		return nil, nil, errors.New("-kr-discovery-out is not readable for its size")
+	}
 	runner, err := krdiscovery.NewRunner(krdiscovery.RunnerConfig{
 		Fetcher: &krdiscovery.RankClient{
 			Token: tokens, Reject: reject, AppKey: client.AppKey, AppSecret: client.AppSecret, Host: client.Host,
@@ -142,7 +176,7 @@ func newDiscovery(opts *options, bands []krdiscovery.Band, limiter *ratebudget.L
 		Calendar:  calendar,
 		Bands:     bands,
 		Rule:      krdiscovery.Config{Threshold: opts.krDiscoveryThreshold, QuietAfter: opts.krDiscoveryQuiet, Max: opts.krDiscoveryMax},
-		Records:   records,
+		Records:   sink,
 		StatePath: opts.krDiscoveryState,
 	})
 	if err != nil {

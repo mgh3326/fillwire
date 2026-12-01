@@ -112,13 +112,14 @@ type failingWriter struct {
 	data strings.Builder
 }
 
-func (w *failingWriter) Write(p []byte) (int, error) {
+func (w *failingWriter) Append(p []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fail {
-		return 0, errors.New("disk full")
+		return errors.New("disk full")
 	}
-	return w.data.Write(p)
+	w.data.Write(p)
+	return nil
 }
 
 func activeSymbols(r *Runner) string {

@@ -67,6 +67,9 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 	// allowed is how many discovered registrations fit: the ones held now
 	// plus the free slots, minus the headroom other lanes still need. The
 	// strongest movers keep their registrations; the rest are let go.
+	// This plan only decides what to give back; every new admission is
+	// checked again atomically by AdmitLeaving. Slots of failed removals
+	// are charged and not counted as reusable.
 	l.mu.Lock()
 	held := 0
 	for _, reg := range l.regs {
@@ -74,12 +77,8 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 			held++
 		}
 	}
-	held += len(l.unsubPending)
 	l.mu.Unlock()
-	allowed := held + l.cfg.Slots.Free()
-	if l.cfg.Headroom != nil {
-		allowed -= l.cfg.Headroom()
-	}
+	allowed := held + l.cfg.Slots.Free() - l.keepMissing()
 	var desired []wanted
 	want := map[regKey]bool{}
 	symbols := 0
@@ -98,7 +97,7 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 		}
 	}
 
-	l.retryUnsubscribes(ctx, session, want)
+	l.settleUnsubscribes(ctx, session, want)
 
 	l.mu.Lock()
 	var drop []*registration
@@ -146,8 +145,9 @@ func (l *Lane) applyDiscovered(ctx context.Context, session Session) {
 }
 
 // unsubscribeDiscovered removes a discovered registration from the wire and
-// releases its slot. A failed unsubscribe keeps the slot charged (the
-// broker may still hold the registration) and is retried next minute.
+// releases its slot. The session drops the lane's reference even when the
+// unsubscribe fails, but the broker may still hold the registration, so a
+// failure keeps the slot charged and is retried with UnsubscribeUnheld.
 func (l *Lane) unsubscribeDiscovered(ctx context.Context, session Session, reg *registration) {
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
 	err := session.Unsubscribe(callCtx, reg.tr, reg.key)
@@ -156,36 +156,57 @@ func (l *Lane) unsubscribeDiscovered(ctx context.Context, session Session, reg *
 		l.mu.Lock()
 		l.unsubPending[regKey{reg.tr, reg.key}] = reg
 		l.mu.Unlock()
-		l.log().Warn("KIS 기록 발굴 구독 해제 실패, 다음 분에 다시 시도합니다", "tr", reg.tr, "key", reg.key, "reason", err.Error())
+		l.log().Warn("KIS 기록 발굴 구독 해제 실패, 다음 분에 다시 정리합니다", "tr", reg.tr, "key", reg.key, "reason", err.Error())
 		return
 	}
 	l.cfg.Slots.Release(slotID(reg.tr, reg.key))
 }
 
-// retryUnsubscribes settles the registrations whose unsubscribe failed. One
-// that is wanted again is taken back as it is (the wire registration is
-// still live) when its slot can be held; the others are unsubscribed again.
-func (l *Lane) retryUnsubscribes(ctx context.Context, session Session, want map[regKey]bool) {
+// settleUnsubscribes handles the registrations whose unsubscribe failed. A
+// pair wanted again leaves the list with its slot still charged; the
+// admission pass subscribes it again, which takes a real session
+// reference. The others are cleaned up with UnsubscribeUnheld, which never
+// reaches the wire while another lane holds the pair, and their slots are
+// released once it succeeds.
+func (l *Lane) settleUnsubscribes(ctx context.Context, session Session, want map[regKey]bool) {
 	l.mu.Lock()
 	pending := make([]*registration, 0, len(l.unsubPending))
 	for k, reg := range l.unsubPending {
+		if want[k] {
+			delete(l.unsubPending, k)
+			continue
+		}
 		pending = append(pending, reg)
-		delete(l.unsubPending, k)
 	}
 	l.mu.Unlock()
 	for _, reg := range pending {
-		key := regKey{reg.tr, reg.key}
-		if want[key] {
-			if _, err := l.cfg.Slots.Admit(slotID(reg.tr, reg.key), DiscoveredPriority); err == nil {
-				l.mu.Lock()
-				l.regs[key] = reg
-				if stat := l.stats[statKey(reg.tr, reg.key)]; stat != nil {
-					stat.subscribed = true
-				}
-				l.mu.Unlock()
-				continue
-			}
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+		err := session.UnsubscribeUnheld(callCtx, reg.tr, reg.key)
+		cancel()
+		if err != nil {
+			continue
 		}
-		l.unsubscribeDiscovered(ctx, session, reg)
+		l.mu.Lock()
+		delete(l.unsubPending, regKey{reg.tr, reg.key})
+		l.mu.Unlock()
+		l.cfg.Slots.Release(slotID(reg.tr, reg.key))
 	}
+}
+
+// keepMissing is the number of Keep slot ids not held now.
+func (l *Lane) keepMissing() int {
+	if l.cfg.Keep == nil {
+		return 0
+	}
+	held := map[string]bool{}
+	for _, h := range l.cfg.Slots.Held() {
+		held[h.ID] = true
+	}
+	missing := 0
+	for _, id := range l.cfg.Keep() {
+		if !held[id] {
+			missing++
+		}
+	}
+	return missing
 }

@@ -50,6 +50,9 @@ type Promoted struct {
 	// Strength is the larger absolute change (percent) of the last crossing;
 	// consumers admit the strongest first.
 	Strength float64 `json:"strength"`
+	// gen identifies this promotion: its promote event carries the same
+	// value, so a record writer can tell two promotions of one symbol apart.
+	gen uint64
 }
 
 // Event kinds and reasons written to the records.
@@ -93,6 +96,8 @@ type Event struct {
 	PromotedAt   *time.Time `json:"promoted_at,omitempty"`
 	LastCross    *time.Time `json:"last_cross,omitempty"`
 	QuietMinutes int        `json:"quiet_minutes,omitempty"`
+	// gen is the promotion this event belongs to (not recorded).
+	gen uint64
 }
 
 // Promoter is the promotion state machine. It is not safe for concurrent
@@ -106,6 +111,8 @@ type Promoter struct {
 	// seen is, per symbol, every venue whose ranking listed it today: the
 	// reads that can show whether it is still moving.
 	seen map[string]map[Venue]bool
+	// gens numbers promotions.
+	gens uint64
 }
 
 // NewPromoter builds an empty promoter.
@@ -188,8 +195,11 @@ func (p *Promoter) Observe(now time.Time, w Window, movers []Mover, failed map[V
 			continue
 		}
 		delete(p.capped, symbol)
-		p.active[symbol] = &Promoted{Symbol: symbol, Name: c.mover.Name, PromotedAt: now, LastCross: now, Strength: round2(c.strength)}
-		events = append(events, p.crossEvent(now, window, KindPromote, c))
+		p.gens++
+		p.active[symbol] = &Promoted{Symbol: symbol, Name: c.mover.Name, PromotedAt: now, LastCross: now, Strength: round2(c.strength), gen: p.gens}
+		event := p.crossEvent(now, window, KindPromote, c)
+		event.gen = p.gens
+		events = append(events, event)
 	}
 	for symbol, entry := range p.active {
 		entry.NXT = entry.NXT || p.nxt[symbol]
@@ -262,6 +272,7 @@ func (p *Promoter) demote(now time.Time, symbol, reason string) Event {
 	return Event{
 		Kind: KindDemote, At: now.UTC(), Symbol: symbol, Name: entry.Name, Reason: reason,
 		PromotedAt: &promoted, LastCross: &last, QuietMinutes: int(now.Sub(entry.LastCross) / time.Minute),
+		gen: entry.gen,
 	}
 }
 

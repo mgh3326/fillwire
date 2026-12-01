@@ -104,11 +104,12 @@ type Config struct {
 	// attached and subscribes the movers at DiscoveredPriority
 	// (discovery.go). An error drops every discovered registration.
 	Discovered func() ([]Target, error)
-	// Headroom, when set, is the number of free slots discovered movers
-	// must leave for other lanes that admit only into free capacity (the
-	// [kis_quotes] promotions not yet held). Discovery never takes them and
-	// gives back slots when the headroom grows.
-	Headroom func() int
+	// Keep, when set, lists the slot ids of another lane that admits only
+	// into free capacity (the [kis_quotes] promotions). A discovered
+	// registration is admitted only while a free slot stays for each of
+	// them not held yet (ratebudget AdmitLeaving, under the budget lock),
+	// and discovery gives back slots when that room shrinks.
+	Keep func() []string
 }
 
 // SymbolStats is the per-symbol health view.
@@ -218,9 +219,10 @@ type Lane struct {
 	// discoveryErr is the last promoted-set read error, logged once.
 	discoveredSymbols int
 	discoveryErr      string
-	// unsubPending are discovered registrations whose unsubscribe failed:
-	// their slots stay charged and applyDiscovered retries them (or takes
-	// them back if the symbol is promoted again).
+	// unsubPending are discovered registrations whose unsubscribe failed.
+	// The session dropped the lane's reference anyway, but the broker may
+	// still hold the registration, so the slot stays charged until an
+	// UnsubscribeUnheld succeeds (applyDiscovered and Close retry it).
 	unsubPending map[regKey]*registration
 	closed       bool
 	queue        chan writeItem
@@ -381,7 +383,11 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 // the registration's lines.
 func (l *Lane) subscribeAt(ctx context.Context, session Session, t Target, tr, key string, priority int, origin string) error {
 	id := slotID(tr, key)
-	if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
+	if origin == OriginDiscovery && l.cfg.Keep != nil {
+		if err := l.cfg.Slots.AdmitLeaving(id, priority, l.cfg.Keep()); err != nil {
+			return err
+		}
+	} else if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
 		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
@@ -935,11 +941,9 @@ func (l *Lane) Close() {
 		seen[[2]string{reg.tr, reg.key}] = true
 		removals = append(removals, removal{reg.tr, reg.key, slotID(reg.tr, reg.key)})
 	}
+	pending := make([]*registration, 0, len(l.unsubPending))
 	for _, reg := range l.unsubPending {
-		if !seen[[2]string{reg.tr, reg.key}] {
-			seen[[2]string{reg.tr, reg.key}] = true
-			removals = append(removals, removal{reg.tr, reg.key, slotID(reg.tr, reg.key)})
-		}
+		pending = append(pending, reg)
 	}
 	l.unsubPending = make(map[regKey]*registration)
 	l.regs = make(map[regKey]*registration)
@@ -951,6 +955,15 @@ func (l *Lane) Close() {
 	}
 	ctx, stop := context.WithTimeout(context.Background(), subscribeTimeout)
 	defer stop()
+	for _, reg := range pending {
+		// The lane holds no session reference for these: clean up only a
+		// pair no other lane holds.
+		if err := session.UnsubscribeUnheld(ctx, reg.tr, reg.key); err != nil {
+			l.log().Warn("KIS 기록 발굴 구독 정리 실패", "tr", reg.tr, "key", reg.key, "reason", err.Error())
+			continue
+		}
+		l.cfg.Slots.Release(slotID(reg.tr, reg.key))
+	}
 	for _, r := range removals {
 		if err := session.Unsubscribe(ctx, r.tr, r.key); err != nil {
 			l.log().Warn("KIS 기록 구독 해제 실패", "tr", r.tr, "key", r.key, "reason", err.Error())
