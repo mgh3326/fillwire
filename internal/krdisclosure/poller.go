@@ -30,9 +30,19 @@ type filingSource interface {
 	corpDay(ctx context.Context, day time.Time, corpCode string) ([]map[string]any, error)
 }
 
+// callBudget reserves one keyed HTTP attempt against the KST-day allowance and
+// returns the day's count after the reservation.
+type callBudget interface {
+	reserve(now time.Time) (int, error)
+}
+
+// pendingReceipt is a new receipt not yet stored. Once an official response
+// carries it, event holds the row normalized at that first response, and the
+// receipt stays queued until the store accepts or already holds it.
 type pendingReceipt struct {
 	Receipt
 	misses int
+	event  *Event
 }
 
 // poller is the minute loop's state for one KST day.
@@ -42,18 +52,20 @@ type poller struct {
 	out      sink
 	logger   *slog.Logger
 	now      func() time.Time
+	budget   callBudget
 
 	// startCutoff skips receipts timed before process start minus the backlog
 	// window: the auto_trader daily run owns those.
-	startCutoff     time.Time
-	corpCallsCycle  int // filer lookups per cycle
-	maxMisses       int // cycles a receipt may be absent from the official list
-	dailyCallBudget int
+	startCutoff    time.Time
+	corpCallsCycle int // filer lookups per cycle
+	maxMisses      int // cycles a receipt may be absent from the official list
 
-	day     time.Time
-	done    map[string]bool
-	pending map[string]*pendingReceipt
-	calls   int
+	day         time.Time
+	done        map[string]bool
+	pending     map[string]*pendingReceipt
+	calls       int            // the budget's count after this process's last reservation
+	cycleNo     int            // cycles run today
+	corpTriedAt map[string]int // cycle of each filer's last lookup attempt
 }
 
 // cycleSummary is the per-cycle log record.
@@ -71,6 +83,7 @@ type cycleSummary struct {
 	GaveUp        int            `json:"not_in_official_list"`
 	Unparseable   int            `json:"unparseable"`
 	Pending       int            `json:"pending"`
+	Unwritten     int            `json:"awaiting_store"`
 	ListCalls     int            `json:"list_calls_today"`
 	Failures      map[string]int `json:"failures,omitempty"`
 }
@@ -90,14 +103,20 @@ func (s *cycleSummary) fail(err error) {
 }
 
 func (p *poller) spend() error {
-	if p.calls >= p.dailyCallBudget {
-		return errBudget
+	n, err := p.budget.reserve(p.now())
+	if err != nil {
+		return err
 	}
-	p.calls++
+	p.calls = n
 	return nil
 }
 
 func (p *poller) known(no string) bool { return p.done[no] || p.pending[no] != nil }
+
+func (p *poller) finish(no string) {
+	delete(p.pending, no)
+	p.done[no] = true
+}
 
 // cycle runs one read: discover new receipts, look up their official rows and
 // write each once. Provider and store failures are counted and retried next
@@ -107,9 +126,18 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, kst)
 	if !day.Equal(p.day) {
 		p.day, p.done, p.pending, p.calls = day, map[string]bool{}, map[string]*pendingReceipt{}, 0
+		p.cycleNo, p.corpTriedAt = 0, map[string]int{}
 	}
+	p.cycleNo++
 	sum = cycleSummary{Day: day.Format("2006-01-02")}
-	defer func() { sum.Pending, sum.ListCalls = len(p.pending), p.calls }()
+	defer func() {
+		sum.Pending, sum.ListCalls = len(p.pending), p.calls
+		for _, pr := range p.pending {
+			if pr.event != nil {
+				sum.Unwritten++
+			}
+		}
+	}()
 
 	scraped, err := p.receipts.readNewest(ctx, day, p.known)
 	if err != nil {
@@ -143,22 +171,31 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 		return sum, nil
 	}
 
-	if stored, err := p.out.existing(ctx, p.pendingNumbers()); err != nil {
+	stored, err := p.out.existing(ctx, p.pendingNumbers())
+	if err != nil {
 		if ctx.Err() != nil {
 			return sum, ctx.Err()
 		}
 		sum.fail(err)
 		return sum, nil
-	} else {
-		for no := range stored {
-			if p.pending[no] != nil {
-				delete(p.pending, no)
-				p.done[no] = true
-				sum.AlreadyStored++
+	}
+	for no := range stored {
+		if p.pending[no] != nil {
+			p.finish(no)
+			sum.AlreadyStored++
+		}
+	}
+
+	// Rows an official response already returned are retried as they were
+	// first normalized: the first response time stays first_received_at.
+	for _, pr := range p.pendingNewestFirst() {
+		if pr.event != nil {
+			if err := p.store(ctx, pr, &sum); err != nil {
+				return sum, err
 			}
 		}
 	}
-	if len(p.pending) == 0 {
+	if len(p.lookups()) == 0 {
 		return sum, nil
 	}
 
@@ -174,23 +211,25 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 		return sum, err
 	}
 
-	// Receipts not on the day's first page: look up each filer, newest first.
-	calls := 0
-	tried := map[string]bool{}
+	// Receipts not on the day's first page: look up their filers. Filers not
+	// tried for longest go first, newest receipt first among equals, so a filer
+	// whose lookup keeps failing cannot hold the whole queue.
+	var corps []string
+	seenCorp := map[string]bool{}
+	for _, pr := range p.lookups() {
+		if pr.CorpCode != "" && !seenCorp[pr.CorpCode] {
+			seenCorp[pr.CorpCode] = true
+			corps = append(corps, pr.CorpCode)
+		}
+	}
+	sort.SliceStable(corps, func(i, j int) bool { return p.corpTriedAt[corps[i]] < p.corpTriedAt[corps[j]] })
 	read := map[string]bool{}
-	for _, pr := range p.pendingNewestFirst() {
-		if p.pending[pr.No] == nil {
-			continue
-		}
-		if pr.CorpCode == "" || tried[pr.CorpCode] {
-			continue
-		}
-		if calls >= p.corpCallsCycle {
+	for i, corp := range corps {
+		if i >= p.corpCallsCycle {
 			break
 		}
-		calls++
-		tried[pr.CorpCode] = true
-		rows, err := p.filings.corpDay(ctx, day, pr.CorpCode)
+		p.corpTriedAt[corp] = p.cycleNo
+		rows, err := p.filings.corpDay(ctx, day, corp)
 		if err != nil {
 			if ctx.Err() != nil {
 				return sum, ctx.Err()
@@ -201,22 +240,22 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 			}
 			continue
 		}
-		read[pr.CorpCode] = true
+		read[corp] = true
 		if err := p.emitRows(ctx, day, rows, p.now(), &sum); err != nil {
 			return sum, err
 		}
 	}
-	// A receipt whose filer list was read and does not hold it (or that has no
-	// filer code) counts a miss; DART can list a filing on dsac001 before
-	// list.json carries it.
-	for _, pr := range p.pendingNewestFirst() {
+	// A miss is a receipt absent from a successful official read of its filer
+	// (or with no filer code, absent from the day page). DART can list a
+	// filing on dsac001 before list.json carries it, so it is not dropped at
+	// once. A receipt an official response returned is never a miss.
+	for _, pr := range p.lookups() {
 		if pr.CorpCode != "" && !read[pr.CorpCode] {
 			continue
 		}
 		pr.misses++
 		if pr.misses >= p.maxMisses {
-			delete(p.pending, pr.No)
-			p.done[pr.No] = true
+			p.finish(pr.No)
 			sum.GaveUp++
 			p.logger.Warn("DART receipt not in the official list", "rcept_no", pr.No)
 		}
@@ -224,44 +263,65 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 	return sum, nil
 }
 
-// emitRows writes every pending receipt found in rows, with its scraped time.
+// lookups are the pending receipts no official response has returned yet,
+// newest first.
+func (p *poller) lookups() []*pendingReceipt {
+	var out []*pendingReceipt
+	for _, pr := range p.pendingNewestFirst() {
+		if pr.event == nil {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+// emitRows normalizes every pending receipt found in rows once, at this
+// response, and stores it.
 func (p *poller) emitRows(ctx context.Context, day time.Time, rows []map[string]any, receivedAt time.Time, sum *cycleSummary) error {
 	for _, row := range rows {
 		no := field(row, "rcept_no")
 		pr := p.pending[no]
-		if pr == nil {
+		if pr == nil || pr.event != nil {
 			continue
 		}
 		joined, _ := joinReceiptTime(row, day, pr.Time)
 		ev, err := normalize(joined, receivedAt)
 		if err != nil {
-			delete(p.pending, no)
-			p.done[no] = true
+			p.finish(no)
 			sum.Unparseable++
 			p.logger.Warn("unparseable DART list row", "rcept_no", no, "error", err.Error())
 			continue
 		}
-		inserted, err := p.out.write(ctx, ev)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			sum.fail(err)
-			p.logger.Warn("DART filing write failed; retrying next cycle", "rcept_no", no, "error", err.Error())
-			continue
+		pr.event = &ev
+		if err := p.store(ctx, pr, sum); err != nil {
+			return err
 		}
-		delete(p.pending, no)
-		p.done[no] = true
-		if inserted {
-			sum.Inserted++
-		} else {
-			sum.Present++
+	}
+	return nil
+}
+
+// store writes a normalized receipt. A failed write keeps it queued with its
+// event for the next cycle.
+func (p *poller) store(ctx context.Context, pr *pendingReceipt, sum *cycleSummary) error {
+	inserted, err := p.out.write(ctx, *pr.event)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if ev.Timed() {
-			sum.Timed++
-		} else {
-			sum.DateOnly++
-		}
+		sum.fail(err)
+		p.logger.Warn("DART filing write failed; retrying next cycle", "rcept_no", pr.No, "error", err.Error())
+		return nil
+	}
+	p.finish(pr.No)
+	if inserted {
+		sum.Inserted++
+	} else {
+		sum.Present++
+	}
+	if pr.event.Timed() {
+		sum.Timed++
+	} else {
+		sum.DateOnly++
 	}
 	return nil
 }

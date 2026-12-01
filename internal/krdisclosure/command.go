@@ -59,6 +59,7 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	corpCalls := flags.Int("corp-lookups", 10, "filer list.json lookups per cycle (1-50)")
 	misses := flags.Int("max-misses", 10, "cycles a receipt may be missing from the official list before it is dropped (1-60)")
 	daily := flags.Int("daily-calls", 3000, "OpenDART list.json HTTP attempts per KST day (1-10000)")
+	budgetFile := flags.String("budget-file", "", "file that keeps the KST-day attempt count across restarts and processes (required)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -82,6 +83,10 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	if !ok || (*mode == "shadow") != (*out != "") || *interval < 30*time.Second || *backlog < 0 ||
 		*corpCalls < 1 || *corpCalls > 50 || *misses < 1 || *misses > 60 || *daily < 1 || *daily > 10000 {
 		fmt.Fprintln(stderr, "kr-disclosures: shadow requires -out (and only shadow takes it); interval at least 30s; active HH:MM-HH:MM; backlog not negative; corp-lookups 1-50; max-misses 1-60; daily-calls 1-10000")
+		return 2
+	}
+	if *budgetFile == "" {
+		fmt.Fprintln(stderr, "kr-disclosures: -budget-file is required")
 		return 2
 	}
 	key := getenv(keyEnv)
@@ -127,14 +132,14 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	}
 
 	p := &poller{
-		receipts:        newReceiptReader(),
-		out:             target,
-		logger:          logger,
-		now:             time.Now,
-		startCutoff:     time.Now().Add(-*backlog),
-		corpCallsCycle:  *corpCalls,
-		maxMisses:       *misses,
-		dailyCallBudget: *daily,
+		receipts:       newReceiptReader(),
+		out:            target,
+		logger:         logger,
+		now:            time.Now,
+		budget:         newFileBudget(*budgetFile, key, *daily),
+		startCutoff:    time.Now().Add(-*backlog),
+		corpCallsCycle: *corpCalls,
+		maxMisses:      *misses,
 	}
 	p.filings = newListClient(key, p.spend)
 	if err := p.run(ctx, *interval, from, to); err != nil && !errors.Is(err, context.Canceled) {

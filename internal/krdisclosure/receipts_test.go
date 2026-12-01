@@ -2,9 +2,11 @@ package krdisclosure
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -153,5 +155,61 @@ func TestReadNewestHTTPFailureIsClosed(t *testing.T) {
 	_, err := rr.readNewest(context.Background(), day20261201, func(string) bool { return false })
 	if FailureCode(err) != codeHTTP5xx || hits.Load() != receiptPageAttempts {
 		t.Fatalf("err %v, hits %d", err, hits.Load())
+	}
+}
+
+// syntheticPage builds a dsac001-shaped page: a declared count and rows.
+func syntheticPage(declared int, receipts ...string) []byte {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<div><span id="txtCB">%d</span>건</div><table><tbody>`, declared)
+	for _, no := range receipts {
+		fmt.Fprintf(&b, `<tr><td>09:00</td><td><a href="javascript:openCorpInfoNew('00000001', 'winCorpInfo');">x</a></td><td><a href="/dsaf001/main.do?rcpNo=%s">r</a></td></tr>`, no)
+	}
+	b.WriteString(`</tbody></table>`)
+	return []byte(b.String())
+}
+
+// Page 1 declares 4 receipts (3..0). A filing arriving between page reads
+// shifts the offsets, so page 2 repeats page 1's last row. The repeat does not count toward the declared total and
+// the read continues to the receipt pushed onto page 3.
+func TestReadNewestCountsDistinctReceipts(t *testing.T) {
+	rr, hits := receiptServer(t, map[string][]byte{
+		"1": syntheticPage(4, "20261201000003", "20261201000002"),
+		"2": syntheticPage(5, "20261201000002", "20261201000001"),
+		"3": syntheticPage(5, "20261201000000"),
+	})
+	got, err := rr.readNewest(context.Background(), day20261201, func(string) bool { return false })
+	if err != nil || hits.Load() != 3 || got[len(got)-1].No != "20261201000000" {
+		t.Fatalf("rows %+v, hits %d, err %v", got, hits.Load(), err)
+	}
+}
+
+// A page with a table but no receipt rows before the declared count is
+// retried, then fails the read.
+func TestReadNewestRefusesARowlessPage(t *testing.T) {
+	rr, hits := receiptServer(t, map[string][]byte{
+		"1": syntheticPage(3, "20261201000003", "20261201000002"),
+		"2": syntheticPage(3),
+	})
+	_, err := rr.readNewest(context.Background(), day20261201, func(string) bool { return false })
+	if FailureCode(err) != codeBadResponse || hits.Load() != 1+receiptPageAttempts {
+		t.Fatalf("err %v, hits %d", err, hits.Load())
+	}
+	// A first page declaring zero rows is a day with no filings.
+	rr, _ = receiptServer(t, map[string][]byte{"1": syntheticPage(0)})
+	if got, err := rr.readNewest(context.Background(), day20261201, func(string) bool { return false }); err != nil || got != nil {
+		t.Fatalf("%v %v", got, err)
+	}
+}
+
+func TestReadNewestPageCeilingIsAFailure(t *testing.T) {
+	pages := map[string][]byte{}
+	for i := 1; i <= receiptCeilingPages; i++ {
+		pages[strconv.Itoa(i)] = syntheticPage(10000, fmt.Sprintf("202612010%05d", i))
+	}
+	rr, hits := receiptServer(t, pages)
+	got, err := rr.readNewest(context.Background(), day20261201, func(string) bool { return false })
+	if FailureCode(err) != codeBadResponse || got != nil || hits.Load() != receiptCeilingPages {
+		t.Fatalf("rows %d, err %v, hits %d", len(got), err, hits.Load())
 	}
 }

@@ -28,6 +28,7 @@ type fakeFilings struct {
 	headCalls int
 	corpCalls []string
 	corpErr   error
+	corpErrs  map[string]error
 }
 
 func (f *fakeFilings) dayHead(context.Context, time.Time) ([]map[string]any, error) {
@@ -39,6 +40,9 @@ func (f *fakeFilings) corpDay(_ context.Context, _ time.Time, corp string) ([]ma
 	f.corpCalls = append(f.corpCalls, corp)
 	if f.corpErr != nil {
 		return nil, f.corpErr
+	}
+	if err := f.corpErrs[corp]; err != nil {
+		return nil, err
 	}
 	return f.corps[corp], nil
 }
@@ -94,7 +98,7 @@ func newTestPoller(t *testing.T, receipts receiptSource, filings filingSource, o
 		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:            func() time.Time { return *now },
 		startCutoff:    time.Date(2026, 12, 1, 8, 30, 0, 0, kst),
-		corpCallsCycle: 10, maxMisses: 3, dailyCallBudget: 100,
+		corpCallsCycle: 10, maxMisses: 3, budget: &memBudget{limit: 100},
 	}
 }
 
@@ -183,20 +187,74 @@ func TestCycleSkipsReceiptsTheStoreHolds(t *testing.T) {
 	}
 }
 
+// A failed write keeps the row as first normalized: the retry needs no new
+// keyed call and first_received_at stays the first official response time.
 func TestCycleRetriesAFailedWrite(t *testing.T) {
 	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	first := now
 	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
 	out := &fakeSink{failN: 1}
 	p := newTestPoller(t, &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}}}, filings, out, &now)
 	sum, err := p.cycle(context.Background())
-	if err != nil || sum.Failures["store"] != 1 || len(out.written) != 0 || len(p.pending) != 1 {
+	if err != nil || sum.Failures["store"] != 1 || len(out.written) != 0 || len(p.pending) != 1 || sum.Unwritten != 1 {
 		t.Fatalf("summary %+v, err %v", sum, err)
 	}
 	now = now.Add(time.Minute)
-	later := now
 	sum, err = p.cycle(context.Background())
-	if err != nil || len(out.written) != 1 || !out.written[0].FirstReceivedAt.Equal(later) || sum.Inserted != 1 {
+	if err != nil || len(out.written) != 1 || !out.written[0].FirstReceivedAt.Equal(first) || sum.Inserted != 1 {
 		t.Fatalf("summary %+v, written %+v, err %v", sum, out.written, err)
+	}
+	if filings.headCalls != 1 {
+		t.Fatalf("keyed calls on retry: head %d", filings.headCalls)
+	}
+}
+
+// A row an official response returned is never counted as missing from the
+// official list, however long the store refuses it.
+func TestFailedWriteIsNeverAMiss(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 7, 0, 0, kst)
+	filings := &fakeFilings{corps: map[string][]map[string]any{"00126478": fixtureList(t, "list_corp_00126478_20261201.json")}}
+	out := &fakeSink{failN: 3}
+	p := newTestPoller(t, &fakeReceipts{rows: []Receipt{{"20261201800196", "09:06", "00126478"}}}, filings, out, &now)
+	p.maxMisses = 1
+	for i := 0; i < 4; i++ {
+		sum, err := p.cycle(context.Background())
+		if err != nil || sum.GaveUp != 0 {
+			t.Fatalf("cycle %d: summary %+v, err %v", i, sum, err)
+		}
+		now = now.Add(time.Minute)
+	}
+	if len(out.written) != 1 || out.written[0].SourceEventID != "20261201800196" || len(p.pending) != 0 {
+		t.Fatalf("written %+v, pending %d", out.written, len(p.pending))
+	}
+	if len(filings.corpCalls) != 1 {
+		t.Fatalf("filer looked up %d times", len(filings.corpCalls))
+	}
+}
+
+// A filer whose lookup keeps failing yields the per-cycle slot to the others.
+func TestFailingFilerDoesNotStarveOlderReceipts(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 10, 0, 0, kst)
+	filings := &fakeFilings{
+		corps:    map[string][]map[string]any{"00126478": fixtureList(t, "list_corp_00126478_20261201.json")},
+		corpErrs: map[string]error{"99999999": failure(codeHTTP4xx, "OpenDART status \"100\"")},
+	}
+	out := &fakeSink{}
+	p := newTestPoller(t, &fakeReceipts{rows: []Receipt{
+		{"20261201000999", "09:09", "99999999"},
+		{"20261201800196", "09:06", "00126478"},
+	}}, filings, out, &now)
+	p.corpCallsCycle, p.maxMisses = 1, 60
+	for i := 0; i < 2; i++ {
+		if _, err := p.cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(out.written) != 1 || out.written[0].SourceEventID != "20261201800196" {
+		t.Fatalf("written %+v, filer calls %v", out.written, filings.corpCalls)
+	}
+	if want := []string{"99999999", "00126478"}; len(filings.corpCalls) != 2 || filings.corpCalls[0] != want[0] || filings.corpCalls[1] != want[1] {
+		t.Fatalf("filer calls %v, want %v", filings.corpCalls, want)
 	}
 }
 
@@ -237,7 +295,7 @@ func TestDailyBudgetAndDayRollover(t *testing.T) {
 	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}, {"20261201000999", "08:42", "09999999"}}}
 	out := &fakeSink{}
 	p := newTestPoller(t, receipts, nil, out, &now)
-	p.dailyCallBudget = 2
+	p.budget = &memBudget{limit: 2}
 	lc := newListClient(testKey, p.spend)
 	lc.base, lc.sleep = srv.URL, func(context.Context, time.Duration) error { return nil }
 	p.filings = lc

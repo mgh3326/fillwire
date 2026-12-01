@@ -150,13 +150,17 @@ func (r *receiptReader) fetchPage(ctx context.Context, day time.Time, page int) 
 }
 
 // readNewest returns the day's receipts from the top of the list down to the
-// first page whose last row is already known (the list is newest first), or to
-// the server-declared row count. As in auto_trader hk 7434, an empty or
-// unreadable page before the declared count is retried and then fails the
-// read; it is never taken as the end of the list. An empty first page is a day
-// with no filings yet.
+// first page whose last row is already known (the list is newest first), or
+// until the distinct receipt numbers read reach the server-declared count.
+// Offsets shift while the list grows, so a row can repeat on the next page;
+// repeats never count toward the declared total. As in auto_trader hk 7434, an
+// empty, row-less or unreadable page before that count is retried and then
+// fails the read; it is never taken as the end of the list, and neither is the
+// page ceiling. A first page that is empty or declares zero rows is a day with
+// no filings yet.
 func (r *receiptReader) readNewest(ctx context.Context, day time.Time, known func(string) bool) ([]Receipt, error) {
 	var collected []Receipt
+	seen := map[string]bool{}
 	declared := -1
 	for page := 1; page <= receiptCeilingPages; page++ {
 		if page > 1 {
@@ -181,7 +185,15 @@ func (r *receiptReader) readNewest(ctx context.Context, day time.Time, known fun
 				lastErr = err
 				continue
 			}
-			if declared >= 0 && p.empty && len(collected) < declared {
+			want := declared
+			if page == 1 && !p.empty {
+				if !p.hasDeclared {
+					lastErr = failure(codeBadResponse, "receipt page did not declare a row count")
+					continue
+				}
+				want = p.declared
+			}
+			if page > 1 && p.empty || !p.empty && len(p.rows) == 0 && len(seen) < want {
 				lastErr = failure(codeBadResponse, "receipt list ended before its declared count")
 				continue
 			}
@@ -192,26 +204,20 @@ func (r *receiptReader) readNewest(ctx context.Context, day time.Time, known fun
 			return nil, lastErr
 		}
 		if page == 1 {
-			if parsed.empty {
+			if parsed.empty || parsed.declared == 0 {
 				return nil, nil
-			}
-			if !parsed.hasDeclared {
-				return nil, failure(codeBadResponse, "receipt page did not declare a row count")
 			}
 			declared = parsed.declared
 		}
-		if parsed.empty {
-			break
-		}
 		collected = append(collected, parsed.rows...)
-		if len(collected) >= declared || len(parsed.rows) == 0 {
-			break
+		for _, row := range parsed.rows {
+			seen[row.No] = true
 		}
-		if known(parsed.rows[len(parsed.rows)-1].No) {
-			break
+		if len(seen) >= declared || known(parsed.rows[len(parsed.rows)-1].No) {
+			return collected, nil
 		}
 	}
-	return collected, nil
+	return nil, failure(codeBadResponse, "receipt list exceeds the page ceiling before its declared count")
 }
 
 // receiptTimes keeps one HH:MM per receipt number. Occurrences that agree are

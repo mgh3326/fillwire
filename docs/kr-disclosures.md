@@ -16,9 +16,11 @@ auto_trader 규칙의 출발점은 origin/main `128fbad`입니다.
 
 1. **새 접수 찾기 (키 없음).** 공개 `dsac001/search.ax`(기간별 공시) 오늘 목록을 1쪽부터 읽습니다.
    이 목록은 최신순(2026-12-01 확인)이고, 행마다 접수번호·`HH:MM`·회사 고유번호가 있습니다. 어떤 쪽의
-   마지막 행이 이미 아는 접수번호이거나, 첫 쪽이 선언한 건수(`txtCB`)를 다 모으면 멈춥니다. 선언
-   건수 전에 빈 쪽이나 읽기 실패가 오면 그 쪽을 3번 시도하고, 그래도 안 되면 주기 실패로 둡니다.
-   목록 끝으로 읽지 않습니다(hk 7434). 쪽 사이 0.5초, 요청 시간 제한 15초, 상한 99쪽입니다.
+   마지막 행이 이미 아는 접수번호이거나, 서로 다른 접수번호가 첫 쪽이 선언한 건수(`txtCB`)에
+   이르면 멈춥니다. 읽는 사이 새 공시가 붙으면 쪽 경계가 밀려 같은 행이 다음 쪽에 다시 나오므로,
+   중복은 건수에 넣지 않습니다. 선언 건수 전에 빈 쪽·접수 행이 없는 쪽·읽기 실패가 오면 그 쪽을
+   3번 시도하고, 그래도 안 되면 주기 실패로 둡니다. 목록 끝으로 읽지 않습니다(hk 7434). 99쪽 상한에
+   닿았는데 끝나지 않았어도 주기 실패입니다. 쪽 사이 0.5초, 요청 시간 제한 15초입니다.
 2. **걸러내기.** 다른 날짜 접수번호(앞 8자리 ≠ 오늘)는 건너뜁니다. 07:30에 전날 접수가 보이는
    경우입니다. auto_trader는 같은 날짜의 공식 행에만 시각을 붙이고, 그 날 수집이 이 행을 맡습니다.
    시작 시각 − `-startup-backlog`(기본 1시간)보다 이른 접수도 건너뜁니다(daily 실행 몫). 같은
@@ -27,10 +29,15 @@ auto_trader 규칙의 출발점은 origin/main `128fbad`입니다.
    건드리지 않습니다. 접수번호가 식별자이기 때문입니다(hk 6408).
 4. **공식 행 찾기(키 사용).** OpenDART `list.json` 오늘 1쪽(`page_count=100`, `sort=date`,
    `sort_mth=desc`)을 한 번 읽습니다. 거기 없는 접수는 회사 고유번호(`corp_code`)로 오늘 목록을
-   읽습니다. 최신 접수 순이며 주기당 `-corp-lookups`(기본 10)회까지입니다. 회사 목록을 읽었는데도
-   없는 접수는 `-max-misses`(기본 10)주기 뒤 버립니다. dsac001이 list.json보다 먼저 올릴 수 있어서
-   바로 버리지 않습니다. 새 접수가 없는 주기에는 키 호출이 없습니다.
-5. **쓰기.** 공식 행에 접수 시각을 붙여(`join_receipt_times`) 아래 행을 만들어 한 번 넣습니다.
+   읽습니다. 가장 오래 조회하지 않은 회사가 먼저이고(같으면 최신 접수 순), 주기당
+   `-corp-lookups`(기본 10)회까지입니다. 그래서 조회가 계속 실패하는 회사가 다른 회사를 막지
+   않습니다. 회사 목록을 읽었는데도 없는 접수는 `-max-misses`(기본 10)주기 뒤 버립니다.
+   dsac001이 list.json보다 먼저 올릴 수 있어서 바로 버리지 않습니다. 새 접수가 없는 주기에는 키
+   호출이 없습니다.
+5. **쓰기.** 공식 행에 접수 시각을 붙여(`join_receipt_times`) 그 응답 시각으로 행을 한 번 만들고
+   넣습니다. 쓰기가 실패하면 그 행을 그대로 들고 다음 주기에 다시 씁니다. 키 호출을 다시 하지
+   않고, `first_received_at`은 처음 응답 시각으로 남습니다. 공식 응답이 돌려준 접수는 누락으로
+   세지 않으므로, DB 장애가 길어도 버려지지 않습니다.
 
 ## 행 (auto_trader `normalize_dart_disclosure_row`와 같음)
 
@@ -74,6 +81,11 @@ SELECT·INSERT와 `market_events_id_seq` USAGE입니다(hk 7715). 그 권한이 
   담으므로 쓰지 않습니다.
 - `020`(요청 제한)은 1초, 2초 뒤 두 번 재시도합니다(auto_trader `_request`).
 - 키 호출 사이 최소 0.2초이고, KST 하루 `-daily-calls`(기본 3000) HTTP 시도까지입니다(재시도 포함).
+  횟수는 `-budget-file`(필수)에 KST 날짜와 키 지문(키 해시의 앞 16자, 키 자체는 아님)별로 남습니다.
+  매 시도 전에 `<파일>.lock` flock을 잡고 읽고 늘린 뒤 원자적으로 바꿔 씁니다. 그래서 같은 날 재시작해도
+  횟수가 이어지고, 같은 파일을 쓰는 fillwire 프로세스끼리 한도를 나눠 씁니다. 파일을 읽거나 쓰지
+  못하면 호출하지 않습니다(`failures.budget`). 컨테이너에서는 재시작에도 남는 볼륨에 두어야 합니다.
+  auto_trader 쪽 호출은 이 파일에 들어가지 않습니다.
   OpenDART 키 한도는 하루 20,000건이고 auto_trader와 함께 씁니다. 예상 사용량은 새 공시가 있는
   분마다 1회(오늘 1쪽)에 회사 조회를 더한 만큼입니다.
 - `opendart.fss.or.kr`는 TLS 1.2 RSA 키 교환(`AES128-GCM-SHA256`)만 받습니다(2026-12-01 확인).
@@ -83,9 +95,9 @@ SELECT·INSERT와 `market_events_id_seq` USAGE입니다(hk 7715). 그 권한이 
 ## 실행
 
 ```sh
-fillwire kr-disclosures -mode dry                     # 로그만
-fillwire kr-disclosures -mode shadow -out FILE.jsonl  # 넣을 행을 JSONL로
-KR_DISCLOSURES_WRITER_DSN=... fillwire kr-disclosures -mode write
+fillwire kr-disclosures -mode dry -budget-file STATE/opendart-budget.json                     # 로그만
+fillwire kr-disclosures -mode shadow -out FILE.jsonl -budget-file STATE/opendart-budget.json  # 넣을 행을 JSONL로
+KR_DISCLOSURES_WRITER_DSN=... fillwire kr-disclosures -mode write -budget-file STATE/opendart-budget.json
 ```
 
 | 옵션 | 기본 | 뜻 |
@@ -96,10 +108,11 @@ KR_DISCLOSURES_WRITER_DSN=... fillwire kr-disclosures -mode write
 | `-corp-lookups` | `10` | 주기당 회사 조회 수(1–50) |
 | `-max-misses` | `10` | 공식 목록에 없는 접수를 버리기까지의 주기(1–60) |
 | `-daily-calls` | `3000` | KST 하루 키 HTTP 시도(1–10000) |
+| `-budget-file` | (필수) | KST 하루 시도 횟수를 재시작·프로세스 사이에 잇는 파일 |
 
 주기마다 `DART intraday cycle` 로그에 요약(`scraped`, `new`, `inserted`, `already_present`,
 `already_stored`, `timed`, `date_only`, `other_day`, `before_window`, `not_in_official_list`,
-`pending`, `list_calls_today`, `failures`)을 남깁니다. 공급자와 DB 실패는 세고 다음 주기에
+`pending`, `awaiting_store`, `list_calls_today`, `failures`)을 남깁니다. 공급자와 DB 실패는 세고 다음 주기에
 다시 시도합니다. 프로세스를 끝내는 것은 신호뿐입니다. 종료 코드: 설정 거부 `2`, write 역할 검사
 실패 `1`.
 
