@@ -12,8 +12,8 @@ import (
 	"github.com/mgh3326/fillwire/internal/binancebars"
 )
 
-// hk 7826 owns the tables and writer permissions. Enable this after that
-// migration merges and the collector's role contract has been verified.
+// Temporary (auto_trader-design 2026-12-01, hk 7827): remove after the hk 7826
+// migration (auto_trader PR #2854) merges and is deployed.
 const writerEnabled = false
 
 var writerTables = []string{
@@ -32,7 +32,7 @@ type pgWriter struct {
 
 func openWriter(ctx context.Context, dsn string) (*pgWriter, error) {
 	if !writerEnabled {
-		return nil, errors.New("write mode is disabled pending the hk 7826 migration")
+		return nil, errors.New("write mode is disabled until the hk 7826 migration is merged and deployed")
 	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
@@ -55,6 +55,11 @@ func checkWriter(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil || !member {
 		return errors.New("writer DSN must connect as a member of at_marketdata_writer")
 	}
+	var schemaAccess bool
+	err = pool.QueryRow(ctx, `SELECT has_schema_privilege('research', 'USAGE')`).Scan(&schemaAccess)
+	if err != nil || !schemaAccess {
+		return errors.New("writer needs USAGE on the research schema")
+	}
 	for _, name := range writerTables {
 		var insert, mutate bool
 		err := pool.QueryRow(ctx, `SELECT has_table_privilege($1::text, 'INSERT'),
@@ -75,7 +80,8 @@ func checkWriter(ctx context.Context, pool *pgxpool.Pool) error {
 	err = pool.QueryRow(ctx, `SELECT has_column_privilege($1::text, 'market', 'SELECT')
 		AND has_column_privilege($1::text, 'ranking_type', 'SELECT')
 		AND has_column_privilege($1::text, 'duration', 'SELECT')
-		AND has_column_privilege($1::text, 'content_sha256', 'SELECT')`, writerTables[5]).Scan(&readRanking)
+		AND has_column_privilege($1::text, 'content_sha256', 'SELECT')
+		AND has_column_privilege($1::text, 'first_received_at', 'SELECT')`, writerTables[5]).Scan(&readRanking)
 	if err != nil || !readRanking {
 		return errors.New("writer cannot compare the latest sector ranking hash")
 	}
@@ -150,16 +156,18 @@ func (w *pgWriter) rankings(ctx context.Context, at time.Time, s sectorRanking) 
 	return w.transact(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		// Across concurrent collectors, compare against the committed latest
 		// state and insert under the same per-series transaction lock.
-		const namespace = "fillwire:toss-sector-rankings:KR:1d:"
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, namespace+s.Type); err != nil {
+		lockKey := "fillwire:toss-sector-rankings:" + market + ":" + s.Type + ":" + s.Duration
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
 			return err
 		}
-		var latest string
-		err := tx.QueryRow(ctx, `SELECT content_sha256 FROM research.toss_sector_ranking_snapshots
+		var latestHash string
+		var latestAt time.Time
+		err := tx.QueryRow(ctx, `SELECT content_sha256, first_received_at FROM research.toss_sector_ranking_snapshots
 			WHERE market = $1 AND ranking_type = $2 AND duration = $3
-			ORDER BY id DESC LIMIT 1`, market, s.Type, s.Duration).Scan(&latest)
+			ORDER BY first_received_at DESC, id DESC LIMIT 1`, market, s.Type, s.Duration).Scan(&latestHash, &latestAt)
 		switch {
-		case err == nil && latest == hash:
+		// A delayed transaction cannot make an older observation current.
+		case err == nil && (latestHash == hash || at.Before(latestAt)):
 			return nil
 		case err != nil && !errors.Is(err, pgx.ErrNoRows):
 			return err
