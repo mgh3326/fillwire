@@ -37,8 +37,6 @@ type RunnerConfig struct {
 	// Records receives one JSON line per event and per pass; nil discards.
 	// FileSink is the production one.
 	Records RecordSink
-	// StatePath, when set, is rewritten after every pass.
-	StatePath string
 	// PassBudget bounds one pass's waiting for the budget (default 40s), so
 	// a pass never runs into the next minute's.
 	PassBudget time.Duration
@@ -157,7 +155,7 @@ func nextPass(start, now time.Time) time.Time {
 }
 
 // Pass reads every surface of the current window, applies the promotion
-// rule, writes the records and the state file, and returns the pass line.
+// rule, writes the records, and returns the pass line.
 // The error reports a record or state write failure; read failures are in
 // the report.
 func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
@@ -201,12 +199,6 @@ func (r *Runner) Pass(ctx context.Context) (PassReport, error) {
 	report.Promoted = len(active)
 	if r.cfg.Records != nil {
 		if err := r.appendLine(report); err != nil && writeErr == nil {
-			writeErr = err
-		}
-	}
-	if r.cfg.StatePath != "" {
-		state := State{GeneratedAt: r.cfg.Now().UTC(), Day: sessionDay(start), Window: window.Label, Threshold: threshold, Promoted: active}
-		if err := WriteState(r.cfg.StatePath, state); err != nil && writeErr == nil {
 			writeErr = err
 		}
 	}

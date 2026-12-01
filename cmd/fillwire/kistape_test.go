@@ -4,12 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
-	"time"
-
-	"github.com/mgh3326/fillwire/internal/kistape"
-	"github.com/mgh3326/fillwire/internal/krdiscovery"
 )
 
 const tapeTestTargets = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
@@ -82,81 +77,5 @@ func TestTapeMirrorDisabledReturnsNilInterface(t *testing.T) {
 	}
 	if _, _, err := tapeMirror(true, "not-a-redis-url"); err == nil {
 		t.Fatal("invalid Redis URL must reject")
-	}
-}
-
-// The file market-tap -kr-discovery-state writes is the file
-// [kis_book_tape] discovery_file reads (hk 7713).
-func TestKisTapeDiscoveryFileReadsMarketTapState(t *testing.T) {
-	dir := t.TempDir()
-	targets := filepath.Join(dir, "targets.json")
-	if err := os.WriteFile(targets, []byte(tapeTestTargets), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	state := filepath.Join(dir, "discovery-state.json")
-	config := append(tapeTestConfig(t, targets), []byte(`discovery_file = "`+state+`"`+"\n")...)
-	settings := resolveKisTapeSettings(config)
-	if settings.err != nil || settings.discoveryFile != state {
-		t.Fatalf("settings %+v", settings)
-	}
-	read := discoveredTargets(settings.discoveryFile)
-	if _, err := read(); err == nil {
-		t.Fatal("a missing state file must read as an error (no promoted movers)")
-	}
-	err := krdiscovery.WriteState(state, krdiscovery.State{GeneratedAt: time.Now(), Promoted: []krdiscovery.Promoted{
-		{Symbol: "034020", NXT: true, Strength: 5.18},
-		{Symbol: "105560", Strength: 5.01},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := read()
-	want := []kistape.Target{
-		{Market: "kr", Symbol: "034020", Venue: "KRX", NXTEligible: true},
-		{Market: "kr", Symbol: "105560", Venue: "KRX"},
-	}
-	if err != nil || !slices.Equal(got, want) {
-		t.Fatalf("targets %+v (%v), want %+v", got, err, want)
-	}
-	if err := krdiscovery.WriteState(state, krdiscovery.State{GeneratedAt: time.Now().Add(-10 * time.Minute), Promoted: []krdiscovery.Promoted{{Symbol: "034020"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := read(); !errors.Is(err, krdiscovery.ErrStateStale) {
-		t.Fatalf("stale state read: %v", err)
-	}
-	if discoveredTargets("") != nil {
-		t.Fatal("no discovery_file must leave the lane without discovered movers")
-	}
-}
-
-// od-193adbd2f1 / od-3adc89b2bb: the slots the tape keeps free are the
-// [kis_quotes] slot ids, without the book stream of the [books] symbol the
-// fixed lane already owns.
-func TestSessionBudgetKeepsQuoteSlots(t *testing.T) {
-	dir := t.TempDir()
-	targets := filepath.Join(dir, "targets.json")
-	if err := os.WriteFile(targets, []byte(tapeTestTargets), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	config := append(tapeTestConfig(t, targets), []byte(`
-[books]
-enabled = true
-symbol = "005930"
-
-[kis_quotes]
-enabled = true
-symbols = ["000660", "005930"]
-access_token_source = "redis"
-`)...)
-	budget := sharedSessionBudget(config, true, true, false, "live")
-	if budget == nil || budget.slotsOrNil() == nil {
-		t.Fatal("expected a live shared budget")
-	}
-	want := []string{"H0STCNT0|000660", "H0STASP0|000660", "H0STCNT0|005930"}
-	if got := budget.quoteKeep(); !slices.Equal(got, want) {
-		t.Fatalf("kept %v, want %v", got, want)
-	}
-	if got := sharedSessionBudget(tapeTestConfig(t, targets), true, false, false, "live").quoteKeep(); got != nil {
-		t.Fatalf("kept %v without [kis_quotes]", got)
 	}
 }

@@ -66,20 +66,25 @@ func TestKRWriterAppendsDiscoveredMovers(t *testing.T) {
 	}
 }
 
-// A one-shot run with -kr-discovery reads the movers once before its poll,
-// records the pass and writes the state file the book tape reads.
-func TestKRDiscoveryOnceWritesRecordAndState(t *testing.T) {
+// A one-shot run with -kr-discovery reads the movers once before its poll
+// and records the pass in a record file of its own.
+func TestKRDiscoveryOnceWritesItsOwnRecordFile(t *testing.T) {
 	f := newKRFixture(t, `{}`)
 	targets := filepath.Join(f.dir, "targets.json")
 	writeFile(t, targets, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
-	records := filepath.Join(f.dir, "discovery.jsonl")
-	state := filepath.Join(f.dir, "discovery-state.json")
-	code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets,
-		"-kr-discovery", "-kr-discovery-out", records, "-kr-discovery-state", state)
+	dir := filepath.Join(f.dir, "discovery")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets, "-kr-discovery", "-kr-discovery-dir", dir)
 	if code != 0 {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
-	data, err := os.ReadFile(records)
+	files, _ := filepath.Glob(filepath.Join(dir, "records-*.jsonl"))
+	if len(files) != 1 {
+		t.Fatalf("record files %v", files)
+	}
+	data, err := os.ReadFile(files[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,14 +92,9 @@ func TestKRDiscoveryOnceWritesRecordAndState(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &pass); err != nil || pass.Kind != "pass" {
 		t.Fatalf("record %q: %v", data, err)
 	}
-	if _, err := krdiscovery.ReadState(state, time.Now(), krdiscovery.DefaultStateMaxAge); err != nil {
-		t.Fatalf("state: %v", err)
-	}
 	if !strings.Contains(stderr, "market-tap kr discovery") {
 		t.Fatalf("pass not logged: %q", stderr)
 	}
-	// Every ranking request the pass sent (none outside a session window)
-	// is the one pinned transaction.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, request := range f.requests {
@@ -104,27 +104,117 @@ func TestKRDiscoveryOnceWritesRecordAndState(t *testing.T) {
 	}
 }
 
+// r4748164637 / r4748164643: every start writes a new file created O_EXCL,
+// so a second market-tap on the same directory (a -once check beside the
+// service) never writes, truncates or continues another run's file, and a
+// fragment an earlier run left is never joined.
+func TestKRDiscoveryRecordFilesArePerStart(t *testing.T) {
+	f := newKRFixture(t, `{}`)
+	targets := filepath.Join(f.dir, "targets.json")
+	writeFile(t, targets, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
+	dir := filepath.Join(f.dir, "discovery")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	earlier := filepath.Join(dir, "records-20261201T000000Z-1.jsonl")
+	fragment := `{"kind":"promote","symbol":"0340`
+	writeFile(t, earlier, fragment)
+	for range 2 {
+		if code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets, "-kr-discovery", "-kr-discovery-dir", dir); code != 0 {
+			t.Fatalf("exit %d stderr %q", code, stderr)
+		}
+		time.Sleep(1100 * time.Millisecond) // a new start second
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "records-*.jsonl"))
+	if len(files) != 3 {
+		t.Fatalf("record files %v, want the earlier one and one per start", files)
+	}
+	if data, _ := os.ReadFile(earlier); string(data) != fragment {
+		t.Fatalf("earlier run's file changed: %q", data)
+	}
+	for _, file := range files {
+		if file == earlier {
+			continue
+		}
+		data, _ := os.ReadFile(file)
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			var record map[string]any
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatalf("%s: invalid line %q", file, line)
+			}
+		}
+	}
+}
+
+// r4748164489 / r4748164628: the record file is never named by the
+// operator, so there is no path to alias; the identity check compares the
+// opened file with every other input and output by file identity, through
+// symlinks and hard links alike.
+func TestRecordIdentityCheck(t *testing.T) {
+	dir := t.TempDir()
+	targets := filepath.Join(dir, "targets.json")
+	writeFile(t, targets, `{}`)
+	record, err := os.Open(targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.Close()
+	hop := filepath.Join(dir, "hop")
+	if err := os.Mkdir(filepath.Join(dir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "nested"), hop); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink("hop/../targets.json", link); err != nil {
+		t.Fatal(err)
+	}
+	hard := filepath.Join(dir, "hard.json")
+	if err := os.Link(targets, hard); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{targets, hard} {
+		if err := checkRecordIdentity(record, &options{targets: path}); err == nil {
+			t.Errorf("record file not matched with -targets %s", path)
+		}
+	}
+	// hop/../targets.json resolves through hop (dir/nested/..) to dir/targets.json.
+	if err := checkRecordIdentity(record, &options{calendar: link}); err == nil {
+		t.Error("record file not matched through hop/../ symlink")
+	}
+	if err := checkRecordIdentity(record, &options{targets: filepath.Join(dir, "missing.json")}); err != nil {
+		t.Errorf("a missing path matched: %v", err)
+	}
+}
+
 func TestKRDiscoveryFlags(t *testing.T) {
 	f := newKRFixture(t, `{}`)
 	targets := filepath.Join(f.dir, "targets.json")
 	writeFile(t, targets, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
-	out := filepath.Join(f.dir, "d.jsonl")
+	dir := t.TempDir()
+	notDir := filepath.Join(f.dir, "file")
+	writeFile(t, notDir, "x")
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"-out", out + ".bars", "-kr-discovery", "-kr-discovery-out", out}, "set -kr-writer"},
-		{[]string{"-kr-writer", "dry", "-kr-discovery"}, "needs -kr-discovery-out"},
-		{[]string{"-kr-writer", "dry", "-kr-discovery-out", out}, "need -kr-discovery"},
-		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-out", out, "-kr-discovery-state", out}, "different files"},
-		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-out", out, "-kr-discovery-threshold", "0"}, "threshold"},
-		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-out", out, "-kr-discovery-bands", "20000,5000"}, "ascending"},
-		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-out", out, "-kr-discovery-state", filepath.Join(f.dir, "missing", "s.json")}, "not writable"},
+		{[]string{"-out", filepath.Join(f.dir, "bars"), "-kr-discovery", "-kr-discovery-dir", dir}, "set -kr-writer"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery"}, "needs -kr-discovery-dir"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery-dir", dir}, "needs -kr-discovery"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-dir", dir, "-kr-discovery-threshold", "0"}, "threshold"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-dir", dir, "-kr-discovery-threshold", "NaN"}, "threshold"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-dir", dir, "-kr-discovery-bands", "20000,5000"}, "ascending"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-dir", notDir}, "not an existing directory"},
+		{[]string{"-kr-writer", "dry", "-kr-discovery", "-kr-discovery-dir", filepath.Join(f.dir, "missing")}, "not an existing directory"},
 	} {
 		code, _, stderr := f.run(t, append([]string{"-targets", targets}, tc.args...)...)
 		if code != ExitConfiguration || !strings.Contains(stderr, tc.want) {
 			t.Errorf("%v: exit %d stderr %q, want 78 and %q", tc.args, code, stderr, tc.want)
 		}
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "*")); len(files) != 0 {
+		t.Fatalf("refused runs left files: %v", files)
 	}
 }
 
@@ -140,85 +230,5 @@ func TestParseBands(t *testing.T) {
 		if _, err := parseBands(bad); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
-	}
-}
-
-// r4747816556 / r4747963000: a discovery path that is another input or
-// output of the run (also through a relative alias or a symlinked
-// directory) is refused before anything is opened or replaced.
-func TestKRDiscoveryPathsMustNotCollide(t *testing.T) {
-	f := newKRFixture(t, `{}`)
-	targets := filepath.Join(f.dir, "targets.json")
-	body := `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
-	writeFile(t, targets, body)
-	shadow := filepath.Join(f.dir, "shadow.jsonl")
-	writeFile(t, shadow, "existing history\n")
-	link := filepath.Join(t.TempDir(), "linked")
-	if err := os.Symlink(f.dir, link); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(f.dir)
-	out := filepath.Join(f.dir, "d.jsonl")
-	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"state on the shadow log", []string{"-kr-writer", "shadow", "-kr-writer-out", shadow, "-kr-discovery-out", out, "-kr-discovery-state", shadow}, "-kr-discovery-state and -kr-writer-out"},
-		{"state on targets, relative", []string{"-kr-writer", "dry", "-kr-discovery-out", out, "-kr-discovery-state", "./targets.json"}, "-kr-discovery-state and -targets"},
-		{"state on calendar, symlinked dir", []string{"-kr-writer", "dry", "-kr-discovery-out", out, "-kr-discovery-state", filepath.Join(link, "calendar.json")}, "-kr-discovery-state and -calendar"},
-		{"record on targets", []string{"-kr-writer", "dry", "-kr-discovery-out", filepath.Join(link, "targets.json")}, "-kr-discovery-out and -targets"},
-	} {
-		code, _, stderr := f.run(t, append([]string{"-targets", targets, "-kr-discovery"}, tc.args...)...)
-		if code != ExitConfiguration || !strings.Contains(stderr, tc.want) {
-			t.Errorf("%s: exit %d stderr %q, want 78 and %q", tc.name, code, stderr, tc.want)
-		}
-	}
-	for path, want := range map[string]string{targets: body, shadow: "existing history\n", f.calendar: "{}"} {
-		if data, err := os.ReadFile(path); err != nil || string(data) != want {
-			t.Errorf("%s changed: %q %v", path, data, err)
-		}
-	}
-}
-
-// r4748055789 / r4748063294 / r4748055796: a hard link to an input, a
-// dangling symlink onto the other discovery path, and a NaN threshold are
-// refused before anything is opened.
-func TestKRDiscoveryRefusesAliasesAndNaN(t *testing.T) {
-	f := newKRFixture(t, `{}`)
-	targets := filepath.Join(f.dir, "targets.json")
-	body := `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
-	writeFile(t, targets, body)
-	hard := filepath.Join(t.TempDir(), "records.jsonl")
-	if err := os.Link(targets, hard); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	state := filepath.Join(dir, "state.json")
-	dangling := filepath.Join(dir, "records.jsonl")
-	if err := os.Symlink("state.json", dangling); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(f.dir, "d.jsonl")
-	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"hard link to targets", []string{"-kr-discovery-out", hard}, "-kr-discovery-out and -targets"},
-		{"dangling symlink onto state", []string{"-kr-discovery-out", dangling, "-kr-discovery-state", state}, "-kr-discovery-out and -kr-discovery-state"},
-		{"NaN threshold", []string{"-kr-discovery-out", out, "-kr-discovery-threshold", "NaN"}, "-kr-discovery-threshold"},
-		{"NaN threshold with state", []string{"-kr-discovery-out", out, "-kr-discovery-state", filepath.Join(f.dir, "s.json"), "-kr-discovery-threshold", "NaN"}, "-kr-discovery-threshold"},
-	} {
-		code, _, stderr := f.run(t, append([]string{"-targets", targets, "-kr-writer", "dry", "-kr-discovery"}, tc.args...)...)
-		if code != ExitConfiguration || !strings.Contains(stderr, tc.want) {
-			t.Errorf("%s: exit %d stderr %q, want 78 and %q", tc.name, code, stderr, tc.want)
-		}
-	}
-	if data, _ := os.ReadFile(targets); string(data) != body {
-		t.Fatalf("targets changed: %q", data)
-	}
-	if _, err := os.Stat(state); !os.IsNotExist(err) {
-		t.Fatalf("state target created through the dangling link: %v", err)
 	}
 }

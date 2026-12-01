@@ -99,7 +99,6 @@ directory = "/var/lib/fillwire/recordings"
 redis_mirror = false              # 선택. [redis].url 필요
 max_len = 100000                  # mirror 스트림 상한
 buffer = 1024                     # 기록 큐 상한
-# discovery_file = "/discovery/state.json"  # 선택. market-tap -kr-discovery-state (hk 7713)
 ```
 
 알 수 없는 키(예: 자격증명)가 있으면 설정이 거부됩니다. 이 모듈은 승인 키를
@@ -127,13 +126,6 @@ buffer = 1024                     # 기록 큐 상한
 `minute_bars` 키를 켜면 기록기가 받는 `H0STCNT0` 체결로 KRX 분봉을 만들어 `research.kr_candles_1m` 에
 씁니다(`dry`/`shadow`/`write`). 누적 거래량 사슬로 완성이 증명된 봉만 쓰며, 설정과 규칙은
 [kr-minute-writer.md](kr-minute-writer.md) 를 보세요.
-
-## 발굴 종목 (hk 7713, 기본 off)
-
-`discovery_file` 키에 market-tap `-kr-discovery-state` 파일을 주면 1분마다 승격된 KR 종목을 읽어 고정 대상
-뒤에 우선순위 −2(고정 0, NXT −1 보다 낮음)로 등록합니다. 아무 등록도 밀어내지 못하고 남은 예산만 쓰며, 강등된
-종목과 오래된(5분) 파일의 종목은 해제합니다. `[kis_quotes]` 가 설정했지만 아직 잡지 못한 슬롯은 비워 둡니다. 기록 줄에는 `"origin":"discovery"` 가 붙습니다.
-[kr-discovery.md](kr-discovery.md) 를 보세요.
 
 ## 동시호가 예상체결 (hk 7544, 기본 off)
 

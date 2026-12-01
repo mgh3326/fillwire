@@ -52,7 +52,6 @@ targets_file = "/etc/fillwire/kis-book-tape-targets.json"
 directory = "/data/kis-tape"
 redis_mirror = false
 max_len = 100000
-# discovery_file = "/discovery/state.json"  # market-tap -kr-discovery-state (docs/kr-discovery.md)
 
 [upbit]
 enabled = false

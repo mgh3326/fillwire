@@ -40,7 +40,7 @@ func TestRecordGateIsPerPromotion(t *testing.T) {
 	defer server.Close()
 	records := &countingWriter{}
 	now := kstTime("2026-12-01", "10:00:02")
-	runner := scriptedRunner(t, server, &now, nil, "")
+	runner := scriptedRunner(t, server, &now, nil)
 	runner.cfg.Records = records
 	runner.Pass(context.Background()) // promotion 1, not recorded
 	kis.set(func(k *scriptedKIS) { k.answers = map[string]string{} })
@@ -77,7 +77,7 @@ func TestDroppedPromotionStaysUnpublished(t *testing.T) {
 	server := httptest.NewServer(kis)
 	defer server.Close()
 	now := kstTime("2026-12-01", "10:00:02")
-	runner := scriptedRunner(t, server, &now, &failingWriter{fail: true}, "")
+	runner := scriptedRunner(t, server, &now, &failingWriter{fail: true})
 	runner.Pass(context.Background())
 	kis.set(func(k *scriptedKIS) { k.answers = map[string]string{"J:up": rankRow("006400", 301000, 14500)} })
 	now = now.Add(time.Minute)
@@ -124,7 +124,7 @@ func TestPartialAppendIsRolledBack(t *testing.T) {
 	server := httptest.NewServer(kis)
 	defer server.Close()
 	now := kstTime("2026-12-01", "10:00:02")
-	runner := scriptedRunner(t, server, &now, nil, "")
+	runner := scriptedRunner(t, server, &now, nil)
 	runner.cfg.Records = sink
 	runner.Pass(context.Background())
 	if got := activeSymbols(runner); got != "" {
@@ -166,7 +166,7 @@ func TestContinuationPagesDoNotStarveOtherSurfaces(t *testing.T) {
 	server := httptest.NewServer(kis)
 	defer server.Close()
 	now := kstTime("2026-12-01", "10:00:02")
-	runner := scriptedRunner(t, server, &now, nil, "")
+	runner := scriptedRunner(t, server, &now, nil)
 	client := runner.cfg.Fetcher
 	runner.cfg.Fetcher = fetcherFunc(func(ctx context.Context, s Surface, next bool) RankResult {
 		now = now.Add(8 * time.Second) // every page takes 8s

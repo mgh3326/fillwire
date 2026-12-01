@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,7 +72,7 @@ func (k *scriptedKIS) set(f func(k *scriptedKIS)) {
 	f(k)
 }
 
-func scriptedRunner(t *testing.T, server *httptest.Server, now *time.Time, records *failingWriter, state string) *Runner {
+func scriptedRunner(t *testing.T, server *httptest.Server, now *time.Time, records *failingWriter) *Runner {
 	t.Helper()
 	limiter, err := ratebudget.New(ratebudget.Config{
 		Providers: []ratebudget.Provider{{
@@ -87,14 +86,13 @@ func scriptedRunner(t *testing.T, server *httptest.Server, now *time.Time, recor
 		t.Fatal(err)
 	}
 	cfg := RunnerConfig{
-		Fetcher:   &RankClient{Token: func(context.Context) (string, error) { return "t", nil }, AppKey: "k", AppSecret: "s", Host: server.URL},
-		Limiter:   limiter,
-		Key:       ratebudget.Key{Provider: "kis", AccountRef: "live", Endpoint: RankEndpoint},
-		Bands:     []Band{{}},
-		Rule:      Config{Threshold: 3, QuietAfter: 30 * time.Minute},
-		StatePath: state,
-		Now:       func() time.Time { return *now },
-		Sleep:     func(_ context.Context, d time.Duration) error { *now = now.Add(d); return nil },
+		Fetcher: &RankClient{Token: func(context.Context) (string, error) { return "t", nil }, AppKey: "k", AppSecret: "s", Host: server.URL},
+		Limiter: limiter,
+		Key:     ratebudget.Key{Provider: "kis", AccountRef: "live", Endpoint: RankEndpoint},
+		Bands:   []Band{{}},
+		Rule:    Config{Threshold: 3, QuietAfter: 30 * time.Minute},
+		Now:     func() time.Time { return *now },
+		Sleep:   func(_ context.Context, d time.Duration) error { *now = now.Add(d); return nil },
 	}
 	if records != nil {
 		cfg.Records = records
@@ -150,7 +148,7 @@ func TestRunnerReadsContinuationPages(t *testing.T) {
 	server := httptest.NewServer(kis)
 	defer server.Close()
 	now := kstTime("2026-12-01", "10:00:02")
-	runner := scriptedRunner(t, server, &now, nil, "")
+	runner := scriptedRunner(t, server, &now, nil)
 	if _, err := runner.Pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +169,7 @@ func TestFailedVenueHoldsOnlyItsSymbols(t *testing.T) {
 	server := httptest.NewServer(kis)
 	defer server.Close()
 	now := kstTime("2026-12-01", "09:00:02")
-	runner := scriptedRunner(t, server, &now, nil, "")
+	runner := scriptedRunner(t, server, &now, nil)
 	runner.Pass(context.Background())
 	if got := activeSymbols(runner); got != "034020,454910" {
 		t.Fatalf("promoted %q", got)
@@ -202,19 +200,15 @@ func TestPromotionIsPublishedOnlyAfterItsRecord(t *testing.T) {
 	kis := &scriptedKIS{answers: map[string]string{"J:up": rankRow("454910", 88400, 4300)}}
 	server := httptest.NewServer(kis)
 	defer server.Close()
-	state := filepath.Join(t.TempDir(), "state.json")
 	records := &failingWriter{fail: true}
 	first := kstTime("2026-12-01", "10:00:02")
 	now := first
-	runner := scriptedRunner(t, server, &now, records, state)
+	runner := scriptedRunner(t, server, &now, records)
 	if _, err := runner.Pass(context.Background()); err == nil {
 		t.Fatal("record failure not reported")
 	}
 	if got := activeSymbols(runner); got != "" {
 		t.Fatalf("unrecorded promotion published to the writer: %q", got)
-	}
-	if s, err := ReadState(state, now, 0); err != nil || len(s.Promoted) != 0 {
-		t.Fatalf("unrecorded promotion published to the tape: %+v %v", s, err)
 	}
 	records.mu.Lock()
 	records.fail = false

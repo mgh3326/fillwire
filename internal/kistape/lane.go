@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,17 +100,6 @@ type Config struct {
 	Buffer int
 	Now    func() time.Time
 	Logger *slog.Logger
-	// Discovered, when set, returns the promoted KR movers (hk 7713). The
-	// lane re-reads it every minute after the configured targets are
-	// attached and subscribes the movers at DiscoveredPriority
-	// (discovery.go). An error drops every discovered registration.
-	Discovered func() ([]Target, error)
-	// Keep, when set, lists the slot ids of another lane that admits only
-	// into free capacity (the [kis_quotes] promotions). A discovered
-	// registration is admitted only while a free slot stays for each of
-	// them not held yet (ratebudget AdmitLeaving, under the budget lock),
-	// and discovery gives back slots when that room shrinks.
-	Keep func() []string
 }
 
 // SymbolStats is the per-symbol health view.
@@ -134,11 +124,8 @@ type Stats struct {
 	Reconnects uint64 `json:"reconnects"`
 	// MirrorDropped counts lines the Redis mirror queue could not accept.
 	// Mirror loss never affects the JSONL record.
-	MirrorDropped uint64 `json:"mirror_dropped"`
-	// Discovered is the number of promoted movers the lane currently wants
-	// subscribed (hk 7713); the budget may hold fewer.
-	Discovered int                     `json:"discovered"`
-	Symbols    map[string]*SymbolStats `json:"symbols"`
+	MirrorDropped uint64                  `json:"mirror_dropped"`
+	Symbols       map[string]*SymbolStats `json:"symbols"`
 }
 
 // AttachResult is the outcome of one attach pass over the configured
@@ -166,8 +153,6 @@ type registration struct {
 	market string
 	venue  string
 	symbol string // output symbol: KR code or DB dot form
-	// origin is OriginDiscovery for a discovered mover's registration.
-	origin string
 }
 
 // writeItem is one outbound JSONL line plus its destination.
@@ -190,8 +175,6 @@ type recordLine struct {
 	ProviderTime map[string]string `json:"provider_time,omitempty"`
 	Raw          string            `json:"raw,omitempty"`
 	Reason       string            `json:"reason,omitempty"`
-	// Origin is "discovery" on lines of a discovered mover (hk 7713).
-	Origin string `json:"origin,omitempty"`
 }
 
 type symbolStat struct {
@@ -212,22 +195,10 @@ type Lane struct {
 	stats   map[string]*symbolStat // key: "<tr>:<id>"
 	stale   map[string]bool        // slot ids retained after a failed unsubscribe
 	evicted map[string]bool        // slot ids demoted before their subscribe landed
-	// fixedSlots are the configured targets' regular slot ids: only their
-	// subscribes can be in flight on the Attach goroutine.
-	fixedSlots map[string]bool
-	// discoveredSymbols is the promoted movers the lane wants (Stats);
-	// discoveryErr is the last promoted-set read error, logged once.
-	discoveredSymbols int
-	discoveryErr      string
-	// unsubPending are discovered registrations whose unsubscribe failed.
-	// The session dropped the lane's reference anyway, but the broker may
-	// still hold the registration, so the slot stays charged until an
-	// UnsubscribeUnheld succeeds (applyDiscovered and Close retry it).
-	unsubPending map[regKey]*registration
-	closed       bool
-	queue        chan writeItem
-	mirror       chan writeItem
-	demote       chan string
+	closed  bool
+	queue   chan writeItem
+	mirror  chan writeItem
+	demote  chan string
 
 	cancel   context.CancelFunc
 	workers  sync.WaitGroup
@@ -255,7 +226,6 @@ func New(cfg Config) (*Lane, error) {
 		return nil, errors.New("kistape: targets are required")
 	}
 	seen := make(map[[2]string]bool, len(cfg.Targets)*2)
-	fixedSlots := make(map[string]bool, len(cfg.Targets)*2)
 	for _, t := range cfg.Targets {
 		if err := ValidateTarget(t); err != nil {
 			return nil, err
@@ -265,7 +235,6 @@ func New(cfg Config) (*Lane, error) {
 				return nil, fmt.Errorf("kistape: duplicate subscription %s %s", reg[0], reg[1])
 			}
 			seen[reg] = true
-			fixedSlots[slotID(reg[0], reg[1])] = true
 		}
 	}
 	if cfg.MaxLen <= 0 {
@@ -282,17 +251,15 @@ func New(cfg Config) (*Lane, error) {
 		now = time.Now
 	}
 	l := &Lane{
-		cfg:          cfg,
-		now:          now,
-		regs:         make(map[regKey]*registration),
-		stats:        make(map[string]*symbolStat),
-		stale:        make(map[string]bool),
-		evicted:      make(map[string]bool),
-		fixedSlots:   fixedSlots,
-		unsubPending: make(map[regKey]*registration),
-		queue:        make(chan writeItem, cfg.Buffer),
-		mirror:       make(chan writeItem, cfg.Buffer),
-		demote:       make(chan string, cfg.Buffer),
+		cfg:     cfg,
+		now:     now,
+		regs:    make(map[regKey]*registration),
+		stats:   make(map[string]*symbolStat),
+		stale:   make(map[string]bool),
+		evicted: make(map[string]bool),
+		queue:   make(chan writeItem, cfg.Buffer),
+		mirror:  make(chan writeItem, cfg.Buffer),
+		demote:  make(chan string, cfg.Buffer),
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -372,22 +339,12 @@ func (l *Lane) log() *slog.Logger {
 // rollback unsubscribe leaves the slot counted stale for the rest of the
 // session so the budget never treats a live registration as free.
 func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key string) error {
+	id := slotID(tr, key)
 	priority := 0
 	if tr == TRNXTBook {
 		priority = -1
 	}
-	return l.subscribeAt(ctx, session, t, tr, key, priority, "")
-}
-
-// subscribeAt is subscribe at an explicit priority; origin is recorded on
-// the registration's lines.
-func (l *Lane) subscribeAt(ctx context.Context, session Session, t Target, tr, key string, priority int, origin string) error {
-	id := slotID(tr, key)
-	if origin == OriginDiscovery && l.cfg.Keep != nil {
-		if err := l.cfg.Slots.AdmitLeaving(id, priority, l.cfg.Keep()); err != nil {
-			return err
-		}
-	} else if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
+	if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
 		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
@@ -434,7 +391,7 @@ func (l *Lane) subscribeAt(ctx context.Context, session Session, t Target, tr, k
 	}
 	l.regs[regKey{tr, frameID(tr, key, t)}] = &registration{
 		tr: tr, id: frameID(tr, key, t), key: key,
-		stream: stream, market: market, venue: venue, symbol: t.Symbol, origin: origin,
+		stream: stream, market: market, venue: venue, symbol: t.Symbol,
 	}
 	stat := l.stats[statKey(tr, key)]
 	if stat == nil {
@@ -502,7 +459,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 			Kind: kind, ReceivedAt: received, Session: l.cfg.Session,
 			Market: reg.market, Venue: reg.venue, TR: ev.TR, Symbol: reg.symbol,
 			ProviderTime: map[string]string{"hour": record.Hour},
-			Raw:          string(ev.Raw), Origin: reg.origin,
+			Raw:          string(ev.Raw),
 		})
 	}
 	for _, record := range frame.Trades {
@@ -516,7 +473,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 			Kind: kind, ReceivedAt: received, Session: l.cfg.Session,
 			Market: reg.market, Venue: reg.venue, TR: ev.TR, Symbol: reg.symbol,
 			ProviderTime: map[string]string{"hour": record.Hour},
-			Raw:          string(ev.Raw), Origin: reg.origin,
+			Raw:          string(ev.Raw),
 		})
 	}
 }
@@ -642,7 +599,6 @@ func (l *Lane) Stats() Stats {
 		Evicted:       l.evictedN.Load(),
 		Reconnects:    l.reconn.Load(),
 		MirrorDropped: l.mirrDrop.Load(),
-		Discovered:    l.discoveredSymbols,
 		Symbols:       make(map[string]*SymbolStats, len(l.stats)),
 	}
 	now := l.now()
@@ -678,8 +634,7 @@ func (l *Lane) statsLoop(ctx context.Context) {
 				}
 			}
 			l.log().Info("KIS 기록 상태", "written", stats.Written, "dropped", stats.Dropped,
-				"refused", stats.Refused, "reconnects", stats.Reconnects, "symbols", len(stats.Symbols),
-				"discovered", stats.Discovered)
+				"refused", stats.Refused, "reconnects", stats.Reconnects, "symbols", len(stats.Symbols))
 			for _, name := range staleNames {
 				l.log().Warn("KIS 기록 스트림 정체", "stream", name)
 			}
@@ -710,14 +665,9 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 		}
 	}()
 	var boundary <-chan time.Time
-	attached := false
 	updateNXT := func() {
 		_, next := nxtSession(l.now())
 		l.updateNXT(ctx, session)
-		if attached {
-			// A discovered NXT book follows the same windows.
-			l.applyDiscovered(ctx, session)
-		}
 		delay := next.Sub(l.now())
 		if timer == nil {
 			timer = time.NewTimer(delay)
@@ -732,26 +682,16 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 			return
 		case <-regularAttached:
 			regularAttached = nil
-			attached = true
-			nxt := false
 			for _, target := range l.cfg.Targets {
 				if target.NXTEligible {
-					nxt = true
+					updateNXT()
 					break
 				}
-			}
-			if nxt || l.cfg.Discovered != nil {
-				// Discovered movers join after the configured targets hold
-				// their slots, and their NXT books need the boundary timer.
-				updateNXT()
 			}
 		case <-boundary:
 			updateNXT()
 		case <-recheck.C:
 			l.reconcile(ctx)
-			if attached {
-				l.applyDiscovered(ctx, session)
-			}
 		case id := <-l.demote:
 			l.evictDemoted(ctx, id)
 		}
@@ -793,9 +733,8 @@ func (l *Lane) evictDemoted(ctx context.Context, id string) {
 		}
 	}
 	if reg == nil {
-		// Only regular Attach can have a wire subscribe in flight here;
-		// NXT and discovered subscribes run on this loop and have landed.
-		if l.fixedSlots[id] {
+		// Only regular Attach can have a wire subscribe in flight here.
+		if strings.HasPrefix(id, "tape-") && !strings.HasPrefix(id, "tape-"+TRNXTBook+"-") {
 			l.evicted[id] = true
 		}
 		l.mu.Unlock()
@@ -941,11 +880,6 @@ func (l *Lane) Close() {
 		seen[[2]string{reg.tr, reg.key}] = true
 		removals = append(removals, removal{reg.tr, reg.key, slotID(reg.tr, reg.key)})
 	}
-	pending := make([]*registration, 0, len(l.unsubPending))
-	for _, reg := range l.unsubPending {
-		pending = append(pending, reg)
-	}
-	l.unsubPending = make(map[regKey]*registration)
 	l.regs = make(map[regKey]*registration)
 	session := l.session
 	l.mu.Unlock()
@@ -955,15 +889,6 @@ func (l *Lane) Close() {
 	}
 	ctx, stop := context.WithTimeout(context.Background(), subscribeTimeout)
 	defer stop()
-	for _, reg := range pending {
-		// The lane holds no session reference for these: clean up only a
-		// pair no other lane holds.
-		if err := session.UnsubscribeUnheld(ctx, reg.tr, reg.key); err != nil {
-			l.log().Warn("KIS 기록 발굴 구독 정리 실패", "tr", reg.tr, "key", reg.key, "reason", err.Error())
-			continue
-		}
-		l.cfg.Slots.Release(slotID(reg.tr, reg.key))
-	}
 	for _, r := range removals {
 		if err := session.Unsubscribe(ctx, r.tr, r.key); err != nil {
 			l.log().Warn("KIS 기록 구독 해제 실패", "tr", r.tr, "key", r.key, "reason", err.Error())

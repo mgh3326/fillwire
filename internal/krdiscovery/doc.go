@@ -9,13 +9,9 @@
 // (default 30 minutes), and every promoted symbol is dropped when the KST
 // date changes.
 //
-// The promoted set reaches two consumers:
-//
-//   - market-tap's KR minute writer appends the symbols to its targets after
-//     auto_trader's list (in process, Set);
-//   - fillwire serve's [kis_book_tape] reads the state file Runner writes and
-//     subscribes the symbols at the lowest priority of the shared session
-//     budget (internal/kistape).
+// market-tap's KR minute writer appends the promoted set to its targets
+// after auto_trader's list (in process, Runner.Active). Subscribing the
+// promoted symbols in fillwire serve's book tape is hk 7736.
 //
 // Every promotion, demotion and capped symbol is appended to a JSONL record
 // with its time and reason, with one pass line per minute that says what

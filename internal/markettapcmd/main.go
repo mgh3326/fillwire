@@ -80,8 +80,7 @@ type options struct {
 
 	// hk 7713 KR mover discovery (default off; discovery.go).
 	krDiscovery          bool
-	krDiscoveryOut       string
-	krDiscoveryState     string
+	krDiscoveryDir       string
 	krDiscoveryThreshold float64
 	krDiscoveryQuiet     time.Duration
 	krDiscoveryMax       int
@@ -155,8 +154,7 @@ func parseFlags(args []string) (*options, error) {
 	flags.StringVar(&opts.krTargetsTokenEnv, "kr-targets-token-env", "", "environment variable holding the token for -kr-targets-url")
 	flags.StringVar(&opts.krTargetsTokenHeader, "kr-targets-token-header", krcandles.DefaultTargetsTokenHeader, "header carrying the -kr-targets-url token")
 	flags.BoolVar(&opts.krDiscovery, "kr-discovery", false, "KR writer: every minute read KIS's KRX/NXT fluctuation ranking and append movers past the threshold to the targets (default off)")
-	flags.StringVar(&opts.krDiscoveryOut, "kr-discovery-out", "", "-kr-discovery: append every promotion, demotion and pass to this JSONL file (required)")
-	flags.StringVar(&opts.krDiscoveryState, "kr-discovery-state", "", "-kr-discovery: rewrite the promoted set to this JSON file every minute (read by [kis_book_tape] discovery_file)")
+	flags.StringVar(&opts.krDiscoveryDir, "kr-discovery-dir", "", "-kr-discovery: existing directory for the promotion record; each start creates its own records-<UTC start>-<pid>.jsonl there (required)")
 	flags.Float64Var(&opts.krDiscoveryThreshold, "kr-discovery-threshold", krdiscovery.DefaultThreshold, "-kr-discovery: absolute change in percent, vs previous close or session open, that promotes a symbol")
 	flags.DurationVar(&opts.krDiscoveryQuiet, "kr-discovery-quiet", krdiscovery.DefaultQuietAfter, "-kr-discovery: demote a symbol that has not crossed for this long")
 	flags.IntVar(&opts.krDiscoveryMax, "kr-discovery-max", krdiscovery.DefaultMax, "-kr-discovery: most symbols promoted at once")

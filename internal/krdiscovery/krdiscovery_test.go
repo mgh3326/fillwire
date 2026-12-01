@@ -270,13 +270,12 @@ func newTestRunner(t *testing.T, server *httptest.Server, now *time.Time, dir st
 			Token:  func(context.Context) (string, error) { return "token", nil },
 			AppKey: "key", AppSecret: "secret", Host: server.URL,
 		},
-		Limiter:   limiter,
-		Key:       ratebudget.Key{Provider: "kis", AccountRef: "live", Endpoint: RankEndpoint},
-		Rule:      Config{Threshold: 3, QuietAfter: 30 * time.Minute},
-		Records:   sink,
-		StatePath: filepath.Join(dir, "state.json"),
-		Now:       func() time.Time { return *now },
-		Sleep:     func(_ context.Context, d time.Duration) error { *now = now.Add(d); return nil },
+		Limiter: limiter,
+		Key:     ratebudget.Key{Provider: "kis", AccountRef: "live", Endpoint: RankEndpoint},
+		Rule:    Config{Threshold: 3, QuietAfter: 30 * time.Minute},
+		Records: sink,
+		Now:     func() time.Time { return *now },
+		Sleep:   func(_ context.Context, d time.Duration) error { *now = now.Add(d); return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -333,19 +332,15 @@ func TestRunnerReplaysTheMorning(t *testing.T) {
 	if q := kis.requests[1].URL.Query(); q.Get("FID_INPUT_PRICE_1") != "5000" || q.Get("FID_INPUT_PRICE_2") != "20000" || q.Get("FID_COND_SCR_DIV_CODE") != "20170" {
 		t.Fatalf("band query %v", q)
 	}
-	state, err := ReadState(filepath.Join(dir, "state.json"), now, DefaultStateMaxAge)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var symbols []string
-	for _, p := range state.Promoted {
+	for _, p := range runner.Active() {
 		symbols = append(symbols, p.Symbol)
 		if !p.NXT {
 			t.Fatalf("%s read on NX is not marked nxt_eligible", p.Symbol)
 		}
 	}
-	if strings.Join(symbols, ",") != "034020,439260,010140" || state.Window != "nxt_pre" || state.Day != "2026-12-01" {
-		t.Fatalf("state %+v", state)
+	if strings.Join(symbols, ",") != "034020,439260,010140" {
+		t.Fatalf("promoted %v", symbols)
 	}
 
 	now = kstTime("2026-12-01", "09:00:02")
@@ -444,31 +439,6 @@ func TestRankClientRefusesRedirectsAndCleartextHosts(t *testing.T) {
 	client.Host = "http://kis.example.invalid"
 	if result := client.Fetch(context.Background(), Surface{}, false); !errors.Is(result.Err, marketminute.ErrCredentialHost) {
 		t.Fatalf("cleartext host %+v", result)
-	}
-}
-
-func TestReadStateRefusesStaleAndMalformedFiles(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "state.json")
-	at := kstTime("2026-12-01", "08:09:02")
-	if err := WriteState(path, State{GeneratedAt: at, Promoted: []Promoted{{Symbol: "034020", NXT: true}}}); err != nil {
-		t.Fatal(err)
-	}
-	if state, err := ReadState(path, at.Add(time.Minute), DefaultStateMaxAge); err != nil || len(state.Promoted) != 1 {
-		t.Fatalf("fresh %+v %v", state, err)
-	}
-	if _, err := ReadState(path, at.Add(6*time.Minute), DefaultStateMaxAge); !errors.Is(err, ErrStateStale) {
-		t.Fatalf("stale read %v", err)
-	}
-	for _, body := range []string{
-		`{"generated_at":"2026-12-01T00:00:00Z","promoted":[{"symbol":"bad"}]}`,
-		`{"generated_at":"2026-12-01T00:00:00Z","promoted":[],"extra":1}`,
-		`{"promoted":[]}`,
-	} {
-		os.WriteFile(path, []byte(body), 0o644)
-		if _, err := ReadState(path, at, 0); err == nil {
-			t.Fatalf("accepted %s", body)
-		}
 	}
 }
 
