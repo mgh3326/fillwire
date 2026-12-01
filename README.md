@@ -91,6 +91,14 @@ Toss 개인 스트림의 인증 중단은 재시도하지 않습니다. gatewayd
 uses REST for recovery. It defaults to off and supports log, shadow JSONL and
 Auto Trader PostgreSQL output. See the [Upbit minute writer runbook](docs/upbit-minute.md).
 
+## KR intraday disclosures
+
+`fillwire kr-disclosures` reads the market-wide DART day list every minute:
+the public `dsac001` page for new receipt numbers and HH:MM receipt times,
+and OpenDART `list.json` for the official row. It inserts each new filing once
+into Auto Trader `public.market_events` and never updates a stored row. It defaults to off and supports log,
+shadow JSONL and write output. See the [KR disclosures runbook](docs/kr-disclosures.md).
+
 ## Configuration
 
 [`fillwire.toml`](fillwire.toml) is an example-only configuration. The ingest and KIS credentials are referenced by environment-variable name; their values never appear in the configuration or logs.

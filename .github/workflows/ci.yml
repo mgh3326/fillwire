@@ -125,6 +125,13 @@ jobs:
           KR_AUCTION_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_AUCTION_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krauction -run 'Test(ContractMatchesAutoTraderSnapshot|PostgresInsertAgainstAutoTraderSnapshot)$'
+      # hk 7714: the DART disclosure writer, insert-only on public.market_events,
+      # against the same service and the roles provisioned above.
+      - name: Verify DART disclosure inserts against Auto Trader market_events
+        env:
+          KR_DISCLOSURES_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          KR_DISCLOSURES_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krdisclosure -run 'Test(PostgresInsertAgainstAutoTraderMarketEvents|ColumnsMatchSnapshotWhenExported)$'
       - run: python3 scripts/test-compare-upbit-minute.py
 
   secrets:

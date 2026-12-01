@@ -1,0 +1,323 @@
+package krdisclosure
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sort"
+	"time"
+)
+
+var kst = time.FixedZone("KST", 9*60*60)
+
+// errBudget stops keyed calls until the next KST day.
+var errBudget = errors.New("OpenDART daily call budget exhausted")
+
+// sink receives each new filing. existing reports which receipt numbers the
+// store already holds as DART rows (any category), so they are never looked
+// up or rewritten; a sink without a store returns nil.
+type sink interface {
+	existing(ctx context.Context, receipts []string) (map[string]bool, error)
+	write(ctx context.Context, ev Event) (inserted bool, err error)
+}
+
+type receiptSource interface {
+	readNewest(ctx context.Context, day time.Time, known func(string) bool) ([]Receipt, error)
+}
+
+type filingSource interface {
+	dayHead(ctx context.Context, day time.Time) ([]map[string]any, error)
+	corpDay(ctx context.Context, day time.Time, corpCode string) ([]map[string]any, error)
+}
+
+type pendingReceipt struct {
+	Receipt
+	misses int
+}
+
+// poller is the minute loop's state for one KST day.
+type poller struct {
+	receipts receiptSource
+	filings  filingSource
+	out      sink
+	logger   *slog.Logger
+	now      func() time.Time
+
+	// startCutoff skips receipts timed before process start minus the backlog
+	// window: the auto_trader daily run owns those.
+	startCutoff     time.Time
+	corpCallsCycle  int // filer lookups per cycle
+	maxMisses       int // cycles a receipt may be absent from the official list
+	dailyCallBudget int
+
+	day     time.Time
+	done    map[string]bool
+	pending map[string]*pendingReceipt
+	calls   int
+}
+
+// cycleSummary is the per-cycle log record.
+type cycleSummary struct {
+	Day           string         `json:"day"`
+	Scraped       int            `json:"scraped"`
+	New           int            `json:"new"`
+	BeforeWindow  int            `json:"before_window"`
+	OtherDay      int            `json:"other_day"`
+	AlreadyStored int            `json:"already_stored"`
+	Inserted      int            `json:"inserted"`
+	Present       int            `json:"already_present"`
+	Timed         int            `json:"timed"`
+	DateOnly      int            `json:"date_only"`
+	GaveUp        int            `json:"not_in_official_list"`
+	Unparseable   int            `json:"unparseable"`
+	Pending       int            `json:"pending"`
+	ListCalls     int            `json:"list_calls_today"`
+	Failures      map[string]int `json:"failures,omitempty"`
+}
+
+func (s *cycleSummary) fail(err error) {
+	code := FailureCode(err)
+	switch {
+	case errors.Is(err, errBudget):
+		code = "budget"
+	case code == "":
+		code = "store"
+	}
+	if s.Failures == nil {
+		s.Failures = map[string]int{}
+	}
+	s.Failures[code]++
+}
+
+func (p *poller) spend() error {
+	if p.calls >= p.dailyCallBudget {
+		return errBudget
+	}
+	p.calls++
+	return nil
+}
+
+func (p *poller) known(no string) bool { return p.done[no] || p.pending[no] != nil }
+
+// cycle runs one read: discover new receipts, look up their official rows and
+// write each once. Provider and store failures are counted and retried next
+// cycle; only context cancellation is returned.
+func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
+	now := p.now().In(kst)
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, kst)
+	if !day.Equal(p.day) {
+		p.day, p.done, p.pending, p.calls = day, map[string]bool{}, map[string]*pendingReceipt{}, 0
+	}
+	sum = cycleSummary{Day: day.Format("2006-01-02")}
+	defer func() { sum.Pending, sum.ListCalls = len(p.pending), p.calls }()
+
+	scraped, err := p.receipts.readNewest(ctx, day, p.known)
+	if err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.fail(err)
+		return sum, nil
+	}
+	sum.Scraped = len(scraped)
+	prefix := day.Format("20060102")
+	for _, r := range receiptTimes(scraped) {
+		if p.known(r.No) {
+			continue
+		}
+		switch {
+		case len(r.No) < 8 || r.No[:8] != prefix:
+			// A receipt of another day: auto_trader joins a time only to an
+			// official row of the same date, and that day's run owns it.
+			p.done[r.No] = true
+			sum.OtherDay++
+		case r.Time != "" && receiptInstant(day, r.Time).Before(p.startCutoff):
+			p.done[r.No] = true
+			sum.BeforeWindow++
+		default:
+			p.pending[r.No] = &pendingReceipt{Receipt: r}
+			sum.New++
+		}
+	}
+	if len(p.pending) == 0 {
+		return sum, nil
+	}
+
+	if stored, err := p.out.existing(ctx, p.pendingNumbers()); err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.fail(err)
+		return sum, nil
+	} else {
+		for no := range stored {
+			if p.pending[no] != nil {
+				delete(p.pending, no)
+				p.done[no] = true
+				sum.AlreadyStored++
+			}
+		}
+	}
+	if len(p.pending) == 0 {
+		return sum, nil
+	}
+
+	rows, err := p.filings.dayHead(ctx, day)
+	if err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.fail(err)
+		return sum, nil
+	}
+	if err := p.emitRows(ctx, day, rows, p.now(), &sum); err != nil {
+		return sum, err
+	}
+
+	// Receipts not on the day's first page: look up each filer, newest first.
+	calls := 0
+	tried := map[string]bool{}
+	read := map[string]bool{}
+	for _, pr := range p.pendingNewestFirst() {
+		if p.pending[pr.No] == nil {
+			continue
+		}
+		if pr.CorpCode == "" || tried[pr.CorpCode] {
+			continue
+		}
+		if calls >= p.corpCallsCycle {
+			break
+		}
+		calls++
+		tried[pr.CorpCode] = true
+		rows, err := p.filings.corpDay(ctx, day, pr.CorpCode)
+		if err != nil {
+			if ctx.Err() != nil {
+				return sum, ctx.Err()
+			}
+			sum.fail(err)
+			if errors.Is(err, errBudget) || FailureCode(err) == codeQuota {
+				break
+			}
+			continue
+		}
+		read[pr.CorpCode] = true
+		if err := p.emitRows(ctx, day, rows, p.now(), &sum); err != nil {
+			return sum, err
+		}
+	}
+	// A receipt whose filer list was read and does not hold it (or that has no
+	// filer code) counts a miss; DART can list a filing on dsac001 before
+	// list.json carries it.
+	for _, pr := range p.pendingNewestFirst() {
+		if pr.CorpCode != "" && !read[pr.CorpCode] {
+			continue
+		}
+		pr.misses++
+		if pr.misses >= p.maxMisses {
+			delete(p.pending, pr.No)
+			p.done[pr.No] = true
+			sum.GaveUp++
+			p.logger.Warn("DART receipt not in the official list", "rcept_no", pr.No)
+		}
+	}
+	return sum, nil
+}
+
+// emitRows writes every pending receipt found in rows, with its scraped time.
+func (p *poller) emitRows(ctx context.Context, day time.Time, rows []map[string]any, receivedAt time.Time, sum *cycleSummary) error {
+	for _, row := range rows {
+		no := field(row, "rcept_no")
+		pr := p.pending[no]
+		if pr == nil {
+			continue
+		}
+		joined, _ := joinReceiptTime(row, day, pr.Time)
+		ev, err := normalize(joined, receivedAt)
+		if err != nil {
+			delete(p.pending, no)
+			p.done[no] = true
+			sum.Unparseable++
+			p.logger.Warn("unparseable DART list row", "rcept_no", no, "error", err.Error())
+			continue
+		}
+		inserted, err := p.out.write(ctx, ev)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			sum.fail(err)
+			p.logger.Warn("DART filing write failed; retrying next cycle", "rcept_no", no, "error", err.Error())
+			continue
+		}
+		delete(p.pending, no)
+		p.done[no] = true
+		if inserted {
+			sum.Inserted++
+		} else {
+			sum.Present++
+		}
+		if ev.Timed() {
+			sum.Timed++
+		} else {
+			sum.DateOnly++
+		}
+	}
+	return nil
+}
+
+func (p *poller) pendingNumbers() []string {
+	out := make([]string, 0, len(p.pending))
+	for no := range p.pending {
+		out = append(out, no)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// pendingNewestFirst orders by receipt time, newest first; untimed receipts
+// last; receipt number breaks ties.
+func (p *poller) pendingNewestFirst() []*pendingReceipt {
+	out := make([]*pendingReceipt, 0, len(p.pending))
+	for _, pr := range p.pending {
+		out = append(out, pr)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Time != out[j].Time {
+			return out[i].Time > out[j].Time
+		}
+		return out[i].No > out[j].No
+	})
+	return out
+}
+
+func receiptInstant(day time.Time, hhmm string) time.Time {
+	t, err := time.ParseInLocation("15:04", hhmm, kst)
+	if err != nil {
+		return day
+	}
+	return day.Add(time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute)
+}
+
+// run calls cycle immediately and then on every interval tick inside the
+// active KST window [from, to), until ctx ends.
+func (p *poller) run(ctx context.Context, interval time.Duration, from, to time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		now := p.now().In(kst)
+		offset := time.Duration(now.Hour())*time.Hour + time.Duration(now.Minute())*time.Minute + time.Duration(now.Second())*time.Second
+		if offset >= from && offset < to {
+			sum, err := p.cycle(ctx)
+			if err != nil {
+				return err
+			}
+			p.logger.Info("DART intraday cycle", "summary", sum)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
