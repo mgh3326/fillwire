@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kisfutures"
@@ -17,6 +18,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kistape"
 	"github.com/mgh3326/fillwire/internal/krauction"
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/krdiscovery"
 	"github.com/mgh3326/fillwire/internal/krminutews"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/reader"
@@ -44,6 +46,8 @@ type kisTapeFileConfig struct {
 	RedisMirror       bool   `toml:"redis_mirror"`
 	MaxLen            int64  `toml:"max_len"`
 	Buffer            int    `toml:"buffer"`
+	// DiscoveryFile is market-tap's -kr-discovery-state file (hk 7713).
+	DiscoveryFile string `toml:"discovery_file"`
 }
 
 // kisTapeSettings is the resolved book-and-trade recorder. When err is set
@@ -62,7 +66,10 @@ type kisTapeSettings struct {
 	redisMirror  bool
 	maxLen       int64
 	buffer       int
-	minuteBars   minuteBarSettings
+	// discoveryFile, when set, adds the promoted KR movers at the lowest
+	// priority of the shared budget (hk 7713).
+	discoveryFile string
+	minuteBars    minuteBarSettings
 	// minuteBarsErr rejects only the optional minute writer: the recorder
 	// and the shared budget keep running, and the writer stays off.
 	minuteBarsErr error
@@ -158,6 +165,7 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	if settings.buffer <= 0 {
 		return reject("buffer must be positive")
 	}
+	settings.discoveryFile = strings.TrimSpace(f.DiscoveryFile)
 	minuteBars, err := resolveMinuteBarSettings(minuteTable)
 	if err != nil {
 		settings.minuteBarsErr = errors.New("kis_book_tape: " + err.Error())
@@ -262,6 +270,27 @@ func (b *sessionBudget) slotsOrNil() *ratebudget.Slots {
 	return b.slots
 }
 
+// discoveredTargets reads market-tap's promoted set (hk 7713) for the
+// recorder. A missing, unreadable or stale file is an error the lane logs
+// once and treats as no promoted mover, so a stopped discovery loop gives
+// its slots back. Nil when no file is configured.
+func discoveredTargets(path string) func() ([]kistape.Target, error) {
+	if path == "" {
+		return nil
+	}
+	return func() ([]kistape.Target, error) {
+		state, err := krdiscovery.ReadState(path, time.Now(), krdiscovery.DefaultStateMaxAge)
+		if err != nil {
+			return nil, err
+		}
+		targets := make([]kistape.Target, 0, len(state.Promoted))
+		for _, promoted := range state.Promoted {
+			targets = append(targets, kistape.Target{Market: kistape.MarketKR, Symbol: promoted.Symbol, Venue: "KRX", NXTEligible: promoted.NXT})
+		}
+		return targets, nil
+	}
+}
+
 // tapeMirror builds the optional Redis mirror client. Disabled means a nil
 // interface — never a typed nil *redis.Client, which a redis.Cmdable would
 // report as non-nil and dereference.
@@ -361,14 +390,15 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	}
 	defer closeMirror()
 	lane, err := kistape.New(kistape.Config{
-		Targets: targets,
-		Slots:   budget.slots,
-		Session: input.KIS.Endpoint,
-		Sink:    sink,
-		Redis:   mirror,
-		MaxLen:  settings.maxLen,
-		Buffer:  settings.buffer,
-		Logger:  logger,
+		Targets:    targets,
+		Slots:      budget.slots,
+		Session:    input.KIS.Endpoint,
+		Sink:       sink,
+		Redis:      mirror,
+		MaxLen:     settings.maxLen,
+		Buffer:     settings.buffer,
+		Logger:     logger,
+		Discovered: discoveredTargets(settings.discoveryFile),
 	})
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)

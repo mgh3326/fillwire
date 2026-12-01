@@ -38,6 +38,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/kisread"
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/krdiscovery"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -76,6 +77,15 @@ type options struct {
 	krTargetsURL         string
 	krTargetsTokenEnv    string
 	krTargetsTokenHeader string
+
+	// hk 7713 KR mover discovery (default off; discovery.go).
+	krDiscovery          bool
+	krDiscoveryOut       string
+	krDiscoveryState     string
+	krDiscoveryThreshold float64
+	krDiscoveryQuiet     time.Duration
+	krDiscoveryMax       int
+	krDiscoveryBands     string
 
 	tokenSource   string
 	tokenKey      string
@@ -144,6 +154,13 @@ func parseFlags(args []string) (*options, error) {
 	flags.StringVar(&opts.krTargetsURL, "kr-targets-url", "", "auto_trader research-minutes targets URL, read with market=kr every poll (KR writer only)")
 	flags.StringVar(&opts.krTargetsTokenEnv, "kr-targets-token-env", "", "environment variable holding the token for -kr-targets-url")
 	flags.StringVar(&opts.krTargetsTokenHeader, "kr-targets-token-header", krcandles.DefaultTargetsTokenHeader, "header carrying the -kr-targets-url token")
+	flags.BoolVar(&opts.krDiscovery, "kr-discovery", false, "KR writer: every minute read KIS's KRX/NXT fluctuation ranking and append movers past the threshold to the targets (default off)")
+	flags.StringVar(&opts.krDiscoveryOut, "kr-discovery-out", "", "-kr-discovery: append every promotion, demotion and pass to this JSONL file (required)")
+	flags.StringVar(&opts.krDiscoveryState, "kr-discovery-state", "", "-kr-discovery: rewrite the promoted set to this JSON file every minute (read by [kis_book_tape] discovery_file)")
+	flags.Float64Var(&opts.krDiscoveryThreshold, "kr-discovery-threshold", krdiscovery.DefaultThreshold, "-kr-discovery: absolute change in percent, vs previous close or session open, that promotes a symbol")
+	flags.DurationVar(&opts.krDiscoveryQuiet, "kr-discovery-quiet", krdiscovery.DefaultQuietAfter, "-kr-discovery: demote a symbol that has not crossed for this long")
+	flags.IntVar(&opts.krDiscoveryMax, "kr-discovery-max", krdiscovery.DefaultMax, "-kr-discovery: most symbols promoted at once")
+	flags.StringVar(&opts.krDiscoveryBands, "kr-discovery-bands", "5000,20000,100000", "-kr-discovery: KRW price cut points splitting each ranking read (empty: one read per venue and direction)")
 	flags.BoolVar(&opts.usVenuesDB, "us-venues-db", false, "resolve -targets-url venues from us_symbol_universe through the -db-dsn-env DSN")
 	if err := flags.Parse(args); err != nil {
 		return nil, err
@@ -201,6 +218,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "market-tap: %v\n", err)
 			return ExitConfiguration
 		}
+	}
+	bands, err := validateDiscoveryOptions(opts, krOn)
+	if err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
 	}
 	if code := checkWriterFlags(opts, writerMode, stderr); code != 0 {
 		return code
@@ -317,6 +339,28 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		built.static = targets
 		kr, reads = built, built.sink
 	}
+	var discovery *krdiscovery.Runner
+	if opts.krDiscovery {
+		built, closeRecords, err := newDiscovery(opts, bands, limiter, tokens, reject, calendar, client)
+		if err != nil {
+			fmt.Fprintf(stderr, "market-tap: %v\n", err)
+			return ExitConfiguration
+		}
+		defer closeRecords()
+		discovery = built
+		kr.discovered = discovery.Active
+		if !opts.once {
+			discoveryDone := make(chan struct{})
+			go func() {
+				defer close(discoveryDone)
+				discovery.Run(ctx, logDiscoveryPass(logger))
+			}()
+			defer func() {
+				stop()
+				<-discoveryDone
+			}()
+		}
+	}
 	poller, err := marketminute.NewPoller(marketminute.Config{
 		Targets:    targets,
 		Reader:     client,
@@ -338,6 +382,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 
+	if discovery != nil && opts.once {
+		// A one-shot run reads the movers once, before its one poll.
+		pass, err := discovery.Pass(ctx)
+		logDiscoveryPass(logger)(pass, err)
+	}
 	for {
 		var krTargets *krTargetsReport
 		if kr != nil {
@@ -450,6 +499,11 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 	}
 	if opts.usDay {
 		endpoints = append(endpoints, ratebudget.Endpoint{Name: marketminute.DayMarketEndpoint, Limit: endpoint, Isolated: true})
+	}
+	if opts.krDiscovery {
+		// Its own bucket and circuit, isolated so a ranking outage never
+		// opens the provider circuit the minute reads share.
+		endpoints = append(endpoints, ratebudget.Endpoint{Name: krdiscovery.RankEndpoint, Limit: endpoint, Isolated: true})
 	}
 	return ratebudget.New(ratebudget.Config{
 		Providers: []ratebudget.Provider{{

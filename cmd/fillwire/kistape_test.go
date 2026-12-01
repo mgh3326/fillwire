@@ -4,7 +4,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kistape"
+	"github.com/mgh3326/fillwire/internal/krdiscovery"
 )
 
 const tapeTestTargets = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
@@ -77,5 +82,49 @@ func TestTapeMirrorDisabledReturnsNilInterface(t *testing.T) {
 	}
 	if _, _, err := tapeMirror(true, "not-a-redis-url"); err == nil {
 		t.Fatal("invalid Redis URL must reject")
+	}
+}
+
+// The file market-tap -kr-discovery-state writes is the file
+// [kis_book_tape] discovery_file reads (hk 7713).
+func TestKisTapeDiscoveryFileReadsMarketTapState(t *testing.T) {
+	dir := t.TempDir()
+	targets := filepath.Join(dir, "targets.json")
+	if err := os.WriteFile(targets, []byte(tapeTestTargets), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(dir, "discovery-state.json")
+	config := append(tapeTestConfig(t, targets), []byte(`discovery_file = "`+state+`"`+"\n")...)
+	settings := resolveKisTapeSettings(config)
+	if settings.err != nil || settings.discoveryFile != state {
+		t.Fatalf("settings %+v", settings)
+	}
+	read := discoveredTargets(settings.discoveryFile)
+	if _, err := read(); err == nil {
+		t.Fatal("a missing state file must read as an error (no promoted movers)")
+	}
+	err := krdiscovery.WriteState(state, krdiscovery.State{GeneratedAt: time.Now(), Promoted: []krdiscovery.Promoted{
+		{Symbol: "034020", NXT: true, Strength: 5.18},
+		{Symbol: "105560", Strength: 5.01},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := read()
+	want := []kistape.Target{
+		{Market: "kr", Symbol: "034020", Venue: "KRX", NXTEligible: true},
+		{Market: "kr", Symbol: "105560", Venue: "KRX"},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("targets %+v (%v), want %+v", got, err, want)
+	}
+	if err := krdiscovery.WriteState(state, krdiscovery.State{GeneratedAt: time.Now().Add(-10 * time.Minute), Promoted: []krdiscovery.Promoted{{Symbol: "034020"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(); !errors.Is(err, krdiscovery.ErrStateStale) {
+		t.Fatalf("stale state read: %v", err)
+	}
+	if discoveredTargets("") != nil {
+		t.Fatal("no discovery_file must leave the lane without discovered movers")
 	}
 }
