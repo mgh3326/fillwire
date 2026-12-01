@@ -20,7 +20,8 @@ type options struct {
 	strategy, mode, qty, redisURL                               string
 	registry, fixture, registryTokenEnv, plansURL, plansFixture string
 	gateway, gatewayTokenEnv, mandate, journal                  string
-	maxAge                                                      time.Duration
+	maxAge, plansRefresh                                        time.Duration
+	accountLimit                                                int64
 	allowLive                                                   bool
 }
 
@@ -29,8 +30,10 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout or level")
-	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans endpoint")
-	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON")
+	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=kr is added)")
+	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")
+	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
+	fs.Int64Var(&opts.accountLimit, "account-limit-krw", 0, "total entry notional in won across level plans; 0 means no limit")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
 	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (no compatible E1 live contract yet)")
 	fs.StringVar(&opts.qty, "qty", "1", "desired quantity for the sample trend-breakout strategy")

@@ -2,80 +2,15 @@ package stratruncmd
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
-	"os"
 	"slices"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/exec"
-	"github.com/mgh3326/fillwire/internal/jsonx"
 )
-
-type levelPlan struct {
-	Instrument
-	ID       string    `json:"plan_id"`
-	Version  int64     `json:"version"`
-	Quantity int64     `json:"quantity"`
-	Buy      int64     `json:"buy_limit_krw"`
-	Target   int64     `json:"sell_target_krw"`
-	Stop     int64     `json:"stop_price_krw"`
-	Slippage int64     `json:"max_slippage_bps"`
-	Expires  time.Time `json:"expires_at"`
-}
-
-func (p levelPlan) key() string {
-	return fmt.Sprintf("level:%x", sha256.Sum256(fmt.Appendf(nil, "%s:%d", p.ID, p.Version)))
-}
-
-func (p levelPlan) stopFloor() int64 {
-	return exec.CeilTick((p.Stop*(10000-p.Slippage) + 9999) / 10000)
-}
-
-func loadLevelPlans(ctx context.Context, opts options) ([]levelPlan, error) {
-	var token string
-	if opts.plansURL != "" {
-		u, err := url.Parse(opts.plansURL)
-		if err != nil || u.EscapedPath() != "/trading/api/level-plans" || u.RawQuery != "" || u.ForceQuery {
-			return nil, errors.New("invalid level plans endpoint")
-		}
-		if opts.registryTokenEnv != "" {
-			token = os.Getenv(opts.registryTokenEnv)
-			if token == "" {
-				return nil, errors.New("registry token environment variable is unset")
-			}
-		}
-	}
-	data, err := readRegistry(ctx, opts.plansURL, opts.plansFixture, token)
-	if err != nil {
-		return nil, err
-	}
-	var file struct {
-		Plans []levelPlan `json:"plans"`
-	}
-	if jsonx.DecodeStrict(data, &file) != nil || file.Plans == nil {
-		return nil, errors.New("invalid level plans JSON")
-	}
-	symbols, ids := map[string]bool{}, map[string]bool{}
-	for _, p := range file.Plans {
-		if p.Market != "kr" || p.Venue != "KRX" || !p.Instrument.valid() ||
-			p.ID == "" || len(p.ID) > 128 || p.Version <= 0 || p.Quantity < 1 || p.Quantity > 1_000_000 ||
-			p.Stop < 1 || p.Stop >= p.Buy || p.Buy >= p.Target || p.Target > 10_000_000 ||
-			p.Buy != exec.FloorTick(p.Buy) || p.Target != exec.FloorTick(p.Target) || p.Stop != exec.FloorTick(p.Stop) ||
-			p.Slippage < 0 || p.Slippage > 500 || p.Expires.IsZero() {
-			return nil, errors.New("invalid KRX level plan")
-		}
-		if symbols[p.Symbol] || ids[p.ID] {
-			return nil, errors.New("duplicate level plan symbol or ID")
-		}
-		symbols[p.Symbol], ids[p.ID] = true, true
-	}
-	return file.Plans, nil
-}
 
 type levelLeg struct {
 	Seq           int64
@@ -96,7 +31,10 @@ type levelState struct {
 	Pending             *exec.Child
 	MandateIDs          [3]string
 	Residual            string
-	Seen                map[string]int64
+	// Highest is the newest plan version this symbol's journal has accepted.
+	// Superseded keeps managing fills and exits but never enters again.
+	Highest    int64
+	Superseded bool
 }
 
 type levelGateway interface {
@@ -123,6 +61,28 @@ type levelExecutor struct {
 	lastWarning string
 	clock       func() time.Time
 	maxAge      time.Duration
+	// wants marks an entry trigger that passed the plan's own checks; the
+	// ranker decides which wanting plans send. currentUntil is when the plan
+	// version stops being confirmed as the newest; zero means no refresh.
+	wants        bool
+	currentUntil time.Time
+}
+
+func (e *levelExecutor) usable(book *Book, ref time.Time) bool {
+	return quoteUsable(e.state.Plan, book, ref, e.maxAge)
+}
+
+// stopFloor is the lowest stop price the stop's gateway mandate allows. The
+// plan carries no slippage band, so Fillwire waits instead of choosing one.
+func (e *levelExecutor) stopFloor() int64 {
+	if e.gateway == nil {
+		return 1
+	}
+	return e.mandates[stopLeg].Cap()
+}
+
+func (e *levelExecutor) planCurrent(now time.Time) bool {
+	return e.currentUntil.IsZero() || now.Before(e.currentUntil)
 }
 
 func (e *levelExecutor) legs() [3]*levelLeg {
@@ -131,6 +91,7 @@ func (e *levelExecutor) legs() [3]*levelLeg {
 
 func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) error {
 	s, p := &e.state, e.state.Plan
+	e.wants = false
 	if s.Done {
 		return nil
 	}
@@ -151,6 +112,9 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 	}
 	legs := e.legs()
 	fresh := book != nil
+	if e.clock != nil {
+		fresh = e.usable(book, now)
+	}
 	var bid, ask int64
 	if fresh {
 		bid, ask = decimal(book.Bid).Num().Int64(), decimal(book.Ask).Num().Int64()
@@ -203,11 +167,11 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 	}
 	if e.clock != nil {
 		now = e.clock()
-		fresh = book != nil && now.Sub(book.At) >= 0 && now.Sub(book.At) <= e.maxAge
+		fresh = e.usable(book, now)
 	}
 	for _, index := range []int{entryLeg, targetLeg} {
 		leg := legs[index]
-		cancelDue := s.Triggered || (index == entryLeg && !now.Before(p.Expires))
+		cancelDue := s.Triggered || (index == entryLeg && (!now.Before(p.Expires) || s.Superseded))
 		// The first cancel can proceed during a read outage. A refused
 		// cancel needs fresh evidence of that same open order before retry.
 		canCancel := openAtGateway[index] || (readMissing[index] && leg.CancelRefusals == 0)
@@ -228,10 +192,13 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 		}
 	}
 	switch {
+	case s.Entry.Seq == 0 && s.Superseded:
+		s.Done = true
+		return e.save(*s)
 	case s.Entry.Seq == 0 && now.Before(p.Expires):
-		if fresh && ask <= p.Buy {
-			return e.act(ctx, entryLeg, exec.ActSubmit, p.Quantity, p.Buy, now)
-		}
+		// A quote at or through the invalidation price voids the plan's
+		// buy zone; a version not confirmed as newest never triggers.
+		e.wants = fresh && ask <= p.TriggerPrice && ask > p.Invalidation && e.planCurrent(now)
 	case s.Entry.Working == "" && s.Target.Working == "" && s.Stop.Working == "" && open == 0:
 		s.Done = true
 		return e.save(*s)
@@ -240,7 +207,7 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 			return e.residual("stop terminal or refused with shares remaining")
 		}
 		if open > 0 && s.Entry.Working == "" && s.Target.Working == "" &&
-			s.Stop.Seq == 0 && fresh && bid >= p.stopFloor() && bid == exec.FloorTick(bid) {
+			s.Stop.Seq == 0 && fresh && bid >= e.stopFloor() && bid == exec.FloorTick(bid) {
 			if e.gateway != nil && !now.Before(e.mandates[stopLeg].ExpiresAt) {
 				return e.residual("stop requires fresh authorization for remaining shares")
 			}
@@ -256,6 +223,14 @@ func (e *levelExecutor) step(ctx context.Context, now time.Time, book *Book) err
 		return e.act(ctx, targetLeg, exec.ActSubmit, open, p.Target, now)
 	}
 	return nil
+}
+
+// submitEntry sends the plan's entry at its order price lower bound. Only the
+// ranker calls it, after every wanting plan passed the account limits.
+func (e *levelExecutor) submitEntry(ctx context.Context, now time.Time) error {
+	e.wants = false
+	p := e.state.Plan
+	return e.act(ctx, entryLeg, exec.ActSubmit, p.Quantity, p.Buy, now)
 }
 
 func (e *levelExecutor) act(ctx context.Context, index int, action string, quantity, price int64, now time.Time) error {
@@ -361,19 +336,23 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 	default:
 		return errors.New("unknown mode")
 	}
-	plans, err := loadLevelPlans(ctx, opts)
+	plans, skipped, err := loadLevelPlans(ctx, opts)
 	if err != nil {
 		return err
 	}
+	for _, reason := range skipped {
+		fmt.Fprintf(stderr, "stratrun: level plan %s\n", reason)
+	}
+	retained := map[string]bool{}
 	if opts.mode != "dry" {
-		if err := checkLevelCoverage(opts.journal, plans); err != nil {
+		if plans, retained, err = resolveLevelJournals(opts.journal, plans, stderr); err != nil {
 			return err
 		}
 	}
 	if len(plans) == 0 {
 		return nil
 	}
-	executors := map[Instrument]*levelExecutor{}
+	var executors = map[Instrument]*levelExecutor{}
 	var ordered []*levelExecutor
 	var streams []string
 	var bundles []levelMandate
@@ -385,19 +364,30 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 	}
 	log := json.NewEncoder(output)
 	for _, p := range plans {
-		e := &levelExecutor{state: levelState{Plan: p}, log: log, warn: stderr, save: func(levelState) error { return nil }}
+		e := &levelExecutor{state: levelState{Plan: p}, log: log, warn: stderr, save: func(levelState) error { return nil }, maxAge: opts.maxAge}
 		if opts.mode != "dry" {
-			e.clock, e.maxAge = time.Now, opts.maxAge
+			e.clock = time.Now
 			closeJournal, err := bindLevelExecutor(e, opts, bundles)
 			if err != nil {
 				return fmt.Errorf("level %s: %w", p.Symbol, err)
 			}
 			defer closeJournal()
+			if retained[p.Symbol] && !e.state.Superseded {
+				e.state.Superseded = true
+				if err := e.save(e.state); err != nil {
+					return err
+				}
+			}
+			if opts.plansRefresh > 0 {
+				e.currentUntil = time.Now().Add(3 * opts.plansRefresh)
+			}
 		}
 		executors[p.Instrument] = e
 		ordered = append(ordered, e)
 		streams = append(streams, "book:kis:"+p.Symbol)
 	}
+	ranker := &levelRanker{limit: opts.accountLimit, executors: ordered}
+	var groupAt time.Time
 	handle := func(event feedEvent) error {
 		book := event.book
 		if book == nil {
@@ -411,6 +401,7 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		if received.IsZero() {
 			received = book.At
 		}
+		// A duplicate or a replay after a reconnect is never a new trigger.
 		if !received.After(e.lastBook) {
 			return nil
 		}
@@ -423,7 +414,14 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		}
 		e.lastBook = received
 		if opts.redisURL == "" {
-			if age := received.Sub(book.At); event.bookEmpty || age < 0 || age > opts.maxAge {
+			// Replay: plans triggered by quotes received at one instant rank together.
+			if !groupAt.IsZero() && !received.Equal(groupAt) {
+				if err := ranker.admit(ctx, groupAt); err != nil {
+					return err
+				}
+			}
+			groupAt = received
+			if event.bookEmpty || !e.usable(book, received) {
 				book = nil
 			}
 			return e.step(ctx, received, book)
@@ -433,7 +431,7 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 			return nil
 		}
 		now := time.Now()
-		if age := now.Sub(book.At); age < 0 || age > opts.maxAge {
+		if !e.usable(book, now) {
 			e.book = nil
 			return nil
 		}
@@ -441,27 +439,32 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		return e.step(ctx, now, book)
 	}
 	if opts.redisURL == "" {
-		return readJSONL(ctx, input, handle)
+		if err := readJSONL(ctx, input, handle); err != nil {
+			return err
+		}
+		return ranker.admit(ctx, groupAt)
 	}
 	slices.Sort(streams)
+	refresh := newLevelRefresher(opts, ordered, stderr)
 	return runLevelRedis(ctx, opts.redisURL, streams, handle, func() {
 		for _, e := range ordered {
 			e.book = nil
 		}
 	}, func() error {
+		now := time.Now()
+		refresh.poll(ctx, now)
 		for _, e := range ordered {
-			now := time.Now()
-			if err := e.tick(ctx, now, opts.maxAge); err != nil {
+			if err := e.tick(ctx, now); err != nil {
 				return err
 			}
 		}
-		return nil
-	})
+		return ranker.admit(ctx, now)
+	}, func() error { return ranker.admit(ctx, time.Now()) })
 }
 
-func (e *levelExecutor) tick(ctx context.Context, now time.Time, maxAge time.Duration) error {
+func (e *levelExecutor) tick(ctx context.Context, now time.Time) error {
 	book := e.book
-	if e.gateway == nil || (book != nil && now.Sub(book.At) > maxAge) {
+	if e.gateway == nil || !e.usable(book, now) {
 		book = nil
 	}
 	return e.step(ctx, now, book)

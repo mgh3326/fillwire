@@ -74,15 +74,20 @@ produce dry decisions with this gateway contract.
 
 ## Level plans
 
-Select `-strategy level` to buy KRX equities at operator-specified prices.
-Plans load at startup from `-level-plans-fixture` or from the provisional
-`GET /trading/api/level-plans` endpoint via `-level-plans-url`. Use
-`-registry-token-env` if the endpoint requires a bearer token. The
-[fixture](../internal/stratruncmd/testdata/level-plans.json) shows the hk 7464
-stub format. Each symbol admits one plan, and plan IDs and versions identify
-immutable orders. Restart to load a new set of plans. Include unsettled plans
-and their original mandates on restart. Startup rejects a plan list that omits
-an unsettled journal.
+Select `-strategy level` to buy KRX equities from auto_trader level plans.
+The runner reads the book only. It never decides a price beyond the plan:
+the entry is the plan's order price lower bound (`limit_zone`, never above the
+upper bound), and the target and stop come from the plan.
+
+Plans follow contract `level-plans/v2`, vendored under
+[`contracts/level-plans/v2`](../contracts/level-plans/v2/SOURCE.md). Load them
+from `-level-plans-fixture`, or from
+`GET /trading/api/level-plans/v2?market=kr` via `-level-plans-url` (path
+exactly `/trading/api/level-plans/v2`) with the token in `-registry-token-env`,
+sent as `X-Level-Plans-Token`. The response is decoded strictly against the
+contract. A row this runner cannot execute is skipped and reported on stderr:
+`watch` rows, reduce side, long horizon, other venue or session, a non-mock
+account, other trigger or price methods, and inconsistent prices.
 
 ```sh
 go run ./cmd/stratrun -strategy level \
@@ -90,22 +95,53 @@ go run ./cmd/stratrun -strategy level \
   < internal/stratruncmd/testdata/level-books.jsonl
 ```
 
-Dry replay uses the recorded receive clock, ignores stale prices, and simulates
-a full fill on a subsequent eligible book. Mock and shadow use the Redis KIS book streams and
-wall-clock expiry. Expiry checks and order reconciliation continue during a
-Redis outage. The maximum age of a book used for a price trigger defaults
-to 3 seconds and can be set with `-max-age`.
+Trigger rules:
 
-- At or below the buy limit, send the full plan quantity at the buy limit once.
-  At expiry, cancel the working entry's remainder even if the book is silent.
+- A quote triggers only if it is from the plan's venue and inside its session
+  (`krx_regular`: weekdays 09:00 to 15:30 KST on the quote's exchange time) and
+  younger than `-max-age` (default 3 seconds). A plan's
+  `trigger.params.max_quote_age_seconds` can tighten that limit, never loosen it.
+- The entry fires when the best ask is at or below the trigger price and above
+  the plan's invalidation price.
+- Only the newest version per symbol loads. A version that a newer batch row
+  (even a `watch` row) replaces never triggers. In mock and shadow the batch is
+  re-read every `-level-plans-refresh` (default 30s). A newer version, or a
+  plan the batch no longer carries, supersedes the watched one: it cancels a
+  working entry and keeps managing fills and exits, but never enters again. A
+  version not reconfirmed within three intervals holds back new entries only;
+  exits continue.
+- Plans that trigger together are ranked in one place. Plans failing their own
+  checks never compete; a plan over `-account-limit-krw` on its own is dropped;
+  the rest rank by `trigger.params.scoring_score` (higher first), then
+  `scoring_rank`, then plan id, and send while committed entry notional stays
+  within the account limit (0 means no limit).
+- A duplicate event, a reconnect replay and a restart never send twice: events
+  not newer than the last book are ignored, and every child key is a pure
+  function of plan id, version, leg and sequence, so a lost response is
+  resolved by looking up the reserved key instead of posting again.
+
+Dry replay uses the recorded receive clock, ignores stale prices, and simulates
+a full fill on a subsequent eligible book. Plans triggered by quotes received
+at the same instant rank together. Mock and shadow use the Redis KIS book
+streams and wall-clock expiry. Expiry checks and order reconciliation continue
+during a Redis outage.
+
+- At or below the trigger price, send the full plan quantity at the order price
+  lower bound once. At expiry, cancel the working entry's remainder even if the
+  book is silent.
 - Send a target sell as soon as gateway status reports entry fills. Additional
   shares get a new target child when the previous one settles. This keeps one
   working target and sizes each sell from the remaining confirmed position.
-- When the bid reaches the stop, latch the trigger and cancel any working
+- When the bid reaches the stop price, latch the trigger and cancel any working
   entry and target. Wait for final gateway fill and cancellation evidence,
   then send one sell limit for the remaining position at the fresh bid or stop
-  price, whichever is lower. The order waits for a bid within
-  `max_slippage_bps` below the stop price, rounded up to a valid KRX tick.
+  price, whichever is lower. The v2 plan carries no slippage band, so the
+  stop mandate's price cap is the floor: the runner waits while the bid is
+  below it.
+
+On restart, a symbol with an unsettled journal keeps its journaled plan and
+mandate even if the batch omits it or serves a newer version; that plan then
+manages orders and fills without entering again.
 
 Mock and shadow require `-redis`, `-gateway-url`, `-gateway-token-env`,
 `-journal-dir`, and `-mandate`. The mandate file wraps approved E1 intent
@@ -113,7 +149,7 @@ objects as `{"mandates":[{"plan_id":"…","version":1,"entry":{…},"target":{�
 Each leg uses a dedicated `kis_mock` E1 intent with strategy `level`, the
 matching symbol and side, and sufficient price, quantity, inventory and
 notional bounds. Exit mandates need to stay valid for the intended holding
-period. The stop mandate needs to cover the entire configured slippage band.
+period. The stop mandate's price cap is the lowest stop price the runner will send.
 
 Use the same persistent journal directory for all instances. A symbol lock
 prevents concurrent execution and a versioned reservation is synced before

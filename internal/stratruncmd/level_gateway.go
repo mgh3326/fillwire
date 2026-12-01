@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -94,7 +95,9 @@ func bindLevelExecutor(e *levelExecutor, opts options, bundles []levelMandate) (
 		case entryLeg:
 			side, price, worstNotionalPrice = exec.Buy, p.Buy, p.Buy
 		case stopLeg:
-			price, worstNotionalPrice = p.stopFloor(), p.Stop
+			// The mandate's cap is the stop's only floor: the plan has no
+			// slippage band, and Fillwire does not choose one.
+			price, worstNotionalPrice = p.Stop, p.Stop
 		}
 		if in.Strategy != "level" || in.Symbol != p.Symbol || in.Side != side || in.ExpiresAt.Before(p.Expires) ||
 			in.TargetQty() < p.Quantity || in.MaxNotionalKRW/worstNotionalPrice < p.Quantity ||
@@ -144,7 +147,7 @@ func openLevelJournal(e *levelExecutor, dir string, ids [3]string) (func(), erro
 func loadLevelState(e *levelExecutor, path string, ids [3]string) error {
 	p := e.state.Plan
 	e.state.MandateIDs = ids
-	e.state.Seen = map[string]int64{p.ID: p.Version}
+	e.state.Highest = p.Version
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -153,8 +156,7 @@ func loadLevelState(e *levelExecutor, path string, ids [3]string) error {
 		return err
 	}
 	var old levelState
-	if jsonx.DecodeStrict(data, &old) != nil || old.Plan.Symbol != p.Symbol ||
-		old.Seen[old.Plan.ID] != old.Plan.Version {
+	if jsonx.DecodeStrict(data, &old) != nil || old.Plan.Symbol != p.Symbol || old.Highest < old.Plan.Version {
 		return errors.New("invalid level journal")
 	}
 	if old.Plan.key() == p.key() {
@@ -166,7 +168,7 @@ func loadLevelState(e *levelExecutor, path string, ids [3]string) error {
 		e.state = old
 		return nil
 	}
-	if !old.Done || p.Version <= old.Seen[p.ID] {
+	if !old.Done || p.Version <= old.Highest {
 		return fmt.Errorf("level symbol has an unsettled or previously seen plan version")
 	}
 	for _, oldID := range old.MandateIDs {
@@ -176,8 +178,7 @@ func loadLevelState(e *levelExecutor, path string, ids [3]string) error {
 			}
 		}
 	}
-	e.state.Seen = old.Seen
-	e.state.Seen[p.ID] = p.Version
+	e.state.Highest = p.Version
 	return nil
 }
 
@@ -203,15 +204,22 @@ func saveLevelState(dir, path string, state levelState) error {
 	return d.Sync()
 }
 
-func checkLevelCoverage(dir string, plans []levelPlan) error {
+// resolveLevelJournals joins the served plans with the journal directory. A
+// symbol with unsettled journal state keeps its journaled plan, so its working
+// orders and filled shares stay managed under the original mandate. When the
+// batch serves a newer version, that version waits and the journaled one is
+// retained as superseded: it manages exits but never enters again. The same
+// holds when the batch no longer carries the symbol.
+func resolveLevelJournals(dir string, plans []levelPlan, warn io.Writer) ([]levelPlan, map[string]bool, error) {
 	names, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	activeKeys := make(map[string]string, len(plans))
+	bySymbol := make(map[string]levelPlan, len(plans))
 	for _, p := range plans {
-		activeKeys["level-"+p.Symbol+".json"] = p.key()
+		bySymbol[p.Symbol] = p
 	}
+	retained := map[string]bool{}
 	for _, entry := range names {
 		name := entry.Name()
 		if !strings.HasPrefix(name, "level-") || !strings.HasSuffix(name, ".json") {
@@ -219,15 +227,35 @@ func checkLevelCoverage(dir string, plans []levelPlan) error {
 		}
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		var recorded levelState
 		if jsonx.DecodeStrict(data, &recorded) != nil || name != "level-"+recorded.Plan.Symbol+".json" {
-			return fmt.Errorf("invalid level journal %s", name)
+			return nil, nil, fmt.Errorf("invalid level journal %s", name)
 		}
-		if !recorded.Done && activeKeys[name] != recorded.Plan.key() {
-			return fmt.Errorf("restore the unsettled level plan %s version %d for %s before startup", recorded.Plan.ID, recorded.Plan.Version, recorded.Plan.Symbol)
+		if recorded.Done {
+			continue
+		}
+		kept := recorded.Plan
+		served, ok := bySymbol[kept.Symbol]
+		switch {
+		case ok && served.key() == kept.key():
+			continue
+		case ok && served.Version == kept.Version:
+			return nil, nil, fmt.Errorf("level plan %s and %s share version %d for %s", kept.ID, served.ID, kept.Version, kept.Symbol)
+		case ok && served.Version < kept.Version:
+			fmt.Fprintf(warn, "stratrun: level %s: served version %d is older than journaled %d; keeping the journaled plan\n", kept.Symbol, served.Version, kept.Version)
+			bySymbol[kept.Symbol] = kept
+		default:
+			fmt.Fprintf(warn, "stratrun: level %s: journaled version %d is superseded or no longer served; managing it without new entries\n", kept.Symbol, kept.Version)
+			bySymbol[kept.Symbol] = kept
+			retained[kept.Symbol] = true
 		}
 	}
-	return nil
+	out := make([]levelPlan, 0, len(bySymbol))
+	for _, p := range bySymbol {
+		out = append(out, p)
+	}
+	slices.SortFunc(out, func(a, b levelPlan) int { return strings.Compare(a.Symbol, b.Symbol) })
+	return out, retained, nil
 }

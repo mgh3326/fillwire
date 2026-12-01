@@ -33,7 +33,8 @@ type watchEntry struct {
 
 type watchlist map[Instrument]watchEntry
 
-func readRegistry(ctx context.Context, endpoint, fixture, token string) ([]byte, error) {
+// readRegistry sends the token as a bearer credential, or in the named header.
+func readRegistry(ctx context.Context, endpoint, fixture, token, header string) ([]byte, error) {
 	var reader io.ReadCloser
 	if fixture != "" {
 		file, err := os.Open(fixture)
@@ -51,7 +52,11 @@ func readRegistry(ctx context.Context, endpoint, fixture, token string) ([]byte,
 		if err != nil {
 			return nil, errors.New("invalid registry request")
 		}
-		if token != "" {
+		switch {
+		case token == "":
+		case header != "":
+			req.Header.Set(header, token)
+		default:
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		client := &http.Client{
@@ -80,7 +85,7 @@ func readRegistry(ctx context.Context, endpoint, fixture, token string) ([]byte,
 }
 
 func loadWatchlist(ctx context.Context, endpoint, fixture, token string) (watchlist, error) {
-	data, err := readRegistry(ctx, endpoint, fixture, token)
+	data, err := readRegistry(ctx, endpoint, fixture, token, "")
 	if err != nil {
 		return nil, err
 	}

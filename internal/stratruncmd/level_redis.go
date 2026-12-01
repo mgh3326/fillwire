@@ -9,18 +9,18 @@ import (
 
 // Reconnects and initial tail reads run alongside the order timer. A Redis
 // outage invalidates cached prices and cannot suspend expiry processing.
-func runLevelRedis(ctx context.Context, raw string, streams []string, handle func(feedEvent) error, disconnect func(), tick func() error) error {
+func runLevelRedis(ctx context.Context, raw string, streams []string, handle func(feedEvent) error, disconnect func(), tick, flush func() error) error {
 	if err := netpolicy.ValidateRedisURL(raw); err != nil {
 		return err
 	}
 	return runLevelFeed(ctx, func(ctx context.Context, deliver func(feedEvent) error) error {
 		return readRedisStreams(ctx, raw, streams, deliver)
-	}, handle, disconnect, tick, time.Second)
+	}, handle, disconnect, tick, flush, time.Second)
 }
 
-func runLevelFeed(ctx context.Context, read func(context.Context, func(feedEvent) error) error, handle func(feedEvent) error, disconnect func(), tick func() error, interval time.Duration) error {
+func runLevelFeed(ctx context.Context, read func(context.Context, func(feedEvent) error) error, handle func(feedEvent) error, disconnect func(), tick, flush func() error, interval time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
-	events := make(chan *feedEvent)
+	events := make(chan *feedEvent, 64)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -61,6 +61,24 @@ func runLevelFeed(ctx context.Context, read func(context.Context, func(feedEvent
 			if event == nil {
 				disconnect()
 			} else if err := handle(*event); err != nil {
+				return err
+			}
+			// Events already queued belong to the same decision pass; rank
+			// the plans they triggered together once the queue is empty.
+		drain:
+			for {
+				select {
+				case next := <-events:
+					if next == nil {
+						disconnect()
+					} else if err := handle(*next); err != nil {
+						return err
+					}
+				default:
+					break drain
+				}
+			}
+			if err := flush(); err != nil {
 				return err
 			}
 		case <-ticker.C:
