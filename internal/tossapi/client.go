@@ -178,6 +178,10 @@ func NewClient(tokens TokenProvider, options ...Option) *Client {
 }
 
 func (client *Client) get(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
+	return client.getWithLimit(ctx, path, query, responseBodyLimit)
+}
+
+func (client *Client) getWithLimit(ctx context.Context, path string, query url.Values, bodyLimit int64) (json.RawMessage, error) {
 	if client == nil {
 		return nil, errors.New("toss: TokenProvider is required")
 	}
@@ -202,7 +206,7 @@ func (client *Client) get(ctx context.Context, path string, query url.Values) (j
 		return nil, err
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	return doJSON(client.httpClient, request)
+	return doJSONWithLimit(client.httpClient, request, bodyLimit)
 }
 
 func newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {
@@ -231,6 +235,10 @@ func assertTossURL(target *url.URL) error {
 }
 
 func doJSON(client *http.Client, request *http.Request) (json.RawMessage, error) {
+	return doJSONWithLimit(client, request, responseBodyLimit)
+}
+
+func doJSONWithLimit(client *http.Client, request *http.Request, bodyLimit int64) (json.RawMessage, error) {
 	if err := assertTossURL(request.URL); err != nil {
 		return nil, err
 	}
@@ -245,7 +253,7 @@ func doJSON(client *http.Client, request *http.Request) (json.RawMessage, error)
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		return nil, &HostError{URL: HostOpenAPI, Reason: "redirect refused"}
 	}
-	return ParseResponse(response)
+	return parseResponse(response, bodyLimit)
 }
 
 // TransportError contains only a fixed category and a controlled location.
