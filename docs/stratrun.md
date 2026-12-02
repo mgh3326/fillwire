@@ -71,3 +71,114 @@ mandate.
 Live requires `-allow-live` and currently fails closed because the available
 E1 client and intent schema support only KRX mock. US day, Upbit and Binance
 produce dry decisions with this gateway contract.
+
+## Level plans
+
+Select `-strategy level` to buy KRX equities from auto_trader level plans.
+The runner reads the book only. It never decides a price beyond the plan:
+the entry is the plan's order price lower bound (`limit_zone`, never above the
+upper bound), and the target and stop come from the plan.
+
+Plans follow contract `level-plans/v2`, vendored under
+[`contracts/level-plans/v2`](../contracts/level-plans/v2/SOURCE.md). Load them
+from `-level-plans-fixture`, or from
+`GET /trading/api/level-plans/v2?market=kr` via `-level-plans-url` (path
+exactly `/trading/api/level-plans/v2`) with the token in `-registry-token-env`,
+sent as `X-Level-Plans-Token`. The response is decoded strictly against the
+contract. A row this runner cannot execute is skipped and reported on stderr:
+`watch` rows, reduce side, long horizon, other venue or session, a non-mock
+account, other trigger or price methods, and inconsistent prices.
+
+```sh
+go run ./cmd/stratrun -strategy level \
+  -level-plans-fixture internal/stratruncmd/testdata/level-plans.json \
+  < internal/stratruncmd/testdata/level-books.jsonl
+```
+
+Trigger rules:
+
+- A quote triggers only if it is from the plan's venue and inside its session
+  (`krx_regular`: weekdays 09:00 to 15:30 KST on the quote's exchange time) and
+  younger than `-max-age` (default 3 seconds). A plan's
+  `trigger.params.max_quote_age_seconds` can tighten that limit, never loosen it.
+- The entry fires when the best ask is at or below the trigger price and above
+  the plan's invalidation price.
+- Only the newest version per symbol loads. A version that a newer batch row
+  (even a `watch` row) replaces never triggers. In mock and shadow the batch is
+  re-read every `-level-plans-refresh` (default 30s). A newer version, or a
+  plan the batch no longer carries, supersedes the watched one: it cancels a
+  working entry and keeps managing fills and exits, but never enters again. A
+  version not reconfirmed within three intervals holds back new entries only;
+  exits continue.
+- Plans that trigger together are ranked in one place. Plans failing their own
+  checks never compete; a plan over `-account-limit-krw` on its own is dropped;
+  the rest rank by `trigger.params.scoring_score` (higher first), then
+  `scoring_rank`, then plan id, and send while committed entry notional stays
+  within the account limit (0 means no limit).
+- A duplicate event, a reconnect replay and a restart never send twice: events
+  not newer than the last book are ignored, and every child key is a pure
+  function of plan id, version, leg and sequence, so a lost response is
+  resolved by looking up the reserved key instead of posting again.
+
+Dry replay uses the recorded receive clock, ignores stale prices, and simulates
+a full fill on a subsequent eligible book. Plans triggered by quotes received
+at the same instant rank together. Mock and shadow use the Redis KIS book
+streams and wall-clock expiry. Expiry checks and order reconciliation continue
+during a Redis outage.
+
+- At or below the trigger price, send the full plan quantity at the order price
+  lower bound once. At expiry, cancel the working entry's remainder even if the
+  book is silent.
+- Send a target sell as soon as gateway status reports entry fills. Additional
+  shares get a new target child when the previous one settles. This keeps one
+  working target and sizes each sell from the remaining confirmed position.
+- When the bid reaches the stop price, latch the trigger and cancel any working
+  entry and target. Wait for final gateway fill and cancellation evidence,
+  then send one sell limit for the remaining position at the fresh bid or stop
+  price, whichever is lower. The v2 plan carries no slippage band, so the
+  stop mandate's price cap is the floor: the runner waits while the bid is
+  below it.
+
+On restart, a symbol with an unsettled journal keeps its journaled plan and
+mandate even if the batch omits it or serves a newer version; that plan then
+manages orders and fills without entering again.
+
+Mock and shadow require `-redis`, `-gateway-url`, `-gateway-token-env`,
+`-journal-dir`, and `-mandate`. The mandate file wraps approved E1 intent
+objects as `{"mandates":[{"plan_id":"…","version":1,"entry":{…},"target":{…},"stop":{…}}]}`.
+Each leg uses a dedicated `kis_mock` E1 intent with strategy `level`, the
+matching symbol and side, and sufficient price, quantity, inventory and
+notional bounds. Exit mandates need to stay valid for the intended holding
+period. The stop mandate's price cap is the lowest stop price the runner will send.
+
+Use the same persistent journal directory for all instances. A symbol lock
+prevents concurrent execution and a versioned reservation is synced before
+each POST. After an ambiguous POST, the runner queries the exact reserved
+child key and applies a definitive outcome only if its terms match. While
+that symbol waits, the runner continues work for other symbols. A definitive
+cancel refusal can be retried up to twice, at least five seconds apart, after
+gateway status confirms the same child is still working.
+
+An unresolved reservation (a child saved before its POST) is settled by reading
+the exact reserved key. A definitive row applies its outcome. A 404 means the
+gateway never recorded the child, so the same child is sent again under the
+same key and the gateway's idempotency decides, but only while the gates that
+allowed it still hold (a cancel always; an entry only before plan expiry, while
+the version is current and unsuperseded; any submit only before its mandate
+expires). Otherwise the unsent child is dropped and its sequence number stays
+consumed. Any other read failure leaves
+the outcome unknown: that symbol holds, including its stop, and warns on stderr
+until the read answers, because a stop must first cancel a target that may or
+may not be live. Other symbols keep running.
+
+A terminal partial order requires E1 to report the broker's final cumulative
+fill for that order in `cancel_evidence.broker_final_filled_qty`. Dependent
+orders wait until the committed fills match that quantity. The current KRX
+E1 response needs an upstream change to provide this evidence.
+
+When a stop leaves shares open or a replacement target exceeds the cumulative
+mandate, the runner records the residual position and alerts via stderr.
+An operator must reconcile the terminal orders and arrange any residual
+exit through a separate gateway-approved action. Keep the original journal
+as the record of the unsettled plan. Live requires `-allow-live` and a
+compatible live route and mandate.
