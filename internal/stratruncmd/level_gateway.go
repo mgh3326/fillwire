@@ -117,6 +117,9 @@ func bindLevelExecutor(e *levelExecutor, opts options, bundles []levelMandate) (
 		clients[i], ids[i] = client, in.IntentID
 	}
 	e.gateway = clients
+	if opts.gate != nil {
+		e.gateway = gatedLevelGateway{clients, opts.gate}
+	}
 	closeJournal, err := openLevelJournal(e, opts.journal, ids)
 	if err != nil {
 		return nil, err
