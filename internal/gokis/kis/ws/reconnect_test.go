@@ -447,7 +447,7 @@ func TestSubscribeCanceledDuringReconnectIsNeverRestored(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) || !ws.ReconnectWaitInterrupted(err) {
+	if err := <-done; !errors.Is(err, context.Canceled) || !ws.SubscribeWaitInterrupted(err) {
 		t.Fatalf("canceled wait = %v, want a never-sent cancellation", err)
 	}
 	clock.release <- time.Now()
@@ -477,5 +477,106 @@ func TestCanceledUnsubscribeStillRemovesRestoreEntry(t *testing.T) {
 	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
 	if writes := restored.written(); len(writes) != 0 {
 		t.Fatalf("canceled unsubscribe was restored: %+v", writes)
+	}
+}
+
+func TestRestoreACKCannotBeTakenByConcurrentSubscribe(t *testing.T) {
+	for _, tc := range []struct {
+		name, newTR, ackTR string
+	}{
+		{name: "same TR", newTR: ws.TRQuotePrice, ackTR: ws.TRQuotePrice},
+		{name: "unkeyed ACK on another TR", newTR: "H0STASP0", ackTR: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newServer()
+			conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server, Clock: &testClock{}})
+			if err := conn.Subscribe(t.Context(), ws.TRQuotePrice, "005930"); err != nil {
+				t.Fatal(err)
+			}
+			restoreSent, newSent := make(chan struct{}), make(chan struct{})
+			var restoreOnce, newOnce sync.Once
+			server.setReply(func(socket *fakeTransport, req wireRequest, _ []byte) {
+				if req.Header.TRType != "1" {
+					socket.push(okAck(req.Body.Input.TRID, ""))
+					return
+				}
+				switch req.Body.Input.TRKey {
+				case "005930":
+					restoreOnce.Do(func() { close(restoreSent) })
+				case "000660":
+					newOnce.Do(func() { close(newSent) })
+					socket.push(okAck(tc.ackTR, ""))
+				}
+			})
+			server.conn(t, 0).drop()
+			restored := server.conn(t, 1)
+			select {
+			case <-restoreSent:
+			case <-time.After(time.Second):
+				t.Fatal("restore was not sent")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- conn.Subscribe(ctx, tc.newTR, "000660") }()
+			select {
+			case <-newSent:
+				t.Fatal("new subscribe was sent before the indistinguishable restore ACK")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if acked, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "005930"); !acked.IsZero() {
+				t.Fatal("restore obtained proof without its own ACK")
+			}
+			restored.push(okAck(ws.TRQuotePrice, ""))
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("new subscribe: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("new subscribe did not proceed after the restore ACK")
+			}
+			for _, pair := range [][2]string{{ws.TRQuotePrice, "005930"}, {tc.newTR, "000660"}} {
+				if acked, _ := conn.SubscriptionStatus(pair[0], pair[1]); acked.IsZero() {
+					t.Fatalf("subscription %s %s has no ACK proof", pair[0], pair[1])
+				}
+			}
+		})
+	}
+}
+
+func TestDuplicateSubscribeKeepsOneWireRegistration(t *testing.T) {
+	server := newServer()
+	hook := &reconnectRecorder{}
+	var mu sync.Mutex
+	seen := make(map[*fakeTransport]int)
+	server.setReply(func(socket *fakeTransport, req wireRequest, _ []byte) {
+		if req.Header.TRType == "1" {
+			mu.Lock()
+			seen[socket]++
+			n := seen[socket]
+			mu.Unlock()
+			if n > 1 {
+				socket.push(`{"header":{"tr_id":"` + req.Body.Input.TRID + `"},"body":{"rt_cd":"1","msg_cd":"DUPLICATE"}}`)
+				return
+			}
+		}
+		socket.push(okAck(req.Body.Input.TRID, ""))
+	})
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server, Clock: &testClock{}, OnReconnect: hook.record})
+	for range 2 {
+		if err := conn.Subscribe(t.Context(), ws.TRQuotePrice, "000660"); err != nil {
+			t.Fatalf("duplicate local subscribe = %v, want the existing ACK", err)
+		}
+	}
+	first := server.conn(t, 0)
+	if requests := first.written(); len(requests) != 1 {
+		t.Fatalf("wire requests = %d, want one", len(requests))
+	}
+	first.drop()
+	restored := server.conn(t, 1)
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+	if requests := restored.written(); len(requests) != 1 || requests[0].Body.Input.TRKey != "000660" {
+		t.Fatalf("restored requests = %+v, want the held pair once", requests)
 	}
 }

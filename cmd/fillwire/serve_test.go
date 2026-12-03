@@ -188,6 +188,175 @@ type fakeKISSession struct {
 	subscribeErr   error
 }
 
+type unprovenKISSession struct{ fakeKISSession }
+
+func (unprovenKISSession) SubscriptionStatus(string, string) (time.Time, time.Time) {
+	return time.Time{}, time.Time{}
+}
+
+type provenKISSession struct{ fakeKISSession }
+
+func (provenKISSession) SubscriptionStatus(string, string) (time.Time, time.Time) {
+	return time.Now(), time.Time{}
+}
+
+func TestKISSessionDoesNotShareAnUnprovenRegistration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	failure := errors.New("synthetic missing ACK")
+	wire := unprovenKISSession{fakeKISSession{subscribeErr: failure}}
+	key := regID{ws.TRExecutionVTS, "synthetic"}
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel, refs: map[regID]int{key: 1}}
+	if err := s.Subscribe(ctx, key.tr, key.key); !errors.Is(err, failure) {
+		t.Fatalf("shared unproven registration = %v, want the failed wire retry", err)
+	}
+	if got := s.refs[key]; got != 1 {
+		t.Fatalf("references = %d, want the original holder only", got)
+	}
+}
+
+func TestSharedKISReconnectWaitsForFillACK(t *testing.T) {
+	var fillReconnects, tapeReconnects atomic.Int32
+	s := &kisSession{
+		Session: unprovenKISSession{},
+		fills: &kisFillSubscription{tr: ws.TRExecutionVTS, key: "synthetic", failed: make(chan error, 1),
+			reconnected: func() { fillReconnects.Add(1) }},
+		tapeReconnect: func() { tapeReconnects.Add(1) },
+	}
+	s.onReconnect(ws.ReconnectInfo{})
+	if fillReconnects.Load() != 0 {
+		t.Fatal("fills received reconnect success before its ACK")
+	}
+	select {
+	case err := <-s.fills.failed:
+		t.Fatalf("an in-flight attach was reported as a restore failure: %v", err)
+	default:
+	}
+	if tapeReconnects.Load() != 1 {
+		t.Fatal("unproven fills blocked healthy tape reconnect notification")
+	}
+}
+
+func TestSharedKISIgnoresStaleRestoreFailureAfterFillACK(t *testing.T) {
+	var fillReconnects atomic.Int32
+	s := &kisSession{
+		Session: provenKISSession{},
+		fills: &kisFillSubscription{tr: ws.TRExecutionVTS, key: "synthetic", failed: make(chan error, 1),
+			reconnected: func() { fillReconnects.Add(1) }},
+	}
+	s.onReconnect(ws.ReconnectInfo{FailedSubscriptions: []ws.Subscription{{TR: ws.TRExecutionVTS, Key: "synthetic"}}})
+	select {
+	case err := <-s.fills.failed:
+		t.Fatalf("already re-ACKed fills received stale failure: %v", err)
+	default:
+	}
+	if fillReconnects.Load() != 1 {
+		t.Fatal("recovered fills were not told to reconcile")
+	}
+}
+
+func TestSharedKISIgnoresQueuedFailureAfterFillRecovery(t *testing.T) {
+	h := newKISHub()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	s := &kisSession{Session: provenKISSession{}, ctx: ctx, cancel: cancel, finished: make(chan struct{})}
+	h.publish(s)
+	var cfg runtimeConfig
+	cfg.KIS.Endpoint, cfg.KIS.HTSID = "mock", "synthetic"
+	ready, recovered, done := make(chan struct{}), make(chan struct{}, 1), make(chan error, 1)
+	fillsCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		done <- h.fills(cfg, func() { close(ready) })(fillsCtx, make(chan ws.Event), nil, func() { recovered <- struct{}{} })
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("fills did not attach")
+	}
+	s.mu.RLock()
+	s.fills.failed <- errKISExecutionRestore
+	s.mu.RUnlock()
+	select {
+	case <-recovered:
+	case err := <-done:
+		t.Fatalf("already recovered fills stopped: %v", err)
+	case <-ctx.Done():
+		t.Fatal("recovered fills were not told to reconcile")
+	}
+	stop()
+	<-done
+}
+
+func TestSharedKISExecutionRestoreFailureStopsOnlyFills(t *testing.T) {
+	h := newKISHub()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	wire := fakeKISSession{subscribed: make(chan string, 1), unsubscribed: make(chan string, 1)}
+	var tapeReconnects, fillReconnects atomic.Int32
+	s := &kisSession{Session: wire, ctx: ctx, cancel: cancel, finished: make(chan struct{}),
+		tapeReconnect: func() { tapeReconnects.Add(1) }}
+	h.publish(s)
+	var cfg runtimeConfig
+	cfg.KIS.Endpoint, cfg.KIS.HTSID = "mock", "synthetic"
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- h.fills(cfg, func() { close(ready) })(ctx, make(chan ws.Event), nil, func() { fillReconnects.Add(1) })
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("fills did not attach")
+	}
+	s.onReconnect(ws.ReconnectInfo{FailedSubscriptions: []ws.Subscription{{TR: ws.TRQuoteBook, Key: "005930"}}})
+	if fillReconnects.Load() != 1 || tapeReconnects.Load() != 1 {
+		t.Fatal("unrelated failure blocked healthy reconnect notifications")
+	}
+	s.onReconnect(ws.ReconnectInfo{FailedSubscriptions: []ws.Subscription{{TR: ws.TRExecutionVTS, Key: "synthetic"}}})
+	select {
+	case err := <-done:
+		if !errors.Is(err, errKISExecutionRestore) {
+			t.Fatalf("fills failure = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("execution restore failure did not reach the fills owner")
+	}
+	if fillReconnects.Load() != 1 || tapeReconnects.Load() != 2 || ctx.Err() != nil {
+		t.Fatal("execution failure reported fills healthy or stopped the shared session")
+	}
+}
+
+func TestSharedKISRestoreFailureReachesFillsBeforeReconnect(t *testing.T) {
+	h := newKISHub()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var tapeReconnects atomic.Int32
+	s := &kisSession{Session: fakeKISSession{}, ctx: ctx, cancel: cancel, finished: make(chan struct{}),
+		tapeReconnect: func() { tapeReconnects.Add(1) }}
+	h.publish(s)
+	var cfg runtimeConfig
+	cfg.KIS.Endpoint, cfg.KIS.HTSID = "mock", "synthetic"
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- h.fills(cfg, func() { close(ready) })(ctx, make(chan ws.Event), nil, nil) }()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("fills did not attach")
+	}
+	s.onRestoreFailure(ws.Subscription{TR: ws.TRExecutionVTS, Key: "synthetic"})
+	select {
+	case err := <-done:
+		if !errors.Is(err, errKISExecutionRestore) {
+			t.Fatalf("fills error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("fills owner was not notified before reconnect")
+	}
+	if tapeReconnects.Load() != 0 || ctx.Err() != nil {
+		t.Fatal("restore failure signaled a reconnect or stopped the shared session")
+	}
+}
+
 func (f fakeKISSession) Subscribe(_ context.Context, tr, key string) error {
 	if f.subscribed != nil {
 		f.subscribed <- tr + ":" + key

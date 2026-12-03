@@ -64,6 +64,8 @@ type kisFillSubscription struct {
 	ctx         context.Context
 	out         chan<- ws.Event
 	reconnected func()
+	tr, key     string
+	failed      chan error
 }
 
 func newKISHub() *kisHub { return &kisHub{changed: make(chan struct{})} }
@@ -77,6 +79,7 @@ func (h *kisHub) publish(session *kisSession) {
 }
 
 var errSharedKISStopped = errors.New("shared KIS session stopped")
+var errKISExecutionRestore = errors.New("KIS execution subscription restore failed")
 
 func (h *kisHub) finish(session *kisSession, err error) {
 	code := reader.ProcessExitCode(err)
@@ -161,17 +164,59 @@ func (s *kisSession) onFutures(event ws.Event) {
 	}
 }
 
-func (s *kisSession) onReconnect() {
+func (s *kisSession) onReconnect(info ws.ReconnectInfo) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.fills != nil && s.fills.reconnected != nil {
-		s.fills.reconnected()
+	if s.fills != nil {
+		missing := false
+		confirmed := true
+		observable := false
+		for _, failed := range info.FailedSubscriptions {
+			if failed.TR == s.fills.tr && failed.Key == s.fills.key {
+				missing = true
+				break
+			}
+		}
+		if status, ok := s.Session.(interface {
+			SubscriptionStatus(string, string) (time.Time, time.Time)
+		}); ok {
+			observable = true
+			acked, _ := status.SubscriptionStatus(s.fills.tr, s.fills.key)
+			confirmed = !acked.IsZero()
+		}
+		if missing && (!observable || !confirmed) {
+			select {
+			case s.fills.failed <- errKISExecutionRestore:
+			default:
+			}
+		} else if confirmed && s.fills.reconnected != nil {
+			s.fills.reconnected()
+		}
 	}
 	if s.futuresReconnect != nil {
 		s.futuresReconnect()
 	}
 	if s.tapeReconnect != nil {
 		s.tapeReconnect()
+	}
+}
+
+func (s *kisSession) onRestoreFailure(failed ws.Subscription) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.fills == nil || failed.TR != s.fills.tr || failed.Key != s.fills.key {
+		return
+	}
+	if status, ok := s.Session.(interface {
+		SubscriptionStatus(string, string) (time.Time, time.Time)
+	}); ok {
+		if acked, _ := status.SubscriptionStatus(failed.TR, failed.Key); !acked.IsZero() {
+			return
+		}
+	}
+	select {
+	case s.fills.failed <- errKISExecutionRestore:
+	default:
 	}
 }
 
@@ -207,7 +252,7 @@ func (h *kisHub) run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger
 					ready()
 				},
 				OnFill: session.onFill, OnQuote: session.onQuote, OnFutures: session.onFutures, OnTape: session.onTape,
-				OnReconnected: session.onReconnect, Approval: approvalSource,
+				OnReconnectStatus: session.onReconnect, OnRestoreFailure: session.onRestoreFailure, Approval: approvalSource,
 				Dialer: ws.NewDialer(), Endpoint: cfg.KIS.Endpoint, EventBuffer: cfg.KIS.EventBuffer, Logger: logger,
 			}).Run(ctx, nil)
 		})
@@ -287,7 +332,8 @@ func (h *kisHub) fills(cfg runtimeConfig, ready func()) fillSource {
 		// The pipeline owns out and closes it after this function returns.
 		// A separate attachment context lets us unblock any in-flight send.
 		streamCtx, cancel := context.WithCancel(ctx)
-		sub := &kisFillSubscription{ctx: streamCtx, out: out, reconnected: reconnected}
+		sub := &kisFillSubscription{ctx: streamCtx, out: out, reconnected: reconnected,
+			tr: tr, key: cfg.KIS.HTSID, failed: make(chan error, 1)}
 		session.mu.Lock()
 		session.fills = sub
 		session.mu.Unlock()
@@ -310,14 +356,31 @@ func (h *kisHub) fills(cfg runtimeConfig, ready func()) fillSource {
 			subscribed()
 		}
 		ready()
-		return session.wait(ctx)
+		for {
+			err := session.waitFor(ctx, sub.failed)
+			if errors.Is(err, errKISExecutionRestore) {
+				if acked, _ := session.SubscriptionStatus(tr, cfg.KIS.HTSID); !acked.IsZero() {
+					if reconnected != nil {
+						reconnected()
+					}
+					continue
+				}
+			}
+			return err
+		}
 	}
 }
 
 func (s *kisSession) wait(ctx context.Context) error {
+	return s.waitFor(ctx, nil)
+}
+
+func (s *kisSession) waitFor(ctx context.Context, failure <-chan error) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case err := <-failure:
+		return err
 	case <-s.finished:
 		if s.terminal != nil {
 			return s.terminal
@@ -344,7 +407,22 @@ func (s *kisSession) Subscribe(ctx context.Context, tr, key string) error {
 	id := regID{tr, key}
 	if n := s.refs[id]; n > 0 {
 		// Another lane already holds this registration: share it instead of
-		// sending a duplicate wire subscribe.
+		// sending a duplicate wire subscribe, but only after a lost socket's
+		// registration has actually been acknowledged again.
+		if status, ok := s.Session.(interface {
+			SubscriptionStatus(string, string) (time.Time, time.Time)
+		}); ok {
+			if acked, _ := status.SubscriptionStatus(tr, key); acked.IsZero() {
+				err := s.Session.Subscribe(ctx, tr, key)
+				if errors.Is(err, ws.ErrSessionOccupied) {
+					s.occupied.Store(true)
+					s.cancel()
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
 		s.refs[id] = n + 1
 		return nil
 	}

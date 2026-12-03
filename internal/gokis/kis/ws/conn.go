@@ -52,6 +52,9 @@ type Config struct {
 	// the loop stops for good. Failed subscriptions are reported in the
 	// callback. It runs on an internal goroutine and must not block for long.
 	OnReconnect func(ReconnectInfo)
+	// OnRestoreFailure reports a pair as soon as its restore cannot be
+	// confirmed, without waiting for another reconnect. It must not block.
+	OnRestoreFailure func(Subscription)
 	// Clock supplies time. Defaults to the real clock; inject one to make
 	// backoff deterministic in tests.
 	Clock kis.Clock
@@ -63,8 +66,8 @@ type ReconnectInfo struct {
 	Attempt int
 	// Subscriptions is the number of subscriptions restored on the new socket.
 	Subscriptions int
-	// FailedSubscriptions lists pairs skipped because their restore ACK was
-	// lost on the preceding socket. A later reconnect retries them.
+	// FailedSubscriptions lists pairs whose restore has not yet been ACKed.
+	// The connection retries them with backoff while it remains healthy.
 	FailedSubscriptions []Subscription
 	// Stopped reports that the reconnect loop has given up; Events is closed
 	// and no further reconnect will occur.
@@ -129,12 +132,13 @@ type pendingAck struct {
 // Conn is a KIS realtime WebSocket connection. It reconnects and resubscribes
 // on its own; see the package documentation for ordering and backpressure.
 type Conn struct {
-	endpoint    string
-	dialer      Dialer
-	approval    ApprovalKeyProvider
-	backoff     BackoffConfig
-	onReconnect func(ReconnectInfo)
-	clock       kis.Clock
+	endpoint         string
+	dialer           Dialer
+	approval         ApprovalKeyProvider
+	backoff          BackoffConfig
+	onReconnect      func(ReconnectInfo)
+	onRestoreFailure func(Subscription)
+	clock            kis.Clock
 
 	events  chan Event
 	done    chan struct{}
@@ -143,6 +147,7 @@ type Conn struct {
 	cancel  context.CancelFunc
 
 	writeMu sync.Mutex
+	ackSlot chan struct{}
 
 	mu         sync.Mutex
 	transport  Transport
@@ -150,8 +155,10 @@ type Conn struct {
 	key        string
 	generation int
 	proofs     map[subscription]subscriptionProof
-	failed     map[subscription]struct{}
+	failed     map[subscription]int
+	sent       map[subscription]bool
 	subs       []subscription
+	restore    []subscription
 	material   map[string]aesMaterial
 	pending    []*pendingAck
 	closed     bool
@@ -205,21 +212,24 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 
 	c := &Conn{
-		endpoint:    endpoint,
-		dialer:      cfg.Dialer,
-		approval:    approval,
-		backoff:     cfg.Backoff.normalized(),
-		onReconnect: cfg.OnReconnect,
-		clock:       clock,
-		events:      make(chan Event, buffer),
-		done:        make(chan struct{}),
-		stopped:     make(chan struct{}),
-		transport:   transport,
-		changed:     make(chan struct{}),
-		key:         key,
-		material:    map[string]aesMaterial{},
-		proofs:      map[subscription]subscriptionProof{},
-		failed:      map[subscription]struct{}{},
+		endpoint:         endpoint,
+		dialer:           cfg.Dialer,
+		approval:         approval,
+		backoff:          cfg.Backoff.normalized(),
+		onReconnect:      cfg.OnReconnect,
+		onRestoreFailure: cfg.OnRestoreFailure,
+		clock:            clock,
+		events:           make(chan Event, buffer),
+		done:             make(chan struct{}),
+		stopped:          make(chan struct{}),
+		transport:        transport,
+		changed:          make(chan struct{}),
+		ackSlot:          make(chan struct{}, 1),
+		key:              key,
+		material:         map[string]aesMaterial{},
+		proofs:           map[subscription]subscriptionProof{},
+		failed:           map[subscription]int{},
+		sent:             map[subscription]bool{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	go c.run()
@@ -246,8 +256,9 @@ func (c *Conn) Stats() Stats {
 func (c *Conn) SubscriptionStatus(tr, key string) (ackedAt, lostAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	proof := c.proofs[subscription{tr, key}]
-	if c.closed {
+	pair := subscription{tr, key}
+	proof := c.proofs[pair]
+	if c.closed || !slices.Contains(c.subs, pair) {
 		return time.Time{}, proof.lostAt
 	}
 	return proof.ackedAt, proof.lostAt
@@ -271,100 +282,172 @@ func (c *Conn) Unsubscribe(ctx context.Context, tr, key string) error {
 }
 
 func (c *Conn) request(ctx context.Context, trType, tr, key string, generation *int) error {
-	waited := false
-	for {
-		// ACKs for a TR are matched in send order. Install the waiter while
-		// holding the write lock so subscription proofs use that same order.
-		c.writeMu.Lock()
+	pair := subscription{tr, key}
+	wasDesired := false
+	if trType == trTypeUnsubscribe {
 		c.mu.Lock()
-		if err := ctx.Err(); err != nil && trType == trTypeSubscribe {
+		if c.closed {
 			c.mu.Unlock()
-			c.writeMu.Unlock()
-			if waited {
-				return errors.Join(errReconnectPending, err)
-			}
-			return err
-		}
-		if c.closed || (generation != nil && c.generation != *generation) {
-			c.mu.Unlock()
-			c.writeMu.Unlock()
 			return errConnClosed
 		}
-		transport, approvalKey := c.transport, c.key
-		if trType == trTypeUnsubscribe {
-			c.removeSubscription(tr, key)
-			delete(c.proofs, subscription{tr, key})
+		wasDesired = slices.Contains(c.subs, pair)
+		c.removeSubscription(tr, key)
+		// A desired pair not sent on this socket has nothing to remove from
+		// the broker. Do not wait behind an unrelated in-flight restore.
+		localOnly := c.transport == nil || (wasDesired && !c.sent[pair])
+		if localOnly {
+			delete(c.proofs, pair)
 		}
-		if transport == nil {
-			changed := c.changed
+		c.mu.Unlock()
+		if localOnly {
+			return nil
+		}
+	}
+
+	for {
+		c.mu.Lock()
+		if c.closed || (generation != nil && c.generation != *generation) {
 			c.mu.Unlock()
-			c.writeMu.Unlock()
+			return errConnClosed
+		}
+		changed, connected := c.changed, c.transport != nil
+		c.mu.Unlock()
+		if !connected {
 			if trType == trTypeUnsubscribe {
 				return nil
 			}
 			if generation != nil {
 				return errConnClosed
 			}
-			waited = true
 			select {
 			case <-changed:
 				continue
 			case <-ctx.Done():
-				return errors.Join(errReconnectPending, ctx.Err())
+				return errors.Join(errSubscribeNotSent, ctx.Err())
 			case <-c.stopped:
 				return errConnClosed
 			}
 		}
+
+		// Some ACKs omit even the TR. Keep just one request in flight until
+		// its verdict arrives or the socket is retired, including restores.
+		select {
+		case c.ackSlot <- struct{}{}:
+		case <-changed:
+			continue
+		case <-ctx.Done():
+			if trType == trTypeSubscribe {
+				return errors.Join(errSubscribeNotSent, ctx.Err())
+			}
+			return ctx.Err()
+		case <-c.stopped:
+			return errConnClosed
+		}
+		release := func() { <-c.ackSlot }
+		c.writeMu.Lock()
+		c.mu.Lock()
+		if c.closed || (generation != nil && c.generation != *generation) {
+			c.mu.Unlock()
+			c.writeMu.Unlock()
+			release()
+			return errConnClosed
+		}
+		transport, approvalKey := c.transport, c.key
+		if transport == nil {
+			c.mu.Unlock()
+			c.writeMu.Unlock()
+			release()
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			c.mu.Unlock()
 			c.writeMu.Unlock()
-			if trType == trTypeSubscribe && waited {
-				return errors.Join(errReconnectPending, err)
+			release()
+			if trType == trTypeSubscribe {
+				return errors.Join(errSubscribeNotSent, err)
 			}
 			return err
 		}
+		if trType == trTypeUnsubscribe {
+			// A concurrent Subscribe may have completed while this request
+			// waited for the ACK slot; remove its newly recorded state too.
+			c.removeSubscription(tr, key)
+			delete(c.proofs, pair)
+			if wasDesired && !c.sent[pair] {
+				c.mu.Unlock()
+				c.writeMu.Unlock()
+				release()
+				return nil
+			}
+		}
+		added := false
 		if trType == trTypeSubscribe {
 			if generation == nil {
+				added = !slices.Contains(c.subs, pair)
 				c.addSubscription(tr, key)
-				delete(c.failed, subscription{tr, key})
-			} else if !slices.Contains(c.subs, subscription{tr, key}) {
+			} else if !slices.Contains(c.subs, pair) {
 				// A caller removed this subscription after the restore snapshot.
 				c.mu.Unlock()
 				c.writeMu.Unlock()
+				release()
 				return nil
 			}
+			if !c.proofs[pair].ackedAt.IsZero() {
+				c.mu.Unlock()
+				c.writeMu.Unlock()
+				release()
+				return nil
+			}
+			c.sent[pair] = true
 		}
 		wait := &pendingAck{tr: tr, key: key, trType: trType, generation: c.generation, restore: generation != nil, ch: make(chan error, 1)}
 		c.pending = append(c.pending, wait)
 		c.mu.Unlock()
 
 		if writeErr := transport.Write(ctx, requestFrame(approvalKey, trType, tr, key)); writeErr != nil {
-			// The request never reached the server, so no ACK will ever match it.
-			c.forget(wait)
-			if generation == nil {
+			// A failed write can still have reached the peer. Retire the
+			// socket before releasing the ACK slot so a late reply cannot
+			// be assigned to the next request.
+			c.writeMu.Unlock()
+			c.abandonACK(wait)
+			if generation == nil && added {
 				c.dropSubscriptionOnFailure(trType, tr, key)
 			}
-			c.writeMu.Unlock()
+			release()
 			return writeErr
 		}
 		c.writeMu.Unlock()
 
+		var err error
 		select {
-		case err := <-wait.ch:
-			if err != nil {
-				var rejected *SubscribeError
-				if errors.As(err, &rejected) {
+		case err = <-wait.ch:
+			var rejected *SubscribeError
+			if errors.As(err, &rejected) && trType == trTypeSubscribe {
+				c.mu.Lock()
+				if c.generation == wait.generation {
+					delete(c.sent, pair)
+				}
+				c.mu.Unlock()
+				if generation == nil && added {
 					c.dropSubscriptionOnFailure(trType, tr, key)
 				}
 			}
-			return err
+			if err == nil && trType == trTypeUnsubscribe {
+				c.mu.Lock()
+				if c.generation == wait.generation {
+					delete(c.sent, pair)
+				}
+				c.mu.Unlock()
+			}
 		case <-ctx.Done():
 			c.abandonACK(wait)
-			return ctx.Err()
+			err = ctx.Err()
 		case <-c.stopped:
 			c.forget(wait)
-			return errConnClosed
+			err = errConnClosed
 		}
+		release()
+		return err
 	}
 }
 

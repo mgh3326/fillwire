@@ -142,6 +142,7 @@ func (c *Conn) applyAck(message ackMessage) error {
 				if verdict == nil && proof.ackedAt.IsZero() && slices.Contains(c.subs, pair) {
 					proof.ackedAt = c.clock.Now()
 					c.proofs[pair] = proof
+					delete(c.failed, pair)
 				}
 			}
 			c.mu.Unlock()

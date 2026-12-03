@@ -392,7 +392,7 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
 		err = session.Subscribe(callCtx, tr, key)
 		cancel()
-		if !ws.ReconnectWaitInterrupted(err) || ctx.Err() != nil {
+		if !ws.SubscribeWaitInterrupted(err) || ctx.Err() != nil {
 			break
 		}
 	}

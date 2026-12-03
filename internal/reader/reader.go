@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
@@ -54,6 +55,8 @@ const (
 // after the feed has died.
 var ErrEventsClosed = errors.New("reader: KIS event stream closed unexpectedly")
 
+var errExecutionRestore = errors.New("reader: execution subscription restore failed")
+
 // Config selects a matched KIS endpoint/TR pair and a websocket transport.
 type Config struct {
 	// SharedSession delegates subscription ownership and fill delivery to the caller.
@@ -87,14 +90,20 @@ type Config struct {
 	// reader's own goroutines and must not block.
 	OnSubscribed  func()
 	OnReconnected func()
-	Endpoint      string // live or mock
-	HTSID         string
-	Approval      ws.ApprovalKeyProvider
-	Dialer        ws.Dialer
-	EventBuffer   int
-	Backoff       ws.BackoffConfig
-	Clock         kis.Clock
-	Logger        *slog.Logger
+	// OnReconnectStatus lets a shared-session owner route failed registrations
+	// to their respective consumers as well as report healthy reconnects.
+	OnReconnectStatus func(ws.ReconnectInfo)
+	// OnRestoreFailure reports an unconfirmed restore without waiting for a
+	// replacement socket or a completed restore pass.
+	OnRestoreFailure func(ws.Subscription)
+	Endpoint         string // live or mock
+	HTSID            string
+	Approval         ws.ApprovalKeyProvider
+	Dialer           ws.Dialer
+	EventBuffer      int
+	Backoff          ws.BackoffConfig
+	Clock            kis.Clock
+	Logger           *slog.Logger
 
 	// dial is an internal test seam. Production always uses ws.Dial, while the
 	// public Dialer/Transport interfaces remain the integration seam for KIS.
@@ -201,6 +210,9 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 	}
 
 	var reconnect reconnectState
+	executionFailed := make(chan error, 1)
+	var connectionMu sync.RWMutex
+	var current session
 	dialer := r.cfg.Dialer
 	if dialer != nil {
 		dialer = &observedDialer{dialer: dialer, logger: r.cfg.Logger}
@@ -212,16 +224,58 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 		EventBuffer: r.cfg.EventBuffer,
 		Backoff:     r.cfg.Backoff,
 		Clock:       r.cfg.Clock,
+		OnRestoreFailure: func(failed ws.Subscription) {
+			if r.cfg.Logger != nil {
+				r.cfg.Logger.Warn("KIS websocket subscription restore failed", "tr", failed.TR, "key", failed.Key)
+			}
+			if r.cfg.OnRestoreFailure != nil {
+				r.cfg.OnRestoreFailure(failed)
+			}
+			if r.cfg.SharedSession == nil && failed.TR == tr && failed.Key == r.cfg.HTSID {
+				select {
+				case executionFailed <- errExecutionRestore:
+				default:
+				}
+			}
+		},
 		// The KIS callback runs on its internal reader goroutine. Recording the
 		// latest value under a mutex is deliberately short and non-blocking.
 		OnReconnect: func(info ws.ReconnectInfo) {
 			if reconnect.record(info) && !info.Stopped && info.Err == nil {
-				if r.cfg.Logger != nil {
-					for _, failed := range info.FailedSubscriptions {
-						r.cfg.Logger.Warn("KIS websocket subscription restore failed; retry on next reconnect", "tr", failed.TR, "key", failed.Key)
+				missingExecution := false
+				confirmedExecution := true
+				for _, failed := range info.FailedSubscriptions {
+					if failed.TR == tr && failed.Key == r.cfg.HTSID {
+						missingExecution = true
 					}
 				}
-				if r.cfg.OnReconnected != nil {
+				if r.cfg.Logger != nil {
+					for _, failed := range info.FailedSubscriptions {
+						r.cfg.Logger.Warn("KIS websocket subscription restore failed; retrying with backoff", "tr", failed.TR, "key", failed.Key)
+					}
+				}
+				if r.cfg.OnReconnectStatus != nil {
+					r.cfg.OnReconnectStatus(info)
+				}
+				if r.cfg.SharedSession == nil {
+					connectionMu.RLock()
+					active := current
+					connectionMu.RUnlock()
+					if status, ok := active.(interface {
+						SubscriptionStatus(string, string) (time.Time, time.Time)
+					}); ok {
+						acked, _ := status.SubscriptionStatus(tr, r.cfg.HTSID)
+						confirmedExecution = !acked.IsZero()
+					} else if active == nil {
+						confirmedExecution = false
+					}
+				}
+				if missingExecution && r.cfg.SharedSession == nil {
+					select {
+					case executionFailed <- errExecutionRestore:
+					default:
+					}
+				} else if confirmedExecution && r.cfg.OnReconnected != nil {
 					r.cfg.OnReconnected()
 				}
 				if r.cfg.Logger != nil {
@@ -241,6 +295,9 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 		}
 		return err
 	}
+	connectionMu.Lock()
+	current = conn
+	connectionMu.Unlock()
 	defer conn.Close()
 
 	if r.cfg.SharedSession != nil {
@@ -296,6 +353,18 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case err := <-executionFailed:
+			if status, ok := conn.(interface {
+				SubscriptionStatus(string, string) (time.Time, time.Time)
+			}); ok {
+				if acked, _ := status.SubscriptionStatus(tr, r.cfg.HTSID); !acked.IsZero() {
+					if r.cfg.OnReconnected != nil {
+						r.cfg.OnReconnected()
+					}
+					continue
+				}
+			}
+			return err
 		case <-failure:
 			if terminal := observer.cacheOnlyFailure(); terminal != nil {
 				_ = conn.Close()
