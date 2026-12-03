@@ -11,14 +11,38 @@ NXT 호가(`H0NXASP0`), 해외(미국) 호가(`HDFSASP0`)·체결(`HDFSCNT0`) �
 - `<directory>/kis-trade/<UTC 날짜>/<kr|us>.jsonl`
 - UTC 날짜가 바뀌면 이전 파일을 fsync하고 gzip으로 닫습니다(Upbit 기록기와
   동일).
-- 각 줄은 수신 시각(로컬 시계), 제공자 시각 필드 원문(`hour`,
+- 프레임 줄은 수신 시각(로컬 시계), 제공자 시각 필드 원문(`hour`,
   `xymd`/`xhms`/`kymd`/`khms`/`tymd`), `session`(`live`/`mock`),
   `venue`, 심볼(US는 DB 기준 점 표기, 예: `BRK.B`), `tr`, `raw` 프레임을
   담습니다.
-- 재연결 시 각 열린 스트림 파일에 `resync` 줄을 남깁니다. 공백은
-  back-fill하지 않습니다.
 - `redis_mirror = true`면 각 줄을 `kistape:kis-book:kr` 같은 스트림에도
   `XADD`합니다(`max_len` 상한 적용).
+
+## 연속성 마커
+
+- `kind: "resync"`는 구독 범위(`market`, `venue`, `symbol`)의 경계입니다.
+  시작·재시작·예정된 재구독에서 구독이 승인되면 해당 구독의 첫 프레임보다 앞에
+  `reason: "attach"`를 기록합니다. 웹소켓 재연결 통지를 받으면
+  `reason: "reconnect"`를 기록합니다.
+- `kind: "gap"`, `reason: "queue_drop"`은 기록 큐 포화로 버린 행을
+  스트림·시장·거래소·UTC 수신일별로 묶은 마커입니다. 다음 행이 큐에
+  들어가거나 쓰기 루프가 큐를 비우면 기록합니다. `dropped_rows`는 행 수,
+  `first_dropped_receipt_ns`와 `last_dropped_receipt_ns`는 손실 범위의
+  양 끝을 포함하는 Unix 나노초 정수이며, `received_at`은 마지막 손실의 수신
+  시각입니다. `symbols`가 없으면 해당 거래소 전체, `venue`도 비어 있으면
+  해당 스트림·시장 전체에 적용됩니다.
+- `kind: "heartbeat"`는 활성 호가 구독(`market`, `venue`, `tr`, `symbol`)별로
+  5초마다 쓰기 루프에서 생성합니다. `received_at`은 생성 시각이고,
+  `last_book_receipt_at`은 구독에서 관측한 가장 최근 호가 수신 시각입니다.
+  큐에서 버린 호가도 이 시각에 반영되며, 호가 수신 전에는 필드를 생략합니다.
+  `sequence`는 프로세스 안에서 증가하고 여러 구독이 공유하므로 한 구독만
+  볼 때는 번호가 건너뛸 수 있습니다.
+
+호가 구간은 같은 구독 범위의 하트비트가 양 끝을 덮고, 그 사이 하트비트
+간격이 예상 주기를 충족하며, 해당 범위에 적용되는 `gap`이나 `resync`가 없을
+때만 연속입니다. 드롭 범위 판정에는 나노초 수신 시각을 사용합니다.
+하트비트 누락은 기록 공백으로 취급합니다. 하트비트는 기록기의 생존을
+나타냅니다. 공백이나 이전 형식 파일에 마커를 소급 기록하지 않습니다.
 
 ## 세션 공유와 구독 예산
 
@@ -98,7 +122,7 @@ targets_file = "/etc/fillwire/kis-book-tape-targets.json"
 directory = "/var/lib/fillwire/recordings"
 redis_mirror = false              # 선택. [redis].url 필요
 max_len = 100000                  # mirror 스트림 상한
-buffer = 1024                     # 기록 큐 상한
+buffer = 1024                     # 기록 큐의 프레임 행 상한
 ```
 
 알 수 없는 키(예: 자격증명)가 있으면 설정이 거부됩니다. 이 모듈은 승인 키를

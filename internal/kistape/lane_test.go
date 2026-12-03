@@ -251,17 +251,17 @@ func TestKRBookAndTradeLines(t *testing.T) {
 	lane.Close()
 
 	books := readDayFile(t, dir, StreamBook, "2026-11-28", MarketKR)
-	if len(books) != 1 || books[0].Kind != "book" || books[0].Symbol != "005930" || books[0].Venue != "KRX" ||
-		books[0].Session != "live" || books[0].TR != TRKRBook || books[0].ProviderTime["hour"] != "093015" ||
-		!strings.HasPrefix(books[0].Raw, "0|H0STASP0|") || books[0].ReceivedAt.IsZero() {
+	if len(books) != 2 || books[0].Kind != "resync" || books[0].Reason != "attach" || books[1].Kind != "book" || books[1].Symbol != "005930" || books[1].Venue != "KRX" ||
+		books[1].Session != "live" || books[1].TR != TRKRBook || books[1].ProviderTime["hour"] != "093015" ||
+		!strings.HasPrefix(books[1].Raw, "0|H0STASP0|") || books[1].ReceivedAt.IsZero() {
 		t.Fatalf("book lines = %+v", books)
 	}
 	trades := readDayFile(t, dir, StreamTrade, "2026-11-28", MarketKR)
-	if len(trades) != 1 || trades[0].Kind != "trade" || trades[0].ProviderTime["hour"] != "093016" {
+	if len(trades) != 2 || trades[0].Reason != "attach" || trades[1].Kind != "trade" || trades[1].ProviderTime["hour"] != "093016" {
 		t.Fatalf("trade lines = %+v", trades)
 	}
 	stats := lane.Stats()
-	if stats.Written != 2 || stats.Dropped != 0 {
+	if stats.Written != 4 || stats.Dropped != 0 {
 		t.Fatalf("stats = %+v", stats)
 	}
 	if s := stats.Symbols["H0STASP0:005930"]; s == nil || s.FramesMinute != 1 || s.LastReceive.IsZero() {
@@ -272,7 +272,7 @@ func TestKRBookAndTradeLines(t *testing.T) {
 func TestUSSymbolDBDotFormat(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketUS, Symbol: "BRK.B", Venue: "NYSE"}}
-	lane, _, dir := newLane(t, targets, slots, time.Now)
+	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
 	session := &fakeSession{}
 	lane.Attach(context.Background(), session)
 	// The realtime key is D + three-letter venue + KIS-form symbol.
@@ -285,12 +285,13 @@ func TestUSSymbolDBDotFormat(t *testing.T) {
 	lane.Close()
 
 	books := readDayFile(t, dir, StreamBook, "2026-11-28", MarketUS)
-	if len(books) != 1 || books[0].Symbol != "BRK.B" || books[0].Venue != "NYSE" || books[0].Kind != "book" {
+	if len(books) != 2 || books[0].Kind != "resync" || books[0].Reason != "attach" ||
+		books[1].Symbol != "BRK.B" || books[1].Venue != "NYSE" || books[1].Kind != "book" {
 		t.Fatalf("book lines = %+v", books)
 	}
 	trades := readDayFile(t, dir, StreamTrade, "2026-11-28", MarketUS)
-	if len(trades) != 1 || trades[0].Symbol != "BRK.B" || trades[0].ProviderTime["tymd"] != "20261127" ||
-		trades[0].ProviderTime["xhms"] != "160020" {
+	if len(trades) != 2 || trades[0].Reason != "attach" || trades[1].Symbol != "BRK.B" || trades[1].ProviderTime["tymd"] != "20261127" ||
+		trades[1].ProviderTime["xhms"] != "160020" {
 		t.Fatalf("trade lines = %+v", trades)
 	}
 }
@@ -357,7 +358,7 @@ func TestTapeAdmissionNeverDemotes(t *testing.T) {
 func TestDayRollGzipsClosedDay(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
-	lane, _, dir := newLane(t, targets, slots, time.Now)
+	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
 	lane.Attach(context.Background(), &fakeSession{})
 	lane.Handle(ws.Event{TR: TRKRTrade, Raw: krTradeFrame(t, "005930", "093016"), ReceivedAt: day1})
 	lane.Handle(ws.Event{TR: TRKRTrade, Raw: krTradeFrame(t, "005930", "093017"), ReceivedAt: day2})
@@ -394,14 +395,14 @@ func mustOpen(t *testing.T, path string) *os.File {
 func TestReconnectWritesResyncLine(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
-	lane, _, dir := newLane(t, targets, slots, time.Now)
+	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
 	lane.Attach(context.Background(), &fakeSession{})
 	lane.Reconnected()
 	lane.Close()
 
 	for _, stream := range []string{StreamBook, StreamTrade} {
-		lines := readDayFile(t, dir, stream, time.Now().UTC().Format("2006-01-02"), MarketKR)
-		if len(lines) != 1 || lines[0].Kind != "resync" || lines[0].Reason != "reconnect" || lines[0].Symbol != "005930" {
+		lines := readDayFile(t, dir, stream, day1.Format(time.DateOnly), MarketKR)
+		if len(lines) != 2 || lines[0].Kind != "resync" || lines[0].Reason != "attach" || lines[1].Kind != "resync" || lines[1].Reason != "reconnect" || lines[1].Symbol != "005930" {
 			t.Fatalf("%s lines = %+v", stream, lines)
 		}
 	}
@@ -413,15 +414,15 @@ func TestReconnectWritesResyncLine(t *testing.T) {
 func TestMalformedFrameRecordedAsEvidence(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
-	lane, _, dir := newLane(t, targets, slots, time.Now)
+	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
 	lane.Attach(context.Background(), &fakeSession{})
 	lane.Handle(ws.Event{TR: TRKRBook, Raw: []byte("0|H0STASP0|1|bad^fields"), ReceivedAt: day1})
 	lane.Close()
 	lines := readDayFile(t, dir, StreamBook, "2026-11-28", MarketKR)
-	if len(lines) != 1 || lines[0].Kind != "frame_error" {
+	if len(lines) != 2 || lines[0].Reason != "attach" || lines[1].Kind != "frame_error" {
 		t.Fatalf("lines = %+v", lines)
 	}
-	if lines[0].Raw == "" {
+	if lines[1].Raw == "" {
 		t.Fatal("frame_error line must carry the raw frame for triage")
 	}
 }

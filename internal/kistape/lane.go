@@ -16,10 +16,11 @@
 // Every line carries the receive time from the local clock, the provider time
 // fields exactly as given, session/venue, the symbol in DB dot format for US,
 // and the raw frame. Closed days are gzip-compressed on roll like the Upbit
-// recorder. A reconnect writes a resync line; gaps are never back-filled.
+// recorder. Continuity markers share the same ordered file writer.
 package kistape
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,7 +39,7 @@ import (
 )
 
 const (
-	// DefaultBuffer bounds the write queue between Handle and the sink.
+	// DefaultBuffer bounds the queued frame rows between Handle and the sink.
 	DefaultBuffer = 1024
 	maxBuffer     = 65536
 	// DefaultMaxLen bounds the optional Redis mirror streams.
@@ -49,7 +50,8 @@ const (
 	// drainTimeout bounds the shutdown flush of the write queue.
 	drainTimeout = 2 * time.Second
 	// statsInterval is the periodic health log cadence.
-	statsInterval = time.Minute
+	statsInterval     = time.Minute
+	heartbeatInterval = 5 * time.Second
 	// staleAfter is how long a subscribed stream may stay silent before the
 	// health log marks it stale.
 	staleAfter = 5 * time.Minute
@@ -146,13 +148,14 @@ type regKey struct {
 // frame-match key: the issue code for domestic streams, the RSYM realtime
 // symbol (D+venue+symbol) for overseas.
 type registration struct {
-	tr     string
-	id     string
-	key    string
-	stream string
-	market string
-	venue  string
-	symbol string // output symbol: KR code or DB dot form
+	tr       string
+	id       string
+	key      string
+	stream   string
+	market   string
+	venue    string
+	symbol   string    // output symbol: KR code or DB dot form
+	lastBook time.Time // guarded by Lane.mu
 }
 
 // writeItem is one outbound JSONL line plus its destination.
@@ -165,16 +168,22 @@ type writeItem struct {
 // recordLine is one JSONL record. ProviderTime carries the provider time
 // fields verbatim as the frame delivers them; Raw is the whole frame.
 type recordLine struct {
-	Kind         string            `json:"kind"`
-	ReceivedAt   time.Time         `json:"received_at"`
-	Session      string            `json:"session"`
-	Market       string            `json:"market"`
-	Venue        string            `json:"venue"`
-	TR           string            `json:"tr"`
-	Symbol       string            `json:"symbol,omitempty"`
-	ProviderTime map[string]string `json:"provider_time,omitempty"`
-	Raw          string            `json:"raw,omitempty"`
-	Reason       string            `json:"reason,omitempty"`
+	Kind                  string            `json:"kind"`
+	ReceivedAt            time.Time         `json:"received_at"`
+	Session               string            `json:"session"`
+	Market                string            `json:"market"`
+	Venue                 string            `json:"venue"`
+	TR                    string            `json:"tr"`
+	Symbol                string            `json:"symbol,omitempty"`
+	ProviderTime          map[string]string `json:"provider_time,omitempty"`
+	Raw                   string            `json:"raw,omitempty"`
+	Reason                string            `json:"reason,omitempty"`
+	Symbols               []string          `json:"symbols,omitempty"`
+	FirstDroppedReceiptNS *int64            `json:"first_dropped_receipt_ns,omitempty"`
+	LastDroppedReceiptNS  *int64            `json:"last_dropped_receipt_ns,omitempty"`
+	DroppedRows           uint64            `json:"dropped_rows,omitempty"`
+	LastBookReceiptAt     *time.Time        `json:"last_book_receipt_at,omitempty"`
+	Sequence              uint64            `json:"sequence,omitempty"`
 }
 
 type symbolStat struct {
@@ -196,7 +205,10 @@ type Lane struct {
 	stale   map[string]bool        // slot ids retained after a failed unsubscribe
 	evicted map[string]bool        // slot ids demoted before their subscribe landed
 	closed  bool
-	queue   chan writeItem
+	queue   list.List // writeItem; frame rows are bounded by Config.Buffer
+	frames  int
+	work    chan struct{}
+	gaps    map[gapScope]*dropBurst
 	mirror  chan writeItem
 	demote  chan string
 
@@ -257,7 +269,8 @@ func New(cfg Config) (*Lane, error) {
 		stats:   make(map[string]*symbolStat),
 		stale:   make(map[string]bool),
 		evicted: make(map[string]bool),
-		queue:   make(chan writeItem, cfg.Buffer),
+		work:    make(chan struct{}, 1),
+		gaps:    make(map[gapScope]*dropBurst),
 		mirror:  make(chan writeItem, cfg.Buffer),
 		demote:  make(chan string, cfg.Buffer),
 	}
@@ -389,10 +402,12 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		l.evictedN.Add(1)
 		return errors.New("kistape: registration demoted while subscribing")
 	}
-	l.regs[regKey{tr, frameID(tr, key, t)}] = &registration{
+	reg := &registration{
 		tr: tr, id: frameID(tr, key, t), key: key,
 		stream: stream, market: market, venue: venue, symbol: t.Symbol,
 	}
+	l.resyncLocked(reg, l.now().UTC(), "attach")
+	l.regs[regKey{tr, reg.id}] = reg
 	stat := l.stats[statKey(tr, key)]
 	if stat == nil {
 		stat = &symbolStat{}
@@ -525,9 +540,7 @@ func (l *Lane) writeFrameError(tr string, received time.Time, err error, raw []b
 	})
 }
 
-// enqueue updates health counters and queues the line; the queue drop is
-// counted, never retried. Control lines (resync, frame_error) carry no
-// subscription and skip the per-symbol counters.
+// enqueue updates health counters and offers a frame row without waiting for disk.
 func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 	l.mu.Lock()
 	if l.closed {
@@ -535,6 +548,12 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 		return
 	}
 	if reg.id != "" {
+		// A scheduled unsubscribe or demotion can remove a registration
+		// while Handle is decoding its frame.
+		if l.regs[regKey{reg.tr, reg.id}] != reg {
+			l.mu.Unlock()
+			return
+		}
 		stat := l.stats[statKey(reg.tr, reg.id)]
 		if stat == nil {
 			stat = &symbolStat{subscribed: true}
@@ -546,45 +565,38 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 		}
 		stat.frames++
 		stat.lastRecv = received
-	}
-	l.mu.Unlock()
-	select {
-	case l.queue <- writeItem{reg.stream, reg.market, line}:
-	default:
-		if l.dropped.Add(1) == 1 && l.cfg.Logger != nil {
-			l.cfg.Logger.Warn("KIS 기록 큐 초과, 라인을 버립니다")
+		if line.Kind == "book" && received.After(reg.lastBook) {
+			reg.lastBook = received
 		}
+	}
+	item := writeItem{reg.stream, reg.market, line}
+	if l.frames < l.cfg.Buffer {
+		l.flushGapsLocked()
+		l.queueLocked(item)
+		l.frames++
+		l.mu.Unlock()
+		return
+	}
+	l.noteGapLocked(item)
+	first := l.dropped.Add(1) == 1
+	l.mu.Unlock()
+	if first && l.cfg.Logger != nil {
+		l.cfg.Logger.Warn("KIS 기록 큐 초과, 라인을 버립니다")
 	}
 }
 
-// Reconnected records a resync line on every stream file the lane holds a
-// registration for. The fills reader calls it after each successful session
-// reconnect; go-kis already restored the registrations on the new socket.
+// Reconnected records the boundary for every restored registration. The
+// fills reader calls it when go-kis reports that resubscription has finished.
 func (l *Lane) Reconnected() {
 	l.reconn.Add(1)
 	l.mu.Lock()
-	type dest struct{ stream, market, venue, symbol string }
-	dests := make(map[dest]bool)
-	var order []dest
-	for _, reg := range l.regs {
-		d := dest{reg.stream, reg.market, reg.venue, reg.symbol}
-		if !dests[d] {
-			dests[d] = true
-			order = append(order, d)
-		}
-	}
-	closed := l.closed
-	l.mu.Unlock()
-	if closed {
+	defer l.mu.Unlock()
+	if l.closed {
 		return
 	}
 	at := l.now().UTC()
-	for _, d := range order {
-		l.enqueue(&registration{tr: "", stream: d.stream, market: d.market, venue: d.venue, id: ""},
-			at, recordLine{
-				Kind: "resync", ReceivedAt: at, Session: l.cfg.Session,
-				Market: d.market, Venue: d.venue, Symbol: d.symbol, Reason: "reconnect",
-			})
+	for _, reg := range l.regs {
+		l.resyncLocked(reg, at, "reconnect")
 	}
 }
 
@@ -638,18 +650,6 @@ func (l *Lane) statsLoop(ctx context.Context) {
 			for _, name := range staleNames {
 				l.log().Warn("KIS 기록 스트림 정체", "stream", name)
 			}
-		}
-	}
-}
-
-func (l *Lane) writeLoop(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			l.drain()
-			return
-		case item := <-l.queue:
-			l.writeOne(item)
 		}
 	}
 }
@@ -797,49 +797,14 @@ func (l *Lane) mirrorOne(item writeItem) {
 	}
 }
 
-// drain flushes the queue for at most drainTimeout, then drops and counts
-// the remainder.
-func (l *Lane) drain() {
-	deadline := time.Now().Add(drainTimeout)
-	for {
-		select {
-		case item := <-l.queue:
-			if !time.Now().Before(deadline) {
-				l.dropRemaining()
-				return
-			}
-			l.writeOne(item)
-		default:
-			return
-		}
-	}
-}
-
-func (l *Lane) dropRemaining() {
-	var remaining uint64
-	for {
-		select {
-		case <-l.queue:
-			remaining++
-		default:
-			if remaining > 0 {
-				l.dropped.Add(remaining)
-				l.log().Warn("KIS 기록 종료 드레인 초과, 남은 라인을 버립니다", "dropped", remaining)
-			}
-			return
-		}
-	}
-}
-
-func (l *Lane) writeOne(item writeItem) {
+func (l *Lane) writeOne(item writeItem) bool {
 	if err := l.cfg.Sink.Append(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
-		l.dropped.Add(1)
 		l.log().Warn("KIS 기록 쓰기 실패", "stream", item.stream, "market", item.market, "reason", err.Error())
-		return
+		return false
 	}
 	l.written.Add(1)
 	if l.cfg.Redis == nil {
-		return
+		return true
 	}
 	select {
 	case l.mirror <- item:
@@ -848,6 +813,7 @@ func (l *Lane) writeOne(item writeItem) {
 			l.cfg.Logger.Warn("KIS 기록 Redis 미러 큐 초과, 미러 라인을 버립니다")
 		}
 	}
+	return true
 }
 
 // Close stops the loops, flushes the queue for at most drainTimeout, and

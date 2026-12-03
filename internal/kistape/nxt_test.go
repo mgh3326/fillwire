@@ -157,14 +157,15 @@ func TestNXTLiveBookTape(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := readDayFile(t, dir, StreamBook, at.Format(time.DateOnly), MarketKR)
-	if len(lines) != 2 {
+	if len(lines) != 6 || lines[2].Reason != "attach" || lines[2].Venue != "NXT" ||
+		lines[3].Reason != "attach" || lines[3].Venue != "NXT" {
 		t.Fatalf("lines = %+v", lines)
 	}
 	for i, want := range []struct{ symbol, hour, raw string }{
 		{"000270", "080000", preOpen},
 		{"000660", "080001", liveNXTFrame},
 	} {
-		line := lines[i]
+		line := lines[i+4]
 		if line.Kind != "book" || line.Venue != "NXT" || line.Market != "kr" || line.TR != "H0NXASP0" ||
 			line.Symbol != want.symbol || line.ProviderTime["hour"] != want.hour || line.Raw != want.raw {
 			t.Errorf("line %d = %+v", i, line)
@@ -208,10 +209,10 @@ func TestNXTBookTape(t *testing.T) {
 				t.Fatal(err)
 			}
 			lines := readDayFile(t, dir, StreamBook, at.Format(time.DateOnly), MarketKR)
-			if len(lines) != 1 {
+			if len(lines) != 4 || lines[2].Reason != "attach" || lines[2].Venue != "NXT" {
 				t.Fatalf("lines = %+v", lines)
 			}
-			line := lines[0]
+			line := lines[3]
 			if line.Kind != "book" || line.Venue != "NXT" || line.Market != "kr" || line.Session != "live" ||
 				line.Symbol != "005930" || line.TR != "H0NXASP0" || line.Raw != raw ||
 				line.ProviderTime["hour"] != "080000" || !line.ReceivedAt.Equal(at) {
