@@ -20,6 +20,8 @@ type options struct {
 	strategy, mode, qty, redisURL                               string
 	registry, fixture, registryTokenEnv, plansURL, plansFixture string
 	gateway, gatewayTokenEnv, mandate, journal                  string
+	strategyRegistry, strategyRegistryTokenEnv, strategyID      string
+	gate                                                        *registryGate
 	maxAge, plansRefresh                                        time.Duration
 	accountLimit                                                int64
 	allowLive, confirm                                          bool
@@ -36,7 +38,10 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs.Int64Var(&opts.accountLimit, "account-limit-krw", 0, "total entry notional in won across level plans; 0 means no limit")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
 	fs.BoolVar(&opts.confirm, "confirm", false, "enable level_plan E1 writes in mock mode")
-	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (no compatible E1 live contract yet)")
+	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (level_plan live also requires the strategy registry)")
+	fs.StringVar(&opts.strategyRegistry, "strategy-registry-url", "", "auto_trader /trading/api/strategy-registry/config endpoint (market=kr is added); level and level_plan send only while it lists -strategy-id")
+	fs.StringVar(&opts.strategyRegistryTokenEnv, "strategy-registry-token-env", "", "environment variable for the X-Strategy-Registry-Token value")
+	fs.StringVar(&opts.strategyID, "strategy-id", "", "registry strategy_id this run executes")
 	fs.StringVar(&opts.qty, "qty", "1", "desired quantity for the sample trend-breakout strategy")
 	fs.StringVar(&opts.redisURL, "redis", "", "read KIS market-tap/bookfeed Redis Streams instead of JSONL stdin")
 	fs.StringVar(&opts.registry, "registry-url", "", "provisional registry watchlist HTTP GET endpoint")
@@ -61,6 +66,18 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		fmt.Fprintln(stderr, "stratrun: unexpected arguments or nonpositive maximum age")
 		return 2
 	}
+	usesRegistry := opts.strategyRegistry != "" || opts.strategyID != "" || opts.strategyRegistryTokenEnv != ""
+	bindRegistry := func() error {
+		if !usesRegistry {
+			return nil
+		}
+		if opts.mode == "dry" {
+			return errors.New("the strategy registry gates shadow, mock and live modes")
+		}
+		var err error
+		opts.gate, err = newRegistryGate(opts)
+		return err
+	}
 	switch opts.strategy {
 	case "level_plan":
 		modeSet, maxAgeSet := false, false
@@ -73,6 +90,9 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		}
 		if !maxAgeSet {
 			opts.maxAge = 3 * time.Second
+		}
+		if err := bindRegistry(); err != nil {
+			return fail(err)
 		}
 		if err := runLevelPlan(ctx, opts, input, output, stderr); err != nil && !errors.Is(err, context.Canceled) {
 			return fail(err)
@@ -88,11 +108,20 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 			fmt.Fprintln(stderr, "stratrun: level requires exactly one level plan source")
 			return 2
 		}
+		if err := bindRegistry(); err != nil {
+			return fail(err)
+		}
+		if opts.gate != nil {
+			opts.accountLimit = opts.gate.accountLimit(ctx, opts.accountLimit)
+		}
 		if err := runLevel(ctx, opts, input, output, stderr); err != nil && !errors.Is(err, context.Canceled) {
 			return fail(err)
 		}
 		return 0
 	case strategyName:
+		if usesRegistry {
+			return fail(errors.New("the strategy registry gates level and level_plan only"))
+		}
 	default:
 		return fail(errors.New("unknown strategy"))
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,12 +24,21 @@ type v3LevelPlan struct {
 	minBidDepth int64
 }
 
-func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) {
+func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) { return compileV3LevelPlanFor(row, false) }
+
+// compileV3LevelPlanFor compiles a mock plan, or with live a live-account plan.
+// Whether AT may issue an intent for a live plan stays AT's decision: today it
+// refuses, and the runner records that refusal as a no-send.
+func compileV3LevelPlanFor(row planRowV2, live bool) (v3LevelPlan, bool) {
+	account := "mock"
+	if live {
+		account = "live"
+	}
 	p := v3LevelPlan{row: row, levelPlan: levelPlan{
 		Instrument: Instrument{levelPlansMarket, row.Venue, row.Symbol},
 		Session:    row.Session, Version: row.PlanVersion,
 	}}
-	if row.State != "active" || row.V2Source != "stored" || row.AccountType != "mock" || !row.MockOnly ||
+	if row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
 		row.Horizon != "short" || row.QuoteCurrency != "KRW" || row.Venue != "KRX" ||
 		row.Session != "krx_regular" || !p.Instrument.valid() ||
 		row.Expiry == nil || row.Expiry.IsZero() || row.Trigger == nil || row.OrderPrice == nil {
@@ -134,6 +144,36 @@ type levelPlanRunner struct {
 	issued     map[v3PlanLeg]levelIssuedIntent
 	retryAt    map[v3PlanLeg]time.Time
 	superseded map[string]int64
+	gate       *registryGate
+	refused    map[v3PlanLeg]string
+}
+
+// registryRetry spaces the re-reads of a refusing registry for one leg.
+const registryRetry = 10 * time.Second
+
+type levelPlanRecord struct {
+	Strategy string `json:"strategy"`
+	Symbol   string `json:"symbol"`
+	Version  int64  `json:"plan_version"`
+	Leg      string `json:"leg"`
+	Price    int64  `json:"limit_price_krw"`
+	Outcome  string `json:"outcome"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func (r *levelPlanRunner) record(p v3LevelPlan, leg string, price int64, outcome, reason string) error {
+	return r.log.Encode(levelPlanRecord{"level_plan", p.Symbol, p.Version, leg, price, outcome, reason})
+}
+
+// registryRefusal records a registry no-send once per reason and holds the leg
+// back for registryRetry, then lets a still-valid trigger ask the registry again.
+func (r *levelPlanRunner) registryRefusal(p v3LevelPlan, key v3PlanLeg, price int64, reason string, now time.Time) error {
+	r.retryAt[key] = now.Add(registryRetry)
+	if r.refused[key] == reason {
+		return nil
+	}
+	r.refused[key] = reason
+	return r.record(p, key.leg, price, reason, "")
 }
 
 func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedEvent) error {
@@ -144,6 +184,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		r.handled = make(map[v3PlanLeg]bool)
 		r.issued = make(map[v3PlanLeg]levelIssuedIntent)
 		r.retryAt = make(map[v3PlanLeg]time.Time)
+		r.refused = make(map[v3PlanLeg]string)
 	}
 	key := v3PlanLeg{p.Symbol, p.Version, ""}
 	if p.Version <= r.superseded[p.Symbol] {
@@ -157,28 +198,33 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	if r.handled[key] || now.Before(r.retryAt[key]) {
 		return nil
 	}
+	if r.gate != nil && p.row.Side == "buy" {
+		if reason := r.gate.check(ctx); reason != "" {
+			return r.registryRefusal(p, key, price, reason, now)
+		}
+		delete(r.refused, key)
+	}
 	if r.at == nil || p.row.Side == "reduce" {
 		r.handled[key] = true
 		outcome := "shadow"
 		if r.at != nil {
 			outcome = "sellable_unproven"
 		}
-		return r.log.Encode(struct {
-			Strategy string `json:"strategy"`
-			Symbol   string `json:"symbol"`
-			Version  int64  `json:"plan_version"`
-			Leg      string `json:"leg"`
-			Price    int64  `json:"limit_price_krw"`
-			Outcome  string `json:"outcome"`
-		}{"level_plan", p.Symbol, p.Version, leg, price, outcome})
+		return r.record(p, leg, price, outcome, "")
 	}
 	intent, issued := r.issued[key]
 	if !issued {
 		r.retryAt[key] = now.Add(time.Second)
 		var err error
 		intent, err = r.at.issue(ctx, p.row, levelIssueBody{})
+		var httpErr *e1HTTPError
 		if err != nil {
 			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue: %v\n", p.Symbol, err)
+			if r.gate != nil && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
+				// The E1 gate is closed: a recorded no-send for this leg and session.
+				r.handled[key] = true
+				return r.record(p, leg, price, "e1_refused", "http_403")
+			}
 			return nil
 		}
 		if intent.Status == "refused" {
@@ -186,6 +232,10 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 				r.superseded[p.Symbol] = p.Version
 			}
 			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue refused: %s\n", p.Symbol, intent.Reason)
+			if r.gate != nil && intent.Reason != "plan_version_stale" {
+				r.handled[key] = true
+				return r.record(p, leg, price, "e1_refused", intent.Reason)
+			}
 			return nil
 		}
 	}
@@ -214,17 +264,36 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		r.retryAt[key] = now.Add(time.Second)
 		return nil
 	}
-	now = r.now()
-	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg || !now.Before(intent.Expires) {
+	release := func() error {
 		if err := os.Remove(filepath.Join(r.journal, intent.Key)); err != nil {
 			return fmt.Errorf("release unused level_plan child reservation: %w", err)
 		}
 		return syncLevelPlanJournal(r.journal)
 	}
+	if r.gate != nil {
+		// The last look before the POST: the registry may have changed since the
+		// plan was triggered and issued. Nothing was sent, so the marker is freed.
+		if reason := r.gate.check(ctx); reason != "" {
+			if err := release(); err != nil {
+				return err
+			}
+			return r.registryRefusal(p, key, price, reason, r.now())
+		}
+	}
+	now = r.now()
+	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg || !now.Before(intent.Expires) {
+		return release()
+	}
 	r.handled[key] = true
 	delete(r.issued, key)
 	if err := r.at.submit(ctx, intent, price); err != nil {
 		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s: %v\n", p.Symbol, intent.Key, err)
+		var refused *e1Refused
+		if r.gate != nil && errors.As(err, &refused) {
+			// E1 said no: a recorded no-send. The key stays consumed, so it is
+			// never sent again, and no other route is tried.
+			return r.record(p, leg, price, "e1_refused", refused.reason)
+		}
 		return nil
 	}
 	fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s accepted\n", p.Symbol, intent.Key)
@@ -233,19 +302,22 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 
 func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, stderr io.Writer) error {
 	if (opts.plansURL == "") == (opts.plansFixture == "") || opts.plansRefresh <= 0 ||
-		opts.registry != "" || opts.fixture != "" || opts.mandate != "" || opts.allowLive || opts.accountLimit != 0 {
+		opts.registry != "" || opts.fixture != "" || opts.mandate != "" || (opts.allowLive && opts.mode != "live") || opts.accountLimit != 0 {
 		return errors.New("level_plan requires one level plan source and a positive refresh interval")
 	}
 	r := levelPlanRunner{now: time.Now, maxAge: opts.maxAge, journal: opts.journal,
-		log: json.NewEncoder(output), warn: stderr, superseded: make(map[string]int64)}
+		log: json.NewEncoder(output), warn: stderr, superseded: make(map[string]int64), gate: opts.gate}
 	switch opts.mode {
 	case "dry", "shadow":
 		if opts.confirm {
 			return errors.New("level_plan -confirm requires -mode mock")
 		}
-	case "mock":
+	case "mock", "live":
 		if !opts.confirm || opts.redisURL == "" || opts.plansURL == "" || opts.journal == "" {
-			return errors.New("level_plan mock requires -confirm, Redis, level plans URL and a shared journal directory")
+			return errors.New("level_plan " + opts.mode + " requires -confirm, Redis, level plans URL and a shared journal directory")
+		}
+		if opts.mode == "live" && (!opts.allowLive || opts.gate == nil) {
+			return errors.New("level_plan live requires -allow-live and the strategy registry")
 		}
 		stat, err := os.Stat(opts.journal)
 		if err != nil || !stat.IsDir() {
@@ -257,7 +329,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		}
 		defer r.at.http.CloseIdleConnections()
 	default:
-		return errors.New("level_plan supports shadow, dry and confirmed mock modes")
+		return errors.New("level_plan supports shadow, dry, confirmed mock and registry-approved live modes")
 	}
 
 	var plans map[Instrument]v3LevelPlan
@@ -280,7 +352,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		}
 		streams = nil
 		for _, row := range rows {
-			if p, ok := compileV3LevelPlan(row); ok {
+			if p, ok := compileV3LevelPlanFor(row, opts.mode == "live"); ok {
 				plans[p.Instrument] = p
 				streams = append(streams, "book:kis:"+p.Symbol)
 			}

@@ -112,6 +112,17 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 	return intent, nil
 }
 
+// e1HTTPError is a non-200 answer of the E1 gateway.
+type e1HTTPError struct{ status int }
+
+func (e *e1HTTPError) Error() string { return fmt.Sprintf("E1 POST returned HTTP %d", e.status) }
+
+// e1Refused is E1's definite "not sent" answer to a child (gate off, kill row,
+// caps): the order never reached a broker.
+type e1Refused struct{ reason string }
+
+func (e *e1Refused) Error() string { return `E1 child status "refused"` }
+
 func (a *levelPlanAT) submit(ctx context.Context, in levelIssuedIntent, price int64) error {
 	body := struct {
 		Action   string `json:"action"`
@@ -125,11 +136,19 @@ func (a *levelPlanAT) submit(ctx context.Context, in levelIssuedIntent, price in
 		return err
 	}
 	var out struct {
-		Status             string `json:"status"`
-		OutcomeNotRecorded bool   `json:"outcome_not_recorded"`
+		Status             string  `json:"status"`
+		Reason             *string `json:"reason"`
+		OutcomeNotRecorded bool    `json:"outcome_not_recorded"`
 	}
 	if json.Unmarshal(data, &out) != nil || out.Status == "" || out.OutcomeNotRecorded {
 		return errors.New("unconfirmed E1 child outcome")
+	}
+	if out.Status == "refused" {
+		refused := &e1Refused{}
+		if out.Reason != nil {
+			refused.reason = *out.Reason
+		}
+		return refused
 	}
 	if out.Status != "accepted" {
 		return fmt.Errorf("E1 child status %q", out.Status)
@@ -155,7 +174,7 @@ func (a *levelPlanAT) post(ctx context.Context, path, confirm string, body any) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("E1 POST returned HTTP %d", resp.StatusCode)
+		return nil, &e1HTTPError{resp.StatusCode}
 	}
 	const max = 1 << 20
 	data, err = io.ReadAll(io.LimitReader(resp.Body, max+1))
