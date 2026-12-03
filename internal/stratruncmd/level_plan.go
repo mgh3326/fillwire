@@ -79,7 +79,7 @@ func (p v3LevelPlan) trigger(event feedEvent, now time.Time, maxAge time.Duratio
 		return "", 0
 	}
 	bid, ok := wholeWon(&book.Bid)
-	if !ok {
+	if !ok || event.bookBidDepth <= 0 {
 		return "", 0
 	}
 	switch {
@@ -131,6 +131,7 @@ type levelPlanRunner struct {
 	warn       io.Writer
 	day        string
 	handled    map[v3PlanLeg]bool
+	issued     map[v3PlanLeg]levelIssuedIntent
 	retryAt    map[v3PlanLeg]time.Time
 	superseded map[string]int64
 }
@@ -141,6 +142,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	if day != r.day {
 		r.day = day
 		r.handled = make(map[v3PlanLeg]bool)
+		r.issued = make(map[v3PlanLeg]levelIssuedIntent)
 		r.retryAt = make(map[v3PlanLeg]time.Time)
 	}
 	key := v3PlanLeg{p.Symbol, p.Version, ""}
@@ -170,18 +172,22 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 			Outcome  string `json:"outcome"`
 		}{"level_plan", p.Symbol, p.Version, leg, price, outcome})
 	}
-	r.retryAt[key] = now.Add(time.Second)
-	intent, err := r.at.issue(ctx, p.row, levelIssueBody{})
-	if err != nil {
-		fmt.Fprintf(r.warn, "stratrun: level_plan %s issue: %v\n", p.Symbol, err)
-		return nil
-	}
-	if intent.Status == "refused" {
-		if intent.Reason == "plan_version_stale" {
-			r.superseded[p.Symbol] = p.Version
+	intent, issued := r.issued[key]
+	if !issued {
+		r.retryAt[key] = now.Add(time.Second)
+		var err error
+		intent, err = r.at.issue(ctx, p.row, levelIssueBody{})
+		if err != nil {
+			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue: %v\n", p.Symbol, err)
+			return nil
 		}
-		fmt.Fprintf(r.warn, "stratrun: level_plan %s issue refused: %s\n", p.Symbol, intent.Reason)
-		return nil
+		if intent.Status == "refused" {
+			if intent.Reason == "plan_version_stale" {
+				r.superseded[p.Symbol] = p.Version
+			}
+			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue refused: %s\n", p.Symbol, intent.Reason)
+			return nil
+		}
 	}
 	now = r.now()
 	if intent.Expires.After(p.Expires) || intent.Expires.In(krxZone).Format(time.DateOnly) != day ||
@@ -189,7 +195,15 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		exec.FloorTick(price) != price {
 		return errors.New("level_plan issued intent does not match the triggered plan")
 	}
-	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg || !now.Before(intent.Expires) {
+	if !now.Before(intent.Expires) {
+		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s expired before submit\n", p.Symbol, intent.Key)
+		r.handled[key] = true
+		delete(r.issued, key)
+		return nil
+	}
+	r.issued[key] = intent
+	delete(r.retryAt, key)
+	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg {
 		return nil
 	}
 	reserved, err := reserveLevelPlanChild(r.journal, intent.Key)
@@ -197,6 +211,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		return fmt.Errorf("level_plan child journal: %w", err)
 	}
 	if !reserved {
+		r.retryAt[key] = now.Add(time.Second)
 		return nil
 	}
 	now = r.now()
@@ -207,6 +222,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		return syncLevelPlanJournal(r.journal)
 	}
 	r.handled[key] = true
+	delete(r.issued, key)
 	if err := r.at.submit(ctx, intent, price); err != nil {
 		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s: %v\n", p.Symbol, intent.Key, err)
 		return nil
@@ -305,7 +321,9 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		err := runLevelFeed(ctx, func(ctx context.Context, deliver func(feedEvent) error) error {
 			return readRedisStreamsFrom(ctx, opts.redisURL, current, &cursors, deliver)
 		}, func(event feedEvent) error {
-			if err := handle(event); err != nil {
+			if event.redisError != nil {
+				fmt.Fprintf(stderr, "stratrun: level_plan: %v\n", event.redisError)
+			} else if err := handle(event); err != nil {
 				return err
 			}
 			// Commit a cursor only after the consumer has handled the event.

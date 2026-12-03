@@ -47,6 +47,7 @@ type feedEvent struct {
 	bookBidDepth         int64
 	bookAskDepth         int64
 	redisStream, redisID string
+	redisError           error
 }
 
 type feedReset struct {

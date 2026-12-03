@@ -87,7 +87,13 @@ func readRedisStreamsFrom(ctx context.Context, raw string, keys []string, cursor
 			for _, message := range batch.Messages {
 				ev, err := decodeRedis(batch.Stream, message.Values)
 				if err != nil {
-					return fmt.Errorf("Redis stream %s entry %s: %w", batch.Stream, message.ID, err)
+					err = fmt.Errorf("Redis stream %s entry %s: %w", batch.Stream, message.ID, err)
+					if cursors == nil {
+						return err
+					}
+					// Queue the rejection in order so its cursor cannot overtake
+					// valid entries still waiting for the consumer.
+					ev = feedEvent{redisError: err}
 				}
 				if cursors != nil {
 					ev.redisStream, ev.redisID = batch.Stream, message.ID

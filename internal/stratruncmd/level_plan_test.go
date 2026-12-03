@@ -60,6 +60,7 @@ func TestLevelPlanQuoteTrigger(t *testing.T) {
 		{"target without depth", reduce, "72100", "72200", 1, 0, "KRX", "", 0},
 		{"target", reduce, "72100", "72200", 2, 0, "KRX", "target", 72000},
 		{"stop clamped to floor", reduce, "68500", "68600", 1, 0, "KRX", "stop", 69000},
+		{"zero bid cannot stop", reduce, "68500", "68600", 0, 0, "KRX", "", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -199,7 +200,7 @@ func TestLevelPlanMockHoldsReduceWithoutSellableEvidence(t *testing.T) {
 	r := levelPlanRunner{at: &levelPlanAT{}, now: func() time.Time { return now },
 		maxAge: 3 * time.Second, log: json.NewEncoder(&out)}
 	book := Book{Instrument: p.Instrument, At: now, Bid: "68500", Ask: "68600"}
-	if err := r.handle(context.Background(), p, feedEvent{book: &book, bookAskDepth: 1}); err != nil {
+	if err := r.handle(context.Background(), p, feedEvent{book: &book, bookAskDepth: 1, bookBidDepth: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), `"outcome":"sellable_unproven"`) || !strings.Contains(out.String(), `"leg":"stop"`) {
@@ -214,7 +215,8 @@ func TestLevelPlanExpiryDuringIssueSkipsChild(t *testing.T) {
 	at := testLevelPlanIssueServer(t, expiry, func() { replied.Store(true) }, func() {
 		t.Error("child POST after issuance expired")
 	})
-	r := levelPlanRunner{at: at, maxAge: 3 * time.Second, journal: t.TempDir(), warn: io.Discard,
+	var warning bytes.Buffer
+	r := levelPlanRunner{at: at, maxAge: 3 * time.Second, journal: t.TempDir(), warn: &warning,
 		now: func() time.Time {
 			if replied.Load() {
 				return expiry
@@ -224,6 +226,9 @@ func TestLevelPlanExpiryDuringIssueSkipsChild(t *testing.T) {
 	quote := Book{Instrument: p.Instrument, At: expiry.Add(-time.Second), Bid: "69900", Ask: "70000"}
 	if err := r.handle(context.Background(), p, feedEvent{book: &quote, bookAskDepth: 1}); err != nil {
 		t.Fatalf("elapsed expiry stopped the runner: %v", err)
+	}
+	if !strings.Contains(warning.String(), "expired before submit") {
+		t.Fatalf("expiry was not reported: %s", &warning)
 	}
 }
 
@@ -308,6 +313,15 @@ func TestLevelPlanStopUsesBidWhenAskEmpty(t *testing.T) {
 }
 
 func TestLevelPlanRedisRetainsUnreadQuoteOnSubscriptionChange(t *testing.T) {
+	testLevelPlanRedisRetainedQuote(t, false)
+}
+
+func TestLevelPlanRedisSkipsMalformedEntryInOrder(t *testing.T) {
+	testLevelPlanRedisRetainedQuote(t, true)
+}
+
+func testLevelPlanRedisRetainedQuote(t *testing.T, malformed bool) {
+	t.Helper()
 	mini := miniredis.RunT(t)
 	raw, err := os.ReadFile("testdata/level-books.jsonl")
 	if err != nil {
@@ -333,16 +347,60 @@ func TestLevelPlanRedisRetainsUnreadQuoteOnSubscriptionChange(t *testing.T) {
 	if _, err := mini.XAdd(retained, "101-0", fields); err != nil {
 		t.Fatal(err)
 	}
+	if malformed {
+		if _, err := mini.XAdd(retained, "102-0", []string{"symbol", "invalid"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mini.XAdd(retained, "103-0", fields); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	observed := errors.New("received unread quote")
+	var ids []string
 	err = readRedisStreamsFrom(ctx, "redis://"+mini.Addr(), []string{retained, "book:kis:000660"}, &cursors, func(event feedEvent) error {
-		if event.redisStream != retained || event.redisID != "101-0" {
+		if event.redisStream != retained {
 			t.Fatalf("unexpected retained quote: %s %s", event.redisStream, event.redisID)
+		}
+		ids = append(ids, event.redisID)
+		if event.redisID == "102-0" && (event.book != nil || event.redisError == nil) {
+			t.Fatal("malformed entry was not reported as a rejected quote")
+		}
+		if malformed && event.redisID != "103-0" {
+			return nil
 		}
 		return observed
 	})
-	if !errors.Is(err, observed) {
-		t.Fatalf("retained subscription skipped unread quote: %v", err)
+	want := "101-0"
+	if malformed {
+		want = "101-0,102-0,103-0"
+	}
+	if !errors.Is(err, observed) || strings.Join(ids, ",") != want {
+		t.Fatalf("retained subscription received IDs %v; want %s: %v", ids, want, err)
+	}
+}
+
+func TestLevelPlanReusesIssuedIntentAfterSlowResponse(t *testing.T) {
+	p := levelV3TestPlan(t, "buy")
+	start := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
+	var issues, children atomic.Int32
+	at := testLevelPlanIssueServer(t, start.Add(5*time.Hour), func() { issues.Add(1) }, func() { children.Add(1) })
+	r := levelPlanRunner{at: at, journal: t.TempDir(), maxAge: 3 * time.Second, warn: io.Discard,
+		now: func() time.Time { return start.Add(time.Duration(issues.Load()) * 3 * time.Second) }}
+	touch := func(at time.Time) {
+		t.Helper()
+		quote := Book{Instrument: p.Instrument, At: at, Bid: "69900", Ask: "70000"}
+		if err := r.handle(context.Background(), p, feedEvent{book: &quote, bookAskDepth: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch(start)
+	if issues.Load() != 1 || children.Load() != 0 {
+		t.Fatalf("slow issue used stale quote: issues=%d children=%d", issues.Load(), children.Load())
+	}
+	touch(start.Add(3 * time.Second))
+	if issues.Load() != 1 || children.Load() != 1 {
+		t.Fatalf("fresh quote did not use retained intent: issues=%d children=%d", issues.Load(), children.Load())
 	}
 }
