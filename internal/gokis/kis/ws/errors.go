@@ -51,12 +51,6 @@ var (
 	ErrSubscribeFailed = errors.New("ws: subscribe rejected")
 )
 
-var errSubscribeNotSent = errors.New("ws: subscription request not sent")
-
-// SubscribeWaitInterrupted reports that a subscribe context expired before
-// a request could be sent, while waiting for a socket or an ACK slot.
-func SubscribeWaitInterrupted(err error) bool { return errors.Is(err, errSubscribeNotSent) }
-
 // SubscribeError carries the KIS response envelope of a rejected subscribe or
 // unsubscribe. It holds only server-supplied protocol fields; no approval key,
 // app key, or decryption material ever reaches it.

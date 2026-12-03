@@ -254,11 +254,6 @@ func (c *testClock) After(d time.Duration) <-chan time.Time {
 	c.delays = append(c.delays, d)
 	c.mu.Unlock()
 	fired := make(chan time.Time, 1)
-	// Reconnect backoffs fire immediately; recovery retries are explicitly
-	// driven by the tests that need them.
-	if d >= 5*time.Second {
-		return fired
-	}
 	fired <- time.Now()
 	return fired
 }

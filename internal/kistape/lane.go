@@ -16,7 +16,7 @@
 // Every line carries the receive time from the local clock, the provider time
 // fields exactly as given, session/venue, the symbol in DB dot format for US,
 // and the raw frame. Closed days are gzip-compressed on roll like the Upbit
-// recorder. Continuity markers share the same ordered file writer.
+// recorder. A reconnect writes a resync line; gaps are never back-filled.
 package kistape
 
 import (
@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mgh3326/fillwire/internal/book"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -38,7 +39,7 @@ import (
 )
 
 const (
-	// DefaultBuffer bounds the queued frame rows between Handle and the sink.
+	// DefaultBuffer bounds the write queue between Handle and the sink.
 	DefaultBuffer = 1024
 	maxBuffer     = 65536
 	// DefaultMaxLen bounds the optional Redis mirror streams.
@@ -49,7 +50,8 @@ const (
 	// drainTimeout bounds the shutdown flush of the write queue.
 	drainTimeout = 2 * time.Second
 	// statsInterval is the periodic health log cadence.
-	statsInterval     = time.Minute
+	statsInterval = time.Minute
+	// heartbeatInterval is the cadence of continuity evidence per registration.
 	heartbeatInterval = 5 * time.Second
 	// staleAfter is how long a subscribed stream may stay silent before the
 	// health log marks it stale.
@@ -65,6 +67,11 @@ var (
 	ErrClosed = errors.New("kistape: lane closed")
 	// ErrNotAttached is returned by exports before Attach bound a session.
 	ErrNotAttached = errors.New("kistape: lane not attached")
+
+	processStartID                = uuid.NewString()
+	heartbeatSequence             atomic.Uint64
+	processDroppedRows            atomic.Uint64
+	errHeartbeatRegistrationEnded = errors.New("kistape: heartbeat registration ended")
 )
 
 // Session is one KIS websocket connection. The lane only subscribes and
@@ -147,18 +154,13 @@ type regKey struct {
 // frame-match key: the issue code for domestic streams, the RSYM realtime
 // symbol (D+venue+symbol) for overseas.
 type registration struct {
-	tr       string
-	id       string
-	key      string
-	stream   string
-	market   string
-	venue    string
-	symbol   string    // output symbol: KR code or DB dot form
-	lastBook time.Time // guarded by Lane.mu
-	since    time.Time
-	ackedAt  time.Time
-	lostAt   time.Time
-	started  bool
+	tr     string
+	id     string
+	key    string
+	stream string
+	market string
+	venue  string
+	symbol string // output symbol: KR code or DB dot form
 }
 
 // writeItem is one outbound JSONL line plus its destination.
@@ -171,22 +173,25 @@ type writeItem struct {
 // recordLine is one JSONL record. ProviderTime carries the provider time
 // fields verbatim as the frame delivers them; Raw is the whole frame.
 type recordLine struct {
-	Kind                  string            `json:"kind"`
-	ReceivedAt            time.Time         `json:"received_at"`
-	Session               string            `json:"session"`
-	Market                string            `json:"market"`
-	Venue                 string            `json:"venue"`
-	TR                    string            `json:"tr"`
-	Symbol                string            `json:"symbol,omitempty"`
-	ProviderTime          map[string]string `json:"provider_time,omitempty"`
-	Raw                   string            `json:"raw,omitempty"`
-	Reason                string            `json:"reason,omitempty"`
-	Symbols               []string          `json:"symbols,omitempty"`
-	FirstDroppedReceiptNS *int64            `json:"first_dropped_receipt_ns,omitempty"`
-	LastDroppedReceiptNS  *int64            `json:"last_dropped_receipt_ns,omitempty"`
-	DroppedRows           uint64            `json:"dropped_rows,omitempty"`
-	LastBookReceiptAt     *time.Time        `json:"last_book_receipt_at,omitempty"`
-	Sequence              uint64            `json:"sequence,omitempty"`
+	Kind         string            `json:"kind"`
+	ReceivedAt   time.Time         `json:"received_at"`
+	Session      string            `json:"session"`
+	Market       string            `json:"market"`
+	Venue        string            `json:"venue"`
+	TR           string            `json:"tr"`
+	Symbol       string            `json:"symbol,omitempty"`
+	ProviderTime map[string]string `json:"provider_time,omitempty"`
+	Raw          string            `json:"raw,omitempty"`
+	Reason       string            `json:"reason,omitempty"`
+	ProcessID    string            `json:"process_id,omitempty"`
+	Sequence     uint64            `json:"sequence,omitempty"`
+	DroppedRows  *uint64           `json:"dropped_rows,omitempty"`
+	// Outer pointers distinguish a heartbeat's unknown time (JSON null) from
+	// non-heartbeat rows, which do not carry these fields.
+	LastBookAt   **time.Time `json:"last_book_receipt_at,omitempty"`
+	Connected    *bool       `json:"connected,omitempty"`
+	LastFrameAt  **time.Time `json:"last_frame_at,omitempty"`
+	registration *registration
 }
 
 type symbolStat struct {
@@ -204,12 +209,11 @@ type Lane struct {
 	mu      sync.Mutex
 	session Session
 	regs    map[regKey]*registration
-	pending map[regKey]*registration
 	stats   map[string]*symbolStat // key: "<tr>:<id>"
 	stale   map[string]bool        // slot ids retained after a failed unsubscribe
 	evicted map[string]bool        // slot ids demoted before their subscribe landed
 	closed  bool
-	queues  map[tapeDestination]*writeQueue
+	queue   chan writeItem
 	mirror  chan writeItem
 	demote  chan string
 
@@ -267,22 +271,12 @@ func New(cfg Config) (*Lane, error) {
 		cfg:     cfg,
 		now:     now,
 		regs:    make(map[regKey]*registration),
-		pending: make(map[regKey]*registration),
 		stats:   make(map[string]*symbolStat),
 		stale:   make(map[string]bool),
 		evicted: make(map[string]bool),
-		queues:  make(map[tapeDestination]*writeQueue),
+		queue:   make(chan writeItem, cfg.Buffer),
 		mirror:  make(chan writeItem, cfg.Buffer),
 		demote:  make(chan string, cfg.Buffer),
-	}
-	for _, stream := range []string{StreamBook, StreamTrade} {
-		for _, market := range []string{MarketKR, MarketUS} {
-			dest := tapeDestination{stream, market}
-			l.queues[dest] = &writeQueue{
-				dest: dest,
-				work: make(chan struct{}, 1), gaps: make(map[string]*dropBurst), boundaries: make(map[regKey]boundaryWindow),
-			}
-		}
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -313,14 +307,12 @@ func (l *Lane) Attach(ctx context.Context, session Session) AttachResult {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	l.session, l.cancel = session, cancel
-	l.workers.Add(3 + len(l.queues))
+	l.workers.Add(4)
 	l.mu.Unlock()
 
 	regularAttached := make(chan struct{})
 	defer close(regularAttached)
-	for _, queue := range l.queues {
-		go func() { defer l.workers.Done(); l.writeLoop(runCtx, queue) }()
-	}
+	go func() { defer l.workers.Done(); l.writeLoop(runCtx) }()
 	go func() { defer l.workers.Done(); l.statsLoop(runCtx) }()
 	go func() { defer l.workers.Done(); l.subscriptionLoop(runCtx, session, regularAttached) }()
 	go func() { defer l.workers.Done(); l.mirrorLoop(runCtx) }()
@@ -372,34 +364,10 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
 		return err
 	}
-	stream, market, _ := streamOf(tr)
-	venue := t.Venue
-	if tr == TRNXTBook {
-		venue = "NXT"
-	}
-	reg := &registration{
-		tr: tr, id: frameID(tr, key, t), key: key,
-		stream: stream, market: market, venue: venue, symbol: t.Symbol,
-	}
-	match := regKey{tr, reg.id}
-	l.mu.Lock()
-	reg.since = l.now()
-	l.pending[match] = reg
-	l.mu.Unlock()
-
-	var err error
-	for {
-		callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
-		err = session.Subscribe(callCtx, tr, key)
-		cancel()
-		if !ws.SubscribeWaitInterrupted(err) || ctx.Err() != nil {
-			break
-		}
-	}
-	l.mu.Lock()
-	delete(l.pending, match)
+	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
+	err := session.Subscribe(callCtx, tr, key)
+	cancel()
 	if err != nil {
-		l.mu.Unlock()
 		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
 		uerr := session.UnsubscribeUnheld(cleanCtx, tr, key)
 		clean()
@@ -416,6 +384,12 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		}
 		return err
 	}
+	stream, market, _ := streamOf(tr)
+	venue := t.Venue
+	if tr == TRNXTBook {
+		venue = "NXT"
+	}
+	l.mu.Lock()
 	if l.evicted[id] {
 		// The shared budget demoted this slot while the wire subscribe was
 		// in flight: unwind the registration instead of recording it.
@@ -432,14 +406,16 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		l.evictedN.Add(1)
 		return errors.New("kistape: registration demoted while subscribing")
 	}
-	l.regs[match] = reg
+	l.regs[regKey{tr, frameID(tr, key, t)}] = &registration{
+		tr: tr, id: frameID(tr, key, t), key: key,
+		stream: stream, market: market, venue: venue, symbol: t.Symbol,
+	}
 	stat := l.stats[statKey(tr, key)]
 	if stat == nil {
 		stat = &symbolStat{}
 		l.stats[statKey(tr, key)] = stat
 	}
 	stat.subscribed = true
-	l.syncRegistrationLocked(reg, l.now().UTC(), false)
 	l.mu.Unlock()
 	return nil
 }
@@ -491,7 +467,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 	}
 	for _, record := range frame.Books {
 		l.mu.Lock()
-		reg := l.frameRegistrationLocked(regKey{ev.TR, record.Symbol})
+		reg := l.regs[regKey{ev.TR, record.Symbol}]
 		l.mu.Unlock()
 		if reg == nil {
 			continue
@@ -505,7 +481,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 	}
 	for _, record := range frame.Trades {
 		l.mu.Lock()
-		reg := l.frameRegistrationLocked(regKey{ev.TR, record.Symbol})
+		reg := l.regs[regKey{ev.TR, record.Symbol}]
 		l.mu.Unlock()
 		if reg == nil {
 			continue
@@ -533,7 +509,7 @@ func (l *Lane) handleOverseas(ev ws.Event, received time.Time) {
 	}
 	for _, record := range records {
 		l.mu.Lock()
-		reg := l.frameRegistrationLocked(regKey{tr, record.RSYM})
+		reg := l.regs[regKey{tr, record.RSYM}]
 		l.mu.Unlock()
 		if reg == nil {
 			continue
@@ -566,7 +542,9 @@ func (l *Lane) writeFrameError(tr string, received time.Time, err error, raw []b
 	})
 }
 
-// enqueue updates health counters and offers a frame row without waiting for disk.
+// enqueue updates health counters and queues the line; the queue drop is
+// counted, never retried. Control lines (resync, frame_error) carry no
+// subscription and skip the per-symbol counters.
 func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 	l.mu.Lock()
 	if l.closed {
@@ -574,18 +552,6 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 		return
 	}
 	if reg.id != "" {
-		// A scheduled unsubscribe or demotion can remove a registration
-		// while Handle is decoding its frame.
-		match := regKey{reg.tr, reg.id}
-		pending := l.pending[match] == reg
-		if (l.regs[match] != reg && !pending) || l.evicted[slotID(reg.tr, reg.key)] {
-			l.mu.Unlock()
-			return
-		}
-		if !l.syncRegistrationLocked(reg, l.now().UTC(), pending) && pending {
-			l.mu.Unlock()
-			return
-		}
 		stat := l.stats[statKey(reg.tr, reg.id)]
 		if stat == nil {
 			stat = &symbolStat{subscribed: true}
@@ -597,43 +563,89 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 		}
 		stat.frames++
 		stat.lastRecv = received
-		if line.Kind == "book" && received.After(reg.lastBook) {
-			reg.lastBook = received
-		}
 	}
-	item := writeItem{reg.stream, reg.market, line}
-	queue := l.queues[tapeDestination{reg.stream, reg.market}]
-	if queue.frames < l.cfg.Buffer {
-		l.flushGapsLocked(queue)
-		queue.push(item, regKey{})
-		queue.frames++
-		l.mu.Unlock()
-		return
+	firstDrop := false
+	select {
+	case l.queue <- writeItem{reg.stream, reg.market, line}:
+	default:
+		firstDrop = l.countDropped(1) == 1
 	}
-	queue.noteGap(item)
-	first := l.dropped.Add(1) == 1
 	l.mu.Unlock()
-	if first && l.cfg.Logger != nil {
+	if firstDrop && l.cfg.Logger != nil {
 		l.cfg.Logger.Warn("KIS 기록 큐 초과, 라인을 버립니다")
 	}
 }
 
-// Reconnected records the boundary for every restored registration. The
-// fills reader calls it when go-kis reports that resubscription has finished.
+// queueHeartbeats uses the same FIFO as frames, so each heartbeat follows
+// every previously accepted row and carries that registration's book state.
+func (l *Lane) queueHeartbeats(ctx context.Context, at time.Time) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	items := make([]writeItem, 0, len(l.regs))
+	for _, reg := range l.regs {
+		line := recordLine{Kind: "heartbeat", ReceivedAt: at, Session: l.cfg.Session,
+			Market: reg.market, Venue: reg.venue, TR: reg.tr, Symbol: reg.symbol, registration: reg}
+		items = append(items, writeItem{reg.stream, reg.market, line})
+	}
+	l.mu.Unlock()
+	for i, item := range items {
+		// This runs on the queue's writer. If the queue is full, write the
+		// older item first so even a one-slot queue can hold each heartbeat.
+		for {
+			if ctx.Err() != nil {
+				l.countDropped(uint64(len(items) - i))
+				return
+			}
+			select {
+			case <-ctx.Done():
+				l.countDropped(uint64(len(items) - i))
+				return
+			case l.queue <- item:
+				goto queued
+			case older := <-l.queue:
+				l.writeOne(older)
+			}
+		}
+	queued:
+	}
+}
+
+func (l *Lane) countDropped(n uint64) uint64 {
+	processDroppedRows.Add(n)
+	return l.dropped.Add(n)
+}
+
+// Reconnected records a resync line on every stream file the lane holds a
+// registration for. The fills reader calls it after each successful session
+// reconnect; go-kis already restored the registrations on the new socket.
 func (l *Lane) Reconnected() {
 	l.reconn.Add(1)
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
+	type dest struct{ stream, market, venue, symbol string }
+	dests := make(map[dest]bool)
+	var order []dest
+	for _, reg := range l.regs {
+		d := dest{reg.stream, reg.market, reg.venue, reg.symbol}
+		if !dests[d] {
+			dests[d] = true
+			order = append(order, d)
+		}
+	}
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
 		return
 	}
 	at := l.now().UTC()
-	for _, reg := range l.regs {
-		if _, ok := l.session.(subscriptionStatus); ok {
-			l.syncRegistrationLocked(reg, at, false)
-		} else {
-			l.resyncLocked(reg, at, "reconnect")
-		}
+	for _, d := range order {
+		l.enqueue(&registration{tr: "", stream: d.stream, market: d.market, venue: d.venue, id: ""},
+			at, recordLine{
+				Kind: "resync", ReceivedAt: at, Session: l.cfg.Session,
+				Market: d.market, Venue: d.venue, Symbol: d.symbol, Reason: "reconnect",
+			})
 	}
 }
 
@@ -686,6 +698,28 @@ func (l *Lane) statsLoop(ctx context.Context) {
 				"refused", stats.Refused, "reconnects", stats.Reconnects, "symbols", len(stats.Symbols))
 			for _, name := range staleNames {
 				l.log().Warn("KIS 기록 스트림 정체", "stream", name)
+			}
+		}
+	}
+}
+
+func (l *Lane) writeLoop(ctx context.Context) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	l.writeLoopTicks(ctx, ticker.C)
+}
+
+func (l *Lane) writeLoopTicks(ctx context.Context, ticks <-chan time.Time) {
+	for {
+		select {
+		case <-ctx.Done():
+			l.drain()
+			return
+		case item := <-l.queue:
+			l.writeOne(item)
+		case <-ticks:
+			if ctx.Err() == nil {
+				l.queueHeartbeats(ctx, l.now().UTC())
 			}
 		}
 	}
@@ -834,14 +868,115 @@ func (l *Lane) mirrorOne(item writeItem) {
 	}
 }
 
-func (l *Lane) writeOne(item writeItem) bool {
-	if err := l.cfg.Sink.Append(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
+// drain flushes the queue for at most drainTimeout, then drops and counts
+// the remainder.
+func (l *Lane) drain() {
+	deadline := time.Now().Add(drainTimeout)
+	for {
+		select {
+		case item := <-l.queue:
+			if !time.Now().Before(deadline) {
+				l.countDropped(1)
+				l.dropRemaining()
+				return
+			}
+			l.writeOne(item)
+		default:
+			return
+		}
+	}
+}
+
+func (l *Lane) dropRemaining() {
+	var remaining uint64
+	for {
+		select {
+		case <-l.queue:
+			remaining++
+		default:
+			if remaining > 0 {
+				l.countDropped(remaining)
+				l.log().Warn("KIS 기록 종료 드레인 초과, 남은 라인을 버립니다", "dropped", remaining)
+			}
+			return
+		}
+	}
+}
+
+// heartbeatRecord samples liveness inside the normal sink's append, after its
+// writer lock is acquired. Its timestamp also selects the UTC partition.
+// The resulting line is reused for the optional mirror.
+type heartbeatRecord struct {
+	lane *Lane
+	item *writeItem
+}
+
+func (h heartbeatRecord) RecordingAppendTime() time.Time { return h.lane.now().UTC() }
+
+func (h heartbeatRecord) PrepareRecordingAppend() (time.Time, error) {
+	l := h.lane
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	session := l.session
+	reg := h.item.line.registration
+	if reg == nil || l.regs[regKey{reg.tr, reg.id}] != reg {
+		return time.Time{}, errHeartbeatRegistrationEnded
+	}
+	connected, frameAt := false, time.Time{}
+	if source, ok := session.(interface{ ConnectionEvidence() (bool, time.Time) }); ok {
+		connected, frameAt = source.ConnectionEvidence()
+	}
+	line := &h.item.line
+	line.ReceivedAt = l.now().UTC()
+	line.ProcessID = processStartID
+	dropped := processDroppedRows.Load()
+	line.DroppedRows = &dropped
+	line.Connected = &connected
+	bookTR := reg.tr
+	switch reg.tr {
+	case TRKRTrade:
+		bookTR = TRKRBook
+	case TRUSTrade:
+		bookTR = TRUSBook
+	}
+	var lastBook *time.Time
+	if stat := l.stats[statKey(bookTR, reg.id)]; stat != nil && !stat.lastRecv.IsZero() {
+		at := stat.lastRecv.UTC()
+		lastBook = &at
+	}
+	line.LastBookAt = &lastBook
+	var lastFrame *time.Time
+	if !frameAt.IsZero() {
+		at := frameAt.UTC()
+		lastFrame = &at
+	}
+	line.LastFrameAt = &lastFrame
+	return line.ReceivedAt, nil
+}
+
+func (h heartbeatRecord) MarshalJSON() ([]byte, error) {
+	h.item.line.Sequence = heartbeatSequence.Add(1)
+	return json.Marshal(h.item.line)
+}
+
+func (l *Lane) writeOne(item writeItem) {
+	var payload any = item.line
+	at := item.line.ReceivedAt
+	if item.line.Kind == "heartbeat" {
+		at = l.now().UTC()
+		payload = heartbeatRecord{lane: l, item: &item}
+	}
+	if err := l.cfg.Sink.Append(item.stream, item.market, at, payload); err != nil {
+		if errors.Is(err, errHeartbeatRegistrationEnded) {
+			return
+		}
+		l.countDropped(1)
 		l.log().Warn("KIS 기록 쓰기 실패", "stream", item.stream, "market", item.market, "reason", err.Error())
-		return false
+		return
 	}
 	l.written.Add(1)
 	if l.cfg.Redis == nil {
-		return true
+		return
 	}
 	select {
 	case l.mirror <- item:
@@ -850,7 +985,6 @@ func (l *Lane) writeOne(item writeItem) bool {
 			l.cfg.Logger.Warn("KIS 기록 Redis 미러 큐 초과, 미러 라인을 버립니다")
 		}
 	}
-	return true
 }
 
 // Close stops the loops, flushes the queue for at most drainTimeout, and

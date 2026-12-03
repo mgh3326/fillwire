@@ -87,6 +87,15 @@ func NewDailyWriter(root, stream, name string) (*DailyWriter, error) {
 	return &DailyWriter{root: root, stream: stream, name: name}, nil
 }
 
+// AppendTimeProvider supplies a current partition time and prepares a value
+// after rotation. Preparation returns the timestamp encoded by that value;
+// the writer retries the partition selection if the UTC day has advanced.
+// Ordinary records use the supplied at time.
+type AppendTimeProvider interface {
+	RecordingAppendTime() time.Time
+	PrepareRecordingAppend() (time.Time, error)
+}
+
 func (w *DailyWriter) Append(at time.Time, value any) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -98,15 +107,31 @@ func (w *DailyWriter) Append(at time.Time, value any) error {
 			return err
 		}
 	}
-	day := at.UTC().Format("2006-01-02")
-	if w.day != "" && day < w.day {
-		// A clock correction must not reopen an older partition while a newer
-		// one is active. Preserve the original timestamp in the record.
-		day = w.day
+	provider, timed := value.(AppendTimeProvider)
+	if timed {
+		at = provider.RecordingAppendTime()
 	}
-	if w.file == nil || day != w.day {
-		if err := w.rotate(day); err != nil {
+	for {
+		day := at.UTC().Format("2006-01-02")
+		if w.day != "" && day < w.day {
+			// Do not reopen an older partition after a clock correction.
+			day = w.day
+		}
+		if w.file == nil || day != w.day {
+			if err := w.rotate(day); err != nil {
+				return err
+			}
+		}
+		if !timed {
+			break
+		}
+		var err error
+		at, err = provider.PrepareRecordingAppend()
+		if err != nil {
 			return err
+		}
+		if at.UTC().Format("2006-01-02") <= w.day {
+			break
 		}
 	}
 	encoded, err := json.Marshal(value)

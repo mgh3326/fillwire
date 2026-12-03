@@ -251,17 +251,17 @@ func TestKRBookAndTradeLines(t *testing.T) {
 	lane.Close()
 
 	books := readDayFile(t, dir, StreamBook, "2026-11-28", MarketKR)
-	if len(books) != 2 || books[0].Kind != "resync" || books[0].Reason != "attach" || books[1].Kind != "book" || books[1].Symbol != "005930" || books[1].Venue != "KRX" ||
-		books[1].Session != "live" || books[1].TR != TRKRBook || books[1].ProviderTime["hour"] != "093015" ||
-		!strings.HasPrefix(books[1].Raw, "0|H0STASP0|") || books[1].ReceivedAt.IsZero() {
+	if len(books) != 1 || books[0].Kind != "book" || books[0].Symbol != "005930" || books[0].Venue != "KRX" ||
+		books[0].Session != "live" || books[0].TR != TRKRBook || books[0].ProviderTime["hour"] != "093015" ||
+		!strings.HasPrefix(books[0].Raw, "0|H0STASP0|") || books[0].ReceivedAt.IsZero() {
 		t.Fatalf("book lines = %+v", books)
 	}
 	trades := readDayFile(t, dir, StreamTrade, "2026-11-28", MarketKR)
-	if len(trades) != 2 || trades[0].Reason != "attach" || trades[1].Kind != "trade" || trades[1].ProviderTime["hour"] != "093016" {
+	if len(trades) != 1 || trades[0].Kind != "trade" || trades[0].ProviderTime["hour"] != "093016" {
 		t.Fatalf("trade lines = %+v", trades)
 	}
 	stats := lane.Stats()
-	if stats.Written != 4 || stats.Dropped != 0 {
+	if stats.Written != 2 || stats.Dropped != 0 {
 		t.Fatalf("stats = %+v", stats)
 	}
 	if s := stats.Symbols["H0STASP0:005930"]; s == nil || s.FramesMinute != 1 || s.LastReceive.IsZero() {
@@ -272,7 +272,7 @@ func TestKRBookAndTradeLines(t *testing.T) {
 func TestUSSymbolDBDotFormat(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketUS, Symbol: "BRK.B", Venue: "NYSE"}}
-	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
+	lane, _, dir := newLane(t, targets, slots, time.Now)
 	session := &fakeSession{}
 	lane.Attach(context.Background(), session)
 	// The realtime key is D + three-letter venue + KIS-form symbol.
@@ -285,13 +285,12 @@ func TestUSSymbolDBDotFormat(t *testing.T) {
 	lane.Close()
 
 	books := readDayFile(t, dir, StreamBook, "2026-11-28", MarketUS)
-	if len(books) != 2 || books[0].Kind != "resync" || books[0].Reason != "attach" ||
-		books[1].Symbol != "BRK.B" || books[1].Venue != "NYSE" || books[1].Kind != "book" {
+	if len(books) != 1 || books[0].Symbol != "BRK.B" || books[0].Venue != "NYSE" || books[0].Kind != "book" {
 		t.Fatalf("book lines = %+v", books)
 	}
 	trades := readDayFile(t, dir, StreamTrade, "2026-11-28", MarketUS)
-	if len(trades) != 2 || trades[0].Reason != "attach" || trades[1].Symbol != "BRK.B" || trades[1].ProviderTime["tymd"] != "20261127" ||
-		trades[1].ProviderTime["xhms"] != "160020" {
+	if len(trades) != 1 || trades[0].Symbol != "BRK.B" || trades[0].ProviderTime["tymd"] != "20261127" ||
+		trades[0].ProviderTime["xhms"] != "160020" {
 		t.Fatalf("trade lines = %+v", trades)
 	}
 }
@@ -358,7 +357,7 @@ func TestTapeAdmissionNeverDemotes(t *testing.T) {
 func TestDayRollGzipsClosedDay(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
-	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
+	lane, _, dir := newLane(t, targets, slots, time.Now)
 	lane.Attach(context.Background(), &fakeSession{})
 	lane.Handle(ws.Event{TR: TRKRTrade, Raw: krTradeFrame(t, "005930", "093016"), ReceivedAt: day1})
 	lane.Handle(ws.Event{TR: TRKRTrade, Raw: krTradeFrame(t, "005930", "093017"), ReceivedAt: day2})
@@ -395,14 +394,14 @@ func mustOpen(t *testing.T, path string) *os.File {
 func TestReconnectWritesResyncLine(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
-	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
+	lane, _, dir := newLane(t, targets, slots, time.Now)
 	lane.Attach(context.Background(), &fakeSession{})
 	lane.Reconnected()
 	lane.Close()
 
 	for _, stream := range []string{StreamBook, StreamTrade} {
-		lines := readDayFile(t, dir, stream, day1.Format(time.DateOnly), MarketKR)
-		if len(lines) != 2 || lines[0].Kind != "resync" || lines[0].Reason != "attach" || lines[1].Kind != "resync" || lines[1].Reason != "reconnect" || lines[1].Symbol != "005930" {
+		lines := readDayFile(t, dir, stream, time.Now().UTC().Format("2006-01-02"), MarketKR)
+		if len(lines) != 1 || lines[0].Kind != "resync" || lines[0].Reason != "reconnect" || lines[0].Symbol != "005930" {
 			t.Fatalf("%s lines = %+v", stream, lines)
 		}
 	}
@@ -414,15 +413,15 @@ func TestReconnectWritesResyncLine(t *testing.T) {
 func TestMalformedFrameRecordedAsEvidence(t *testing.T) {
 	slots := sharedBudget(t, 40, "fills")
 	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX"}}
-	lane, _, dir := newLane(t, targets, slots, func() time.Time { return day1 })
+	lane, _, dir := newLane(t, targets, slots, time.Now)
 	lane.Attach(context.Background(), &fakeSession{})
 	lane.Handle(ws.Event{TR: TRKRBook, Raw: []byte("0|H0STASP0|1|bad^fields"), ReceivedAt: day1})
 	lane.Close()
 	lines := readDayFile(t, dir, StreamBook, "2026-11-28", MarketKR)
-	if len(lines) != 2 || lines[0].Reason != "attach" || lines[1].Kind != "frame_error" {
+	if len(lines) != 1 || lines[0].Kind != "frame_error" {
 		t.Fatalf("lines = %+v", lines)
 	}
-	if lines[1].Raw == "" {
+	if lines[0].Raw == "" {
 		t.Fatal("frame_error line must carry the raw frame for triage")
 	}
 }
@@ -557,188 +556,4 @@ func TestLaneMirrorQueueFullDrops(t *testing.T) {
 		t.Fatalf("mirror dropped = %d", got)
 	}
 	lane.mirrorOne(item)
-}
-
-// startupSocket and startupDialer exercise the lane through a real ws.Conn
-// while keeping all traffic in memory.
-type startupSocket struct {
-	server *startupDialer
-	index  int
-	in     chan []byte
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (s *startupSocket) Read(ctx context.Context) ([]byte, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.closed:
-		return nil, io.EOF
-	case frame := <-s.in:
-		return frame, nil
-	}
-}
-
-func (s *startupSocket) Write(_ context.Context, frame []byte) error {
-	var request struct {
-		Header struct {
-			TRType string `json:"tr_type"`
-		} `json:"header"`
-		Body struct {
-			Input struct {
-				TR  string `json:"tr_id"`
-				Key string `json:"tr_key"`
-			} `json:"input"`
-		} `json:"body"`
-	}
-	if err := json.Unmarshal(frame, &request); err != nil {
-		return err
-	}
-	s.server.mu.Lock()
-	s.server.writes = append(s.server.writes, startupWrite{s.index, request.Header.TRType, request.Body.Input.TR, request.Body.Input.Key})
-	cancel := s.server.cancelFirst
-	s.server.mu.Unlock()
-	if s.index == 0 && request.Body.Input.TR == TRKRBook && request.Body.Input.Key == "005930" {
-		cancel()
-		return nil
-	}
-	ack := []byte(`{"header":{"tr_id":"` + request.Body.Input.TR + `"},"body":{"rt_cd":"0"}}`)
-	select {
-	case s.in <- ack:
-	case <-s.closed:
-	}
-	return nil
-}
-func (s *startupSocket) WriteControl(context.Context, int, []byte) error { return nil }
-func (s *startupSocket) Close() error {
-	s.once.Do(func() { close(s.closed) })
-	return nil
-}
-
-type startupWrite struct {
-	socket        int
-	kind, tr, key string
-}
-
-type startupDialer struct {
-	mu          sync.Mutex
-	count       int
-	writes      []startupWrite
-	cancelFirst context.CancelFunc
-}
-
-func (d *startupDialer) Dial(context.Context, string) (ws.Transport, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	s := &startupSocket{server: d, index: d.count, in: make(chan []byte, 16), closed: make(chan struct{})}
-	d.count++
-	return s, nil
-}
-
-type startupApproval struct{}
-
-func (startupApproval) ApprovalKey(context.Context) (string, error) { return "fixture", nil }
-func (startupApproval) Reissue(context.Context) (string, error)     { return "fixture", nil }
-
-type startupClock struct {
-	started chan struct{}
-	release chan time.Time
-	once    sync.Once
-}
-
-func (c *startupClock) Now() time.Time { return time.Now() }
-func (c *startupClock) After(time.Duration) <-chan time.Time {
-	c.once.Do(func() { close(c.started) })
-	return c.release
-}
-
-type startupSession struct {
-	*ws.Conn
-	server       *startupDialer
-	retryStarted chan struct{}
-	mu           sync.Mutex
-	tradeCalls   int
-}
-
-func (s *startupSession) Subscribe(ctx context.Context, tr, key string) error {
-	if tr == TRKRBook && key == "005930" {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		s.server.mu.Lock()
-		s.server.cancelFirst = cancel
-		s.server.mu.Unlock()
-	}
-	if tr == TRKRTrade && key == "005930" {
-		s.mu.Lock()
-		s.tradeCalls++
-		if s.tradeCalls == 2 {
-			close(s.retryStarted)
-		}
-		s.mu.Unlock()
-	}
-	return s.Conn.Subscribe(ctx, tr, key)
-}
-func (s *startupSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
-	return s.Conn.Unsubscribe(ctx, tr, key)
-}
-
-func TestAttachContinuesAfterReconnectOutlastsSubscribeTimeout(t *testing.T) {
-	server := &startupDialer{}
-	clock := &startupClock{started: make(chan struct{}), release: make(chan time.Time, 1)}
-	conn, err := ws.Dial(t.Context(), ws.Config{Endpoint: ws.EndpointVTS, Approval: startupApproval{}, Dialer: server, Clock: clock})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	slots := sharedBudget(t, 6)
-	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}, {Market: MarketKR, Venue: "KRX", Symbol: "000660"}}
-	lane, _, _ := newLane(t, targets, slots, time.Now)
-	t.Cleanup(lane.Close)
-	done := make(chan AttachResult, 1)
-	session := &startupSession{Conn: conn, server: server, retryStarted: make(chan struct{})}
-	go func() { done <- lane.Attach(t.Context(), session) }()
-	select {
-	case <-clock.started:
-	case <-time.After(time.Second):
-		t.Fatal("reconnect backoff did not start")
-	}
-	// Wait until the next pair's first per-request timeout has expired and
-	// the lane actually starts another attempt, with the socket still away.
-	select {
-	case <-session.retryStarted:
-	case result := <-done:
-		t.Fatalf("attach stopped during reconnect: %+v", result)
-	case <-time.After(subscribeTimeout + 2*time.Second):
-		t.Fatal("the never-sent subscription was not retried")
-	}
-	for _, held := range slots.Held() {
-		if held.ID == slotID(TRKRBook, "005930") {
-			t.Fatal("the failed first subscription retained its rollback slot")
-		}
-	}
-	clock.release <- time.Now()
-	select {
-	case result := <-done:
-		if result.Failed != 1 || result.Admitted != 3 || result.Refused != 0 {
-			t.Fatalf("attach result = %+v, want one failure and three admitted", result)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("attach did not resume on the replacement socket")
-	}
-	server.mu.Lock()
-	writes := append([]startupWrite(nil), server.writes...)
-	server.mu.Unlock()
-	for _, pair := range [][2]string{{TRKRTrade, "005930"}, {TRKRBook, "000660"}, {TRKRTrade, "000660"}} {
-		found := false
-		for _, write := range writes {
-			if write.socket == 1 && write.kind == "1" && write.tr == pair[0] && write.key == pair[1] {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("replacement socket never subscribed %s %s", pair[0], pair[1])
-		}
-	}
 }

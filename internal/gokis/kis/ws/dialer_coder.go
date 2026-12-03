@@ -30,7 +30,15 @@ func NewDialer() Dialer { return coderDialer{} }
 type coderDialer struct{}
 
 func (coderDialer) Dial(ctx context.Context, endpoint string) (Transport, error) {
+	transport := &coderTransport{}
+	client := *http.DefaultClient
+	underlying := client.Transport
+	if underlying == nil {
+		underlying = http.DefaultTransport
+	}
+	client.Transport = frameEvidenceTransport{next: underlying, observe: transport.noteFrame}
 	conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
+		HTTPClient: &client,
 		HTTPHeader: http.Header{},
 	})
 	if resp != nil && resp.Body != nil {
@@ -42,10 +50,23 @@ func (coderDialer) Dial(ctx context.Context, endpoint string) (Transport, error)
 		return nil, fmt.Errorf("ws: dial failed: %w", err)
 	}
 	conn.SetReadLimit(readLimit)
-	return &coderTransport{conn: conn}, nil
+	transport.conn = conn
+	return transport, nil
 }
 
-type coderTransport struct{ conn *websocket.Conn }
+type coderTransport struct {
+	conn    *websocket.Conn
+	onFrame func(bool)
+}
+
+// The observer is installed before this transport's single reader starts.
+func (t *coderTransport) SetFrameObserver(observer func(bool)) { t.onFrame = observer }
+
+func (t *coderTransport) noteFrame(closed bool) {
+	if t.onFrame != nil {
+		t.onFrame(closed)
+	}
+}
 
 func (t *coderTransport) Read(ctx context.Context) ([]byte, error) {
 	_, data, err := t.conn.Read(ctx)
@@ -74,8 +95,4 @@ func (t *coderTransport) WriteControl(ctx context.Context, kind int, data []byte
 
 func (t *coderTransport) Close() error {
 	return t.conn.Close(websocket.StatusNormalClosure, "")
-}
-
-func (t *coderTransport) CloseNow() error {
-	return t.conn.CloseNow()
 }

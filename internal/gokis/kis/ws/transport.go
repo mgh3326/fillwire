@@ -30,6 +30,14 @@ type Transport interface {
 	Close() error
 }
 
+// FrameObserver is an optional transport capability for reporting every
+// received frame as it arrives, including frames handled before Read returns a
+// complete message. The argument is true for a close frame. Conn installs the
+// observer before that transport's reader.
+type FrameObserver interface {
+	SetFrameObserver(func(closed bool))
+}
+
 // Dialer opens a Transport. Implementations receive an endpoint that Dial has
 // already checked against the KIS allowlist; a Dialer used on its own, outside
 // Dial, performs no such check.

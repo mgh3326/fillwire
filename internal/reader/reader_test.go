@@ -44,15 +44,6 @@ func (c fixedClock) After(delay time.Duration) <-chan time.Time {
 	return result
 }
 
-type heldRetryClock struct{ fixedClock }
-
-func (c heldRetryClock) After(delay time.Duration) <-chan time.Time {
-	if delay >= 5*time.Second {
-		return make(chan time.Time)
-	}
-	return c.fixedClock.After(delay)
-}
-
 func (p *fakeApproval) ApprovalKey(context.Context) (string, error) {
 	p.approvalCalls.Add(1)
 	return "fixture", nil
@@ -495,7 +486,6 @@ func TestT27WebsocketReconnectCallbackObservedAfterRejectedResubscribe(t *testin
 	logger, logs := readerJSONLogger()
 	var dials atomic.Int32
 	cfg := readerConfig(first, approval)
-	cfg.Clock = heldRetryClock{cfg.Clock.(fixedClock)}
 	cfg.Logger = logger
 	cfg.Dialer = ws.DialerFunc(func(context.Context, string) (ws.Transport, error) {
 		switch dials.Add(1) {
@@ -540,13 +530,9 @@ func TestT27WebsocketReconnectCallbackObservedAfterRejectedResubscribe(t *testin
 		t.Fatalf("rejection code leaked into lifecycle logs: %q", logs.String())
 	}
 
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "execution subscription restore failed") {
-			t.Fatalf("reader returned %v, want the failed execution restore", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("failed execution restore did not reach the reader owner")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("reader returned %v", err)
 	}
 	if got := dials.Load(); got != 2 {
 		t.Fatalf("KIS dials = %d, want initial plus one reconnect", got)
