@@ -139,7 +139,7 @@ func (c *Conn) applyAck(message ackMessage) error {
 			if c.transport != nil && c.generation == waiter.generation {
 				pair := subscription{waiter.tr, waiter.key}
 				proof := c.proofs[pair]
-				if verdict == nil && !c.ambiguousACKs[tr] && proof.ackedAt.IsZero() && slices.Contains(c.subs, pair) {
+				if verdict == nil && proof.ackedAt.IsZero() && slices.Contains(c.subs, pair) {
 					proof.ackedAt = c.clock.Now()
 					c.proofs[pair] = proof
 				}

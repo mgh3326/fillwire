@@ -75,3 +75,7 @@ func (t *coderTransport) WriteControl(ctx context.Context, kind int, data []byte
 func (t *coderTransport) Close() error {
 	return t.conn.Close(websocket.StatusNormalClosure, "")
 }
+
+func (t *coderTransport) CloseNow() error {
+	return t.conn.CloseNow()
+}

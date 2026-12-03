@@ -519,3 +519,69 @@ func TestContinuityLateRowsDoNotOpenClosedArchive(t *testing.T) {
 		t.Fatalf("live rows = %+v", rows)
 	}
 }
+
+func TestContinuityQueuedBookKeepsItsAttachAcrossLaterReconnect(t *testing.T) {
+	at := nxtAt(8, 10).UTC()
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930", NXTEligible: true}}
+	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return at })
+	reg := &registration{tr: TRNXTBook, id: "005930", key: "005930",
+		stream: StreamBook, market: MarketKR, venue: "NXT", symbol: "005930", started: true}
+	lane.regs[regKey{reg.tr, reg.id}] = reg
+	queue := lane.queues[tapeDestination{StreamBook, MarketKR}]
+	lane.resyncLocked(reg, at.Add(-2*time.Second), "disconnect")
+	lane.resyncLocked(reg, at.Add(-time.Second), "reconnect")
+	lane.resyncLocked(reg, at, "attach")
+	received := at.Add(time.Nanosecond)
+	frame := "0|H0NXASP0|001|" + nxtBookRecord("005930", "081000")
+	lane.Handle(ws.Event{TR: reg.tr, Raw: []byte(frame), ReceivedAt: received})
+	lane.resyncLocked(reg, at.Add(time.Second), "disconnect")
+	lane.resyncLocked(reg, at.Add(2*time.Second), "reconnect")
+
+	lane.drain(queue)
+	rows := readDayFile(t, dir, StreamBook, at.Format(time.DateOnly), MarketKR)
+	for i, row := range rows {
+		if row.Kind == "book" {
+			if i == 0 || rows[i-1].Reason != "attach" || !rows[i-1].ReceivedAt.Equal(at) {
+				t.Fatalf("book has no preceding attach: %+v", rows)
+			}
+			if i == len(rows)-1 || !rows[i+1].ReceivedAt.After(received) {
+				t.Fatalf("later boundaries did not follow book: %+v", rows)
+			}
+			return
+		}
+	}
+	t.Fatalf("queued NXT book missing: %+v", rows)
+}
+
+func TestContinuityLaterBoundaryCannotRollAheadOfQueuedBook(t *testing.T) {
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return day1 })
+	reg := &registration{tr: TRKRBook, id: "005930", key: "005930",
+		stream: StreamBook, market: MarketKR, venue: "KRX", symbol: "005930", started: true}
+	lane.regs[regKey{reg.tr, reg.id}] = reg
+	queue := lane.queues[tapeDestination{StreamBook, MarketKR}]
+	lane.resyncLocked(reg, day1, "disconnect")
+	lane.resyncLocked(reg, day1.Add(time.Second), "reconnect")
+	lane.Handle(ws.Event{TR: reg.tr, Raw: krBookFrame(t, reg.symbol, "093015"), ReceivedAt: day1.Add(2 * time.Second)})
+	later := day1.Add(48 * time.Hour)
+	lane.resyncLocked(reg, later, "reconnect")
+	lane.drain(queue)
+
+	priorPath := filepath.Join(dir, StreamBook, day1.Format(time.DateOnly), MarketKR+".jsonl.gz")
+	reader, err := gzip.NewReader(mustOpen(t, priorPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"kind":"book"`) {
+		t.Fatalf("book missing from original partition: %s", data)
+	}
+	rows := readDayFile(t, dir, StreamBook, later.Format(time.DateOnly), MarketKR)
+	if len(rows) != 1 || rows[0].Reason != "reconnect" {
+		t.Fatalf("later partition = %+v", rows)
+	}
+}

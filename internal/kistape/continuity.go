@@ -20,7 +20,8 @@ type writeQueue struct {
 	frames     int
 	work       chan struct{}
 	gaps       map[string]*dropBurst
-	boundaries map[regKey][]*writeItem
+	boundaries map[regKey]boundaryWindow
+	epoch      uint64
 }
 
 type subscriptionStatus interface {
@@ -108,7 +109,7 @@ func (l *Lane) flushGapsLocked(q *writeQueue) {
 			Market: q.dest.market, Venue: venue, Reason: "queue_drop",
 			Symbols: symbols, FirstDroppedReceiptNS: &first, LastDroppedReceiptNS: &last,
 			DroppedRows: burst.count,
-		}}, nil)
+		}}, regKey{})
 		delete(q.gaps, venue)
 	}
 }
@@ -119,26 +120,51 @@ func (l *Lane) resyncLocked(reg *registration, at time.Time, reason string) {
 		Kind: "resync", ReceivedAt: at, Session: l.cfg.Session,
 		Market: reg.market, Venue: reg.venue, Symbol: reg.symbol, Reason: reason,
 	}}
-	// Keep the first unwritten boundary and the latest following boundary.
+	// A frame or heartbeat seals preceding boundaries. Within one interval,
+	// retain the first loss boundary, the latest attach, and the latest
+	// later state change. Moving replacements to the tail preserves order.
 	key := regKey{reg.tr, reg.key}
-	pending := q.boundaries[key]
-	if len(pending) == 2 {
-		pending[1].line = item.line
-		return
+	window := q.boundaries[key]
+	if window.epoch != q.epoch {
+		window = boundaryWindow{epoch: q.epoch}
 	}
-	q.boundaries[key] = append(pending, q.push(item, &key))
+	switch {
+	case window.first == nil:
+		window.first = q.push(item, key)
+	case reason == "attach":
+		window.attach = q.replaceBoundary(window.attach, item, key)
+	default:
+		window.latest = q.replaceBoundary(window.latest, item, key)
+	}
+	q.boundaries[key] = window
+}
+
+type boundaryWindow struct {
+	epoch                 uint64
+	first, attach, latest *list.Element
 }
 
 type queuedWrite struct {
-	item     *writeItem
-	boundary *regKey
+	item     writeItem
+	boundary regKey
+}
+
+func (q *writeQueue) replaceBoundary(previous *list.Element, item writeItem, key regKey) *list.Element {
+	if previous != nil {
+		q.items.Remove(previous)
+	}
+	return q.push(item, key)
 }
 
 // Markers bypass frame capacity but share FIFO ordering with frames.
-func (q *writeQueue) push(item writeItem, boundary *regKey) *writeItem {
-	q.items.PushBack(queuedWrite{&item, boundary})
+func (q *writeQueue) push(item writeItem, boundary regKey) *list.Element {
+	switch item.line.Kind {
+	case "book", "trade", "frame_error", "heartbeat":
+		q.epoch++
+	}
+	entry := q.items.PushBack(queuedWrite{item, boundary})
 	q.signal()
-	return &item
+	return entry
 }
 
 func (q *writeQueue) signal() {
@@ -159,16 +185,24 @@ func (l *Lane) nextWrite(q *writeQueue) (writeItem, bool) {
 		return writeItem{}, false
 	}
 	queued := q.items.Remove(front).(queuedWrite)
-	if queued.boundary != nil {
-		key := *queued.boundary
-		pending := q.boundaries[key]
-		if len(pending) == 1 {
-			delete(q.boundaries, key)
+	if queued.boundary != (regKey{}) {
+		window := q.boundaries[queued.boundary]
+		switch front {
+		case window.first:
+			// The first durable or in-flight boundary is no longer mutable.
+			window.first = nil
+		case window.attach:
+			window.attach = nil
+		case window.latest:
+			window.latest = nil
+		}
+		if window.first == nil && window.attach == nil && window.latest == nil {
+			delete(q.boundaries, queued.boundary)
 		} else {
-			q.boundaries[key] = pending[1:]
+			q.boundaries[queued.boundary] = window
 		}
 	}
-	item := *queued.item
+	item := queued.item
 	switch item.line.Kind {
 	case "book", "trade", "frame_error":
 		q.frames--
@@ -202,7 +236,7 @@ func (l *Lane) queueHeartbeats(q *writeQueue) int {
 			last := reg.lastBook.UTC()
 			line.LastBookReceiptAt = &last
 		}
-		q.push(writeItem{reg.stream, reg.market, line}, nil)
+		q.push(writeItem{reg.stream, reg.market, line}, regKey{})
 		count++
 	}
 	return count

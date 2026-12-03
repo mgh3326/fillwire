@@ -242,29 +242,49 @@ func TestSubscriptionStatusTracksAcknowledgedRestores(t *testing.T) {
 	}
 }
 
-func TestSubscriptionStatusPreservesConfirmedPairAfterUnrelatedTimeout(t *testing.T) {
+func TestSubscriptionStatusRecoversAfterAbandonedACK(t *testing.T) {
 	server := newServer()
-	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server})
+	hook := &reconnectRecorder{}
+	conn := dialTest(t, ws.Config{
+		Approval: &staticProvider{key: "k"}, Dialer: server,
+		OnReconnect: hook.record, Clock: &testClock{},
+	})
 	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, "005930"); err != nil {
 		t.Fatal(err)
 	}
-	acked, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
-	if acked.IsZero() {
-		t.Fatal("first pair has no ACK proof")
+	oldSocket := server.conn(t, 0)
+	oldACK, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
+	if oldACK.IsZero() {
+		t.Fatal("initial pair has no ACK proof")
 	}
-	// Cancel from inside the transport write, which proves the request
-	// reached the wire and leaves an unkeyed ACK outstanding.
+	// Cancel only the first request for the second pair. The old socket
+	// never sends its ACK. The new socket acks every restoration.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	server.setReply(func(_ *fakeTransport, _ wireRequest, _ []byte) { cancel() })
+	server.setReply(func(socket *fakeTransport, request wireRequest, _ []byte) {
+		if socket == oldSocket && request.Body.Input.TRKey == "000660" {
+			cancel()
+			return
+		}
+		socket.push(okAck(request.Body.Input.TRID, ""))
+	})
 	if err := conn.Subscribe(ctx, ws.TRQuotePrice, "000660"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("request = %v, want cancellation while awaiting ACK", err)
 	}
-	if got, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "005930"); !got.Equal(acked) {
-		t.Fatalf("ACK proof of confirmed pair = %v, want %v", got, acked)
+	select {
+	case <-oldSocket.closed:
+	default:
+		t.Fatal("socket with an unassignable ACK was not retired")
 	}
-	if got, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "000660"); !got.IsZero() {
-		t.Fatalf("unconfirmed pair has ACK proof %v", got)
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+
+	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, "035720"); err != nil {
+		t.Fatal(err)
+	}
+	for _, symbol := range []string{"005930", "000660", "035720"} {
+		if acked, _ := conn.SubscriptionStatus(ws.TRQuotePrice, symbol); !acked.After(oldACK) {
+			t.Fatalf("pair %s has no fresh ACK proof: %v", symbol, acked)
+		}
 	}
 }
 
@@ -286,5 +306,40 @@ func TestSubscriptionStatusRetainsFirstLossBeforeRestoreACK(t *testing.T) {
 	server.conn(t, 2)
 	if acked, lost := conn.SubscriptionStatus(ws.TRQuotePrice, "005930"); !acked.IsZero() || !lost.Equal(firstLoss) {
 		t.Fatalf("second loss status = %v, %v; want first loss %v", acked, lost, firstLoss)
+	}
+}
+
+func TestReconnectDoesNotRestoreRemovedSubscription(t *testing.T) {
+	server := newServer()
+	hook := &reconnectRecorder{}
+	conn := dialTest(t, ws.Config{
+		Approval: &staticProvider{key: "k"}, Dialer: server,
+		OnReconnect: hook.record, Clock: &testClock{},
+	})
+	const bookTR = "H0STASP0"
+	for _, tr := range []string{ws.TRQuotePrice, bookTR} {
+		if err := conn.Subscribe(t.Context(), tr, "005930"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server.setReply(func(socket *fakeTransport, request wireRequest, _ []byte) {
+		if request.Body.Input.TRID != ws.TRQuotePrice {
+			socket.push(okAck(request.Body.Input.TRID, ""))
+		}
+	})
+	server.conn(t, 0).drop()
+	restored := server.conn(t, 1)
+	waitFor(t, func() bool { return len(restored.written()) == 1 })
+	// The restore goroutine has taken its snapshot and is waiting for the
+	// first ACK. Remove the second pair before allowing restore to advance.
+	if err := conn.Unsubscribe(t.Context(), bookTR, "005930"); err != nil {
+		t.Fatal(err)
+	}
+	restored.push(okAck(ws.TRQuotePrice, ""))
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+	for _, request := range restored.written() {
+		if request.Header.TRType == "1" && request.Body.Input.TRID == bookTR {
+			t.Fatal("restored a subscription removed after the restore snapshot")
+		}
 	}
 }

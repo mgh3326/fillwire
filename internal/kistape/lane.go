@@ -280,7 +280,7 @@ func New(cfg Config) (*Lane, error) {
 			dest := tapeDestination{stream, market}
 			l.queues[dest] = &writeQueue{
 				dest: dest,
-				work: make(chan struct{}, 1), gaps: make(map[string]*dropBurst), boundaries: make(map[regKey][]*writeItem),
+				work: make(chan struct{}, 1), gaps: make(map[string]*dropBurst), boundaries: make(map[regKey]boundaryWindow),
 			}
 		}
 	}
@@ -599,7 +599,7 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 	queue := l.queues[tapeDestination{reg.stream, reg.market}]
 	if queue.frames < l.cfg.Buffer {
 		l.flushGapsLocked(queue)
-		queue.push(item, nil)
+		queue.push(item, regKey{})
 		queue.frames++
 		l.mu.Unlock()
 		return

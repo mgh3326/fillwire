@@ -137,17 +137,16 @@ type Conn struct {
 
 	writeMu sync.Mutex
 
-	mu            sync.Mutex
-	transport     Transport
-	key           string
-	generation    int
-	proofs        map[subscription]subscriptionProof
-	ambiguousACKs map[string]bool
-	subs          []subscription
-	material      map[string]aesMaterial
-	pending       []*pendingAck
-	closed        bool
-	stats         Stats
+	mu         sync.Mutex
+	transport  Transport
+	key        string
+	generation int
+	proofs     map[subscription]subscriptionProof
+	subs       []subscription
+	material   map[string]aesMaterial
+	pending    []*pendingAck
+	closed     bool
+	stats      Stats
 	// reissuedFor is the rejection code the current approval key was already
 	// reissued for. It is cleared by the next accepted request, so a rejection
 	// after a healthy spell is treated as new rather than as a repeat.
@@ -197,20 +196,19 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 
 	c := &Conn{
-		endpoint:      endpoint,
-		dialer:        cfg.Dialer,
-		approval:      approval,
-		backoff:       cfg.Backoff.normalized(),
-		onReconnect:   cfg.OnReconnect,
-		clock:         clock,
-		events:        make(chan Event, buffer),
-		done:          make(chan struct{}),
-		stopped:       make(chan struct{}),
-		transport:     transport,
-		key:           key,
-		material:      map[string]aesMaterial{},
-		proofs:        map[subscription]subscriptionProof{},
-		ambiguousACKs: map[string]bool{},
+		endpoint:    endpoint,
+		dialer:      cfg.Dialer,
+		approval:    approval,
+		backoff:     cfg.Backoff.normalized(),
+		onReconnect: cfg.OnReconnect,
+		clock:       clock,
+		events:      make(chan Event, buffer),
+		done:        make(chan struct{}),
+		stopped:     make(chan struct{}),
+		transport:   transport,
+		key:         key,
+		material:    map[string]aesMaterial{},
+		proofs:      map[subscription]subscriptionProof{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	go c.run()
@@ -252,44 +250,55 @@ func (c *Conn) SubscriptionStatus(tr, key string) (ackedAt, lostAt time.Time) {
 // restores it; a rejection of the subscription itself (SubscribeError) drops
 // it again.
 func (c *Conn) Subscribe(ctx context.Context, tr, key string) error {
-	return c.request(ctx, trTypeSubscribe, tr, key)
+	return c.request(ctx, trTypeSubscribe, tr, key, nil)
 }
 
 // Unsubscribe cancels tr/key with a tr_type "2" frame and stops it from being
 // restored on reconnect.
 func (c *Conn) Unsubscribe(ctx context.Context, tr, key string) error {
-	return c.request(ctx, trTypeUnsubscribe, tr, key)
+	return c.request(ctx, trTypeUnsubscribe, tr, key, nil)
 }
 
-func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
+func (c *Conn) request(ctx context.Context, trType, tr, key string, generation *int) error {
 	// ACKs for a TR are matched in send order. Install the waiter while
 	// holding the write lock so subscription proofs use that same order.
 	c.writeMu.Lock()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || (generation != nil && c.generation != *generation) {
 		c.mu.Unlock()
 		c.writeMu.Unlock()
 		return errConnClosed
 	}
 	transport, approvalKey := c.transport, c.key
-	if trType == trTypeSubscribe {
-		c.addSubscription(tr, key)
-	} else {
+	if trType == trTypeUnsubscribe {
 		c.removeSubscription(tr, key)
 		delete(c.proofs, subscription{tr, key})
+	}
+	if transport == nil {
+		c.mu.Unlock()
+		c.writeMu.Unlock()
+		return errConnClosed
+	}
+	if trType == trTypeSubscribe {
+		if generation == nil {
+			c.addSubscription(tr, key)
+		} else if !slices.Contains(c.subs, subscription{tr, key}) {
+			// A caller removed this subscription after the restore snapshot.
+			c.mu.Unlock()
+			c.writeMu.Unlock()
+			return nil
+		}
 	}
 	wait := &pendingAck{tr: tr, key: key, trType: trType, generation: c.generation, ch: make(chan error, 1)}
 	c.pending = append(c.pending, wait)
 	c.mu.Unlock()
 
-	writeErr := errConnClosed
-	if transport != nil {
-		writeErr = transport.Write(ctx, requestFrame(approvalKey, trType, tr, key))
-	}
-	if writeErr != nil {
+	if writeErr := transport.Write(ctx, requestFrame(approvalKey, trType, tr, key)); writeErr != nil {
 		// The request never reached the server, so no ACK will ever match it.
-		c.forget(wait, false)
-		c.dropSubscriptionOnFailure(trType, tr, key)
+		c.forget(wait)
+		if generation == nil {
+			c.dropSubscriptionOnFailure(trType, tr, key)
+		}
 		c.writeMu.Unlock()
 		return writeErr
 	}
@@ -305,10 +314,10 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		}
 		return err
 	case <-ctx.Done():
-		c.forget(wait, true)
+		c.abandonACK(wait)
 		return ctx.Err()
 	case <-c.stopped:
-		c.forget(wait, false)
+		c.forget(wait)
 		return errConnClosed
 	}
 }

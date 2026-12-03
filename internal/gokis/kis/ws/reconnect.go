@@ -28,6 +28,14 @@ func (c *Conn) isClosed() bool {
 // lands on a connection the server has already abandoned.
 func (c *Conn) dropTransport() {
 	c.mu.Lock()
+	transport := c.detachTransportLocked()
+	c.mu.Unlock()
+	if transport != nil {
+		_ = transport.Close()
+	}
+}
+
+func (c *Conn) detachTransportLocked() Transport {
 	transport := c.transport
 	c.transport = nil
 	if transport != nil {
@@ -37,12 +45,8 @@ func (c *Conn) dropTransport() {
 				c.proofs[pair] = subscriptionProof{lostAt: at}
 			}
 		}
-		clear(c.ambiguousACKs)
 	}
-	c.mu.Unlock()
-	if transport != nil {
-		_ = transport.Close()
-	}
+	return transport
 }
 
 // sleep waits out a backoff delay, reporting false if the connection was
@@ -132,7 +136,7 @@ func (c *Conn) resubscribe(generation, attempt int) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, resubscribeTimeout)
-		err := c.request(ctx, trTypeSubscribe, s.tr, s.key)
+		err := c.request(ctx, trTypeSubscribe, s.tr, s.key, &generation)
 		cancel()
 		if err != nil && c.generationChanged(generation) {
 			return
@@ -147,7 +151,7 @@ func (c *Conn) resubscribe(generation, attempt int) {
 func (c *Conn) generationChanged(generation int) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.closed || c.generation != generation
+	return c.closed || c.transport == nil || c.generation != generation
 }
 
 func (c *Conn) notify(info ReconnectInfo) {
@@ -170,18 +174,38 @@ func (c *Conn) takePending(tr string) *pendingAck {
 	return nil
 }
 
-// forget removes an abandoned waiter, e.g. when its caller's context expired.
-func (c *Conn) forget(wait *pendingAck, timedOut bool) {
+// forget removes a waiter that cannot receive an ACK.
+func (c *Conn) forget(wait *pendingAck) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if i := slices.Index(c.pending, wait); i >= 0 {
 		c.pending = slices.Delete(c.pending, i, i+1)
-		// A late unkeyed ACK could match a later request on this TR.
-		// Withhold continuity evidence for the TR until a fresh socket.
-		if timedOut && c.transport != nil && c.generation == wait.generation {
-			c.ambiguousACKs[wait.tr] = true
-		}
 	}
+}
+
+// abandonACK retires the socket when a transmitted request loses its waiter.
+// An unkeyed late ACK cannot safely be assigned to any subsequent request.
+func (c *Conn) abandonACK(wait *pendingAck) {
+	c.mu.Lock()
+	if c.closed || c.transport == nil || c.generation != wait.generation || !slices.Contains(c.pending, wait) {
+		c.mu.Unlock()
+		return
+	}
+	transport := c.detachTransportLocked()
+	waiters := c.pending
+	c.pending = nil
+	c.mu.Unlock()
+
+	for _, waiter := range waiters {
+		c.resolve(waiter, errConnClosed)
+	}
+	// The reader owns redial and restores the desired subscriptions. Abort
+	// the socket without waiting for a protocol close ACK if supported.
+	if abortable, ok := transport.(interface{ CloseNow() error }); ok {
+		_ = abortable.CloseNow()
+		return
+	}
+	_ = transport.Close()
 }
 
 // failPending releases every waiter when the socket dies, so no caller is left
