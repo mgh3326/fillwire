@@ -186,3 +186,19 @@ func TestLevelPlanCLIShadowDefault(t *testing.T) {
 		t.Fatalf("mock without confirm: code=%d warnings=%s", code, &warn)
 	}
 }
+
+func TestLevelPlanMockHoldsReduceWithoutSellableEvidence(t *testing.T) {
+	p := levelV3TestPlan(t, "reduce")
+	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
+	var out bytes.Buffer
+	// An uninitialized client will fail the test if the reduce reaches any POST.
+	r := levelPlanRunner{at: &levelPlanAT{}, now: func() time.Time { return now },
+		maxAge: 3 * time.Second, log: json.NewEncoder(&out)}
+	book := Book{Instrument: p.Instrument, At: now, Bid: "68500", Ask: "68600"}
+	if err := r.handle(context.Background(), p, feedEvent{book: &book}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"outcome":"sellable_unproven"`) || !strings.Contains(out.String(), `"leg":"stop"`) {
+		t.Fatalf("expected held stop decision, got %s", &out)
+	}
+}
