@@ -51,6 +51,12 @@ var (
 	ErrSubscribeFailed = errors.New("ws: subscribe rejected")
 )
 
+var errReconnectPending = errors.New("ws: reconnect pending")
+
+// ReconnectWaitInterrupted reports that a subscribe context expired while
+// waiting for a replacement socket, before any request was sent.
+func ReconnectWaitInterrupted(err error) bool { return errors.Is(err, errReconnectPending) }
+
 // SubscribeError carries the KIS response envelope of a rejected subscribe or
 // unsubscribe. It holds only server-supplied protocol fields; no approval key,
 // app key, or decryption material ever reaches it.

@@ -39,6 +39,7 @@ func (c *Conn) detachTransportLocked() Transport {
 	transport := c.transport
 	c.transport = nil
 	if transport != nil {
+		c.signalTransportChangedLocked()
 		at := c.clock.Now()
 		for pair, proof := range c.proofs {
 			if !proof.ackedAt.IsZero() {
@@ -47,6 +48,14 @@ func (c *Conn) detachTransportLocked() Transport {
 		}
 	}
 	return transport
+}
+
+// signalTransportChangedLocked wakes requests waiting for a usable socket.
+func (c *Conn) signalTransportChangedLocked() {
+	if c.changed != nil {
+		close(c.changed)
+	}
+	c.changed = make(chan struct{})
 }
 
 // sleep waits out a backoff delay, reporting false if the connection was
@@ -116,19 +125,26 @@ func (c *Conn) redial() (int, error) {
 	c.key = key
 	c.material = map[string]aesMaterial{}
 	c.generation++
+	c.signalTransportChangedLocked()
 	generation := c.generation
 	c.mu.Unlock()
 	return generation, nil
 }
 
-// resubscribe restores every active subscription on a freshly dialled socket,
-// in the order it was originally subscribed, and then reports the reconnect.
+// resubscribe restores active subscriptions on a freshly dialled socket and
+// reports any pair whose preceding restore lost its ACK. Such a pair is
+// skipped for this pass, then retried on a later reconnect.
 //
 // It aborts silently if the socket has already been replaced again, so a burst
 // of reconnects cannot leave two resubscribe passes interleaving frames.
 func (c *Conn) resubscribe(generation, attempt int) {
 	c.mu.Lock()
-	subs := slices.Clone(c.subs)
+	var subs []subscription
+	for _, s := range c.subs {
+		if _, failed := c.failed[s]; !failed {
+			subs = append(subs, s)
+		}
+	}
 	c.mu.Unlock()
 
 	for _, s := range subs {
@@ -142,10 +158,22 @@ func (c *Conn) resubscribe(generation, attempt int) {
 			return
 		}
 	}
-	if c.generationChanged(generation) {
+	c.mu.Lock()
+	if c.closed || c.transport == nil || c.generation != generation {
+		c.mu.Unlock()
 		return
 	}
-	c.notify(ReconnectInfo{Attempt: attempt, Subscriptions: len(subs), At: c.clock.Now()})
+	info := ReconnectInfo{Attempt: attempt, At: c.clock.Now()}
+	for _, s := range c.subs {
+		if _, failed := c.failed[s]; failed {
+			info.FailedSubscriptions = append(info.FailedSubscriptions, Subscription{TR: s.tr, Key: s.key})
+		} else if !c.proofs[s].ackedAt.IsZero() {
+			info.Subscriptions++
+		}
+	}
+	clear(c.failed)
+	c.mu.Unlock()
+	c.notify(info)
 }
 
 func (c *Conn) generationChanged(generation int) bool {
@@ -190,6 +218,12 @@ func (c *Conn) abandonACK(wait *pendingAck) {
 	if c.closed || c.transport == nil || c.generation != wait.generation || !slices.Contains(c.pending, wait) {
 		c.mu.Unlock()
 		return
+	}
+	if wait.restore && slices.Contains(c.subs, subscription{wait.tr, wait.key}) {
+		if c.failed == nil {
+			c.failed = make(map[subscription]struct{})
+		}
+		c.failed[subscription{wait.tr, wait.key}] = struct{}{}
 	}
 	transport := c.detachTransportLocked()
 	waiters := c.pending

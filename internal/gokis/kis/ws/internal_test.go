@@ -1,8 +1,12 @@
 package ws
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
+	"sync"
 	"testing"
 	"time"
 )
@@ -180,4 +184,126 @@ func equal(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+// restoreProbeTransport answers every pair except the deliberately silent one.
+// It drives the same ACK handler as the reader without a network socket.
+type restoreProbeTransport struct {
+	conn   *Conn
+	silent string
+	writes chan subscription
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (t *restoreProbeTransport) Read(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.closed:
+		return nil, io.EOF
+	}
+}
+
+func (t *restoreProbeTransport) Write(_ context.Context, data []byte) error {
+	var request struct {
+		Body struct {
+			Input struct {
+				TRID  string `json:"tr_id"`
+				TRKey string `json:"tr_key"`
+			} `json:"input"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(data, &request); err != nil {
+		return err
+	}
+	pair := subscription{request.Body.Input.TRID, request.Body.Input.TRKey}
+	t.writes <- pair
+	if pair.key != t.silent {
+		var ack ackMessage
+		ack.Header.TRID, ack.Body.RTCD = pair.tr, "0"
+		return t.conn.applyAck(ack)
+	}
+	return nil
+}
+
+func (t *restoreProbeTransport) WriteControl(context.Context, int, []byte) error { return nil }
+func (t *restoreProbeTransport) Close() error {
+	t.once.Do(func() { close(t.closed) })
+	return nil
+}
+
+func TestReconnectSkipsSilentRestoreOnNextSocket(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	notices := make(chan ReconnectInfo, 2)
+	bad := subscription{"H0STASP0", "000660"}
+	good := subscription{"H0STCNT0", "005930"}
+	c := &Conn{
+		ctx: ctx, done: make(chan struct{}), stopped: make(chan struct{}),
+		clock: systemClock{}, generation: 1, subs: []subscription{bad, good},
+		proofs: map[subscription]subscriptionProof{}, material: map[string]aesMaterial{},
+		onReconnect: func(info ReconnectInfo) { notices <- info },
+	}
+	first := &restoreProbeTransport{conn: c, silent: bad.key, writes: make(chan subscription, 4), closed: make(chan struct{})}
+	c.transport = first
+	finished := make(chan struct{})
+	go func() { c.resubscribe(1, 1); close(finished) }()
+	select {
+	case got := <-first.writes:
+		if got != bad {
+			t.Fatalf("first restore = %+v, want silent %+v", got, bad)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("silent restore was not sent")
+	}
+	// Simulate the restore ACK deadline firing. abandonACK is exactly the
+	// path request takes after its waiting context expires.
+	c.mu.Lock()
+	waiter := c.pending[0]
+	c.mu.Unlock()
+	c.abandonACK(waiter)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("retired restore pass did not stop")
+	}
+
+	second := &restoreProbeTransport{conn: c, silent: bad.key, writes: make(chan subscription, 4), closed: make(chan struct{})}
+	c.mu.Lock()
+	c.transport, c.generation = second, 2
+	c.mu.Unlock()
+	go c.resubscribe(2, 2)
+	select {
+	case info := <-notices:
+		if info.Subscriptions != 1 {
+			t.Fatalf("restored subscriptions = %d, want 1", info.Subscriptions)
+		}
+		if len(info.FailedSubscriptions) != 1 || info.FailedSubscriptions[0] != (Subscription{TR: bad.tr, Key: bad.key}) {
+			t.Fatalf("failed subscriptions = %+v, want the silent pair", info.FailedSubscriptions)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("healthy later subscription and reconnect notification were blocked by the silent pair")
+	}
+	if acked, _ := c.SubscriptionStatus(good.tr, good.key); acked.IsZero() {
+		t.Fatal("healthy subscription has no ACK proof")
+	}
+	if acked, _ := c.SubscriptionStatus(bad.tr, bad.key); !acked.IsZero() {
+		t.Fatal("silent subscription was reported as acknowledged")
+	}
+	// Once the failure was reported, a later independent reconnect retries it.
+	c.dropTransport()
+	third := &restoreProbeTransport{conn: c, writes: make(chan subscription, 4), closed: make(chan struct{})}
+	c.mu.Lock()
+	c.transport, c.generation = third, 3
+	c.mu.Unlock()
+	go c.resubscribe(3, 3)
+	select {
+	case info := <-notices:
+		if info.Subscriptions != 2 || len(info.FailedSubscriptions) != 0 {
+			t.Fatalf("subsequent restore = %+v, want both pairs", info)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("later reconnect did not retry the silent pair")
+	}
 }

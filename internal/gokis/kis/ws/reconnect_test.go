@@ -343,3 +343,139 @@ func TestReconnectDoesNotRestoreRemovedSubscription(t *testing.T) {
 		}
 	}
 }
+
+// gateClock holds the reconnect backoff until the test releases it.
+type gateClock struct {
+	started chan struct{}
+	release chan time.Time
+	once    sync.Once
+}
+
+func (c *gateClock) Now() time.Time { return time.Now() }
+func (c *gateClock) After(time.Duration) <-chan time.Time {
+	c.once.Do(func() { close(c.started) })
+	return c.release
+}
+
+func abandonedStartup(t *testing.T) (*ws.Conn, *scriptedServer, *gateClock, *reconnectRecorder) {
+	t.Helper()
+	server := newServer()
+	clock := &gateClock{started: make(chan struct{}), release: make(chan time.Time, 1)}
+	hook := &reconnectRecorder{}
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server, Clock: clock, OnReconnect: hook.record})
+	if err := conn.Subscribe(t.Context(), ws.TRQuotePrice, "005930"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server.setReply(func(socket *fakeTransport, req wireRequest, _ []byte) {
+		if req.Body.Input.TRKey == "000660" {
+			cancel()
+			return
+		}
+		socket.push(okAck(req.Body.Input.TRID, ""))
+	})
+	if err := conn.Subscribe(ctx, ws.TRQuotePrice, "000660"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("silent subscription = %v, want cancellation", err)
+	}
+	select {
+	case <-clock.started:
+	case <-time.After(time.Second):
+		t.Fatal("reconnect backoff did not start")
+	}
+	return conn, server, clock, hook
+}
+
+func TestUnsubscribeDuringReconnectCleansUpLocally(t *testing.T) {
+	conn, server, clock, hook := abandonedStartup(t)
+	if err := conn.Unsubscribe(t.Context(), ws.TRQuotePrice, "000660"); err != nil {
+		t.Fatalf("rollback on retired socket = %v, want successful local removal", err)
+	}
+	clock.release <- time.Now()
+	restored := server.conn(t, 1)
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+	for _, request := range restored.written() {
+		if request.Body.Input.TRKey == "000660" {
+			t.Fatal("rolled-back subscription was restored")
+		}
+	}
+}
+
+func TestSubscribeDuringReconnectWaitsForReplacement(t *testing.T) {
+	conn, server, clock, _ := abandonedStartup(t)
+	_ = conn.Unsubscribe(t.Context(), ws.TRQuotePrice, "000660")
+	done := make(chan error, 1)
+	go func() { done <- conn.Subscribe(t.Context(), ws.TRQuotePrice, "035720") }()
+	select {
+	case err := <-done:
+		t.Fatalf("subscribe returned during reconnect backoff: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	clock.release <- time.Now()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("subscribe on replacement socket: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscribe did not complete after reconnect")
+	}
+	restored := server.conn(t, 1)
+	found := false
+	for _, request := range restored.written() {
+		if request.Body.Input.TRKey == "035720" && request.Header.TRType == "1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("new subscription was never sent on replacement socket")
+	}
+	if acked, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "035720"); acked.IsZero() {
+		t.Fatal("new subscription has no ACK proof")
+	}
+}
+
+func TestSubscribeCanceledDuringReconnectIsNeverRestored(t *testing.T) {
+	conn, server, clock, hook := abandonedStartup(t)
+	_ = conn.Unsubscribe(t.Context(), ws.TRQuotePrice, "000660")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- conn.Subscribe(ctx, ws.TRQuotePrice, "035720") }()
+	select {
+	case err := <-done:
+		t.Fatalf("subscribe returned before cancellation: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) || !ws.ReconnectWaitInterrupted(err) {
+		t.Fatalf("canceled wait = %v, want a never-sent cancellation", err)
+	}
+	clock.release <- time.Now()
+	restored := server.conn(t, 1)
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+	for _, request := range restored.written() {
+		if request.Body.Input.TRKey == "035720" {
+			t.Fatal("canceled, never-sent subscription was restored")
+		}
+	}
+}
+
+func TestCanceledUnsubscribeStillRemovesRestoreEntry(t *testing.T) {
+	server := newServer()
+	hook := &reconnectRecorder{}
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server, OnReconnect: hook.record, Clock: &testClock{}})
+	if err := conn.Subscribe(t.Context(), ws.TRQuotePrice, "005930"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := conn.Unsubscribe(ctx, ws.TRQuotePrice, "005930"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unsubscribe = %v, want canceled", err)
+	}
+	server.conn(t, 0).drop()
+	restored := server.conn(t, 1)
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+	if writes := restored.written(); len(writes) != 0 {
+		t.Fatalf("canceled unsubscribe was restored: %+v", writes)
+	}
+}

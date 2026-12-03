@@ -387,9 +387,15 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	l.pending[match] = reg
 	l.mu.Unlock()
 
-	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
-	err := session.Subscribe(callCtx, tr, key)
-	cancel()
+	var err error
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
+		err = session.Subscribe(callCtx, tr, key)
+		cancel()
+		if !ws.ReconnectWaitInterrupted(err) || ctx.Err() != nil {
+			break
+		}
+	}
 	l.mu.Lock()
 	delete(l.pending, match)
 	if err != nil {

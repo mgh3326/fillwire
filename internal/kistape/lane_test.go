@@ -558,3 +558,187 @@ func TestLaneMirrorQueueFullDrops(t *testing.T) {
 	}
 	lane.mirrorOne(item)
 }
+
+// startupSocket and startupDialer exercise the lane through a real ws.Conn
+// while keeping all traffic in memory.
+type startupSocket struct {
+	server *startupDialer
+	index  int
+	in     chan []byte
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *startupSocket) Read(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.closed:
+		return nil, io.EOF
+	case frame := <-s.in:
+		return frame, nil
+	}
+}
+
+func (s *startupSocket) Write(_ context.Context, frame []byte) error {
+	var request struct {
+		Header struct {
+			TRType string `json:"tr_type"`
+		} `json:"header"`
+		Body struct {
+			Input struct {
+				TR  string `json:"tr_id"`
+				Key string `json:"tr_key"`
+			} `json:"input"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(frame, &request); err != nil {
+		return err
+	}
+	s.server.mu.Lock()
+	s.server.writes = append(s.server.writes, startupWrite{s.index, request.Header.TRType, request.Body.Input.TR, request.Body.Input.Key})
+	cancel := s.server.cancelFirst
+	s.server.mu.Unlock()
+	if s.index == 0 && request.Body.Input.TR == TRKRBook && request.Body.Input.Key == "005930" {
+		cancel()
+		return nil
+	}
+	ack := []byte(`{"header":{"tr_id":"` + request.Body.Input.TR + `"},"body":{"rt_cd":"0"}}`)
+	select {
+	case s.in <- ack:
+	case <-s.closed:
+	}
+	return nil
+}
+func (s *startupSocket) WriteControl(context.Context, int, []byte) error { return nil }
+func (s *startupSocket) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+type startupWrite struct {
+	socket        int
+	kind, tr, key string
+}
+
+type startupDialer struct {
+	mu          sync.Mutex
+	count       int
+	writes      []startupWrite
+	cancelFirst context.CancelFunc
+}
+
+func (d *startupDialer) Dial(context.Context, string) (ws.Transport, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := &startupSocket{server: d, index: d.count, in: make(chan []byte, 16), closed: make(chan struct{})}
+	d.count++
+	return s, nil
+}
+
+type startupApproval struct{}
+
+func (startupApproval) ApprovalKey(context.Context) (string, error) { return "fixture", nil }
+func (startupApproval) Reissue(context.Context) (string, error)     { return "fixture", nil }
+
+type startupClock struct {
+	started chan struct{}
+	release chan time.Time
+	once    sync.Once
+}
+
+func (c *startupClock) Now() time.Time { return time.Now() }
+func (c *startupClock) After(time.Duration) <-chan time.Time {
+	c.once.Do(func() { close(c.started) })
+	return c.release
+}
+
+type startupSession struct {
+	*ws.Conn
+	server       *startupDialer
+	retryStarted chan struct{}
+	mu           sync.Mutex
+	tradeCalls   int
+}
+
+func (s *startupSession) Subscribe(ctx context.Context, tr, key string) error {
+	if tr == TRKRBook && key == "005930" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		s.server.mu.Lock()
+		s.server.cancelFirst = cancel
+		s.server.mu.Unlock()
+	}
+	if tr == TRKRTrade && key == "005930" {
+		s.mu.Lock()
+		s.tradeCalls++
+		if s.tradeCalls == 2 {
+			close(s.retryStarted)
+		}
+		s.mu.Unlock()
+	}
+	return s.Conn.Subscribe(ctx, tr, key)
+}
+func (s *startupSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	return s.Conn.Unsubscribe(ctx, tr, key)
+}
+
+func TestAttachContinuesAfterReconnectOutlastsSubscribeTimeout(t *testing.T) {
+	server := &startupDialer{}
+	clock := &startupClock{started: make(chan struct{}), release: make(chan time.Time, 1)}
+	conn, err := ws.Dial(t.Context(), ws.Config{Endpoint: ws.EndpointVTS, Approval: startupApproval{}, Dialer: server, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	slots := sharedBudget(t, 6)
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}, {Market: MarketKR, Venue: "KRX", Symbol: "000660"}}
+	lane, _, _ := newLane(t, targets, slots, time.Now)
+	t.Cleanup(lane.Close)
+	done := make(chan AttachResult, 1)
+	session := &startupSession{Conn: conn, server: server, retryStarted: make(chan struct{})}
+	go func() { done <- lane.Attach(t.Context(), session) }()
+	select {
+	case <-clock.started:
+	case <-time.After(time.Second):
+		t.Fatal("reconnect backoff did not start")
+	}
+	// Wait until the next pair's first per-request timeout has expired and
+	// the lane actually starts another attempt, with the socket still away.
+	select {
+	case <-session.retryStarted:
+	case result := <-done:
+		t.Fatalf("attach stopped during reconnect: %+v", result)
+	case <-time.After(subscribeTimeout + 2*time.Second):
+		t.Fatal("the never-sent subscription was not retried")
+	}
+	for _, held := range slots.Held() {
+		if held.ID == slotID(TRKRBook, "005930") {
+			t.Fatal("the failed first subscription retained its rollback slot")
+		}
+	}
+	clock.release <- time.Now()
+	select {
+	case result := <-done:
+		if result.Failed != 1 || result.Admitted != 3 || result.Refused != 0 {
+			t.Fatalf("attach result = %+v, want one failure and three admitted", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("attach did not resume on the replacement socket")
+	}
+	server.mu.Lock()
+	writes := append([]startupWrite(nil), server.writes...)
+	server.mu.Unlock()
+	for _, pair := range [][2]string{{TRKRTrade, "005930"}, {TRKRBook, "000660"}, {TRKRTrade, "000660"}} {
+		found := false
+		for _, write := range writes {
+			if write.socket == 1 && write.kind == "1" && write.tr == pair[0] && write.key == pair[1] {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("replacement socket never subscribed %s %s", pair[0], pair[1])
+		}
+	}
+}

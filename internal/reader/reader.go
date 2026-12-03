@@ -216,6 +216,11 @@ func (r *Reader) Run(ctx context.Context, out chan<- ws.Event) error {
 		// latest value under a mutex is deliberately short and non-blocking.
 		OnReconnect: func(info ws.ReconnectInfo) {
 			if reconnect.record(info) && !info.Stopped && info.Err == nil {
+				if r.cfg.Logger != nil {
+					for _, failed := range info.FailedSubscriptions {
+						r.cfg.Logger.Warn("KIS websocket subscription restore failed; retry on next reconnect", "tr", failed.TR, "key", failed.Key)
+					}
+				}
 				if r.cfg.OnReconnected != nil {
 					r.cfg.OnReconnected()
 				}

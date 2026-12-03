@@ -1,8 +1,11 @@
 package reader
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
@@ -35,6 +38,29 @@ func TestT19UnexpectedEventCloseReturnsGenericFailure(t *testing.T) {
 	}
 	if got := ProcessExitCode(err); got == 0 || got == ExitCodeSessionOccupied {
 		t.Fatalf("exit code = %d, want generic non-zero non-%d", got, ExitCodeSessionOccupied)
+	}
+}
+
+func TestReconnectReportsSkippedSubscriptions(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	events := make(chan ws.Event)
+	close(events)
+	reconnected := false
+	r := New(Config{
+		Endpoint: "live", HTSID: "HTS_EXAMPLE", Logger: logger,
+		OnReconnected: func() { reconnected = true },
+		dial: func(_ context.Context, cfg ws.Config) (session, error) {
+			cfg.OnReconnect(ws.ReconnectInfo{Subscriptions: 1, FailedSubscriptions: []ws.Subscription{{TR: "H0STASP0", Key: "000660"}}})
+			return &closedEventSession{events: events}, nil
+		},
+	})
+	_ = r.Run(context.Background(), make(chan ws.Event, 1))
+	if !reconnected {
+		t.Fatal("partial restore did not notify the healthy reconnect")
+	}
+	if log := output.String(); !strings.Contains(log, `"tr":"H0STASP0"`) || !strings.Contains(log, `"key":"000660"`) {
+		t.Fatalf("missing failed subscription in owner log: %s", log)
 	}
 }
 
