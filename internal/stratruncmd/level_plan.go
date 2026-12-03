@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/exec"
@@ -66,13 +67,13 @@ func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) {
 }
 
 func (p v3LevelPlan) trigger(event feedEvent, now time.Time, maxAge time.Duration) (string, int64) {
-	if event.bookEmpty || !now.Before(p.Expires) || !inSession(p.Session, now) ||
+	if !now.Before(p.Expires) || !inSession(p.Session, now) ||
 		!quoteUsable(p.levelPlan, event.book, now, maxAge) {
 		return "", 0
 	}
 	book := event.book
 	if p.row.Side == "buy" {
-		if ask, ok := wholeWon(&book.Ask); ok && ask <= p.TriggerPrice {
+		if ask, ok := wholeWon(&book.Ask); ok && event.bookAskDepth > 0 && ask <= p.TriggerPrice {
 			return "entry", p.Buy
 		}
 		return "", 0
@@ -104,11 +105,15 @@ func reserveLevelPlanChild(dir, key string) (bool, error) {
 	if err = errors.Join(f.Sync(), f.Close()); err != nil {
 		return false, err
 	}
+	return true, syncLevelPlanJournal(dir)
+}
+
+func syncLevelPlanJournal(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return true, errors.Join(d.Sync(), d.Close())
+	return errors.Join(d.Sync(), d.Close())
 }
 
 type v3PlanLeg struct {
@@ -180,24 +185,28 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	}
 	now = r.now()
 	if intent.Expires.After(p.Expires) || intent.Expires.In(krxZone).Format(time.DateOnly) != day ||
-		!now.Before(intent.Expires) || intent.Quantity > p.Quantity || intent.Limit != price ||
+		intent.Quantity > p.Quantity || intent.Limit != price ||
 		exec.FloorTick(price) != price {
 		return errors.New("level_plan issued intent does not match the triggered plan")
 	}
-	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg {
+	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg || !now.Before(intent.Expires) {
 		return nil
 	}
 	reserved, err := reserveLevelPlanChild(r.journal, intent.Key)
 	if err != nil {
 		return fmt.Errorf("level_plan child journal: %w", err)
 	}
-	r.handled[key] = true
 	if !reserved {
 		return nil
 	}
-	if currentLeg, _ := p.trigger(event, r.now(), r.maxAge); currentLeg != leg || !r.now().Before(intent.Expires) {
-		return nil
+	now = r.now()
+	if currentLeg, _ := p.trigger(event, now, r.maxAge); currentLeg != leg || !now.Before(intent.Expires) {
+		if err := os.Remove(filepath.Join(r.journal, intent.Key)); err != nil {
+			return fmt.Errorf("release unused level_plan child reservation: %w", err)
+		}
+		return syncLevelPlanJournal(r.journal)
 	}
+	r.handled[key] = true
 	if err := r.at.submit(ctx, intent, price); err != nil {
 		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s: %v\n", p.Symbol, intent.Key, err)
 		return nil
@@ -290,9 +299,20 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 	}
 	refreshFeed()
 	changed := errors.New("level_plan subscriptions changed")
+	var cursors sync.Map
 	for ctx.Err() == nil {
 		current := slices.Clone(streams)
-		err := runLevelRedis(ctx, opts.redisURL, current, handle, func() {}, func() error {
+		err := runLevelFeed(ctx, func(ctx context.Context, deliver func(feedEvent) error) error {
+			return readRedisStreamsFrom(ctx, opts.redisURL, current, &cursors, deliver)
+		}, func(event feedEvent) error {
+			if err := handle(event); err != nil {
+				return err
+			}
+			// Commit a cursor only after the consumer has handled the event.
+			// A refresh can cancel the reader with events still queued.
+			cursors.Store(event.redisStream, event.redisID)
+			return nil
+		}, func() {}, func() error {
 			if !time.Now().Before(next) {
 				refreshFeed()
 				if !slices.Equal(current, streams) {
@@ -300,9 +320,14 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 				}
 			}
 			return nil
-		}, func() error { return nil })
+		}, func() error { return nil }, time.Second)
 		if !errors.Is(err, changed) {
 			return err
+		}
+		for _, key := range current {
+			if _, kept := slices.BinarySearch(streams, key); !kept {
+				cursors.Delete(key)
+			}
 		}
 	}
 	return ctx.Err()

@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/mgh3326/fillwire/internal/exec/e1"
 )
 
@@ -60,7 +64,7 @@ func TestLevelPlanQuoteTrigger(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			book := Book{Instrument: Instrument{"kr", tt.venue, buy.Symbol}, At: now.Add(-tt.age), Bid: tt.bid, Ask: tt.ask}
-			event := feedEvent{book: &book, bookBidDepth: tt.depth}
+			event := feedEvent{book: &book, bookBidDepth: tt.depth, bookAskDepth: 1}
 			if leg, price := tt.plan.trigger(event, now, 3*time.Second); leg != tt.want || price != tt.price {
 				t.Fatalf("trigger = %s at %d, want %s at %d", leg, price, tt.want, tt.price)
 			}
@@ -123,7 +127,7 @@ func TestLevelPlanChildUncertainAcrossRestartAndSession(t *testing.T) {
 	touch := func(age time.Duration) {
 		t.Helper()
 		book := Book{Instrument: p.Instrument, At: now.Add(-age), Bid: "69900", Ask: "70000"}
-		if err := r.handle(ctx, p, feedEvent{book: &book}); err != nil {
+		if err := r.handle(ctx, p, feedEvent{book: &book, bookAskDepth: 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,10 +199,150 @@ func TestLevelPlanMockHoldsReduceWithoutSellableEvidence(t *testing.T) {
 	r := levelPlanRunner{at: &levelPlanAT{}, now: func() time.Time { return now },
 		maxAge: 3 * time.Second, log: json.NewEncoder(&out)}
 	book := Book{Instrument: p.Instrument, At: now, Bid: "68500", Ask: "68600"}
-	if err := r.handle(context.Background(), p, feedEvent{book: &book}); err != nil {
+	if err := r.handle(context.Background(), p, feedEvent{book: &book, bookAskDepth: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), `"outcome":"sellable_unproven"`) || !strings.Contains(out.String(), `"leg":"stop"`) {
 		t.Fatalf("expected held stop decision, got %s", &out)
+	}
+}
+
+func TestLevelPlanExpiryDuringIssueSkipsChild(t *testing.T) {
+	p := levelV3TestPlan(t, "buy")
+	expiry := time.Date(2026, 12, 3, 6, 30, 0, 0, time.UTC)
+	var replied atomic.Bool
+	at := testLevelPlanIssueServer(t, expiry, func() { replied.Store(true) }, func() {
+		t.Error("child POST after issuance expired")
+	})
+	r := levelPlanRunner{at: at, maxAge: 3 * time.Second, journal: t.TempDir(), warn: io.Discard,
+		now: func() time.Time {
+			if replied.Load() {
+				return expiry
+			}
+			return expiry.Add(-time.Second)
+		}}
+	quote := Book{Instrument: p.Instrument, At: expiry.Add(-time.Second), Bid: "69900", Ask: "70000"}
+	if err := r.handle(context.Background(), p, feedEvent{book: &quote, bookAskDepth: 1}); err != nil {
+		t.Fatalf("elapsed expiry stopped the runner: %v", err)
+	}
+}
+
+func TestLevelPlanReleasesUnsentReservationForFreshQuote(t *testing.T) {
+	p := levelV3TestPlan(t, "buy")
+	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "lps:"+testLevelIntentID)
+	var children atomic.Int32
+	at := testLevelPlanIssueServer(t, now.Add(5*time.Hour), func() {}, func() { children.Add(1) })
+	r := levelPlanRunner{at: at, journal: dir, maxAge: 3 * time.Second, warn: io.Discard,
+		now: func() time.Time {
+			if _, err := os.Stat(marker); err == nil {
+				return now.Add(3 * time.Second)
+			}
+			return now
+		}}
+	touch := func() {
+		t.Helper()
+		quote := Book{Instrument: p.Instrument, At: now, Bid: "69900", Ask: "70000"}
+		if err := r.handle(context.Background(), p, feedEvent{book: &quote, bookAskDepth: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) || children.Load() != 0 {
+		t.Fatalf("unsent reservation persisted or attempted a POST: marker stat %v, children %d", err, children.Load())
+	}
+	now = now.Add(4 * time.Second)
+	r.now = func() time.Time { return now }
+	touch()
+	if children.Load() != 1 {
+		t.Fatal("fresh quote did not submit the released child")
+	}
+}
+
+func testLevelPlanIssueServer(t *testing.T, expiry time.Time, issue, child func()) *levelPlanAT {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/execution-intents/level-plans/4/versions/2/intents":
+			issue()
+			fmt.Fprintf(w, `{"plan_id":4,"plan_version":2,"market":"kr","symbol":"005930","side":"buy","intents":[{"leg":null,"status":"existing","intent_id":%q,"journal_key":"lps:%s","expires_at":%q,"max_quantity":1,"limit_price_krw":70000,"order_price":null}]}`,
+				testLevelIntentID, testLevelIntentID, expiry.Format(time.RFC3339))
+		case levelChildrenPath:
+			child()
+			fmt.Fprint(w, `{"status":"accepted"}`)
+		default:
+			t.Error("unexpected route")
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	at, err := newLevelPlanAT(srv.URL+levelChildrenPath, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(at.http.CloseIdleConnections)
+	return at
+}
+
+func TestLevelPlanStopUsesBidWhenAskEmpty(t *testing.T) {
+	raw, err := os.ReadFile("testdata/level-books.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+	line = bytes.Replace(line, []byte(`"ask_qty_1":"20"`), []byte(`"ask_qty_1":"0"`), 1)
+	for i, price := range []int{69500, 69400, 69300, 69200, 69100} {
+		before := fmt.Sprintf(`"bid_price_%d":"%d"`, i+1, 70300-100*i)
+		after := fmt.Sprintf(`"bid_price_%d":"%d"`, i+1, price)
+		line = bytes.Replace(line, []byte(before), []byte(after), 1)
+	}
+	event, err := decodeLine(line)
+	if err != nil || !event.bookEmpty || event.bookBidDepth != 20 {
+		t.Fatalf("expected decoded empty ask and usable bid, got %+v, %v", event, err)
+	}
+	p := levelV3TestPlan(t, "reduce")
+	if leg, _ := p.trigger(event, event.book.At, 3*time.Second); leg != "stop" {
+		t.Fatalf("empty ask suppressed stop: %q", leg)
+	}
+}
+
+func TestLevelPlanRedisRetainsUnreadQuoteOnSubscriptionChange(t *testing.T) {
+	mini := miniredis.RunT(t)
+	raw, err := os.ReadFile("testdata/level-books.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+	var row struct{ Values map[string]string }
+	if err := json.Unmarshal(line, &row); err != nil {
+		t.Fatal(err)
+	}
+	fields := make([]string, 0, 2*len(row.Values))
+	for key, value := range row.Values {
+		fields = append(fields, key, value)
+	}
+	const retained = "book:kis:005930"
+	if _, err := mini.XAdd(retained, "100-0", fields); err != nil {
+		t.Fatal(err)
+	}
+	var cursors sync.Map
+	cursors.Store(retained, "100-0")
+	// The quote arrived after the last consumed ID but before the replacement
+	// subscription started. A tail lookup on a retained stream loses it.
+	if _, err := mini.XAdd(retained, "101-0", fields); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	observed := errors.New("received unread quote")
+	err = readRedisStreamsFrom(ctx, "redis://"+mini.Addr(), []string{retained, "book:kis:000660"}, &cursors, func(event feedEvent) error {
+		if event.redisStream != retained || event.redisID != "101-0" {
+			t.Fatalf("unexpected retained quote: %s %s", event.redisStream, event.redisID)
+		}
+		return observed
+	})
+	if !errors.Is(err, observed) {
+		t.Fatalf("retained subscription skipped unread quote: %v", err)
 	}
 }

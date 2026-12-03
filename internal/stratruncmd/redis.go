@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -33,6 +34,10 @@ func readRedis(ctx context.Context, raw string, watch watchlist, handle func(fee
 }
 
 func readRedisStreams(ctx context.Context, raw string, keys []string, handle func(feedEvent) error) error {
+	return readRedisStreamsFrom(ctx, raw, keys, nil, handle)
+}
+
+func readRedisStreamsFrom(ctx context.Context, raw string, keys []string, cursors *sync.Map, handle func(feedEvent) error) error {
 	if err := netpolicy.ValidateRedisURL(raw); err != nil {
 		return err
 	}
@@ -49,6 +54,12 @@ func readRedisStreams(ctx context.Context, raw string, keys []string, handle fun
 	index := make(map[string]int, len(keys))
 	for k, key := range keys {
 		index[key] = len(keys) + k
+		if cursors != nil {
+			if cursor, ok := cursors.Load(key); ok {
+				streams[len(keys)+k] = cursor.(string)
+				continue
+			}
+		}
 		rows, err := client.XRevRangeN(ctx, key, "+", "-", 1).Result()
 		if err != nil {
 			return errors.New("Redis tail lookup failed")
@@ -56,6 +67,9 @@ func readRedisStreams(ctx context.Context, raw string, keys []string, handle fun
 		streams[len(keys)+k] = "0-0"
 		if len(rows) > 0 {
 			streams[len(keys)+k] = rows[0].ID
+		}
+		if cursors != nil {
+			cursors.Store(key, streams[len(keys)+k])
 		}
 	}
 	for ctx.Err() == nil {
@@ -74,6 +88,9 @@ func readRedisStreams(ctx context.Context, raw string, keys []string, handle fun
 				ev, err := decodeRedis(batch.Stream, message.Values)
 				if err != nil {
 					return fmt.Errorf("Redis stream %s entry %s: %w", batch.Stream, message.ID, err)
+				}
+				if cursors != nil {
+					ev.redisStream, ev.redisID = batch.Stream, message.ID
 				}
 				if err := handle(ev); err != nil {
 					return err
