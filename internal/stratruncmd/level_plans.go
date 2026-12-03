@@ -68,6 +68,9 @@ type planRowV2 struct {
 	BatchID        int64    `json:"batch_id"`
 	PlanVersion    int64    `json:"plan_version"`
 	ScoringRunID   *string  `json:"scoring_run_id"`
+	ScoringBoard   *string  `json:"scoring_board"`
+	ScoringRank    *int64   `json:"scoring_rank"`
+	ScoringScore   *string  `json:"scoring_score"`
 	Symbol         string   `json:"symbol"`
 	State          string   `json:"state"`
 	ReasonCode     *string  `json:"reason_code"`
@@ -85,9 +88,10 @@ type planRowV2 struct {
 		Params map[string]string `json:"params"`
 	} `json:"trigger"`
 	OrderPrice *struct {
-		Method     string `json:"method"`
-		LowerBound string `json:"lower_bound"`
-		UpperBound string `json:"upper_bound"`
+		Method     string            `json:"method"`
+		LowerBound string            `json:"lower_bound"`
+		UpperBound string            `json:"upper_bound"`
+		Params     map[string]string `json:"params"`
 	} `json:"order_price"`
 	Quantity          *string         `json:"quantity"`
 	Notional          *string         `json:"notional"`
@@ -95,6 +99,7 @@ type planRowV2 struct {
 	InvalidationPrice *string         `json:"invalidation_price"`
 	StopPrice         *string         `json:"stop_price"`
 	SellTargetPrice   *string         `json:"sell_target_price"`
+	Held              json.RawMessage `json:"held"`
 	LongHorizon       json.RawMessage `json:"long_horizon"`
 	MockOnly          bool            `json:"mock_only"`
 	Budget            string          `json:"budget"`
@@ -212,6 +217,22 @@ func (r planRowV2) toPlan() (levelPlan, string) {
 // per symbol (an older version never triggers, even when the newest row is a
 // watch row), and reports each skipped row.
 func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err error) {
+	rows, skipped, err := decodeLevelPlanRows(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, row := range rows {
+		p, reason := row.toPlan()
+		if reason != "" {
+			skipped = append(skipped, fmt.Sprintf("%s version %d skipped: %s", row.Symbol, row.PlanVersion, reason))
+			continue
+		}
+		plans = append(plans, p)
+	}
+	return plans, skipped, nil
+}
+
+func decodeLevelPlanRows(data []byte) (rows []planRowV2, skipped []string, err error) {
 	var resp plansResponseV2
 	if err := jsonx.DecodeStrict(data, &resp); err != nil {
 		return nil, nil, errors.New("invalid level plans JSON")
@@ -246,17 +267,11 @@ func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err erro
 		}
 	}
 	for _, row := range resp.Plans {
-		if newest[row.Symbol].PlanID != row.PlanID {
-			continue
+		if newest[row.Symbol].PlanID == row.PlanID {
+			rows = append(rows, row)
 		}
-		p, reason := row.toPlan()
-		if reason != "" {
-			skipped = append(skipped, fmt.Sprintf("%s version %d skipped: %s", row.Symbol, row.PlanVersion, reason))
-			continue
-		}
-		plans = append(plans, p)
 	}
-	return plans, skipped, nil
+	return rows, skipped, nil
 }
 
 func levelPlansEndpoint(raw string) (string, error) {
@@ -269,24 +284,28 @@ func levelPlansEndpoint(raw string) (string, error) {
 }
 
 func loadLevelPlans(ctx context.Context, opts options) ([]levelPlan, []string, error) {
-	endpoint, token := "", ""
-	if opts.plansURL != "" {
-		var err error
-		if endpoint, err = levelPlansEndpoint(opts.plansURL); err != nil {
-			return nil, nil, err
-		}
-		if opts.registryTokenEnv == "" {
-			return nil, nil, errors.New("level plans endpoint requires -registry-token-env")
-		}
-		if token = os.Getenv(opts.registryTokenEnv); token == "" {
-			return nil, nil, errors.New("registry token environment variable is unset")
-		}
-	}
-	data, err := readRegistry(ctx, endpoint, opts.plansFixture, token, levelPlansTokenHeader)
+	data, err := readLevelPlanRows(ctx, opts)
 	if err != nil {
 		return nil, nil, err
 	}
 	return parseLevelPlans(data)
+}
+
+func readLevelPlanRows(ctx context.Context, opts options) ([]byte, error) {
+	endpoint, token := "", ""
+	if opts.plansURL != "" {
+		var err error
+		if endpoint, err = levelPlansEndpoint(opts.plansURL); err != nil {
+			return nil, err
+		}
+		if opts.registryTokenEnv == "" {
+			return nil, errors.New("level plans endpoint requires -registry-token-env")
+		}
+		if token = os.Getenv(opts.registryTokenEnv); token == "" {
+			return nil, errors.New("registry token environment variable is unset")
+		}
+	}
+	return readRegistry(ctx, endpoint, opts.plansFixture, token, levelPlansTokenHeader)
 }
 
 // inSession reports whether t falls inside the plan's session window.
