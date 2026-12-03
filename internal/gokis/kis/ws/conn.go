@@ -109,8 +109,9 @@ type subscription struct{ tr, key string }
 
 // pendingAck is one outstanding request waiting for its ACK.
 type pendingAck struct {
-	tr string
-	ch chan error
+	tr, key, trType string
+	generation      int
+	ch              chan error
 }
 
 // Conn is a KIS realtime WebSocket connection. It reconnects and resubscribes
@@ -131,15 +132,18 @@ type Conn struct {
 
 	writeMu sync.Mutex
 
-	mu         sync.Mutex
-	transport  Transport
-	key        string
-	generation int
-	subs       []subscription
-	material   map[string]aesMaterial
-	pending    []*pendingAck
-	closed     bool
-	stats      Stats
+	mu             sync.Mutex
+	transport      Transport
+	key            string
+	generation     int
+	disconnectedAt time.Time
+	active         map[subscription]bool
+	ambiguousACKs  map[string]bool
+	subs           []subscription
+	material       map[string]aesMaterial
+	pending        []*pendingAck
+	closed         bool
+	stats          Stats
 	// reissuedFor is the rejection code the current approval key was already
 	// reissued for. It is cleared by the next accepted request, so a rejection
 	// after a healthy spell is treated as new rather than as a repeat.
@@ -189,18 +193,20 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 
 	c := &Conn{
-		endpoint:    endpoint,
-		dialer:      cfg.Dialer,
-		approval:    approval,
-		backoff:     cfg.Backoff.normalized(),
-		onReconnect: cfg.OnReconnect,
-		clock:       clock,
-		events:      make(chan Event, buffer),
-		done:        make(chan struct{}),
-		stopped:     make(chan struct{}),
-		transport:   transport,
-		key:         key,
-		material:    map[string]aesMaterial{},
+		endpoint:      endpoint,
+		dialer:        cfg.Dialer,
+		approval:      approval,
+		backoff:       cfg.Backoff.normalized(),
+		onReconnect:   cfg.OnReconnect,
+		clock:         clock,
+		events:        make(chan Event, buffer),
+		done:          make(chan struct{}),
+		stopped:       make(chan struct{}),
+		transport:     transport,
+		key:           key,
+		material:      map[string]aesMaterial{},
+		active:        map[subscription]bool{},
+		ambiguousACKs: map[string]bool{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	go c.run()
@@ -222,6 +228,14 @@ func (c *Conn) Stats() Stats {
 	return c.stats
 }
 
+// SubscriptionStatus reports the last transport loss and whether this pair
+// has been acknowledged on the current socket.
+func (c *Conn) SubscriptionStatus(tr, key string) (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.disconnectedAt, !c.closed && c.transport != nil && !c.ambiguousACKs[tr] && c.active[subscription{tr, key}]
+}
+
 // Subscribe registers tr/key and waits for the server's acknowledgement.
 //
 // The subscription is remembered and automatically restored, in subscribe
@@ -240,9 +254,13 @@ func (c *Conn) Unsubscribe(ctx context.Context, tr, key string) error {
 }
 
 func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
+	// ACKs for a TR are matched in send order. Install the waiter while
+	// holding the write lock so subscription proofs use that same order.
+	c.writeMu.Lock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		c.writeMu.Unlock()
 		return errConnClosed
 	}
 	transport, approvalKey := c.transport, c.key
@@ -250,17 +268,24 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		c.addSubscription(tr, key)
 	} else {
 		c.removeSubscription(tr, key)
+		delete(c.active, subscription{tr, key})
 	}
-	wait := &pendingAck{tr: tr, ch: make(chan error, 1)}
+	wait := &pendingAck{tr: tr, key: key, trType: trType, generation: c.generation, ch: make(chan error, 1)}
 	c.pending = append(c.pending, wait)
 	c.mu.Unlock()
 
-	if err := c.write(ctx, transport, requestFrame(approvalKey, trType, tr, key)); err != nil {
-		// The request never reached the server, so no ACK will ever match it.
-		c.forget(wait)
-		c.dropSubscriptionOnFailure(trType, tr, key)
-		return err
+	writeErr := errConnClosed
+	if transport != nil {
+		writeErr = transport.Write(ctx, requestFrame(approvalKey, trType, tr, key))
 	}
+	if writeErr != nil {
+		// The request never reached the server, so no ACK will ever match it.
+		c.forget(wait, false)
+		c.dropSubscriptionOnFailure(trType, tr, key)
+		c.writeMu.Unlock()
+		return writeErr
+	}
+	c.writeMu.Unlock()
 
 	select {
 	case err := <-wait.ch:
@@ -272,10 +297,10 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		}
 		return err
 	case <-ctx.Done():
-		c.forget(wait)
+		c.forget(wait, true)
 		return ctx.Err()
 	case <-c.stopped:
-		c.forget(wait)
+		c.forget(wait, false)
 		return errConnClosed
 	}
 }

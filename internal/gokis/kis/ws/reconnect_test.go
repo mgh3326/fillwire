@@ -202,3 +202,42 @@ func TestRepeatedApprovalRejectionDoesNotChurnKeys(t *testing.T) {
 		t.Fatalf("Reissue calls = %d after %d dials, want exactly 1", reissues, server.dialCount())
 	}
 }
+
+func TestSubscriptionStatusTracksAcknowledgedRestores(t *testing.T) {
+	server := newServer()
+	hook := &reconnectRecorder{}
+	conn := dialTest(t, ws.Config{
+		Approval: &staticProvider{key: "k"}, Dialer: server,
+		OnReconnect: hook.record, Clock: &testClock{},
+	})
+	for _, symbol := range []string{"005930", "000660"} {
+		if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, symbol); err != nil {
+			t.Fatal(err)
+		}
+		lost, active := conn.SubscriptionStatus(ws.TRQuotePrice, symbol)
+		if !lost.IsZero() || !active {
+			t.Fatalf("initial status for %s = %v, %v", symbol, lost, active)
+		}
+	}
+	// Hold the first restoration ACK until the test has observed socket
+	// loss. A connected transport alone cannot make subscriptions active.
+	server.setReply(func(socket *fakeTransport, request wireRequest, _ []byte) {
+		if request.Body.Input.TRKey == "000660" {
+			socket.push(`{"header":{"tr_id":"` + request.Body.Input.TRID + `"},"body":{"rt_cd":"1","msg_cd":"MCA00101"}}`)
+		}
+	})
+	server.conn(t, 0).drop()
+	restored := server.conn(t, 1)
+	waitFor(t, func() bool { return len(restored.written()) == 1 })
+	lost, active := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
+	if lost.IsZero() || active {
+		t.Fatalf("status before restore ACK = %v, %v", lost, active)
+	}
+	restored.push(okAck(ws.TRQuotePrice, ""))
+	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
+	for symbol, want := range map[string]bool{"005930": true, "000660": false} {
+		if lastLoss, active := conn.SubscriptionStatus(ws.TRQuotePrice, symbol); !lastLoss.Equal(lost) || active != want {
+			t.Fatalf("restored status for %s = %v, %v; want %v, %v", symbol, lastLoss, active, lost, want)
+		}
+	}
+}

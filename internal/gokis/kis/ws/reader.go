@@ -37,17 +37,18 @@ func (c *Conn) run() {
 	for {
 		err := c.readLoop()
 		if c.isClosed() {
+			c.failPending(err)
 			return
 		}
+		c.dropTransport()
+		c.failPending(err)
 		if errors.Is(err, ErrSessionOccupied) {
 			// Another live session holds this app key. Neither a retry nor a
 			// new key can take it from them, so the loop ends here and the
 			// caller is told why.
-			c.dropTransport()
 			c.notify(ReconnectInfo{Attempt: attempt, Stopped: true, Err: ErrSessionOccupied, At: c.clock.Now()})
 			return
 		}
-		c.dropTransport()
 
 		attempt++
 		if errors.Is(err, ErrApprovalRejected) && c.markRejection(rejectionCode(err)) {
@@ -79,11 +80,9 @@ func (c *Conn) readLoop() error {
 	for {
 		raw, err := transport.Read(c.ctx)
 		if err != nil {
-			c.failPending(err)
 			return err
 		}
 		if fatal := c.handle(raw); fatal != nil {
-			c.failPending(fatal)
 			return fatal
 		}
 	}
@@ -135,6 +134,18 @@ func (c *Conn) applyAck(message ackMessage) error {
 		c.storeMaterial(tr, message.Body.Output.Key, message.Body.Output.IV)
 	}
 	if waiter != nil {
+		if waiter.trType == trTypeSubscribe {
+			c.mu.Lock()
+			if c.transport != nil && c.generation == waiter.generation {
+				pair := subscription{waiter.tr, waiter.key}
+				if verdict == nil && slices.Contains(c.subs, pair) {
+					c.active[pair] = true
+				} else {
+					delete(c.active, pair)
+				}
+			}
+			c.mu.Unlock()
+		}
 		c.resolve(waiter, verdict)
 	}
 	// Only a verdict that invalidates the whole session ends the read loop; a

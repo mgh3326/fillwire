@@ -20,7 +20,6 @@
 package kistape
 
 import (
-	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -148,14 +147,17 @@ type regKey struct {
 // frame-match key: the issue code for domestic streams, the RSYM realtime
 // symbol (D+venue+symbol) for overseas.
 type registration struct {
-	tr       string
-	id       string
-	key      string
-	stream   string
-	market   string
-	venue    string
-	symbol   string    // output symbol: KR code or DB dot form
-	lastBook time.Time // guarded by Lane.mu
+	tr             string
+	id             string
+	key            string
+	stream         string
+	market         string
+	venue          string
+	symbol         string    // output symbol: KR code or DB dot form
+	lastBook       time.Time // guarded by Lane.mu
+	disconnectedAt time.Time
+	started        bool
+	online         bool
 }
 
 // writeItem is one outbound JSONL line plus its destination.
@@ -201,14 +203,12 @@ type Lane struct {
 	mu      sync.Mutex
 	session Session
 	regs    map[regKey]*registration
+	pending map[regKey]*registration
 	stats   map[string]*symbolStat // key: "<tr>:<id>"
 	stale   map[string]bool        // slot ids retained after a failed unsubscribe
 	evicted map[string]bool        // slot ids demoted before their subscribe landed
 	closed  bool
-	queue   list.List // writeItem; frame rows are bounded by Config.Buffer
-	frames  int
-	work    chan struct{}
-	gaps    map[gapScope]*dropBurst
+	queues  map[tapeDestination]*writeQueue
 	mirror  chan writeItem
 	demote  chan string
 
@@ -266,13 +266,22 @@ func New(cfg Config) (*Lane, error) {
 		cfg:     cfg,
 		now:     now,
 		regs:    make(map[regKey]*registration),
+		pending: make(map[regKey]*registration),
 		stats:   make(map[string]*symbolStat),
 		stale:   make(map[string]bool),
 		evicted: make(map[string]bool),
-		work:    make(chan struct{}, 1),
-		gaps:    make(map[gapScope]*dropBurst),
+		queues:  make(map[tapeDestination]*writeQueue),
 		mirror:  make(chan writeItem, cfg.Buffer),
 		demote:  make(chan string, cfg.Buffer),
+	}
+	for _, stream := range []string{StreamBook, StreamTrade} {
+		for _, market := range []string{MarketKR, MarketUS} {
+			dest := tapeDestination{stream, market}
+			l.queues[dest] = &writeQueue{
+				dest: dest,
+				work: make(chan struct{}, 1), gaps: make(map[gapScope]*dropBurst),
+			}
+		}
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -303,12 +312,14 @@ func (l *Lane) Attach(ctx context.Context, session Session) AttachResult {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	l.session, l.cancel = session, cancel
-	l.workers.Add(4)
+	l.workers.Add(3 + len(l.queues))
 	l.mu.Unlock()
 
 	regularAttached := make(chan struct{})
 	defer close(regularAttached)
-	go func() { defer l.workers.Done(); l.writeLoop(runCtx) }()
+	for _, queue := range l.queues {
+		go func() { defer l.workers.Done(); l.writeLoop(runCtx, queue) }()
+	}
 	go func() { defer l.workers.Done(); l.statsLoop(runCtx) }()
 	go func() { defer l.workers.Done(); l.subscriptionLoop(runCtx, session, regularAttached) }()
 	go func() { defer l.workers.Done(); l.mirrorLoop(runCtx) }()
@@ -360,10 +371,27 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
 		return err
 	}
+	stream, market, _ := streamOf(tr)
+	venue := t.Venue
+	if tr == TRNXTBook {
+		venue = "NXT"
+	}
+	reg := &registration{
+		tr: tr, id: frameID(tr, key, t), key: key,
+		stream: stream, market: market, venue: venue, symbol: t.Symbol,
+	}
+	match := regKey{tr, reg.id}
+	l.mu.Lock()
+	l.pending[match] = reg
+	l.mu.Unlock()
+
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
 	err := session.Subscribe(callCtx, tr, key)
 	cancel()
+	l.mu.Lock()
+	delete(l.pending, match)
 	if err != nil {
+		l.mu.Unlock()
 		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
 		uerr := session.UnsubscribeUnheld(cleanCtx, tr, key)
 		clean()
@@ -380,12 +408,6 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		}
 		return err
 	}
-	stream, market, _ := streamOf(tr)
-	venue := t.Venue
-	if tr == TRNXTBook {
-		venue = "NXT"
-	}
-	l.mu.Lock()
 	if l.evicted[id] {
 		// The shared budget demoted this slot while the wire subscribe was
 		// in flight: unwind the registration instead of recording it.
@@ -402,18 +424,14 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		l.evictedN.Add(1)
 		return errors.New("kistape: registration demoted while subscribing")
 	}
-	reg := &registration{
-		tr: tr, id: frameID(tr, key, t), key: key,
-		stream: stream, market: market, venue: venue, symbol: t.Symbol,
-	}
-	l.resyncLocked(reg, l.now().UTC(), "attach")
-	l.regs[regKey{tr, reg.id}] = reg
+	l.regs[match] = reg
 	stat := l.stats[statKey(tr, key)]
 	if stat == nil {
 		stat = &symbolStat{}
 		l.stats[statKey(tr, key)] = stat
 	}
 	stat.subscribed = true
+	l.syncRegistrationLocked(reg, l.now().UTC(), false)
 	l.mu.Unlock()
 	return nil
 }
@@ -465,7 +483,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 	}
 	for _, record := range frame.Books {
 		l.mu.Lock()
-		reg := l.regs[regKey{ev.TR, record.Symbol}]
+		reg := l.frameRegistrationLocked(regKey{ev.TR, record.Symbol})
 		l.mu.Unlock()
 		if reg == nil {
 			continue
@@ -479,7 +497,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 	}
 	for _, record := range frame.Trades {
 		l.mu.Lock()
-		reg := l.regs[regKey{ev.TR, record.Symbol}]
+		reg := l.frameRegistrationLocked(regKey{ev.TR, record.Symbol})
 		l.mu.Unlock()
 		if reg == nil {
 			continue
@@ -507,7 +525,7 @@ func (l *Lane) handleOverseas(ev ws.Event, received time.Time) {
 	}
 	for _, record := range records {
 		l.mu.Lock()
-		reg := l.regs[regKey{tr, record.RSYM}]
+		reg := l.frameRegistrationLocked(regKey{tr, record.RSYM})
 		l.mu.Unlock()
 		if reg == nil {
 			continue
@@ -550,7 +568,15 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 	if reg.id != "" {
 		// A scheduled unsubscribe or demotion can remove a registration
 		// while Handle is decoding its frame.
-		if l.regs[regKey{reg.tr, reg.id}] != reg {
+		match := regKey{reg.tr, reg.id}
+		pending := l.pending[match] == reg
+		if (l.regs[match] != reg && !pending) || l.evicted[slotID(reg.tr, reg.key)] {
+			l.mu.Unlock()
+			return
+		}
+		active := l.syncRegistrationLocked(reg, l.now().UTC(), pending)
+		// The event channel can still hold frames received before socket loss.
+		if !active && (pending || reg.disconnectedAt.IsZero() || received.After(reg.disconnectedAt)) {
 			l.mu.Unlock()
 			return
 		}
@@ -570,14 +596,15 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 		}
 	}
 	item := writeItem{reg.stream, reg.market, line}
-	if l.frames < l.cfg.Buffer {
-		l.flushGapsLocked()
-		l.queueLocked(item)
-		l.frames++
+	queue := l.queues[tapeDestination{reg.stream, reg.market}]
+	if queue.frames < l.cfg.Buffer {
+		l.flushGapsLocked(queue)
+		queue.push(item)
+		queue.frames++
 		l.mu.Unlock()
 		return
 	}
-	l.noteGapLocked(item)
+	queue.noteGap(item)
 	first := l.dropped.Add(1) == 1
 	l.mu.Unlock()
 	if first && l.cfg.Logger != nil {
@@ -596,7 +623,11 @@ func (l *Lane) Reconnected() {
 	}
 	at := l.now().UTC()
 	for _, reg := range l.regs {
-		l.resyncLocked(reg, at, "reconnect")
+		if _, ok := l.session.(subscriptionStatus); ok {
+			l.syncRegistrationLocked(reg, at, false)
+		} else {
+			l.resyncLocked(reg, at, "reconnect")
+		}
 	}
 }
 

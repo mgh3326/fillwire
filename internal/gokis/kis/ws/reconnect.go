@@ -30,6 +30,11 @@ func (c *Conn) dropTransport() {
 	c.mu.Lock()
 	transport := c.transport
 	c.transport = nil
+	if transport != nil {
+		c.disconnectedAt = c.clock.Now()
+		clear(c.active)
+		clear(c.ambiguousACKs)
+	}
 	c.mu.Unlock()
 	if transport != nil {
 		_ = transport.Close()
@@ -162,11 +167,16 @@ func (c *Conn) takePending(tr string) *pendingAck {
 }
 
 // forget removes an abandoned waiter, e.g. when its caller's context expired.
-func (c *Conn) forget(wait *pendingAck) {
+func (c *Conn) forget(wait *pendingAck, timedOut bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if i := slices.Index(c.pending, wait); i >= 0 {
 		c.pending = slices.Delete(c.pending, i, i+1)
+		// A late unkeyed ACK could match a later request on this TR.
+		// Withhold continuity evidence for the TR until a fresh socket.
+		if timedOut && c.transport != nil && c.generation == wait.generation {
+			c.ambiguousACKs[wait.tr] = true
+		}
 	}
 }
 
