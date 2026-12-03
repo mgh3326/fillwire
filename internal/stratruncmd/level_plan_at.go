@@ -1,0 +1,166 @@
+package stratruncmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/exec/e1"
+	"github.com/mgh3326/fillwire/internal/jsonx"
+	"github.com/mgh3326/fillwire/internal/netpolicy"
+)
+
+const levelChildrenPath = "/execution-intents/children"
+
+type levelPlanAT struct {
+	base, token string
+	http        *http.Client
+}
+
+func newLevelPlanAT(endpoint, token string) (*levelPlanAT, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.EscapedPath() != levelChildrenPath || !netpolicy.IsLoopbackHost(u.Hostname()) ||
+		(u.Scheme != "http" && u.Scheme != "https") || token == "" {
+		return nil, errors.New("level_plan requires a loopback E1 children URL and token")
+	}
+	u.Path = ""
+	return &levelPlanAT{u.String(), token, &http.Client{
+		Transport: directTransport(), Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
+}
+
+type levelIssueQuote struct {
+	Session    string    `json:"session"`
+	Venue      string    `json:"venue"`
+	ObservedAt time.Time `json:"observed_at"`
+	BestBid    string    `json:"best_bid"`
+	BestAsk    string    `json:"best_ask"`
+	BidDepth   int64     `json:"bid_depth"`
+}
+
+type levelIssueLeg struct {
+	Leg      string          `json:"leg"`
+	Sellable int64           `json:"sellable"`
+	Quote    levelIssueQuote `json:"quote"`
+}
+
+type levelIssueBody struct {
+	Position int64           `json:"position,omitempty"`
+	Delivery string          `json:"delivery,omitempty"`
+	Legs     []levelIssueLeg `json:"legs,omitempty"`
+}
+
+type levelIssuedIntent struct {
+	Leg        string          `json:"leg"`
+	Status     string          `json:"status"`
+	Reason     string          `json:"reason"`
+	Detail     json.RawMessage `json:"detail"`
+	ID         string          `json:"intent_id"`
+	Key        string          `json:"journal_key"`
+	Expires    time.Time       `json:"expires_at"`
+	Quantity   int64           `json:"max_quantity"`
+	Limit      int64           `json:"limit_price_krw"`
+	OrderPrice *int64          `json:"order_price"`
+}
+
+var levelIntentUUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueBody) (levelIssuedIntent, error) {
+	var out struct {
+		PlanID  int64               `json:"plan_id"`
+		Version int64               `json:"plan_version"`
+		Market  string              `json:"market"`
+		Symbol  string              `json:"symbol"`
+		Side    string              `json:"side"`
+		Intents []levelIssuedIntent `json:"intents"`
+	}
+	path := fmt.Sprintf("/execution-intents/level-plans/%d/versions/%d/intents", row.PlanID, row.PlanVersion)
+	confirm := fmt.Sprintf("lp:%d:%d", row.PlanID, row.PlanVersion)
+	data, err := a.post(ctx, path, confirm, body)
+	if err != nil {
+		return levelIssuedIntent{}, err
+	}
+	if jsonx.DecodeStrict(data, &out) != nil || len(out.Intents) != 1 || out.PlanID != row.PlanID ||
+		out.Version != row.PlanVersion || out.Market != levelPlansMarket || out.Symbol != row.Symbol || out.Side != row.Side {
+		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
+	}
+	intent := out.Intents[0]
+	leg := ""
+	if len(body.Legs) == 1 {
+		leg = body.Legs[0].Leg
+	}
+	if intent.Leg != leg {
+		return levelIssuedIntent{}, errors.New("level_plan issuance leg mismatch")
+	}
+	if intent.Status == "refused" && intent.Reason != "" {
+		return intent, nil
+	}
+	if (intent.Status != "issued" && intent.Status != "existing") || intent.Reason != "" ||
+		!levelIntentUUID.MatchString(intent.ID) || intent.Key != "lps:"+intent.ID ||
+		intent.Expires.IsZero() || intent.Quantity <= 0 || intent.Limit <= 0 {
+		return levelIssuedIntent{}, errors.New("invalid level_plan intent")
+	}
+	return intent, nil
+}
+
+func (a *levelPlanAT) submit(ctx context.Context, in levelIssuedIntent, price int64) error {
+	body := struct {
+		Action   string `json:"action"`
+		IntentID string `json:"intent_id"`
+		Key      string `json:"idempotency_key"`
+		Quantity int64  `json:"quantity"`
+		Price    int64  `json:"limit_price_krw"`
+	}{"submit", in.ID, in.Key, in.Quantity, price}
+	data, err := a.post(ctx, levelChildrenPath, in.Key, body)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Status             string `json:"status"`
+		OutcomeNotRecorded bool   `json:"outcome_not_recorded"`
+	}
+	if json.Unmarshal(data, &out) != nil || out.Status == "" || out.OutcomeNotRecorded {
+		return errors.New("unconfirmed E1 child outcome")
+	}
+	if out.Status != "accepted" {
+		return fmt.Errorf("E1 child status %q", out.Status)
+	}
+	return nil
+}
+
+func (a *levelPlanAT) post(ctx context.Context, path, confirm string, body any) ([]byte, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, errors.New("invalid E1 request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(e1.DefaultTokenHeader, a.token)
+	req.Header.Set(e1.ConfirmHeader, confirm)
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return nil, errors.New("E1 POST failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("E1 POST returned HTTP %d", resp.StatusCode)
+	}
+	const max = 1 << 20
+	data, err = io.ReadAll(io.LimitReader(resp.Body, max+1))
+	if err != nil || len(data) > max {
+		return nil, errors.New("unreadable or oversized E1 response")
+	}
+	return data, nil
+}

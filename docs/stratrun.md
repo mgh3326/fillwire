@@ -182,3 +182,33 @@ An operator must reconcile the terminal orders and arrange any residual
 exit through a separate gateway-approved action. Keep the original journal
 as the record of the unsettled plan. Live requires `-allow-live` and a
 compatible live route and mandate.
+
+## Level plan v3 strategy
+
+`stratrun -strategy level_plan` reads the current KR batch of AT
+`/trading/api/level-plans/v2` through `-level-plans-url` and
+`-registry-token-env`. It evaluates stored, active KRX regular-session mock
+plans against the order book. An entry uses the best ask. A reduction uses the
+best bid and requires the plan's minimum best-bid depth at the target. Quotes
+must satisfy the plan's venue, session and freshness rules. `-max-age` can
+tighten the plan's freshness limit.
+
+Shadow is the default. It writes a JSON decision for the first matching quote
+per plan version, leg and KST session day. Shadow uses Redis or accepts KIS
+book JSONL for replay. Both issuance and child submission are disabled in
+shadow because the AT issuer can cancel an existing working order.
+
+Confirmed mock execution additionally requires `-mode mock -confirm`, a Redis
+feed, a loopback `-gateway-url` ending in `/execution-intents/children`,
+`-gateway-token-env`, and an existing `-journal-dir` shared by all runners
+that use the same gateway. At the first eligible entry quote in a session, the
+runner asks AT to issue the v3 intent for the current version. A still-active
+plan can issue again on an eligible quote the next session. AT controls the
+session calendar, plan supersession, remaining quantity and expiry. The runner
+submits at the issued limit with the issued `lps:<intent_id>` key. It records
+the attempt before the POST and retains the marker after an uncertain response
+or restart. Reconcile uncertain requests through the AT journal.
+
+Confirmed mock execution reports `sellable_unproven` for reduce triggers
+until broker-confirmed mock position and sellable quantities are available to
+the runner. Reduce triggers are visible in shadow.
