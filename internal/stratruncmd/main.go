@@ -22,19 +22,20 @@ type options struct {
 	gateway, gatewayTokenEnv, mandate, journal                  string
 	maxAge, plansRefresh                                        time.Duration
 	accountLimit                                                int64
-	allowLive                                                   bool
+	allowLive, confirm                                          bool
 }
 
 func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.Writer) int {
 	var opts options
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout or level")
+	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout, level or level_plan")
 	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=kr is added)")
 	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")
 	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
 	fs.Int64Var(&opts.accountLimit, "account-limit-krw", 0, "total entry notional in won across level plans; 0 means no limit")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
+	fs.BoolVar(&opts.confirm, "confirm", false, "enable level_plan E1 writes in mock mode")
 	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (no compatible E1 live contract yet)")
 	fs.StringVar(&opts.qty, "qty", "1", "desired quantity for the sample trend-breakout strategy")
 	fs.StringVar(&opts.redisURL, "redis", "", "read KIS market-tap/bookfeed Redis Streams instead of JSONL stdin")
@@ -61,6 +62,22 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		return 2
 	}
 	switch opts.strategy {
+	case "level_plan":
+		modeSet, maxAgeSet := false, false
+		fs.Visit(func(f *flag.Flag) {
+			modeSet = modeSet || f.Name == "mode"
+			maxAgeSet = maxAgeSet || f.Name == "max-age"
+		})
+		if !modeSet {
+			opts.mode = "shadow"
+		}
+		if !maxAgeSet {
+			opts.maxAge = 3 * time.Second
+		}
+		if err := runLevelPlan(ctx, opts, input, output, stderr); err != nil && !errors.Is(err, context.Canceled) {
+			return fail(err)
+		}
+		return 0
 	case "level":
 		maxAgeSet := false
 		fs.Visit(func(f *flag.Flag) { maxAgeSet = maxAgeSet || f.Name == "max-age" })

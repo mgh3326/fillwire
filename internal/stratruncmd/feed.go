@@ -44,6 +44,7 @@ type feedEvent struct {
 	reset        *feedReset
 	bookReceived time.Time
 	bookEmpty    bool
+	bookBidDepth int64
 }
 
 type feedReset struct {
@@ -110,6 +111,7 @@ func decodeKISBook(values map[string]any) (feedEvent, error) {
 	event, err := checkedBook(i, snapshot.At(), strconv.FormatInt(snapshot.Bids[0].Price, 10),
 		strconv.FormatInt(snapshot.Asks[0].Price, 10))
 	event.bookReceived = snapshot.Received
+	event.bookBidDepth = snapshot.Bids[0].Qty
 	event.bookEmpty = snapshot.Asks[0].Qty == 0 || snapshot.Bids[0].Qty == 0
 	return event, err
 }
