@@ -138,10 +138,10 @@ func (c *Conn) applyAck(message ackMessage) error {
 			c.mu.Lock()
 			if c.transport != nil && c.generation == waiter.generation {
 				pair := subscription{waiter.tr, waiter.key}
-				if verdict == nil && slices.Contains(c.subs, pair) {
-					c.active[pair] = true
-				} else {
-					delete(c.active, pair)
+				proof := c.proofs[pair]
+				if verdict == nil && !c.ambiguousACKs[tr] && proof.ackedAt.IsZero() && slices.Contains(c.subs, pair) {
+					proof.ackedAt = c.clock.Now()
+					c.proofs[pair] = proof
 				}
 			}
 			c.mu.Unlock()

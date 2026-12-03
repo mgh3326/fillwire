@@ -31,8 +31,12 @@ func (c *Conn) dropTransport() {
 	transport := c.transport
 	c.transport = nil
 	if transport != nil {
-		c.disconnectedAt = c.clock.Now()
-		clear(c.active)
+		at := c.clock.Now()
+		for pair, proof := range c.proofs {
+			if !proof.ackedAt.IsZero() {
+				c.proofs[pair] = subscriptionProof{lostAt: at}
+			}
+		}
 		clear(c.ambiguousACKs)
 	}
 	c.mu.Unlock()

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -171,9 +173,10 @@ func TestContinuityHeartbeatCadenceAndWriterStall(t *testing.T) {
 
 type continuitySession struct {
 	fakeSession
-	disconnectedAt time.Time
-	inactive       map[string]bool
-	onSubscribe    func(tr, key string)
+	mu          sync.Mutex
+	defaultACK  time.Time
+	status      map[string][2]time.Time // ACK and loss
+	onSubscribe func(tr, key string)
 }
 
 func (s *continuitySession) Subscribe(ctx context.Context, tr, key string) error {
@@ -186,8 +189,22 @@ func (s *continuitySession) Subscribe(ctx context.Context, tr, key string) error
 	return nil
 }
 
-func (s *continuitySession) SubscriptionStatus(_, key string) (time.Time, bool) {
-	return s.disconnectedAt, !s.inactive[key]
+func (s *continuitySession) SubscriptionStatus(_, key string) (time.Time, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if proof, ok := s.status[key]; ok {
+		return proof[0], proof[1]
+	}
+	return s.defaultACK, time.Time{}
+}
+
+func (s *continuitySession) setStatus(key string, ackedAt, lostAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status == nil {
+		s.status = make(map[string][2]time.Time)
+	}
+	s.status[key] = [2]time.Time{ackedAt, lostAt}
 }
 
 func TestContinuityHeartbeatRequiresLiveSubscription(t *testing.T) {
@@ -197,17 +214,18 @@ func TestContinuityHeartbeatRequiresLiveSubscription(t *testing.T) {
 		targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"},
 			{Market: MarketKR, Venue: "KRX", Symbol: "000660"}}
 		lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), now)
-		session := &continuitySession{}
+		session := &continuitySession{defaultACK: day1}
 		lane.Attach(context.Background(), session)
 		defer lane.Close()
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
-		session.disconnectedAt = now()
-		session.inactive = map[string]bool{"005930": true, "000660": true}
+		lostAt := now()
+		session.setStatus("005930", time.Time{}, lostAt)
+		session.setStatus("000660", time.Time{}, lostAt)
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		restoredAt := now()
-		delete(session.inactive, "005930")
+		session.setStatus("005930", restoredAt, lostAt)
 		lane.Reconnected()
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
@@ -216,10 +234,10 @@ func TestContinuityHeartbeatRequiresLiveSubscription(t *testing.T) {
 		disconnects := map[string]bool{}
 		restored := false
 		for _, row := range lines {
-			if row.Kind == "resync" && row.Reason == "disconnect" && row.ReceivedAt.Equal(session.disconnectedAt) {
+			if row.Kind == "resync" && row.Reason == "disconnect" && row.ReceivedAt.Equal(lostAt) {
 				disconnects[row.Symbol] = true
 			}
-			if row.Kind == "heartbeat" && row.ReceivedAt.After(session.disconnectedAt) {
+			if row.Kind == "heartbeat" && row.ReceivedAt.After(lostAt) {
 				if row.ReceivedAt.Before(restoredAt) || row.Symbol != "005930" {
 					t.Fatalf("heartbeat without live subscription: %+v", row)
 				}
@@ -235,7 +253,7 @@ func TestContinuityHeartbeatRequiresLiveSubscription(t *testing.T) {
 func TestContinuityCapturesFirstAcknowledgedFrame(t *testing.T) {
 	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
 	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return day1 })
-	session := &continuitySession{onSubscribe: func(tr, key string) {
+	session := &continuitySession{defaultACK: day1, onSubscribe: func(tr, key string) {
 		if tr == TRKRBook {
 			// Model the reader dispatching immediately after the wire ACK,
 			// ahead of the goroutine returning from Subscribe.
@@ -315,7 +333,7 @@ func TestContinuityHeartbeatDoesNotSplitFullQueueBurst(t *testing.T) {
 	}
 }
 
-func TestContinuityLateDropStaysInReceiptDayAfterHeartbeatRoll(t *testing.T) {
+func TestContinuityLateDropRemainsVisibleAcrossPartitionRoll(t *testing.T) {
 	before := day2.Truncate(24 * time.Hour).Add(-time.Second)
 	after := before.Add(2 * time.Second)
 	now := before
@@ -360,19 +378,144 @@ func TestContinuityLateDropStaysInReceiptDayAfterHeartbeatRoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(rows) != 4 {
-		t.Fatalf("receipt-day rows = %d, want attach, two books, and gap", len(rows))
+	if len(rows) != 2 {
+		t.Fatalf("prior partition rows = %d, want attach and book", len(rows))
 	}
-	var gap recordLine
-	if err := json.Unmarshal([]byte(rows[3]), &gap); err != nil {
-		t.Fatal(err)
-	}
-	if gap.Kind != "gap" || gap.DroppedRows != 1 || gap.FirstDroppedReceiptNS == nil ||
-		*gap.FirstDroppedReceiptNS != droppedAt.UnixNano() {
-		t.Fatalf("receipt-day gap = %+v", gap)
+	var attach recordLine
+	if err := json.Unmarshal([]byte(rows[0]), &attach); err != nil || attach.Reason != "attach" {
+		t.Fatalf("prior attach = %+v; error = %v", attach, err)
 	}
 	today := readDayFile(t, dir, StreamBook, after.Format(time.DateOnly), MarketKR)
-	if len(today) != 1 || today[0].Kind != "heartbeat" {
-		t.Fatalf("next-day rows = %+v", today)
+	if len(today) != 3 || today[0].Kind != "heartbeat" || today[1].Kind != "book" {
+		t.Fatalf("next-day partition rows = %+v", today)
+	}
+	gap := today[2]
+	if gap.Kind != "gap" || gap.DroppedRows != 1 || gap.FirstDroppedReceiptNS == nil ||
+		*gap.FirstDroppedReceiptNS != droppedAt.UnixNano() || !gap.ReceivedAt.Equal(droppedAt) {
+		t.Fatalf("prior-day gap in next partition = %+v", gap)
+	}
+}
+
+func TestContinuityAnUnprovenInstalledSubscriptionKeepsFrames(t *testing.T) {
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return day1 })
+	session := &continuitySession{defaultACK: day1}
+	lane.Attach(context.Background(), session)
+	session.setStatus("005930", time.Time{}, time.Time{})
+	lane.Handle(ws.Event{TR: TRKRBook, Raw: krBookFrame(t, "005930", "093015"), ReceivedAt: day1})
+	lane.Close()
+	lines := readDayFile(t, dir, StreamBook, day1.Format(time.DateOnly), MarketKR)
+	if len(lines) != 2 || lines[1].Kind != "book" {
+		t.Fatalf("unproven subscription rows = %+v", lines)
+	}
+}
+
+func TestContinuityMidnightFrameFollowsWireACKBoundary(t *testing.T) {
+	before := day2.Truncate(24 * time.Hour).Add(-2 * time.Second)
+	after := before.Add(3 * time.Second)
+	var dispatched atomic.Bool
+	now := func() time.Time {
+		if dispatched.Load() {
+			return after
+		}
+		return before
+	}
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), now)
+	ack := before.Add(time.Second)
+	received := ack.Add(time.Nanosecond)
+	session := &continuitySession{defaultACK: ack, onSubscribe: func(tr, key string) {
+		if tr == TRKRBook {
+			dispatched.Store(true)
+			lane.Handle(ws.Event{TR: tr, Raw: krBookFrame(t, key, "235959"), ReceivedAt: received})
+		}
+	}}
+	// The writer's wall-clock ticker does not run within this fake interval.
+	lane.Attach(context.Background(), session)
+	lane.Close()
+	rows := readDayFile(t, dir, StreamBook, before.Format(time.DateOnly), MarketKR)
+	if len(rows) != 2 || rows[0].Reason != "attach" || !rows[0].ReceivedAt.Equal(ack) ||
+		rows[1].Kind != "book" || !rows[1].ReceivedAt.Equal(received) {
+		t.Fatalf("midnight rows = %+v", rows)
+	}
+}
+
+func TestContinuityResyncDoesNotSplitUnrelatedFullQueueBurst(t *testing.T) {
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return day1 })
+	lane.cfg.Buffer = 1
+	krx := &registration{tr: TRKRBook, id: "005930", key: "005930",
+		stream: StreamBook, market: MarketKR, venue: "KRX", symbol: "005930"}
+	nxt := &registration{tr: TRNXTBook, id: "005930", key: "005930",
+		stream: StreamBook, market: MarketKR, venue: "NXT", symbol: "005930"}
+	lane.regs[regKey{krx.tr, krx.id}] = krx
+	frame := krBookFrame(t, krx.symbol, "093015")
+	for i := range 3 {
+		if i == 2 {
+			lane.resyncLocked(nxt, day1, "attach")
+		}
+		lane.Handle(ws.Event{TR: krx.tr, Raw: frame, ReceivedAt: day1.Add(time.Duration(i))})
+	}
+	lane.drain(lane.queues[tapeDestination{StreamBook, MarketKR}])
+	lines := readDayFile(t, dir, StreamBook, day1.Format(time.DateOnly), MarketKR)
+	var drops []uint64
+	for _, row := range lines {
+		if row.Kind == "gap" {
+			drops = append(drops, row.DroppedRows)
+		}
+	}
+	if !reflect.DeepEqual(drops, []uint64{2}) {
+		t.Fatalf("gap counts = %v, want [2]", drops)
+	}
+}
+
+func TestContinuityBoundsQueuedResyncsDuringWriteFailure(t *testing.T) {
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, _, _ := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return day1 })
+	reg := &registration{tr: TRKRBook, id: "005930", key: "005930",
+		stream: StreamBook, market: MarketKR, venue: "KRX", symbol: "005930"}
+	queue := lane.queues[tapeDestination{StreamBook, MarketKR}]
+	lane.resyncLocked(reg, day1, "attach")
+	for i := range 1000 {
+		at := day1.Add(time.Duration(i+1) * time.Second)
+		lane.resyncLocked(reg, at, "disconnect")
+		lane.resyncLocked(reg, at, "reconnect")
+	}
+	if queue.items.Len() != 2 {
+		t.Fatalf("queued boundaries = %d, want 2", queue.items.Len())
+	}
+	first, _ := lane.nextWrite(queue)
+	last, _ := lane.nextWrite(queue)
+	if first.line.Reason != "attach" || last.line.Reason != "reconnect" ||
+		!last.line.ReceivedAt.Equal(day1.Add(1000*time.Second)) {
+		t.Fatalf("boundaries = %+v, %+v", first, last)
+	}
+}
+
+func TestContinuityLateRowsDoNotOpenClosedArchive(t *testing.T) {
+	before := day2.Truncate(24 * time.Hour).Add(-time.Second)
+	after := before.Add(2 * time.Second)
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, _, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return after })
+	day := after.Format(time.DateOnly)
+	archive := filepath.Join(dir, StreamBook, before.Format(time.DateOnly), MarketKR+".jsonl.gz")
+	if err := os.MkdirAll(filepath.Dir(archive), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archive, []byte("unreadable gzip fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []recordLine{
+		{Kind: "heartbeat", ReceivedAt: after},
+		{Kind: "gap", ReceivedAt: before},
+		{Kind: "heartbeat", ReceivedAt: after.Add(time.Second)},
+	} {
+		if !lane.writeOne(writeItem{StreamBook, MarketKR, row}) {
+			t.Fatalf("live append failed at %s: %+v", day, row)
+		}
+	}
+	rows := readDayFile(t, dir, StreamBook, day, MarketKR)
+	if len(rows) != 3 || rows[1].Kind != "gap" || !rows[1].ReceivedAt.Equal(before) {
+		t.Fatalf("live rows = %+v", rows)
 	}
 }

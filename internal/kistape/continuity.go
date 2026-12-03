@@ -3,7 +3,6 @@ package kistape
 import (
 	"container/list"
 	"context"
-	"maps"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -16,15 +15,16 @@ type tapeDestination struct{ stream, market string }
 // Each destination retries independently. Lane.mu orders producers with the
 // destination writer and bounds the queued frames separately from markers.
 type writeQueue struct {
-	dest   tapeDestination
-	items  list.List
-	frames int
-	work   chan struct{}
-	gaps   map[gapScope]*dropBurst
+	dest       tapeDestination
+	items      list.List
+	frames     int
+	work       chan struct{}
+	gaps       map[string]*dropBurst
+	boundaries map[regKey][]*writeItem
 }
 
 type subscriptionStatus interface {
-	SubscriptionStatus(tr, key string) (disconnectedAt time.Time, active bool)
+	SubscriptionStatus(tr, key string) (ackedAt, lostAt time.Time)
 }
 
 func (l *Lane) frameRegistrationLocked(key regKey) *registration {
@@ -36,39 +36,35 @@ func (l *Lane) frameRegistrationLocked(key regKey) *registration {
 
 func (l *Lane) syncRegistrationLocked(reg *registration, at time.Time, pending bool) bool {
 	status, observable := l.session.(subscriptionStatus)
-	disconnectedAt, active := time.Time{}, !pending
+	var ackedAt, lostAt time.Time
 	if observable {
-		disconnectedAt, active = status.SubscriptionStatus(reg.tr, reg.key)
+		ackedAt, lostAt = status.SubscriptionStatus(reg.tr, reg.key)
 	}
 	if !reg.started {
-		// Subscribe may still be returning from the ACK when the reader
-		// dispatches the first frame. The wire status already confirms it.
-		if pending && !active {
+		if pending && ackedAt.IsZero() {
 			return false
 		}
-		l.resyncLocked(reg, at, "attach")
+		attachedAt := at
+		if !ackedAt.IsZero() {
+			attachedAt = ackedAt
+			if reg.since.After(attachedAt) {
+				attachedAt = reg.since
+			}
+		}
+		l.resyncLocked(reg, attachedAt.UTC(), "attach")
 		reg.started = true
-		reg.online = active
-		reg.disconnectedAt = disconnectedAt
-		return active
+		reg.ackedAt, reg.lostAt = ackedAt, lostAt
+		return !observable || !ackedAt.IsZero()
 	}
-	if disconnectedAt.After(reg.disconnectedAt) {
-		l.resyncLocked(reg, disconnectedAt.UTC(), "disconnect")
-		reg.disconnectedAt = disconnectedAt
-		reg.online = false
+	if lostAt.After(reg.lostAt) {
+		l.resyncLocked(reg, lostAt.UTC(), "disconnect")
+		reg.lostAt = lostAt
 	}
-	if active && !reg.online {
-		l.resyncLocked(reg, at, "reconnect")
+	if !ackedAt.IsZero() && !ackedAt.Equal(reg.ackedAt) {
+		l.resyncLocked(reg, ackedAt.UTC(), "reconnect")
+		reg.ackedAt = ackedAt
 	}
-	reg.online = active
-	return active
-}
-
-// A daily partition must carry the gaps for its own receipt times, even
-// when a burst is flushed after UTC midnight.
-type gapScope struct {
-	venue string
-	day   time.Time
+	return !observable || !ackedAt.IsZero()
 }
 
 type dropBurst struct {
@@ -79,7 +75,7 @@ type dropBurst struct {
 
 func (q *writeQueue) noteGap(item writeItem) {
 	at := item.line.ReceivedAt
-	scope := gapScope{item.line.Venue, at.UTC().Truncate(24 * time.Hour)}
+	scope := item.line.Venue
 	burst := q.gaps[scope]
 	if burst == nil {
 		burst = &dropBurst{first: at, last: at, symbols: make(map[string]struct{})}
@@ -100,13 +96,7 @@ func (q *writeQueue) noteGap(item writeItem) {
 }
 
 func (l *Lane) flushGapsLocked(q *writeQueue) {
-	// Flush older days first so a single burst straddling midnight
-	// cannot roll the writer forward before its earlier gap is recorded.
-	scopes := slices.SortedFunc(maps.Keys(q.gaps), func(a, b gapScope) int {
-		return a.day.Compare(b.day)
-	})
-	for _, scope := range scopes {
-		burst := q.gaps[scope]
+	for venue, burst := range q.gaps {
 		var symbols []string
 		for symbol := range burst.symbols {
 			symbols = append(symbols, symbol)
@@ -115,27 +105,40 @@ func (l *Lane) flushGapsLocked(q *writeQueue) {
 		first, last := burst.first.UnixNano(), burst.last.UnixNano()
 		q.push(writeItem{q.dest.stream, q.dest.market, recordLine{
 			Kind: "gap", ReceivedAt: burst.last.UTC(), Session: l.cfg.Session,
-			Market: q.dest.market, Venue: scope.venue, Reason: "queue_drop",
+			Market: q.dest.market, Venue: venue, Reason: "queue_drop",
 			Symbols: symbols, FirstDroppedReceiptNS: &first, LastDroppedReceiptNS: &last,
 			DroppedRows: burst.count,
-		}})
-		delete(q.gaps, scope)
+		}}, nil)
+		delete(q.gaps, venue)
 	}
 }
 
 func (l *Lane) resyncLocked(reg *registration, at time.Time, reason string) {
 	q := l.queues[tapeDestination{reg.stream, reg.market}]
-	l.flushGapsLocked(q)
-	q.push(writeItem{reg.stream, reg.market, recordLine{
+	item := writeItem{reg.stream, reg.market, recordLine{
 		Kind: "resync", ReceivedAt: at, Session: l.cfg.Session,
 		Market: reg.market, Venue: reg.venue, Symbol: reg.symbol, Reason: reason,
-	}})
+	}}
+	// Keep the first unwritten boundary and the latest following boundary.
+	key := regKey{reg.tr, reg.key}
+	pending := q.boundaries[key]
+	if len(pending) == 2 {
+		pending[1].line = item.line
+		return
+	}
+	q.boundaries[key] = append(pending, q.push(item, &key))
+}
+
+type queuedWrite struct {
+	item     *writeItem
+	boundary *regKey
 }
 
 // Markers bypass frame capacity but share FIFO ordering with frames.
-func (q *writeQueue) push(item writeItem) {
-	q.items.PushBack(item)
+func (q *writeQueue) push(item writeItem, boundary *regKey) *writeItem {
+	q.items.PushBack(queuedWrite{&item, boundary})
 	q.signal()
+	return &item
 }
 
 func (q *writeQueue) signal() {
@@ -155,7 +158,17 @@ func (l *Lane) nextWrite(q *writeQueue) (writeItem, bool) {
 	if front == nil {
 		return writeItem{}, false
 	}
-	item := q.items.Remove(front).(writeItem)
+	queued := q.items.Remove(front).(queuedWrite)
+	if queued.boundary != nil {
+		key := *queued.boundary
+		pending := q.boundaries[key]
+		if len(pending) == 1 {
+			delete(q.boundaries, key)
+		} else {
+			q.boundaries[key] = pending[1:]
+		}
+	}
+	item := *queued.item
 	switch item.line.Kind {
 	case "book", "trade", "frame_error":
 		q.frames--
@@ -189,7 +202,7 @@ func (l *Lane) queueHeartbeats(q *writeQueue) int {
 			last := reg.lastBook.UTC()
 			line.LastBookReceiptAt = &last
 		}
-		q.push(writeItem{reg.stream, reg.market, line})
+		q.push(writeItem{reg.stream, reg.market, line}, nil)
 		count++
 	}
 	return count
@@ -262,6 +275,7 @@ func (l *Lane) dropUnwritten(q *writeQueue, count uint64) {
 	q.items.Init()
 	q.frames = 0
 	clear(q.gaps)
+	clear(q.boundaries)
 	l.mu.Unlock()
 	l.dropped.Add(count)
 	l.log().Warn("KIS 기록 종료 중 쓰지 못한 라인을 버립니다", "dropped", count)

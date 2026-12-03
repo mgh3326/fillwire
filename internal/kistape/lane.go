@@ -147,17 +147,18 @@ type regKey struct {
 // frame-match key: the issue code for domestic streams, the RSYM realtime
 // symbol (D+venue+symbol) for overseas.
 type registration struct {
-	tr             string
-	id             string
-	key            string
-	stream         string
-	market         string
-	venue          string
-	symbol         string    // output symbol: KR code or DB dot form
-	lastBook       time.Time // guarded by Lane.mu
-	disconnectedAt time.Time
-	started        bool
-	online         bool
+	tr       string
+	id       string
+	key      string
+	stream   string
+	market   string
+	venue    string
+	symbol   string    // output symbol: KR code or DB dot form
+	lastBook time.Time // guarded by Lane.mu
+	since    time.Time
+	ackedAt  time.Time
+	lostAt   time.Time
+	started  bool
 }
 
 // writeItem is one outbound JSONL line plus its destination.
@@ -279,7 +280,7 @@ func New(cfg Config) (*Lane, error) {
 			dest := tapeDestination{stream, market}
 			l.queues[dest] = &writeQueue{
 				dest: dest,
-				work: make(chan struct{}, 1), gaps: make(map[gapScope]*dropBurst),
+				work: make(chan struct{}, 1), gaps: make(map[string]*dropBurst), boundaries: make(map[regKey][]*writeItem),
 			}
 		}
 	}
@@ -382,6 +383,7 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	}
 	match := regKey{tr, reg.id}
 	l.mu.Lock()
+	reg.since = l.now()
 	l.pending[match] = reg
 	l.mu.Unlock()
 
@@ -574,9 +576,7 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 			l.mu.Unlock()
 			return
 		}
-		active := l.syncRegistrationLocked(reg, l.now().UTC(), pending)
-		// The event channel can still hold frames received before socket loss.
-		if !active && (pending || reg.disconnectedAt.IsZero() || received.After(reg.disconnectedAt)) {
+		if !l.syncRegistrationLocked(reg, l.now().UTC(), pending) && pending {
 			l.mu.Unlock()
 			return
 		}
@@ -599,7 +599,7 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 	queue := l.queues[tapeDestination{reg.stream, reg.market}]
 	if queue.frames < l.cfg.Buffer {
 		l.flushGapsLocked(queue)
-		queue.push(item)
+		queue.push(item, nil)
 		queue.frames++
 		l.mu.Unlock()
 		return
@@ -829,7 +829,7 @@ func (l *Lane) mirrorOne(item writeItem) {
 }
 
 func (l *Lane) writeOne(item writeItem) bool {
-	if err := l.cfg.Sink.AppendReceiptDay(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
+	if err := l.cfg.Sink.Append(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
 		l.log().Warn("KIS 기록 쓰기 실패", "stream", item.stream, "market", item.market, "reason", err.Error())
 		return false
 	}

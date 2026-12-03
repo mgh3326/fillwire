@@ -326,13 +326,13 @@ func (s *kisSession) wait(ctx context.Context) error {
 	}
 }
 
-func (s *kisSession) SubscriptionStatus(tr, key string) (time.Time, bool) {
+func (s *kisSession) SubscriptionStatus(tr, key string) (time.Time, time.Time) {
 	if conn, ok := s.Session.(interface {
-		SubscriptionStatus(string, string) (time.Time, bool)
+		SubscriptionStatus(string, string) (time.Time, time.Time)
 	}); ok {
 		return conn.SubscriptionStatus(tr, key)
 	}
-	return time.Time{}, false
+	return time.Time{}, time.Time{}
 }
 
 func (s *kisSession) Subscribe(ctx context.Context, tr, key string) error {

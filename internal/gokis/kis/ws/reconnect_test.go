@@ -214,9 +214,9 @@ func TestSubscriptionStatusTracksAcknowledgedRestores(t *testing.T) {
 		if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, symbol); err != nil {
 			t.Fatal(err)
 		}
-		lost, active := conn.SubscriptionStatus(ws.TRQuotePrice, symbol)
-		if !lost.IsZero() || !active {
-			t.Fatalf("initial status for %s = %v, %v", symbol, lost, active)
+		acked, lost := conn.SubscriptionStatus(ws.TRQuotePrice, symbol)
+		if !lost.IsZero() || acked.IsZero() {
+			t.Fatalf("initial status for %s = %v, %v", symbol, lost, acked)
 		}
 	}
 	// Hold the first restoration ACK until the test has observed socket
@@ -229,15 +229,62 @@ func TestSubscriptionStatusTracksAcknowledgedRestores(t *testing.T) {
 	server.conn(t, 0).drop()
 	restored := server.conn(t, 1)
 	waitFor(t, func() bool { return len(restored.written()) == 1 })
-	lost, active := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
-	if lost.IsZero() || active {
-		t.Fatalf("status before restore ACK = %v, %v", lost, active)
+	acked, lost := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
+	if lost.IsZero() || !acked.IsZero() {
+		t.Fatalf("status before restore ACK = %v, %v", lost, acked)
 	}
 	restored.push(okAck(ws.TRQuotePrice, ""))
 	waitFor(t, func() bool { return len(hook.snapshot()) > 0 })
 	for symbol, want := range map[string]bool{"005930": true, "000660": false} {
-		if lastLoss, active := conn.SubscriptionStatus(ws.TRQuotePrice, symbol); !lastLoss.Equal(lost) || active != want {
-			t.Fatalf("restored status for %s = %v, %v; want %v, %v", symbol, lastLoss, active, lost, want)
+		if acked, lastLoss := conn.SubscriptionStatus(ws.TRQuotePrice, symbol); !lastLoss.Equal(lost) || (!acked.IsZero()) != want {
+			t.Fatalf("restored status for %s = %v, %v; want %v, %v", symbol, lastLoss, !acked.IsZero(), lost, want)
 		}
+	}
+}
+
+func TestSubscriptionStatusPreservesConfirmedPairAfterUnrelatedTimeout(t *testing.T) {
+	server := newServer()
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server})
+	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, "005930"); err != nil {
+		t.Fatal(err)
+	}
+	acked, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
+	if acked.IsZero() {
+		t.Fatal("first pair has no ACK proof")
+	}
+	// Cancel from inside the transport write, which proves the request
+	// reached the wire and leaves an unkeyed ACK outstanding.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.setReply(func(_ *fakeTransport, _ wireRequest, _ []byte) { cancel() })
+	if err := conn.Subscribe(ctx, ws.TRQuotePrice, "000660"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("request = %v, want cancellation while awaiting ACK", err)
+	}
+	if got, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "005930"); !got.Equal(acked) {
+		t.Fatalf("ACK proof of confirmed pair = %v, want %v", got, acked)
+	}
+	if got, _ := conn.SubscriptionStatus(ws.TRQuotePrice, "000660"); !got.IsZero() {
+		t.Fatalf("unconfirmed pair has ACK proof %v", got)
+	}
+}
+
+func TestSubscriptionStatusRetainsFirstLossBeforeRestoreACK(t *testing.T) {
+	server := newServer()
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server, Clock: &testClock{}})
+	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, "005930"); err != nil {
+		t.Fatal(err)
+	}
+	server.setReply(func(_ *fakeTransport, _ wireRequest, _ []byte) {})
+	server.conn(t, 0).drop()
+	second := server.conn(t, 1)
+	waitFor(t, func() bool { return len(second.written()) == 1 })
+	acked, firstLoss := conn.SubscriptionStatus(ws.TRQuotePrice, "005930")
+	if !acked.IsZero() || firstLoss.IsZero() {
+		t.Fatalf("first loss status = %v, %v", acked, firstLoss)
+	}
+	second.drop()
+	server.conn(t, 2)
+	if acked, lost := conn.SubscriptionStatus(ws.TRQuotePrice, "005930"); !acked.IsZero() || !lost.Equal(firstLoss) {
+		t.Fatalf("second loss status = %v, %v; want first loss %v", acked, lost, firstLoss)
 	}
 }

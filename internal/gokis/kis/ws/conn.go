@@ -107,6 +107,11 @@ type Stats struct {
 // reconnect restores the same order.
 type subscription struct{ tr, key string }
 
+type subscriptionProof struct {
+	ackedAt time.Time
+	lostAt  time.Time
+}
+
 // pendingAck is one outstanding request waiting for its ACK.
 type pendingAck struct {
 	tr, key, trType string
@@ -132,18 +137,17 @@ type Conn struct {
 
 	writeMu sync.Mutex
 
-	mu             sync.Mutex
-	transport      Transport
-	key            string
-	generation     int
-	disconnectedAt time.Time
-	active         map[subscription]bool
-	ambiguousACKs  map[string]bool
-	subs           []subscription
-	material       map[string]aesMaterial
-	pending        []*pendingAck
-	closed         bool
-	stats          Stats
+	mu            sync.Mutex
+	transport     Transport
+	key           string
+	generation    int
+	proofs        map[subscription]subscriptionProof
+	ambiguousACKs map[string]bool
+	subs          []subscription
+	material      map[string]aesMaterial
+	pending       []*pendingAck
+	closed        bool
+	stats         Stats
 	// reissuedFor is the rejection code the current approval key was already
 	// reissued for. It is cleared by the next accepted request, so a rejection
 	// after a healthy spell is treated as new rather than as a repeat.
@@ -205,7 +209,7 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		transport:     transport,
 		key:           key,
 		material:      map[string]aesMaterial{},
-		active:        map[subscription]bool{},
+		proofs:        map[subscription]subscriptionProof{},
 		ambiguousACKs: map[string]bool{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
@@ -228,12 +232,16 @@ func (c *Conn) Stats() Stats {
 	return c.stats
 }
 
-// SubscriptionStatus reports the last transport loss and whether this pair
-// has been acknowledged on the current socket.
-func (c *Conn) SubscriptionStatus(tr, key string) (time.Time, bool) {
+// SubscriptionStatus returns the current ACK time and the last loss of an
+// acknowledged subscription. A zero ACK time means continuity is unproven.
+func (c *Conn) SubscriptionStatus(tr, key string) (ackedAt, lostAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.disconnectedAt, !c.closed && c.transport != nil && !c.ambiguousACKs[tr] && c.active[subscription{tr, key}]
+	proof := c.proofs[subscription{tr, key}]
+	if c.closed {
+		return time.Time{}, proof.lostAt
+	}
+	return proof.ackedAt, proof.lostAt
 }
 
 // Subscribe registers tr/key and waits for the server's acknowledgement.
@@ -268,7 +276,7 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		c.addSubscription(tr, key)
 	} else {
 		c.removeSubscription(tr, key)
-		delete(c.active, subscription{tr, key})
+		delete(c.proofs, subscription{tr, key})
 	}
 	wait := &pendingAck{tr: tr, key: key, trType: trType, generation: c.generation, ch: make(chan error, 1)}
 	c.pending = append(c.pending, wait)
