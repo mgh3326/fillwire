@@ -67,6 +67,7 @@ type DailyWriter struct {
 	name   string
 	day    string
 	file   dailyFile
+	late   *DailyWriter // receipt-day writes to a closed partition, guarded by mu
 	closed bool
 	dirty  bool
 }
@@ -88,21 +89,42 @@ func NewDailyWriter(root, stream, name string) (*DailyWriter, error) {
 }
 
 func (w *DailyWriter) Append(at time.Time, value any) error {
+	return w.append(at, value, false)
+}
+
+func (w *DailyWriter) append(at time.Time, value any, receiptDay bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return errors.New("recording: 기록기가 닫혔습니다")
 	}
+	day := at.UTC().Format(time.DateOnly)
+	if w.day != "" && day < w.day {
+		if receiptDay {
+			// Keep the live partition open while appending a late batch to
+			// its original day. Reuse one late writer for consecutive rows.
+			if w.late == nil {
+				w.late = &DailyWriter{root: w.root, stream: w.stream, name: w.name}
+			}
+			return w.late.appendDay(day, value)
+		}
+		// Clock corrections on ordinary appends stay in the active day.
+		day = w.day
+	}
+	if w.late != nil {
+		if err := w.late.closeDay(); err != nil {
+			return err
+		}
+		w.late = nil
+	}
+	return w.appendDay(day, value)
+}
+
+func (w *DailyWriter) appendDay(day string, value any) error {
 	if w.dirty {
 		if err := w.repairActiveTail(); err != nil {
 			return err
 		}
-	}
-	day := at.UTC().Format("2006-01-02")
-	if w.day != "" && day < w.day {
-		// A clock correction must not reopen an older partition while a newer
-		// one is active. Preserve the original timestamp in the record.
-		day = w.day
 	}
 	if w.file == nil || day != w.day {
 		if err := w.rotate(day); err != nil {
@@ -369,12 +391,17 @@ func (w *DailyWriter) Close() error {
 		return nil
 	}
 	w.closed = true
+	var lateErr error
+	if w.late != nil {
+		lateErr = w.late.closeDay()
+		w.late = nil
+	}
 	if w.file == nil {
-		return nil
+		return lateErr
 	}
 	old := w.file
 	w.file = nil
-	return errors.Join(old.Sync(), old.Close())
+	return errors.Join(lateErr, old.Sync(), old.Close())
 }
 
 // Sink manages independent per-stream and per-name day writers.
@@ -419,12 +446,22 @@ func (s *Sink) lockStream(stream string) error {
 }
 
 func (s *Sink) Append(stream, name string, at time.Time, value any) error {
+	return s.append(stream, name, at, value, false)
+}
+
+// AppendReceiptDay keeps late evidence in its UTC receipt-day partition,
+// even if the live partition has already advanced.
+func (s *Sink) AppendReceiptDay(stream, name string, at time.Time, value any) error {
+	return s.append(stream, name, at, value, true)
+}
+
+func (s *Sink) append(stream, name string, at time.Time, value any, receiptDay bool) error {
 	w, err := s.beginAppend(stream, name)
 	if err != nil {
 		return err
 	}
 	defer s.pending.Done()
-	return w.Append(at, value)
+	return w.append(at, value, receiptDay)
 }
 
 func (s *Sink) beginAppend(stream, name string) (*DailyWriter, error) {

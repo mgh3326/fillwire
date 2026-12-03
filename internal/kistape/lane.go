@@ -829,7 +829,7 @@ func (l *Lane) mirrorOne(item writeItem) {
 }
 
 func (l *Lane) writeOne(item writeItem) bool {
-	if err := l.cfg.Sink.Append(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
+	if err := l.cfg.Sink.AppendReceiptDay(item.stream, item.market, item.line.ReceivedAt, item.line); err != nil {
 		l.log().Warn("KIS 기록 쓰기 실패", "stream", item.stream, "market", item.market, "reason", err.Error())
 		return false
 	}

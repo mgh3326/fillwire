@@ -10,7 +10,8 @@ NXT 호가(`H0NXASP0`), 해외(미국) 호가(`HDFSASP0`)·체결(`HDFSCNT0`) �
 - `<directory>/kis-book/<UTC 날짜>/<kr|us>.jsonl`
 - `<directory>/kis-trade/<UTC 날짜>/<kr|us>.jsonl`
 - UTC 날짜가 바뀌면 이전 파일을 fsync하고 gzip으로 닫습니다(Upbit 기록기와
-  동일).
+  동일). 자정 이후에 처리한 행도 UTC 수신일 파일에 추가합니다. 해당 파일을
+  다시 닫을 때 gzip으로 압축합니다.
 - 프레임 줄은 수신 시각(로컬 시계), 제공자 시각 필드 원문(`hour`,
   `xymd`/`xhms`/`kymd`/`khms`/`tymd`), `session`(`live`/`mock`),
   `venue`, 심볼(US는 DB 기준 점 표기, 예: `BRK.B`), `tr`, `raw` 프레임을

@@ -1,10 +1,14 @@
 package kistape
 
 import (
+	"compress/gzip"
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -308,5 +312,67 @@ func TestContinuityHeartbeatDoesNotSplitFullQueueBurst(t *testing.T) {
 	}
 	if !reflect.DeepEqual(drops, []uint64{2}) {
 		t.Fatalf("gap counts = %v, want [2]", drops)
+	}
+}
+
+func TestContinuityLateDropStaysInReceiptDayAfterHeartbeatRoll(t *testing.T) {
+	before := day2.Truncate(24 * time.Hour).Add(-time.Second)
+	after := before.Add(2 * time.Second)
+	now := before
+	targets := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+	lane, sink, dir := newLane(t, targets, sharedBudget(t, 40, "fills"), func() time.Time { return now })
+	lane.cfg.Buffer = 1
+	reg := &registration{tr: TRKRBook, id: "005930", key: "005930",
+		stream: StreamBook, market: MarketKR, venue: "KRX", symbol: "005930"}
+	lane.regs[regKey{reg.tr, reg.id}] = reg
+	queue := lane.queues[tapeDestination{StreamBook, MarketKR}]
+	frame := krBookFrame(t, reg.symbol, "235959")
+	send := func(at time.Time) {
+		lane.Handle(ws.Event{TR: reg.tr, Raw: frame, ReceivedAt: at})
+	}
+	send(before)
+	lane.drain(queue)
+	now = after
+	lane.queueHeartbeats(queue)
+	lane.drain(queue)
+	priorPath := filepath.Join(dir, StreamBook, before.Format(time.DateOnly), MarketKR+".jsonl.gz")
+	if _, err := os.Stat(priorPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// The upstream dispatch delivers two pre-midnight books after the
+	// heartbeat. Only the first fits in the destination queue.
+	send(before.Add(time.Nanosecond))
+	droppedAt := before.Add(2 * time.Nanosecond)
+	send(droppedAt)
+	lane.drain(queue)
+	lane.Close()
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compressed, err := gzip.NewReader(mustOpen(t, priorPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compressed.Close()
+	data, err := io.ReadAll(compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(rows) != 4 {
+		t.Fatalf("receipt-day rows = %d, want attach, two books, and gap", len(rows))
+	}
+	var gap recordLine
+	if err := json.Unmarshal([]byte(rows[3]), &gap); err != nil {
+		t.Fatal(err)
+	}
+	if gap.Kind != "gap" || gap.DroppedRows != 1 || gap.FirstDroppedReceiptNS == nil ||
+		*gap.FirstDroppedReceiptNS != droppedAt.UnixNano() {
+		t.Fatalf("receipt-day gap = %+v", gap)
+	}
+	today := readDayFile(t, dir, StreamBook, after.Format(time.DateOnly), MarketKR)
+	if len(today) != 1 || today[0].Kind != "heartbeat" {
+		t.Fatalf("next-day rows = %+v", today)
 	}
 }
