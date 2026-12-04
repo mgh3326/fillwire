@@ -485,7 +485,7 @@ func (l *lockedBuffer) String() string {
 }
 
 // The confirmed mock run, wired as Run wires it: plans over HTTP, books over
-// Redis, one target sale, then a feed that goes silent.
+// Redis, a feed that is silent at first, then one target sale.
 func TestLevelPlanReduceConfirmedMockRun(t *testing.T) {
 	f := newFakeReduceAT(t)
 	f.entries["target"] = issuedEntry("target", "issued", testTargetIntentID, 2, 72000, "72000")
@@ -526,6 +526,10 @@ func TestLevelPlanReduceConfirmedMockRun(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	// Nothing is published yet, so only the runner's timer can write this row.
+	waitFor("silence record", func() { offset.Add(int64(100 * time.Millisecond)) }, func() bool {
+		return strings.Contains(out.String(), `"outcome":"quote_unavailable","reason":"missing"`)
+	})
 	publish := func() {
 		var fields []string
 		for key, value := range kisBook(clock(), 72100, 20) {
@@ -539,10 +543,6 @@ func TestLevelPlanReduceConfirmedMockRun(t *testing.T) {
 	for range 10 {
 		publish()
 	}
-	offset.Store(int64(10 * time.Second))
-	waitFor("silence record", func() {}, func() bool {
-		return strings.Contains(out.String(), `"outcome":"quote_unavailable"`)
-	})
 	if issues, children := f.calls(); len(issues) != 1 || len(children) != 1 {
 		t.Fatalf("issues %v children %v", issues, children)
 	}
