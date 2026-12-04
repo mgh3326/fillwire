@@ -559,16 +559,32 @@ func TestLevelPlanReduceRunnersSharingAJournalTakeTurns(t *testing.T) {
 	}
 	t.Run("refused stop", func(t *testing.T) {
 		first, second := pair(t, "stop", refusedEntry("stop", "account_busy"), 69400)
+		// After the first runner cleared its own mark, the second takes its turn
+		// and loses the answer. The first is then refused again.
 		first.at.set(func() { first.at.issueHTTP = http.StatusServiceUnavailable })
 		second.quote(2*time.Second, 69400, 20)
+		first.at.set(func() { first.at.issueHTTP = 0 })
+		first.quote(2*time.Second, 69400, 20)
+		marks, err := filepath.Glob(filepath.Join(first.at.journal, "lp-stop-asked:*"))
+		if err != nil || len(marks) != 1 {
+			t.Fatalf("second runner's stop mark did not survive: %v %v", marks, err)
+		}
 		first.at.set(func() {
-			first.at.issueHTTP = 0
 			first.at.entries["target"] = issuedEntry("target", "issued", testTargetIntentID, 2, 72000, "72000")
 		})
 		first.quote(2*time.Second, 72100, 20)
-		second.quote(0, 72100, 20)
-		if issues, children := first.at.calls(); len(issues) != 2 || len(children) != 0 {
-			t.Fatalf("issues %v children %v", issues, children)
+		second.quote(2*time.Second, 72100, 20)
+		if issues, children := first.at.calls(); len(issues) != 3 || len(children) != 0 {
+			t.Fatalf("target not held: issues %v children %v", issues, children)
+		}
+		// The stop fires at both runners and one child is sent.
+		first.at.set(func() { first.at.entries["stop"] = issuedEntry("stop", "issued", testStopIntentID, 2, 69000, "69400") })
+		first.quote(2*time.Second, 69400, 20)
+		first.at.set(func() { first.at.entries["stop"] = issuedEntry("stop", "existing", testStopIntentID, 2, 69000, "null") })
+		second.quote(2*time.Second, 69400, 20)
+		second.quote(2*time.Second, 69400, 20)
+		if _, children := first.at.calls(); len(children) != 1 || children[0] != childBody(testStopIntentID, 2, 69400) {
+			t.Fatalf("stop not sent exactly once: %v", children)
 		}
 	})
 	t.Run("target in flight", func(t *testing.T) {
