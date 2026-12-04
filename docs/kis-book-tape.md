@@ -18,7 +18,37 @@ NXT 호가(`H0NXASP0`), 해외(미국) 호가(`HDFSASP0`)·체결(`HDFSCNT0`) �
 - 재연결 시 각 열린 스트림 파일에 `resync` 줄을 남깁니다. 공백은
   back-fill하지 않습니다.
 - `redis_mirror = true`면 각 줄을 `kistape:kis-book:kr` 같은 스트림에도
-  `XADD`합니다(`max_len` 상한 적용).
+  `XADD`합니다(`max_len` 상한 적용). 국내 호가는 `book:kis:<symbol>`에도
+  발행합니다([아래](#bookkissymbol-호가-발행)).
+
+## `book:kis:<symbol>` 호가 발행
+
+`redis_mirror = true`면 파싱한 국내 호가 레코드(`H0STASP0`, `H0NXASP0`)를
+`stratrun`의 KIS 호가 리더가 읽는 `book:kis:<symbol>` 스트림에
+`XADD MAXLEN ~ max_len`으로도 발행합니다. 상한은 종목별 스트림마다
+적용됩니다. 구독을 추가하지 않으며 공유 구독 예산은 그대로입니다.
+
+필드는 `[books]` 생산자의 형식([book-feed.md](book-feed.md): `symbol`,
+`ts_exchange`, `ts_received`, `source=ws`, 매수·매도 5단계 가격·잔량)에 두 필드를
+더한 것입니다.
+
+| 필드 | 값 |
+|---|---|
+| `venue` | `KRX`(`H0STASP0`) 또는 `NXT`(`H0NXASP0`) |
+| `session` | 테이프 줄과 같은 KIS 접속 종류 `live`/`mock` |
+
+- 이 형식이 담을 수 없는 호가(한쪽이라도 가격 있는 단계가 5개 미만이거나 교차한
+  호가. 장전의 빈 호가, 상·하한가의 한쪽 빈 호가 포함)는 발행하지 않습니다.
+  프레임은 JSONL과 `kistape:` 미러에 그대로 남습니다.
+- 체결(`H0STCNT0`)과 미국 호가는 `book:kis:`에 발행하지 않습니다.
+- KRX와 NXT 호가는 같은 스트림에 섞입니다. 읽는 쪽은 `venue`를 확인해야 합니다.
+  `stratrun`은 NXT 호가를 `NXT` venue로 읽어 KRX 판단에 쓰지 않고,
+  `execmock -live-book`은 최신 항목이 NXT면 호가가 없는 것으로 봅니다. 둘 다 이
+  변경이 포함된 빌드여야 합니다.
+- 미러와 같은 작업자·큐를 씁니다. 큐가 넘치면 발행도 빠지고
+  (`mirror_dropped`), Redis 오류는 경고만 남기며 JSONL 기록에 영향이 없습니다.
+- 같은 종목에 `[books]`도 켜면 두 생산자가 같은 스트림에 쓰고 `[books]`의
+  `MAXLEN ~ 10000`도 그 스트림에 적용됩니다.
 
 ## 세션 공유와 구독 예산
 
@@ -103,8 +133,8 @@ targets_file = "/etc/fillwire/kis-book-tape-targets.json"
 # token_header = "X-Research-Minutes-Ingest-Token"  # 기본값과 다를 때만
 # us_venues_file = "/etc/fillwire/us-symbol-venues.json"  # US 종목 venue 맵
 directory = "/var/lib/fillwire/recordings"
-redis_mirror = false              # 선택. [redis].url 필요
-max_len = 100000                  # mirror 스트림 상한
+redis_mirror = false              # 선택. [redis].url 필요. book:kis:<symbol> 발행 포함
+max_len = 100000                  # mirror·book:kis 스트림 각각의 상한
 buffer = 1024                     # 기록 큐 상한
 ```
 

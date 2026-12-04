@@ -20,7 +20,7 @@ reader when it moves to the next file.
 
 | Market | Input |
 |---|---|
-| KR | `market-tap -out` KRX and NTX bars, or KIS `bookfeed` Redis exports with a `values` object |
+| KR | `market-tap -out` KRX and NTX bars, or KIS `book:kis:<symbol>` Redis exports with a `values` object |
 | US day | `market-tap -us-day-market -out` bars tagged `US_DAY` |
 | Upbit | Fillwire Upbit recorder trade and orderbook lines |
 | Binance | Fillwire Spot Demo recorder `aggTrade` and `bookTicker` lines |
@@ -28,6 +28,15 @@ reader when it moves to the next file.
 With `-redis URL`, the runner subscribes to the KIS watchlist's
 `minute:kis:<venue>:<symbol>` and KRX `book:kis:<symbol>` streams using XREAD
 from their startup tails. Upbit and Binance recorder inputs use stdin.
+
+`book:kis:<symbol>` is written by the `[books]` producer
+([book-feed.md](book-feed.md)) or, for every taped KR target, by
+`[kis_book_tape]` with `redis_mirror = true`
+([kis-book-tape.md](kis-book-tape.md)). Tape entries carry `venue` (`KRX` or
+`NXT`) and `session` (`live` or `mock`); an entry without `venue` is KRX. The
+runner reads an NXT book under venue `NXT`, which no watchlist entry or level
+plan names, so it triggers nothing. Deploy `stratrun` from a build that reads
+`venue` before enabling the tape's publication.
 Crypto bars close on the first trade in a later minute. The runner ignores
 Upbit trade snapshots. After an Upbit disconnect or reconnect marker, it resets
 the breakout baseline and discards trades through the marker’s minute. A minute without trades generates no bar.
