@@ -253,7 +253,10 @@ requested until its child POST returns, the target is neither requested nor sent
 and writes `target_held` (`reason: "stop_unsent"`). A request that AT refused, or
 answered with HTTP 4xx, stored nothing and holds nothing. A lost or unreadable
 answer may have stored an intent and holds. The hold is kept in `-journal-dir`
-(`lp-stop-asked:` and `lp-stop-sent:` markers), so it survives a restart. It ends
-when a quote fires the stop again and the stop is sent, or with the session day
-or plan version; a crash during that POST leaves it in place. Until then that
-plan version takes no profit.
+(`lp-stop-asked:` and `lp-stop-sent:` markers), so it survives a restart. Runners
+that share the directory take turns on a symbol's reduce legs
+(`lp-reduce-<symbol>.lock`), from the hold check or the marker through the child
+POST. A quote that meets another runner's turn is skipped with a warning, and a
+later quote retries. The hold ends when a quote fires the stop again and the
+stop is sent, or with the session day or plan version; a crash during that POST
+leaves it in place. Until then that plan version takes no profit.
