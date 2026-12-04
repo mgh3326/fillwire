@@ -333,12 +333,16 @@ func quoteUsable(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duratio
 	if book == nil || book.Instrument != p.Instrument || !inSession(p.Session, book.At) {
 		return false
 	}
-	limit := flagMaxAge
-	if p.MaxQuoteAge > 0 && p.MaxQuoteAge < limit {
-		limit = p.MaxQuoteAge
-	}
 	age := ref.Sub(book.At)
-	return age >= 0 && age <= limit
+	return age >= 0 && age <= quoteMaxAge(p, flagMaxAge)
+}
+
+// quoteMaxAge is the operator's maximum quote age, tightened by the plan's own.
+func quoteMaxAge(p levelPlan, flagMaxAge time.Duration) time.Duration {
+	if p.MaxQuoteAge > 0 && p.MaxQuoteAge < flagMaxAge {
+		return p.MaxQuoteAge
+	}
+	return flagMaxAge
 }
 
 // scoreOf orders candidates; a plan without a score ranks below any scored one.

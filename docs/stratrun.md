@@ -209,6 +209,51 @@ submits at the issued limit with the issued `lps:<intent_id>` key. It records
 the attempt before the POST and retains the marker after an uncertain response
 or restart. Reconcile uncertain requests through the AT journal.
 
-Confirmed mock execution reports `sellable_unproven` for reduce triggers
-until broker-confirmed mock position and sellable quantities are available to
-the runner. Reduce triggers are visible in shadow.
+### Reduce rows
+
+A reduce row has two legs. The `stop` leg fires when the best bid is at or below
+the stop price and is priced at that bid, never below the plan's order price
+lower bound. The `target` leg fires when the best bid reaches the target with
+the minimum depth and is priced at the target.
+
+Confirmed mock execution sends a fired leg to the same AT issue route with
+`delivery: "trigger"`, the leg and the firing quote (session, venue, best bid,
+bid size, observed time). The request omits position and sellable quantity, so
+AT proves both from the mock account. The issued child is submitted like an
+entry: at the triggered price, with the issued quantity and `lps:<intent_id>`
+key, with the attempt recorded before the POST and no resend after an uncertain
+response or restart. Each leg is sent at most once per plan version and session
+day. Reduce legs are not held back by the strategy registry, which gates new
+entries. Live runs still report `sellable_unproven` for reduce triggers and send
+nothing. Shadow shows them.
+
+The decision log of a confirmed mock run separates three cases:
+
+- A usable quote that fires no leg writes no row.
+- `quote_unavailable` means the row cannot be judged: the quote is older than
+  its maximum age (`reason: "stale"`), or it has no size at the best bid or the
+  feed has delivered no usable quote for longer than that age (`"missing"`). It
+  is written once until a usable quote returns.
+- `e1_refused` carries AT's closed refusal reason (or `http_403` when the issue
+  route is closed). A refused child consumes its key and is not sent again. A
+  refused issue sent no order, so the next quote that fires the leg asks again,
+  at least one second later; the same reason is written once in a row.
+  `plan_version_stale` ends the version.
+
+A stop after a working target follows AT's cancel-then-retry order. AT cancels
+the target and answers `prior_order_working`, then `prior_intent_unsettled`
+until the mock ledger confirms the cancel. The runner asks again only on a quote
+that still fires the stop. Once AT issues the stop for the remaining quantity,
+the runner submits that one child.
+
+The other order is held back by the runner. AT answers a stored intent without
+cancelling anything, so a stop issued but not yet sent would be refused beside a
+target sent after it, and its key would be used up. From the moment the stop is
+requested until its child POST returns, the target is neither requested nor sent
+and writes `target_held` (`reason: "stop_unsent"`). A request that AT refused, or
+answered with HTTP 4xx, stored nothing and holds nothing. A lost or unreadable
+answer may have stored an intent and holds. The hold is kept in `-journal-dir`
+(`lp-stop-asked:` and `lp-stop-sent:` markers), so it survives a restart. It ends
+when a quote fires the stop again and the stop is sent, or with the session day
+or plan version; a crash during that POST leaves it in place. Until then that
+plan version takes no profit.

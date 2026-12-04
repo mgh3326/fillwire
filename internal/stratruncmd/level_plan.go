@@ -102,6 +102,31 @@ func (p v3LevelPlan) trigger(event feedEvent, now time.Time, maxAge time.Duratio
 	}
 }
 
+// issueBody is the AT issue request for a fired leg: empty for a buy, and for a
+// reduce row the leg with the quote that fired it.
+func (p v3LevelPlan) issueBody(leg string, event feedEvent) levelIssueBody {
+	if p.row.Side != "reduce" {
+		return levelIssueBody{}
+	}
+	return levelIssueBody{Delivery: "trigger", Legs: []levelIssueLeg{{leg, levelIssueQuote{
+		Session: p.Session, Venue: event.book.Venue, ObservedAt: event.book.At,
+		BestBid: event.book.Bid, BidDepth: event.bookBidDepth,
+	}}}}
+}
+
+// intentLimit is the limit_price_krw AT binds to the intent of a fired leg. A buy
+// is sent at it. A reduce intent holds the leg's floor (the target, or for a stop
+// the plan's lower bound) and its order goes at the triggered price above it.
+func (p v3LevelPlan) intentLimit(leg string, price int64) int64 {
+	switch leg {
+	case "target":
+		return p.Target
+	case "stop":
+		return p.Buy
+	}
+	return price
+}
+
 // A marker is durable before the HTTP call. A crash, timeout or unknown response
 // consumes the local attempt, including after a restart with the same directory.
 func reserveLevelPlanChild(dir, key string) (bool, error) {
@@ -126,6 +151,40 @@ func syncLevelPlanJournal(dir string) error {
 	return errors.Join(d.Sync(), d.Close())
 }
 
+// dropLevelPlanMarker durably removes a journal marker.
+func dropLevelPlanMarker(dir, key string) error {
+	if err := os.Remove(filepath.Join(dir, key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncLevelPlanJournal(dir)
+}
+
+// While AT may hold a stop intent that was never sent, no target is sent. AT
+// answers a stored intent without reading or cancelling earlier orders, so E1
+// would refuse that stop beside a working target and consume its key. Two journal
+// markers per plan version and session day track this: asked, from before the
+// stop is requested unless AT definitely stored nothing, and sent, once the POST
+// of its child has returned.
+func stopMarkers(p v3LevelPlan, day string) (asked, sent string) {
+	id := fmt.Sprintf("%s:%d:%s", p.Symbol, p.Version, day)
+	return "lp-stop-asked:" + id, "lp-stop-sent:" + id
+}
+
+func (r *levelPlanRunner) stopUnsent(p v3LevelPlan, day string) (bool, error) {
+	asked, sent := stopMarkers(p, day)
+	exists := func(key string) (bool, error) {
+		_, err := os.Stat(filepath.Join(r.journal, key))
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	if done, err := exists(sent); done || err != nil {
+		return false, err
+	}
+	return exists(asked)
+}
+
 type v3PlanLeg struct {
 	symbol  string
 	version int64
@@ -146,6 +205,8 @@ type levelPlanRunner struct {
 	superseded map[string]int64
 	gate       *registryGate
 	refused    map[v3PlanLeg]string
+	quoteSeen  map[v3PlanLeg]time.Time
+	quoteGone  map[v3PlanLeg]bool
 }
 
 // registryRetry spaces the re-reads of a refusing registry for one leg.
@@ -176,8 +237,78 @@ func (r *levelPlanRunner) registryRefusal(p v3LevelPlan, key v3PlanLeg, price in
 	return r.record(p, key.leg, price, reason, "")
 }
 
-func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedEvent) error {
+// reduceRefusal records an AT no-send for a reduce leg once per reason. The leg
+// stays open: a refusal sent no order, so the next quote that fires it asks again.
+func (r *levelPlanRunner) reduceRefusal(p v3LevelPlan, key v3PlanLeg, price int64, reason string) error {
+	if r.refused[key] == reason {
+		return nil
+	}
+	r.refused[key] = reason
+	fmt.Fprintf(r.warn, "stratrun: level_plan %s %s issue refused: %s\n", p.Symbol, key.leg, reason)
+	return r.record(p, key.leg, price, "e1_refused", reason)
+}
+
+// issuesReduce reports whether this run asks AT for the reduce legs of p. AT
+// proves position and sellable quantity for the mock account only.
+func (r *levelPlanRunner) issuesReduce(p v3LevelPlan) bool {
+	return r.at != nil && p.row.Side == "reduce" && p.row.AccountType == "mock"
+}
+
+// quoteGap records that a reduce row cannot be judged, once until a usable quote
+// returns. A usable quote that fires no leg leaves no row.
+func (r *levelPlanRunner) quoteGap(p v3LevelPlan, reason string) error {
+	key := v3PlanLeg{p.Symbol, p.Version, ""}
+	if r.quoteGone[key] {
+		return nil
+	}
+	r.quoteGone[key] = true
+	return r.record(p, "", 0, "quote_unavailable", reason)
+}
+
+// watching reports whether a reduce row needs a quote now.
+func (r *levelPlanRunner) watching(p v3LevelPlan, now time.Time) bool {
+	return r.issuesReduce(p) && p.Version > r.superseded[p.Symbol] &&
+		now.Before(p.Expires) && inSession(p.Session, now)
+}
+
+func (r *levelPlanRunner) watchQuote(p v3LevelPlan, event feedEvent, now time.Time) error {
+	if !r.watching(p, now) {
+		return nil
+	}
+	if !quoteUsable(p.levelPlan, event.book, now, r.maxAge) {
+		return r.quoteGap(p, "stale")
+	}
+	if _, ok := wholeWon(&event.book.Bid); !ok || event.bookBidDepth <= 0 {
+		return r.quoteGap(p, "missing")
+	}
+	key := v3PlanLeg{p.Symbol, p.Version, ""}
+	r.quoteSeen[key] = event.book.At
+	delete(r.quoteGone, key)
+	return nil
+}
+
+// watchSilence records a reduce row whose feed has delivered no usable quote for
+// longer than a quote may age. The clock starts at the first look in a session.
+func (r *levelPlanRunner) watchSilence(p v3LevelPlan) error {
 	now := r.now()
+	r.startDay(now)
+	if !r.watching(p, now) {
+		return nil
+	}
+	key := v3PlanLeg{p.Symbol, p.Version, ""}
+	seen, ok := r.quoteSeen[key]
+	if !ok {
+		r.quoteSeen[key] = now
+		return nil
+	}
+	if now.Sub(seen) <= quoteMaxAge(p.levelPlan, r.maxAge) {
+		return nil
+	}
+	return r.quoteGap(p, "missing")
+}
+
+// startDay clears the per-session state on a new KST day and returns that day.
+func (r *levelPlanRunner) startDay(now time.Time) string {
 	day := now.In(krxZone).Format(time.DateOnly)
 	if day != r.day {
 		r.day = day
@@ -185,10 +316,21 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		r.issued = make(map[v3PlanLeg]levelIssuedIntent)
 		r.retryAt = make(map[v3PlanLeg]time.Time)
 		r.refused = make(map[v3PlanLeg]string)
+		r.quoteSeen = make(map[v3PlanLeg]time.Time)
+		r.quoteGone = make(map[v3PlanLeg]bool)
 	}
+	return day
+}
+
+func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedEvent) error {
+	now := r.now()
+	day := r.startDay(now)
 	key := v3PlanLeg{p.Symbol, p.Version, ""}
 	if p.Version <= r.superseded[p.Symbol] {
 		return nil
+	}
+	if err := r.watchQuote(p, event, now); err != nil {
+		return err
 	}
 	leg, price := p.trigger(event, now, r.maxAge)
 	if leg == "" {
@@ -204,7 +346,8 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 		delete(r.refused, key)
 	}
-	if r.at == nil || p.row.Side == "reduce" {
+	reduce := p.row.Side == "reduce"
+	if r.at == nil || (reduce && !r.issuesReduce(p)) {
 		r.handled[key] = true
 		outcome := "shadow"
 		if r.at != nil {
@@ -212,15 +355,54 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 		return r.record(p, leg, price, outcome, "")
 	}
+	askedStop, sentStop := stopMarkers(p, day)
+	if leg == "target" {
+		unsent, err := r.stopUnsent(p, day)
+		if err != nil {
+			return fmt.Errorf("level_plan stop journal: %w", err)
+		}
+		if unsent {
+			if r.refused[key] == "stop_unsent" {
+				return nil
+			}
+			r.refused[key] = "stop_unsent"
+			return r.record(p, leg, price, "target_held", "stop_unsent")
+		}
+	}
 	intent, issued := r.issued[key]
 	if !issued {
 		r.retryAt[key] = now.Add(time.Second)
 		var err error
-		intent, err = r.at.issue(ctx, p.row, levelIssueBody{})
+		firstAsk := false
+		if leg == "stop" {
+			if firstAsk, err = reserveLevelPlanChild(r.journal, askedStop); err != nil {
+				return fmt.Errorf("level_plan stop journal: %w", err)
+			}
+		}
+		intent, err = r.at.issue(ctx, p.row, p.issueBody(leg, event))
 		var httpErr *e1HTTPError
+		// A refusal or a 4xx answer stored nothing. Only the request that made the
+		// mark clears it: an earlier unanswered one may have stored an intent.
+		nothingStored := err == nil && intent.Status == "refused" ||
+			errors.As(err, &httpErr) && httpErr.status >= 400 && httpErr.status < 500
+		if firstAsk && nothingStored {
+			if err := dropLevelPlanMarker(r.journal, askedStop); err != nil {
+				return fmt.Errorf("level_plan stop journal: %w", err)
+			}
+		}
+		if leg == "stop" && err == nil && intent.Status != "refused" {
+			// Marked again: a runner sharing the journal may have cleared its refusal.
+			if _, err := reserveLevelPlanChild(r.journal, askedStop); err != nil {
+				return fmt.Errorf("level_plan stop journal: %w", err)
+			}
+		}
 		if err != nil {
 			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue: %v\n", p.Symbol, err)
-			if r.gate != nil && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
+			forbidden := errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden
+			if reduce && forbidden {
+				return r.reduceRefusal(p, key, price, "http_403")
+			}
+			if r.gate != nil && forbidden {
 				// The E1 gate is closed: a recorded no-send for this leg and session.
 				r.handled[key] = true
 				return r.record(p, leg, price, "e1_refused", "http_403")
@@ -231,6 +413,11 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 			if intent.Reason == "plan_version_stale" {
 				r.superseded[p.Symbol] = p.Version
 			}
+			if reduce {
+				// Includes prior_order_working and prior_intent_unsettled: AT is
+				// cancelling or settling the other leg's order and sends nothing.
+				return r.reduceRefusal(p, key, price, intent.Reason)
+			}
 			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue refused: %s\n", p.Symbol, intent.Reason)
 			if r.gate != nil && intent.Reason != "plan_version_stale" {
 				r.handled[key] = true
@@ -240,9 +427,14 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 	}
 	now = r.now()
+	// AT's order_price answers the quote of this request; a retained intent is
+	// sent at the price of the later quote that fires it.
+	priceDiffers := !issued && reduce && intent.OrderPrice != nil && *intent.OrderPrice != price
+	// Only a buy is tick checked here: AT binds the reduce prices, and a stop goes
+	// at the book's own bid.
 	if intent.Expires.After(p.Expires) || intent.Expires.In(krxZone).Format(time.DateOnly) != day ||
-		intent.Quantity > p.Quantity || intent.Limit != price ||
-		exec.FloorTick(price) != price {
+		intent.Quantity > p.Quantity || intent.Limit != p.intentLimit(leg, price) || priceDiffers ||
+		(!reduce && exec.FloorTick(price) != price) {
 		return errors.New("level_plan issued intent does not match the triggered plan")
 	}
 	if !now.Before(intent.Expires) {
@@ -270,7 +462,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 		return syncLevelPlanJournal(r.journal)
 	}
-	if r.gate != nil {
+	if r.gate != nil && !reduce {
 		// The last look before the POST: the registry may have changed since the
 		// plan was triggered and issued. Nothing was sent, so the marker is freed.
 		if reason := r.gate.check(ctx); reason != "" {
@@ -286,10 +478,17 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	}
 	r.handled[key] = true
 	delete(r.issued, key)
-	if err := r.at.submit(ctx, intent, price); err != nil {
+	err = r.at.submit(ctx, intent, price)
+	if leg == "stop" {
+		// The stop's key is used up whatever the answer: the target is free.
+		if _, markErr := reserveLevelPlanChild(r.journal, sentStop); markErr != nil {
+			return fmt.Errorf("level_plan stop journal: %w", markErr)
+		}
+	}
+	if err != nil {
 		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s: %v\n", p.Symbol, intent.Key, err)
 		var refused *e1Refused
-		if r.gate != nil && errors.As(err, &refused) {
+		if (r.gate != nil || reduce) && errors.As(err, &refused) {
 			// E1 said no: a recorded no-send. The key stays consumed, so it is
 			// never sent again, and no other route is tried.
 			return r.record(p, leg, price, "e1_refused", refused.reason)
@@ -307,6 +506,9 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 	}
 	r := levelPlanRunner{now: time.Now, maxAge: opts.maxAge, journal: opts.journal,
 		log: json.NewEncoder(output), warn: stderr, superseded: make(map[string]int64), gate: opts.gate}
+	if opts.clock != nil {
+		r.now = opts.clock
+	}
 	switch opts.mode {
 	case "dry", "shadow":
 		if opts.confirm {
@@ -407,6 +609,11 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 				refreshFeed()
 				if !slices.Equal(current, streams) {
 					return changed
+				}
+			}
+			for _, p := range plans {
+				if err := r.watchSilence(p); err != nil {
+					return err
 				}
 			}
 			return nil

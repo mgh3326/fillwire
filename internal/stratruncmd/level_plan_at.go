@@ -43,18 +43,18 @@ type levelIssueQuote struct {
 	Venue      string    `json:"venue"`
 	ObservedAt time.Time `json:"observed_at"`
 	BestBid    string    `json:"best_bid"`
-	BestAsk    string    `json:"best_ask"`
 	BidDepth   int64     `json:"bid_depth"`
 }
 
 type levelIssueLeg struct {
-	Leg      string          `json:"leg"`
-	Sellable int64           `json:"sellable"`
-	Quote    levelIssueQuote `json:"quote"`
+	Leg   string          `json:"leg"`
+	Quote levelIssueQuote `json:"quote"`
 }
 
+// levelIssueBody is empty for a buy row. A reduce row names its delivery and the
+// leg that fired. It has no position or sellable field: AT resolves both from the
+// mock account only when the request omits them.
 type levelIssueBody struct {
-	Position int64           `json:"position,omitempty"`
 	Delivery string          `json:"delivery,omitempty"`
 	Legs     []levelIssueLeg `json:"legs,omitempty"`
 }
