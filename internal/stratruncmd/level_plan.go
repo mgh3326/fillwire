@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/exec"
@@ -157,6 +158,24 @@ func dropLevelPlanMarker(dir, key string) error {
 		return err
 	}
 	return syncLevelPlanJournal(dir)
+}
+
+// lockReduce takes the symbol's reduce lock without waiting. Runners that share a
+// journal ask and send its reduce legs one at a time, so the stop markers below
+// are read, written and cleared with no other runner in between, up to the POST.
+func lockReduce(dir, symbol string) (unlock func(), locked bool, err error) {
+	f, err := os.OpenFile(filepath.Join(dir, "lp-reduce-"+symbol+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return func() { _ = f.Close() }, true, nil
 }
 
 // While AT may hold a stop intent that was never sent, no target is sent. AT
@@ -355,6 +374,17 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 		return r.record(p, leg, price, outcome, "")
 	}
+	if reduce {
+		unlock, locked, err := lockReduce(r.journal, p.Symbol)
+		if err != nil {
+			return fmt.Errorf("level_plan reduce lock: %w", err)
+		}
+		if !locked {
+			fmt.Fprintf(r.warn, "stratrun: level_plan %s %s: another runner holds the reduce lock; waiting for a later quote\n", p.Symbol, leg)
+			return nil
+		}
+		defer unlock()
+	}
 	askedStop, sentStop := stopMarkers(p, day)
 	if leg == "target" {
 		unsent, err := r.stopUnsent(p, day)
@@ -387,12 +417,6 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 			errors.As(err, &httpErr) && httpErr.status >= 400 && httpErr.status < 500
 		if firstAsk && nothingStored {
 			if err := dropLevelPlanMarker(r.journal, askedStop); err != nil {
-				return fmt.Errorf("level_plan stop journal: %w", err)
-			}
-		}
-		if leg == "stop" && err == nil && intent.Status != "refused" {
-			// Marked again: a runner sharing the journal may have cleared its refusal.
-			if _, err := reserveLevelPlanChild(r.journal, askedStop); err != nil {
 				return fmt.Errorf("level_plan stop journal: %w", err)
 			}
 		}
