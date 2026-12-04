@@ -42,12 +42,11 @@ func (l *Lane) updateNXT(ctx context.Context, session Session, targets []Target)
 		}
 
 		key := regKey{TRNXTBook, target.Symbol}
-		id := slotID(key.tr, key.id)
 		active, _ := nxtSession(l.now())
 
 		l.mu.Lock()
 		reg := l.regs[key]
-		stale := l.stale[id]
+		stale := l.stale[key]
 		l.mu.Unlock()
 
 		if !active && reg != nil {

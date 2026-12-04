@@ -677,3 +677,122 @@ func TestURLTapeRefreshRunsDuringSession(t *testing.T) {
 		}
 	})
 }
+
+type recoverySession struct {
+	fakeSession
+	rejectUnheld bool
+}
+
+func (s *recoverySession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	if s.rejectUnheld && tr == TRKRBook && key == "005930" {
+		return &ws.SubscribeError{TR: tr, RTCD: "1"}
+	}
+	return s.fakeSession.UnsubscribeUnheld(ctx, tr, key)
+}
+
+func TestRefreshRecoversUnconfirmedSubscriptions(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		reconnect    bool
+		rejectUnheld bool
+	}{
+		{name: "next refresh"},
+		{name: "reconnect", reconnect: true},
+		{name: "rejection proof", rejectUnheld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				initial := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+				replacement := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "041510"}}
+				slots := sharedBudget(t, 7, "fills")
+				lane, _, _ := newLane(t, initial, slots, func() time.Time {
+					return time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+				})
+				lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return replacement, nil }
+				lane.cfg.RefreshInterval = time.Minute
+				session := &recoverySession{}
+				defer lane.Close()
+				lane.Attach(t.Context(), session)
+				synctest.Wait()
+
+				session.mu.Lock()
+				session.subscribeErr = errors.New("connection closed")
+				session.unsubscribeErr = session.subscribeErr
+				session.mu.Unlock()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if got := len(slots.Held()); got != 7 {
+					t.Fatalf("during outage held slots = %d, want 7", got)
+				}
+
+				session.mu.Lock()
+				session.subscribeErr, session.unsubscribeErr = nil, nil
+				session.mu.Unlock()
+				session.rejectUnheld = tc.rejectUnheld
+				if tc.reconnect {
+					lane.Reconnected()
+					synctest.Wait()
+					if got := len(slots.Held()); got != 3 {
+						t.Errorf("after reconnect held slots = %d, want only 3 reservations", got)
+					}
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+
+				want := []string{TRKRBook + ":005930", TRKRTrade + ":005930", TRKRBook + ":041510", TRKRTrade + ":041510"}
+				if tc.rejectUnheld {
+					want = slices.Insert(want, 2, TRKRBook+":005930")
+				}
+				if got := session.calls(); !slices.Equal(got, want) {
+					t.Errorf("subscriptions after recovery = %v, want %v", got, want)
+				}
+				if got := len(slots.Held()); got != 5 {
+					t.Errorf("after recovery held slots = %d, want 5", got)
+				}
+			})
+		})
+	}
+}
+
+func TestRefreshRegularSubscriptionsReclaimOwnNXTSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initial := []Target{
+			{Market: MarketKR, Venue: "KRX", Symbol: "005930", NXTEligible: true},
+			{Market: MarketKR, Venue: "KRX", Symbol: "000660", NXTEligible: true},
+		}
+		slots := sharedBudget(t, 10, "fills")
+		if _, err := slots.Admit("auction", 0); err != nil {
+			t.Fatal(err)
+		}
+		lane, _, _ := newLane(t, initial, slots, func() time.Time { return nxtAt(8, 10) })
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) {
+			return append(initial, Target{Market: MarketKR, Venue: "KRX", Symbol: "041510"}), nil
+		}
+		lane.cfg.RefreshInterval = time.Minute
+		session := &fakeSession{}
+		defer lane.Close()
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		if got := len(slots.Held()); got != 10 {
+			t.Fatalf("before refresh held slots = %d, want 10 including NXT", got)
+		}
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		want := []string{TRKRBook + ":041510", TRKRTrade + ":041510"}
+		if got := session.calls()[6:]; !slices.Equal(got, want) {
+			t.Errorf("refresh subscribe calls = %v, want %v", got, want)
+		}
+		removed := session.unsubs()
+		slices.Sort(removed)
+		wantRemoved := []string{TRNXTBook + ":000660", TRNXTBook + ":005930"}
+		if !slices.Equal(removed, wantRemoved) {
+			t.Errorf("refresh unsubscribe calls = %v, want %v", removed, wantRemoved)
+		}
+		held := slots.Held()
+		if len(held) != 10 || !slices.ContainsFunc(held, func(h ratebudget.Held) bool { return h.ID == "auction" }) {
+			t.Errorf("shared slots = %+v, want full budget including auction", held)
+		}
+	})
+}
