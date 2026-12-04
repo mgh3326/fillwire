@@ -36,7 +36,7 @@ type fakeReduceAT struct {
 	journal         string
 	mu              sync.Mutex
 	issueHTTP       int
-	onIssue         func()
+	onIssue         func()            // runs once, while that request is unanswered
 	entries         map[string]string // leg -> intent entry
 	childHTTP       int
 	childAnswer     string
@@ -73,20 +73,25 @@ func (f *fakeReduceAT) serve(w http.ResponseWriter, req *http.Request) {
 			f.t.Error("wrong issue headers")
 		}
 		f.issues = append(f.issues, string(body))
-		if f.onIssue != nil {
-			f.onIssue()
-		}
-		if f.issueHTTP != 0 {
-			w.WriteHeader(f.issueHTTP)
-			return
-		}
 		var in levelIssueBody
 		if json.Unmarshal(body, &in) != nil || len(in.Legs) != 1 {
 			f.t.Errorf("issue request names no single leg: %s", body)
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			return
 		}
-		fmt.Fprintf(w, `{"plan_id":4,"plan_version":2,"market":"kr","symbol":"005930","side":"reduce","intents":[%s]}`, f.entries[in.Legs[0].Leg])
+		// The answer is the one set when the request arrived.
+		status, entry := f.issueHTTP, f.entries[in.Legs[0].Leg]
+		if hook := f.onIssue; hook != nil {
+			f.onIssue = nil
+			f.mu.Unlock()
+			hook()
+			f.mu.Lock()
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		fmt.Fprintf(w, `{"plan_id":4,"plan_version":2,"market":"kr","symbol":"005930","side":"reduce","intents":[%s]}`, entry)
 	case levelChildrenPath:
 		key := req.Header.Get(e1.ConfirmHeader)
 		if _, err := os.Stat(filepath.Join(f.journal, key)); err != nil {
@@ -471,20 +476,6 @@ func TestLevelPlanReduceUnsentStopHoldsTarget(t *testing.T) {
 			h.quote(time.Second, 69400, 20)
 			h.log.Reset()
 		},
-		// Another runner on the same journal got a refusal and cleared the mark
-		// while this one's request was being answered.
-		"mark cleared during the answer": func(h *reduceHarness) {
-			h.at.set(func() {
-				h.at.onIssue = func() {
-					marks, _ := filepath.Glob(filepath.Join(h.at.journal, "lp-stop-asked:*"))
-					for _, mark := range marks {
-						_ = os.Remove(mark)
-					}
-				}
-			})
-			h.handleAging(func() bool { issues, _ := h.at.calls(); return len(issues) > 0 })
-			h.at.set(func() { h.at.onIssue = nil })
-		},
 	} {
 		for _, restarted := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s restarted=%v", name, restarted), func(t *testing.T) {
@@ -542,6 +533,71 @@ func TestLevelPlanReduceRefusedStopLeavesTargetFree(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Runners that share a journal take turns on a symbol's reduce legs. Otherwise one
+// runner's refusal clears the mark that covers another's unanswered stop, or a stop
+// is asked and sent between another runner's target check and its POST.
+func TestLevelPlanReduceRunnersSharingAJournalTakeTurns(t *testing.T) {
+	// pair delivers a first quote to one runner and, while AT has not answered it,
+	// a stop quote to a second runner whose own answer would be lost.
+	pair := func(t *testing.T, leg, entry string, bid int64) (first, second *reduceHarness) {
+		first = newReduceHarness(t)
+		second = &reduceHarness{t: t, at: first.at, plan: first.plan, now: reduceStart}
+		second.restart()
+		first.at.entries[leg] = entry
+		first.at.onIssue = func() {
+			first.at.set(func() { first.at.issueHTTP = http.StatusServiceUnavailable })
+			second.quote(0, 69400, 20)
+			first.at.set(func() { first.at.issueHTTP = 0 })
+		}
+		first.quote(0, bid, 20)
+		if issues, _ := first.at.calls(); len(issues) != 1 {
+			t.Fatalf("second runner asked beside an unanswered request: %v", issues)
+		}
+		return first, second
+	}
+	t.Run("refused stop", func(t *testing.T) {
+		first, second := pair(t, "stop", refusedEntry("stop", "account_busy"), 69400)
+		// After the first runner cleared its own mark, the second takes its turn
+		// and loses the answer. The first is then refused again.
+		first.at.set(func() { first.at.issueHTTP = http.StatusServiceUnavailable })
+		second.quote(2*time.Second, 69400, 20)
+		first.at.set(func() { first.at.issueHTTP = 0 })
+		first.quote(2*time.Second, 69400, 20)
+		marks, err := filepath.Glob(filepath.Join(first.at.journal, "lp-stop-asked:*"))
+		if err != nil || len(marks) != 1 {
+			t.Fatalf("second runner's stop mark did not survive: %v %v", marks, err)
+		}
+		first.at.set(func() {
+			first.at.entries["target"] = issuedEntry("target", "issued", testTargetIntentID, 2, 72000, "72000")
+		})
+		first.quote(2*time.Second, 72100, 20)
+		second.quote(2*time.Second, 72100, 20)
+		if issues, children := first.at.calls(); len(issues) != 3 || len(children) != 0 {
+			t.Fatalf("target not held: issues %v children %v", issues, children)
+		}
+		// The stop fires at both runners and one child is sent.
+		first.at.set(func() { first.at.entries["stop"] = issuedEntry("stop", "issued", testStopIntentID, 2, 69000, "69400") })
+		first.quote(2*time.Second, 69400, 20)
+		first.at.set(func() { first.at.entries["stop"] = issuedEntry("stop", "existing", testStopIntentID, 2, 69000, "null") })
+		second.quote(2*time.Second, 69400, 20)
+		second.quote(2*time.Second, 69400, 20)
+		if _, children := first.at.calls(); len(children) != 1 || children[0] != childBody(testStopIntentID, 2, 69400) {
+			t.Fatalf("stop not sent exactly once: %v", children)
+		}
+	})
+	t.Run("target in flight", func(t *testing.T) {
+		first, second := pair(t, "target", issuedEntry("target", "issued", testTargetIntentID, 2, 72000, "72000"), 72100)
+		if _, children := first.at.calls(); len(children) != 1 {
+			t.Fatalf("children %v", children)
+		}
+		first.at.set(func() { first.at.entries["stop"] = refusedEntry("stop", "prior_order_working") })
+		second.quote(2*time.Second, 69400, 20)
+		if issues, _ := first.at.calls(); len(issues) != 2 {
+			t.Fatalf("second runner never took its turn: %v", issues)
+		}
+	})
 }
 
 func TestLevelPlanReduceMismatchedIntentSendsNothing(t *testing.T) {
