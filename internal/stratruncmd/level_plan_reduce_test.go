@@ -402,6 +402,22 @@ func TestLevelPlanReduceRecordsRefusals(t *testing.T) {
 	h.want(2, 1)
 }
 
+// The registry gates new entries. A revoked strategy still exits, including
+// through AT's cancel-then-retry.
+func TestLevelPlanReduceIsNotHeldByTheRegistry(t *testing.T) {
+	h := newReduceHarness(t)
+	registry, url := newFakeRegistry(t, "paused")
+	h.runner.gate = testRegistryGate(t, url, "mock")
+	h.at.entries["stop"] = refusedEntry("stop", "prior_order_working")
+	h.quote(0, 69400, 20)
+	h.at.set(func() { h.at.entries["stop"] = issuedEntry("stop", "issued", testStopIntentID, 2, 69000, "69400") })
+	h.quote(time.Second, 69400, 20)
+	h.want(2, 1, "stop:e1_refused:prior_order_working")
+	if registry.reads != 0 {
+		t.Fatalf("reduce read the registry %d times", registry.reads)
+	}
+}
+
 func TestLevelPlanReduceMismatchedIntentSendsNothing(t *testing.T) {
 	for name, c := range map[string]struct {
 		bid   int64
