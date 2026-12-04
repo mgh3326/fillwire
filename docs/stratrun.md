@@ -245,3 +245,15 @@ the target and answers `prior_order_working`, then `prior_intent_unsettled`
 until the mock ledger confirms the cancel. The runner asks again only on a quote
 that still fires the stop. Once AT issues the stop for the remaining quantity,
 the runner submits that one child.
+
+The other order is held back by the runner. AT answers a stored intent without
+cancelling anything, so a stop issued but not yet sent would be refused beside a
+target sent after it, and its key would be used up. From the moment the stop is
+requested until its child POST returns, the target is neither requested nor sent
+and writes `target_held` (`reason: "stop_unsent"`). A request that AT refused, or
+answered with HTTP 4xx, stored nothing and holds nothing. A lost or unreadable
+answer may have stored an intent and holds. The hold is kept in `-journal-dir`
+(`lp-stop-asked:` and `lp-stop-sent:` markers), so it survives a restart. It ends
+when a quote fires the stop again and the stop is sent, or with the session day
+or plan version; a crash during that POST leaves it in place. Until then that
+plan version takes no profit.

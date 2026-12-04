@@ -36,6 +36,7 @@ type fakeReduceAT struct {
 	journal         string
 	mu              sync.Mutex
 	issueHTTP       int
+	onIssue         func()
 	entries         map[string]string // leg -> intent entry
 	childHTTP       int
 	childAnswer     string
@@ -72,6 +73,9 @@ func (f *fakeReduceAT) serve(w http.ResponseWriter, req *http.Request) {
 			f.t.Error("wrong issue headers")
 		}
 		f.issues = append(f.issues, string(body))
+		if f.onIssue != nil {
+			f.onIssue()
+		}
 		if f.issueHTTP != 0 {
 			w.WriteHeader(f.issueHTTP)
 			return
@@ -415,6 +419,128 @@ func TestLevelPlanReduceIsNotHeldByTheRegistry(t *testing.T) {
 	h.want(2, 1, "stop:e1_refused:prior_order_working")
 	if registry.reads != 0 {
 		t.Fatalf("reduce read the registry %d times", registry.reads)
+	}
+}
+
+// handleAging delivers one stop quote while the runner's clock passes the quote's
+// age limit as soon as aged reports true.
+func (h *reduceHarness) handleAging(aged func() bool) {
+	h.t.Helper()
+	at := h.now
+	event, err := decodeKISBook(kisBook(at, 69400, 20))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.runner.now = func() time.Time {
+		if aged() {
+			return at.Add(3 * time.Second)
+		}
+		return at
+	}
+	h.handle(event)
+	h.now = at.Add(3 * time.Second)
+	h.runner.now = func() time.Time { return h.now }
+}
+
+// AT answers a stored intent without cancelling anything, so a target sent beside
+// an unsent stop intent would get that stop refused and its key consumed.
+func TestLevelPlanReduceUnsentStopHoldsTarget(t *testing.T) {
+	stop := issuedEntry("stop", "issued", testStopIntentID, 2, 69000, "69400")
+	for name, leave := range map[string]func(*reduceHarness){
+		"slow answer": func(h *reduceHarness) {
+			h.handleAging(func() bool { issues, _ := h.at.calls(); return len(issues) > 0 })
+		},
+		"reservation released": func(h *reduceHarness) {
+			h.handleAging(func() bool {
+				_, err := os.Stat(filepath.Join(h.at.journal, "lps:"+testStopIntentID))
+				return err == nil
+			})
+		},
+		"answer lost": func(h *reduceHarness) {
+			h.at.set(func() { h.at.issueHTTP = http.StatusServiceUnavailable })
+			h.quote(0, 69400, 20)
+		},
+		"answer unreadable": func(h *reduceHarness) {
+			h.at.set(func() { h.at.entries["stop"] = `{"leg":"stop","status":"issued"}` })
+			h.quote(0, 69400, 20)
+		},
+		"refused after a lost answer": func(h *reduceHarness) {
+			h.at.set(func() { h.at.issueHTTP = http.StatusServiceUnavailable })
+			h.quote(0, 69400, 20)
+			h.at.set(func() { h.at.issueHTTP, h.at.entries["stop"] = 0, refusedEntry("stop", "account_busy") })
+			h.quote(time.Second, 69400, 20)
+			h.log.Reset()
+		},
+		// Another runner on the same journal got a refusal and cleared the mark
+		// while this one's request was being answered.
+		"mark cleared during the answer": func(h *reduceHarness) {
+			h.at.set(func() {
+				h.at.onIssue = func() {
+					marks, _ := filepath.Glob(filepath.Join(h.at.journal, "lp-stop-asked:*"))
+					for _, mark := range marks {
+						_ = os.Remove(mark)
+					}
+				}
+			})
+			h.handleAging(func() bool { issues, _ := h.at.calls(); return len(issues) > 0 })
+			h.at.set(func() { h.at.onIssue = nil })
+		},
+	} {
+		for _, restarted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s restarted=%v", name, restarted), func(t *testing.T) {
+				h := newReduceHarness(t)
+				h.at.entries["stop"] = stop
+				h.at.entries["target"] = issuedEntry("target", "issued", testTargetIntentID, 2, 72000, "72000")
+				leave(h)
+				if restarted {
+					h.restart()
+				}
+				asked, children := h.at.calls()
+				if len(children) != 0 {
+					t.Fatalf("stop was sent: %v", children)
+				}
+				h.quote(2*time.Second, 72100, 20)
+				h.quote(2*time.Second, 72100, 20)
+				h.want(len(asked), 0, "target:target_held:stop_unsent")
+				// The stop fires again and is the first order sent.
+				h.at.set(func() { h.at.issueHTTP, h.at.entries["stop"] = 0, stop })
+				h.quote(2*time.Second, 69400, 20)
+				if _, children = h.at.calls(); len(children) != 1 || children[0] != childBody(testStopIntentID, 2, 69400) {
+					t.Fatalf("children %v", children)
+				}
+				// With the stop sent, AT orders the legs: the target is asked again.
+				h.at.set(func() { h.at.entries["target"] = refusedEntry("target", "prior_order_working") })
+				h.restart()
+				before, _ := h.at.calls()
+				h.quote(2*time.Second, 69400, 20) // a restarted runner re-reads the consumed stop
+				h.quote(2*time.Second, 72100, 20)
+				if after, _ := h.at.calls(); len(after) != len(before)+2 {
+					t.Fatalf("target still held after the stop was sent: %v", h.records())
+				}
+			})
+		}
+	}
+}
+
+// A stop AT stored nothing for does not hold the target back.
+func TestLevelPlanReduceRefusedStopLeavesTargetFree(t *testing.T) {
+	for name, answer := range map[string]func(*fakeReduceAT){
+		"refused":      func(f *fakeReduceAT) { f.entries["stop"] = refusedEntry("stop", "sellable_unproven") },
+		"route closed": func(f *fakeReduceAT) { f.issueHTTP = http.StatusForbidden },
+		"bad request":  func(f *fakeReduceAT) { f.issueHTTP = http.StatusUnprocessableEntity },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newReduceHarness(t)
+			h.at.entries["target"] = issuedEntry("target", "issued", testTargetIntentID, 2, 72000, "72000")
+			h.at.set(func() { answer(h.at) })
+			h.quote(0, 69400, 20)
+			h.at.set(func() { h.at.issueHTTP = 0 })
+			h.restart()
+			h.quote(2*time.Second, 72100, 20)
+			if issues, children := h.at.calls(); len(issues) != 2 || len(children) != 1 {
+				t.Fatalf("issues %v children %v records %v", issues, children, h.records())
+			}
+		})
 	}
 }
 
