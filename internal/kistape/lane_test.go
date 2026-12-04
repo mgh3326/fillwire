@@ -684,7 +684,10 @@ type recoverySession struct {
 }
 
 func (s *recoverySession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
-	if s.rejectUnheld && tr == TRKRBook && key == "005930" {
+	s.mu.Lock()
+	reject := s.rejectUnheld
+	s.mu.Unlock()
+	if reject && tr == TRKRBook && key == "005930" {
 		return &ws.SubscribeError{TR: tr, RTCD: "1"}
 	}
 	return s.fakeSession.UnsubscribeUnheld(ctx, tr, key)
@@ -727,8 +730,8 @@ func TestRefreshRecoversUnconfirmedSubscriptions(t *testing.T) {
 
 				session.mu.Lock()
 				session.subscribeErr, session.unsubscribeErr = nil, nil
-				session.mu.Unlock()
 				session.rejectUnheld = tc.rejectUnheld
+				session.mu.Unlock()
 				if tc.reconnect {
 					lane.Reconnected()
 					synctest.Wait()
