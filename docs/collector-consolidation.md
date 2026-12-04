@@ -52,8 +52,8 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 | `at-kr-trading-flags-intraday`, `at-kr-trading-flags-daily` | 09–15시 10분 + 07:00 → 5분 + 07:00 | 이벤트 스케줄러의 거래 상태 수집 추가 | 장중 Naver 어댑터, 일일 KIS 마스터 (N/K); 시장별 | `KEEP` 확인 후 포트 |
 | `at-krx-official-daily` | 화–토 08:30·10:30 → 같은 두 창, 불완전 시장만 재시도 | 이벤트 스케줄러의 공식 일별 통계 수집 추가 | KRX Open API (X), KOSPI/KOSDAQ·거래일별 | `KEEP` 확인 후 포트 |
 | `at-kr-market-daily`, `at-kr-market-daily-intraday`, `at-kr-market-daily-confirm` | 15:40/18:30, 08:00–20:00 2분, 10:05 → 기존 세 창 유지, 공통 요청 재사용 | 이벤트 스케줄러의 KR 시장 스냅샷 수집 추가 | Naver Finance (N), 시장·관측 종류별 | `KEEP` 확인 후 포트 |
-| `at-toss-rankings-capture` | 부록에 시각 없음, 운영 정의 확인 → 등록 주기 확인 후 장중 5분 제안, 장외는 확인된 유지 창만 | 이벤트 스케줄러의 순위 스냅샷 추가 | Toss 순위 (T 또는 W), 확인된 공개 표면별 | `KEEP`이면 포트, 요청 독자만이면 `ON-DEMAND` |
-| `at-naver-capture-*` | 부록에 시각 없음, 운영 정의 확인 → 표면별 등록 확인 후 장중 5분 제안, 일별 표면은 확인된 창만 | 이벤트 스케줄러의 Naver 원문 캡처 추가, 표면별 계약 확인 필요 | Naver Finance (N), 표면별 | `KEEP`이면 포트, 요청 독자만이면 `ON-DEMAND` |
+| `at-toss-rankings-capture` | 운영 주기 미확인 → hk 8378의 cron·시간대 확인 후 유지 창 확정 | 이벤트 스케줄러의 순위 스냅샷 추가 | Toss 순위 (T 또는 W), 확인된 공개 표면별 | `KEEP`이면 포트, 요청 독자만이면 `ON-DEMAND` |
+| `at-naver-capture-*` | 운영 주기 미확인 → hk 8378의 표면별 cron·시간대 확인 후 유지 창 확정 | 이벤트 스케줄러의 Naver 원문 캡처 추가, 표면별 계약 확인 필요 | Naver Finance (N), 표면별 | `KEEP`이면 포트, 요청 독자만이면 `ON-DEMAND` |
 | `at-rsi-5m` | 08:02–20:12 지정 창 5분 → 동일한 Python 계산 | AT Python 유지, fillwire 분봉 읽기 | DB, 외부 호출 없음 | Go 포트 없음, AT 작업은 `KEEP` 범위만 |
 | `at-economic-calendar-hourly` | 06–23시 정각 → 같은 창 | 이벤트 스케줄러의 캘린더 수집 추가 | TradingView (V), 날짜·국가별 | `KEEP`이면 포트, 요청 독자만이면 `ON-DEMAND` |
 | `at-benzinga-*` (`at-benzinga-calendars-intraday`, `at-benzinga-calendars-premarket`, `at-benzinga-news-quantified-intraday`, `at-benzinga-news-quantified-premarket`, `at-benzinga-short-interest`, `at-benzinga-call-summaries-daily`, `at-benzinga-pro-capture`) | 캘린더·정량 뉴스 평일 07:30 및 09–16시 30분 ET, 공매도 08:00 ET, 요약 07:15 ET → 같은 창. Pro는 ET 개장 전·직후 기존 창 | 이벤트 스케줄러의 API 원천 수집 추가. Pro 인증 브라우저 캡처는 AT/desktop Python 유지 | Benzinga API·Pro (Z), 제품·엔드포인트별 | `KEEP`이면 포트, 요청 독자만이면 `ON-DEMAND` |
@@ -71,8 +71,8 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 
 `at-toss-rankings-capture`, `at-naver-capture-*`, `at-perp-xvenue-snapshot`,
 `at-binance-usdm-daily`의 운영 YAML은 위 AT 커밋의 추적 파일에서 확인되지
-않았다. Toss 순위·Naver 캡처는 구현 티켓에 넣기 전에 pi 등록 목록에서
-표면별 잡 이름·cron·시간대·입력·소비자를 확인하고 재생 기준을 고정한다.
+않았다. hk 8378이 pi 등록 목록에서 Toss 순위·Naver 캡처의 표면별 잡
+이름·cron·시간대·입력·소비자와 유지 주기를 확인하면 재생 기준을 고정한다.
 나머지 두 잡도 실제 등록을 확인한 뒤 인수한다.
 `data-plane-*`은 추적 README에서 OCI 배포 제안으로 표기한다. 실제 등록이
 있는 곳에서만 잡을 수정한다.
@@ -86,14 +86,14 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 | 키·공급자 | 공식 한도 또는 확인 범위 | pi 초기 수집 예산 |
 | --- | --- | --- |
 | K · KIS | 신규 고객 유량 공지와 계정별 적용치 확인. 저장소 `20/s`는 기존 설정값. WS 공식 등록 상한은 이 설계에서 미확인. [REST·웹소켓 유량 공지](https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989), [API 문서](https://apiportal.koreainvestment.com/apiservice) | 승인된 REST 몫 안에서 최대 5회/초(가령 분봉·복구 3, 일봉·이벤트 2), 확인 전 증설 0. WS는 기존 공유 `registration_limit` 1–40 및 고정 슬롯 예약 적용 |
-| T · Toss Open API | 클라이언트×그룹 단위. 초당 차트 20, `MARKET_DATA` 15, `RANKING`·`ASSET`·`ORDER_HISTORY` 각 5, `ACCOUNT`·`STOCK_ALL` 각 1. 실제 적용치는 헤더로 확인. [공식 유량 안내](https://openapi.tossinvest.com/openapi-docs/overview.md#rate-limits) | 차트 합계 2회/초(분봉·일봉·read-through 합산). 기타 승인된 조회 그룹 각 1회/초부터, 개인 잔고·이력 작업 몫 합산 |
+| T · Toss Open API | 클라이언트×그룹 단위. 초당 차트 20, `MARKET_DATA` 15, `RANKING`·`ASSET`·`ORDER_HISTORY` 각 5, `ACCOUNT`·`STOCK_ALL` 각 1. 실제 적용치는 헤더로 확인. [공식 유량 안내](https://openapi.tossinvest.com/openapi-docs/overview.md#rate-limits) | 차트 합계 2회/초(분봉·일봉·read-through 합산). 기타 승인된 조회 그룹 각 1회/초부터, 개인 잔고·이력 작업 몫 합산. 순위 인수의 독립 조회 2회/슬롯은 `RANKING` 그룹의 기존 예산 안에서만 허용 |
 | B · KB | 공개 가이드·`IVS11560`에서 이 키에 적용될 숫자 미확인. [가이드](https://openapi.kbsec.com/guide_b2c), [API 목록](https://openapi.kbsec.com/apidoc_b2c) | 확인 후 최대 1회/초, 초기 운영 0 |
 | H · NH PLUG | 공개 소개에서 적용 숫자 미확인. 현재 Go 어댑터는 mock 호스트만 허용. [NH 안내](https://www.nhplug.com/about-openapi) | mock 시간 필드·조회 검증 최대 1회/초. 운영 0, 실서버 허용과 별도 대조 뒤 재산정 |
 | I · Kiwoom | 국내 조회 계좌·토큰 기준 5회/초, TR별 상세 한도 적용. [서비스 안내](https://openapi.kiwoom.com/intro?dummyVal=0) | 계약상 1회/초 전체, 각 TR 2초에 1회. 대량 수집 승인 및 게이트 전 운영 0. [내부 예산 계약](source-pool.md#sources) |
 | U · Upbit 시세 | IP별 `candle`, `market`, `ticker` 각각 10회/초. `candle`에 분·일봉 합산. [요청 수 제한](https://docs.upbit.com/kr/reference/rate-limits) | `candle` 5회/초(분봉·복구 4, 일봉 1), `market`·`ticker` 각각 1회/초. Exchange `default` 공식 포켓당 30회/초, 보유·대사용 초기 포켓별 1회/초 합산 |
 | F · Binance | Spot과 USD-M의 `exchangeInfo.rateLimits` 및 사용량 헤더 사용. USD-M 공식 응답 예시는 2,400 weight/분, kline 페이지 크기에 따라 1/2/5/10 weight. [Spot](https://developers.binance.com/en/docs/products/spot/rest-api), [USD-M](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data) | 상품별 IP 한도의 25% 이내에서 최대 300 weight/분씩. USD-M 펀딩 등 별도 제한도 같이 차감 |
 | S · Naver 뉴스 검색 | 검색 API 25,000회/일. [검색 API 한도](https://developers.naver.com/products/intro/plan) | 5,000회/일과 1회/초를 동시에 적용 |
-| N · Naver Finance | 뉴스 검색 할당량의 적용 대상과 다른 웹 표면. 공개 호출 한도 미확인. [Naver Finance](https://finance.naver.com/) | 허용 표면 호스트당 2초에 1회, 동시 1. 조건부 요청·캐시 사용 |
+| N · Naver Finance | 뉴스 검색 할당량의 적용 대상과 다른 웹 표면. 공개 호출 한도 미확인. [Naver Finance](https://finance.naver.com/) | 허용 표면 호스트당 2초에 1회, 동시 1. 조건부 요청·캐시 사용. 인수 조회는 이 상한과 슬롯 마감 안에서 각각 실행 |
 | D · DART | `020`은 일반적으로 20,000건 이상에서 발생하며 키 설정에 따라 다름. [OpenDART 공시검색](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019001) | 2,000회/일, 1회/초. `020` 시 해당 키 수집 중단 |
 | E · SEC | EDGAR 자동 조회 전체 10회/초, 여러 호스트 요청 합산. [SEC 공지](https://www.sec.gov/filergroup/announcements-old/new-rate-control-limits) | 전체 2회/초 이내, 연락처를 포함한 식별 헤더 사용 |
 | X · KRX | 키당 10,000회/일. [KRX Open API 약관](https://openapi.krx.co.kr/contents/OPP/INFO/OPPINFO002.jsp) | 키당 1,000회/일, 1회/초. KOSPI·KOSDAQ 완전성 확인에 필요한 요청 우선 |
@@ -103,7 +103,7 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 | Z · Benzinga | 제품과 계약별 키 할당량 확인. [API 문서](https://docs.benzinga.com/home) | 확인 후 API 전체 1회/초, 동시 1. Pro 캡처는 기존 경로·주기 유지 |
 | G · FnGuide | 공개 페이지 호출 수 미확인. [Company Guide](https://wcomp.fnguide.com/) | 기존 Python 상한 이내 1회/초, 동시 1부터 |
 | V · TradingView | 현행 캘린더 표면의 공개 호출 수 미확인. [경제 캘린더](https://www.tradingview.com/economic-calendar/) | 허용 확인 뒤 1개 주기 실행, 동시 1, 요청 간 2초 |
-| W · Toss 웹 순위 | Open API 그룹 숫자의 적용 범위 밖. [Toss 증권](https://www.tossinvest.com/), [공식 Open API 안내](https://home.tossinvest.com/ko/open-api) | 허용 표면별 5분 1회부터, 동시 1; 공식 API 표면이 확인되면 T 적용 |
+| W · Toss 웹 순위 | Open API 그룹 숫자의 적용 범위 밖. [Toss 증권](https://www.tossinvest.com/), [공식 Open API 안내](https://home.tossinvest.com/ko/open-api) | 허용 표면별 5분 1회부터, 동시 1. 인수 조회 2회는 허용 근거와 별도 표면 예산이 확인될 때만 적용. 공식 API 표면이면 T 적용 |
 | Y · 공개 일봉·마스터 | Yahoo 차트 및 Nasdaq 파일의 고정 숫자 미확인. KIS 정적 파일은 포털 게시 시각 제공. [Yahoo 약관](https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html), [Nasdaq 심볼 파일](https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs), [KIS 마스터](https://apiportal.koreainvestment.com/apiservice) | 허용 확인 뒤 Yahoo 1회/초, 마스터는 게시 창당 파일 1회, 조건부 요청 |
 | Q · OKX·Bitget | 상품·경로·IP 단위 상이. [OKX 시장 데이터](https://www.okx.com/docs-v5/en/#rest-api-market-data), [Bitget 선물 시장 데이터](https://www.bitget.com/api-doc/contract/market/Get-Ticker) | 각 경로의 공표치의 25% 이내, 호스트 전체 1회/초부터 |
 
@@ -230,33 +230,29 @@ board/MCP 요청을 캐시 적중·미적중·공급자 오류로 재생해 신�
 작업은 Python 스케줄을 정지하고 실행 종료를 확인한 뒤 Go writer 또는
 AT 소비자를 활성화한다. 마지막 커서부터 인수 창을 재조회한다.
 
-순위처럼 **재조회할 수 없는 관측**은 Python이 정기 수집을 계속하는 동안
-Go를 먼저 시작한다. 인수는 예정된 수집 슬롯 두 개 이내에서 끝낸다. 폴러는
-기존 스케줄의 원천 응답을 두 경로에 전달해 공급자 호출을 한 번으로 유지한다.
-스트림은 기존 수신 경로에서 같은 프레임을 전달한다. 출처·표면·예정 슬롯 또는
-원천 이벤트 ID를 기준으로 중복을 제거하고, AT 저장은 기존 경로 한 곳이
-담당한다. Go가 공유 슬롯의 관측 키와 영속 수신 ACK를 확인하면 다음 슬롯에
-Go를 우선 지정한다. 첫 Go 슬롯에 한해 Python 스케줄을 대기 상태로 둔다.
+순위처럼 **재조회할 수 없는 관측**은 Python과 Go가 같은 예정 슬롯에 원천을
+각자 호출한다. 병행은 최대 12슬롯 또는 60분 중 먼저 닿는 한도까지 진행하며,
+원천별 한도에서 두 경로의 페이지·재시도를 모두 차감한다. 두 독립 조회를
+슬롯 마감 전에 수용할 권한과 여유가 확인되지 않으면 Python이 계속 수집한다.
 
-- 슬롯 인수 조정기는 Go 수집 goroutine과 독립적으로 살아 있고, 슬롯별
-  소유 세대와 상태(`대기 → 호출 중 → 원문 저장`)를 기록한다. 공급자 전송은
-  조정기 한 곳에서만 수행한다. 현재 세대를 검증하고 `대기`에서 `호출 중`으로
-  원자적으로 바꾼 요청 한 건만 전송할 수 있다.
-- 첫 Go 슬롯의 관측 창이 닫히기 전에 공급자 요청 시간과 안전 여유를 뺀
-  인수 마감 시각을 둔다. 그 시각까지 Go가 영속 원문을 얻지 못했고 아직
-  `대기`이면 조정기는 같은 슬롯을 Python에 새 세대로 넘긴다. 이전 Go
-  요청은 조정기에서 거부되고 Python은 남은 관측 창 안에 호출한다. 이미
-  `호출 중`이면 조정기가 수집기 종료와 독립적으로 요청을 마쳐 원문을
-  보존하고, Python은 그 원문을 받아 처리한다. 전송 결과를 증명할 수 없는
-  경우에는 중복 호출을 금지하고 해당 슬롯 결손을 표시한다.
-- 첫 Go 슬롯의 영속 원문·ACK·체크포인트와 AT 적재를 확인한 뒤 Python
-  스케줄을 정지한다. 두 슬롯 안에 인수를 완료하지 못하면 Python 소유로
-  돌아간다. 연속 스트림은 원천 호출 슬롯 대신 마지막 공통 체크포인트까지
-  기존 구독을 유지하고, Go 경로의 다음 프레임 수신·보존을 확인한 뒤 해제한다.
-- 오프라인 인수 재생에서 Go에 첫 슬롯을 지정한 직후 공급자 전송 전에
-  종료시킨다. Python이 같은 슬롯을 마감 전에 캡처하고, 늦게 도착한 이전
-  세대의 Go 요청을 거부해 전체 호출 한 건과 AT 관측 한 건을 확인한다.
-  전송 직후 Go 종료도 재생해 조정기에 보존된 원문으로 처리하는지 확인한다.
+- 두 수집기는 원문·디스크 큐·ACK·체크포인트를 각각 보존한다. AT 입력 서비스는
+  `(출처, 표면, 예정 슬롯)`으로 스냅샷 한 건을 저장한다. 두 번째 캡처는
+  본문이 달라도 중복으로 ACK하고, 저장 결과와 각 캡처의 생산자(`python`·
+  `go`)를 함께 기록한다. ACK 유실 시 동일 키로 재전송한다.
+- Python 중지는 **Go 자체 캡처**가 연속 3슬롯에서 원문·영속 ACK(저장 또는
+  중복)·체크포인트를 갖고 AT 저장 행이 확인된 뒤에만 허용한다.
+  Python만 포착한 슬롯과 증거가 불완전한 슬롯은 연속 횟수를 0으로 되돌린다.
+  한도에 닿으면 Go 후보를 끄고 Python 스케줄을 유지한다. Python 중지
+  전후에도 Go는 같은 수집 동작과 주기를 유지한다. 롤백은 Python 스케줄을
+  다시 켜고 이미 캡처된 원문만 재생한다.
+- 오프라인 인수 재생은 ① 전송 직전·직후 Go 종료와 Go ACK 미완료 시
+  Python 캡처·AT 행 1건·Go 연속 횟수 초기화, ② Python 실패 시 Go 캡처와
+  AT 행 1건 및 Go 횟수 증가, ③ 양쪽 성공 시 AT 행 1건·양측 ACK 및
+  생산자 기록, ④ Python 단독 성공 시 스케줄 유지, ⑤ Go 연속 3슬롯 통과 후
+  Python 중지와 다음 슬롯의 Go 단독 포착을 확인한다.
+- 연속 스트림은 기존 구독과 Go 수신을 짧게 병행하고, 공통 체크포인트 뒤
+  Go의 다음 프레임 수신과 영속 저장이 확인된 후 기존 경로를 해제한다.
+  병행 구독 예산을 확보할 수 없는 표면은 기존 수집을 유지한다.
 
 첫 인수 창의 신선도·ACK·gap을 확인하고 정지한 잡 정의와 전용 Python
 수집 코드를 정리한다. 장애 복원에는 큐에 실제로 보존한 원문만 동일 키로
@@ -313,9 +309,9 @@ Go를 우선 지정한다. 첫 Go 슬롯에 한해 Python 스케줄을 대기 �
 | 9 | fillwire · A+ / T2 | Toss US 정규장 풀 및 chart read-through 공유 예산. sourcepool 오프라인 통과와 장애 재할당 확인 |
 | 10 | fillwire · A+ / T2 | KB·Kiwoom KR 풀 배선. gatewayd, KB 분류, Kiwoom Stage 2, 공급자별 통과까지 개별 비활성화 |
 | 11 | fillwire · A+ / T2 | NH mock 계약 확인과 별도 허용 후 KRX/NXT 전환 후보. 운영 호스트 검증 전 운영 분담 0 |
-| 12 | auto_trader · A+ / T2 | 이벤트·마스터 인수 계약, idempotency와 기존 비시세 적재 권한·서비스 보전 |
+| 12 | auto_trader · A+ / T2 | 이벤트·마스터 인수 계약, 슬롯별 멱등 스냅샷·생산자별 영속 ACK와 기존 AT 권한 검증 |
 | 13 | fillwire · A / T2 | 이벤트 스케줄러의 Naver 뉴스·공시/DART/SEC/Finnhub/거래소 공지. 중복 요청 통합과 일일 재조회 인수 |
-| 14 | fillwire · A / T2 | KR/US movers·Toss/Naver 캡처·KR 거래 플래그·KRX/시장 스냅샷. 표면별 비교 및 인수 |
+| 14 | fillwire · A / T2 | KR/US movers·KR 거래 플래그·KRX/시장 스냅샷과 독립 캡처 인수 재생. Toss 순위와 Naver 캡처는 hk 8378에 cron·시간대·유지 주기가 기록된 뒤 포함 |
 | 15 | fillwire · A / T2 | Benzinga API·경제 캘린더·FnGuide·KSD·Naver 리포트 입력을 이벤트 스케줄러로 이동 |
 | 16 | fillwire · A / T2 | 운영 `KEEP` 마스터 입력 인수. 연구 파일은 이미 수집하는 시세가 있는 경우 재사용하고 AT 파티션/health 결과를 대조 |
 | 17 | auto_trader · A+ / T2 | Toss 체결 HTTP ingest 계약 확인. 기존 멱등 식별자와 재접속 REST 증거의 승인 경로를 고정하고, 필요한 경우에만 서비스 입력 확장 |
