@@ -25,6 +25,7 @@ type options struct {
 	maxAge, plansRefresh                                        time.Duration
 	accountLimit                                                int64
 	allowLive, confirm                                          bool
+	clock                                                       func() time.Time // level_plan Redis clock; nil is wall time
 }
 
 func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.Writer) int {
