@@ -113,6 +113,11 @@ func decodeKISBook(values map[string]any) (feedEvent, error) {
 	i := Instrument{"kr", "KRX", snapshot.Symbol}
 	event, err := checkedBook(i, snapshot.At(), strconv.FormatInt(snapshot.Bids[0].Price, 10),
 		strconv.FormatInt(snapshot.Asks[0].Price, 10))
+	// An NXT book keeps its own venue. No watchlist entry or level plan can
+	// name it, so it never triggers a KRX decision.
+	if err == nil && snapshot.Venue == bookfeed.VenueNXT {
+		event.book.Venue = snapshot.Venue
+	}
 	event.bookReceived = snapshot.Received
 	event.bookBidDepth = snapshot.Bids[0].Qty
 	event.bookAskDepth = snapshot.Asks[0].Qty

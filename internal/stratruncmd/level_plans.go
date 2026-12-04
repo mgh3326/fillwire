@@ -326,9 +326,9 @@ var krxZone = time.FixedZone("KST", 9*3600)
 // quoteUsable is the only gate between a book and a trigger: the quote must be
 // from the plan's venue, inside the plan's session, and younger than the
 // operator's maximum age (tightened by the plan's own maximum age).
-// `book:kis:<symbol>` carries only the KRX H0STASP0 book (docs/book-feed.md);
-// NXT books (H0NXASP0) go to the tape under venue NXT, and its windows
-// (08:00-08:50 and 15:40-20:00 KST) do not overlap the krx_regular window.
+// `book:kis:<symbol>` carries the KRX H0STASP0 book and, from kis_book_tape,
+// the NXT H0NXASP0 book under venue NXT. The instrument check rejects an NXT
+// book for a KRX plan.
 func quoteUsable(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duration) bool {
 	if book == nil || book.Instrument != p.Instrument || !inSession(p.Session, book.At) {
 		return false

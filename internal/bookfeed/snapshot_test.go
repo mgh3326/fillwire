@@ -205,3 +205,29 @@ func TestRecentWebsocketArrivalSuppressesFallbackWithStaleExchangeClock(t *testi
 		t.Fatalf("exchange staleness was hidden: %+v %v", snapshot, err)
 	}
 }
+
+// An NXT book shares the symbol's stream. Latest feeds the KRX mock executor,
+// so an NXT entry must read as no book, and an unknown venue must be rejected.
+func TestLatestIgnoresNXTBook(t *testing.T) {
+	_, r := testutil.Redis(t)
+	s := fixture(t)
+	s.Venue, s.Session = VenueNXT, "live"
+	if err := Publish(context.Background(), r, s); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := Latest(context.Background(), r, s.Symbol); err != nil || ok {
+		t.Fatalf("NXT book read as KRX: %+v %v %v", got, ok, err)
+	}
+	s.Venue = "KRX"
+	if err := Publish(context.Background(), r, s); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := Latest(context.Background(), r, s.Symbol); err != nil || !ok || got.Venue != "KRX" || got.Session != "live" {
+		t.Fatalf("KRX book: %+v %v %v", got, ok, err)
+	}
+	values := s.Values()
+	values["venue"] = "NTX"
+	if _, err := Decode(values); err == nil {
+		t.Fatal("accepted unknown venue")
+	}
+}

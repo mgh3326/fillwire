@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/book"
+	"github.com/mgh3326/fillwire/internal/bookfeed"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/recording"
@@ -96,8 +97,9 @@ type Config struct {
 	// and kis-trade stream names.
 	Sink *recording.Sink
 	// Redis, when non-nil, mirrors each written line to
-	// kistape:<stream>:<market> with MAXLEN ~ MaxLen. Nil disables the
-	// mirror.
+	// kistape:<stream>:<market> and publishes each domestic order book to
+	// book:kis:<symbol> (internal/bookfeed), both with MAXLEN ~ MaxLen. Nil
+	// disables the mirror.
 	Redis  redis.Cmdable
 	MaxLen int64
 	Buffer int
@@ -178,6 +180,9 @@ type recordLine struct {
 	ProviderTime map[string]string `json:"provider_time,omitempty"`
 	Raw          string            `json:"raw,omitempty"`
 	Reason       string            `json:"reason,omitempty"`
+	// depth is the parsed domestic order book behind a book line, which the
+	// mirror also publishes to book:kis:<symbol>. It is never written to JSONL.
+	depth *book.BookRecord
 }
 
 type symbolStat struct {
@@ -485,6 +490,7 @@ func (l *Lane) handleDomestic(ev ws.Event, received time.Time, parse func([]byte
 			Market: reg.market, Venue: reg.venue, TR: ev.TR, Symbol: reg.symbol,
 			ProviderTime: map[string]string{"hour": record.Hour},
 			Raw:          string(ev.Raw),
+			depth:        &record,
 		})
 	}
 	for _, record := range frame.Trades {
@@ -1001,6 +1007,7 @@ func (l *Lane) mirrorOne(item writeItem) {
 	if l.cfg.Redis == nil {
 		return
 	}
+	l.publishBook(item.line)
 	payload, err := json.Marshal(item.line)
 	if err != nil {
 		return
@@ -1014,6 +1021,34 @@ func (l *Lane) mirrorOne(item writeItem) {
 		Values: map[string]any{"record": string(payload)},
 	}).Err(); err != nil {
 		l.log().Warn("KIS 기록 Redis 미러 쓰기 실패", "stream", item.stream, "reason", err.Error())
+	}
+}
+
+// publishBook writes one domestic order book in the shape stratrun's KIS book
+// reader decodes. A book that shape cannot carry (fewer than five priced
+// levels on a side, or a crossed ladder, as before the open) is not published;
+// the tape keeps its frame.
+func (l *Lane) publishBook(line recordLine) {
+	if line.depth == nil {
+		return
+	}
+	exchange, err := bookfeed.ExchangeTime(line.depth.Hour, line.ReceivedAt)
+	if err != nil {
+		return
+	}
+	snapshot := bookfeed.Snapshot{
+		Symbol: line.Symbol, Venue: line.Venue, Session: line.Session,
+		Exchange: exchange, Received: line.ReceivedAt, Source: "ws",
+	}
+	copy(snapshot.Bids[:], line.depth.Bids[:])
+	copy(snapshot.Asks[:], line.depth.Asks[:])
+	if snapshot.Validate() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := bookfeed.PublishBounded(ctx, l.cfg.Redis, snapshot, l.cfg.MaxLen); err != nil {
+		l.log().Warn("KIS 기록 호가 발행 실패", "symbol", line.Symbol, "venue", line.Venue, "reason", err.Error())
 	}
 }
 
