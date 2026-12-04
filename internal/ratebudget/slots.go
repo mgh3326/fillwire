@@ -79,6 +79,16 @@ func (s *Slots) Reserve(id string, priority int) (string, error) {
 // priority; otherwise it refuses with budget_cut. It returns the demoted id, if
 // any. Admitting an id already held updates its priority.
 func (s *Slots) Admit(id string, priority int) (string, error) {
+	return s.admit(id, priority, true)
+}
+
+// AdmitWithoutDemotion admits a slot only if capacity is already available.
+func (s *Slots) AdmitWithoutDemotion(id string, priority int) error {
+	_, err := s.admit(id, priority, false)
+	return err
+}
+
+func (s *Slots) admit(id string, priority int, demote bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id == "" {
@@ -92,6 +102,9 @@ func (s *Slots) Admit(id string, priority int) (string, error) {
 	if len(s.entries) < s.capacity {
 		s.entries[id] = slotEntry{priority: priority}
 		return "", nil
+	}
+	if !demote {
+		return "", &Refusal{Code: CodeBudgetCut}
 	}
 	victim := s.lowestPromoted(&priority)
 	if victim == "" {

@@ -71,6 +71,11 @@ NXT 호가는 평일 08:00–08:50 및 15:40–20:00 KST에 대상당 슬롯
   `/trading/api/research-minutes/targets?market=kr`와 `?market=us`를 각각
   조회합니다. `https`이거나 loopback `http`만 허용하고 리다이렉트는
   따르지 않습니다(토큰 헤더가 타 호스트로 새지 않게).
+  - `refresh_interval`(선택, 기본 `"5m"`, 최소 `"1m"`): 세션이 실행되는 동안
+    양쪽 시장의 목록을 다시 조회하는 간격입니다. 조회와 검증에 성공하면 빠진
+    호가·체결 구독을 먼저 해제한 뒤 공유 예산 안에서 새 구독을 추가합니다.
+    실패하거나 전체 목록이 비어 있으면 마지막으로 확인한 목록과 구독을 유지합니다.
+    갱신 로그의 추가·해제 수는 심볼 수가 아닌 구독 수입니다.
   - `token_env`(필수): `RESEARCH_MINUTES_INGEST_TOKEN`이 담긴 환경변수
     이름. 이 환경변수가 비어 있으면 모듈이 시작을 거부합니다.
   - `token_header`(선택, 기본 `X-Research-Minutes-Ingest-Token`): 인증
@@ -82,7 +87,8 @@ NXT 호가는 평일 08:00–08:50 및 15:40–20:00 KST에 대상당 슬롯
   - 응답은 실제 `targets_report` 스키마(`targeted_symbols` 배열)와 정적
     파일과 같은 `targets` 배열 둘 다 받습니다. `targeted_symbols`와 함께
     제공되는 `nxt_eligible` 종목 배열을 사용합니다. 잘못된 스키마는 설정 오류로
-    간주해 영구 실패하고, 전송/5xx 오류만 재시도합니다.
+    간주해 시작을 거부하고, 전송/5xx 오류는 재시도합니다. 세션 중에는
+    갱신 실패를 기록하고 다음 주기에 다시 조회합니다.
 
 ## 설정
 
@@ -92,6 +98,7 @@ enabled = true
 registration_limit = 40           # [unverified], 필수, 1..40
 targets_file = "/etc/fillwire/kis-book-tape-targets.json"
 # targets_url = "https://auto-trader.example/trading/api/research-minutes/targets"
+# refresh_interval = "5m"        # targets_url 전용, 최소 "1m"
 # token_env = "RESEARCH_MINUTES_INGEST_TOKEN"   # targets_url 사용 시 필수
 # token_header = "X-Research-Minutes-Ingest-Token"  # 기본값과 다를 때만
 # us_venues_file = "/etc/fillwire/us-symbol-venues.json"  # US 종목 venue 맵

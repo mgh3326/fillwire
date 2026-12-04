@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 const tapeTestTargets = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
@@ -77,5 +78,31 @@ func TestTapeMirrorDisabledReturnsNilInterface(t *testing.T) {
 	}
 	if _, _, err := tapeMirror(true, "not-a-redis-url"); err == nil {
 		t.Fatal("invalid Redis URL must reject")
+	}
+}
+
+func TestTapeRefreshInterval(t *testing.T) {
+	t.Setenv("FILLWIRE_TAPE_TEST_TOKEN", "test")
+	config := `
+[kis_book_tape]
+enabled = true
+registration_limit = 40
+directory = "/tmp/tape"
+targets_url = "http://127.0.0.1/targets"
+token_env = "FILLWIRE_TAPE_TEST_TOKEN"
+`
+	for _, tc := range []struct {
+		setting string
+		want    time.Duration
+	}{
+		{"", 5 * time.Minute},
+		{"refresh_interval = \"1m\"", time.Minute},
+		{"refresh_interval = \"59s\"", 0},
+		{"refresh_interval = \"\"", 0},
+	} {
+		got := resolveKisTapeSettings([]byte(config + tc.setting))
+		if (got.refreshInterval != tc.want && tc.want != 0) || (got.err != nil) != (tc.want == 0) {
+			t.Errorf("setting %q: interval = %v, error = %v", tc.setting, got.refreshInterval, got.err)
+		}
 	}
 }
