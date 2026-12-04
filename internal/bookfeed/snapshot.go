@@ -20,7 +20,15 @@ type Snapshot struct {
 	Exchange, Received time.Time
 	Bids, Asks         [5]book.Level
 	Source             string
+	// Venue is "KRX" or "NXT" and Session is the KIS endpoint ("live" or
+	// "mock") the frame arrived on. The kis_book_tape publisher sets both. The
+	// [books] producer leaves them empty, and an empty venue means KRX.
+	Venue, Session string
 }
+
+// VenueNXT marks an NXT (H0NXASP0) book. It shares the symbol's stream with
+// the KRX book, so a reader must not take it for a KRX quote.
+const VenueNXT = "NXT"
 
 func SymbolOK(s string) bool {
 	if len(s) != 6 {
@@ -37,6 +45,9 @@ func SymbolOK(s string) bool {
 func (s Snapshot) Validate() error {
 	if !SymbolOK(s.Symbol) || s.Exchange.IsZero() || s.Received.IsZero() || (s.Source != "ws" && s.Source != "rest") {
 		return errors.New("bookfeed: invalid snapshot identity")
+	}
+	if s.Venue != "" && s.Venue != "KRX" && s.Venue != VenueNXT {
+		return errors.New("bookfeed: invalid venue")
 	}
 	for i := range 5 {
 		b, a := s.Bids[i], s.Asks[i]
@@ -77,6 +88,12 @@ func (s Snapshot) At() time.Time {
 }
 func (s Snapshot) Values() map[string]any {
 	v := map[string]any{"symbol": s.Symbol, "ts_exchange": s.Exchange.Format(time.RFC3339Nano), "ts_received": s.Received.Format(time.RFC3339Nano), "source": s.Source}
+	if s.Venue != "" {
+		v["venue"] = s.Venue
+	}
+	if s.Session != "" {
+		v["session"] = s.Session
+	}
 	for i := range 5 {
 		n := strconv.Itoa(i + 1)
 		v["bid_price_"+n] = strconv.FormatInt(s.Bids[i].Price, 10)
@@ -97,6 +114,7 @@ func Decode(v map[string]any) (Snapshot, error) {
 		return v
 	}
 	s.Symbol, s.Source = get("symbol"), get("source")
+	s.Venue, s.Session = get("venue"), get("session")
 	var err error
 	if s.Exchange, err = time.Parse(time.RFC3339Nano, get("ts_exchange")); err != nil {
 		return s, errors.New("bookfeed: invalid exchange timestamp")
@@ -134,14 +152,20 @@ func levelFields(s *Snapshot, i int, bidPrice, bidQty, askPrice, askQty string) 
 }
 
 func Publish(ctx context.Context, r redis.Cmdable, s Snapshot) error {
+	return PublishBounded(ctx, r, s, 10000)
+}
+
+// PublishBounded is Publish with the caller's approximate stream bound.
+func PublishBounded(ctx context.Context, r redis.Cmdable, s Snapshot, maxLen int64) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	return r.XAdd(ctx, &redis.XAddArgs{Stream: "book:kis:" + s.Symbol, MaxLen: 10000, Approx: true, Values: s.Values()}).Err()
+	return r.XAdd(ctx, &redis.XAddArgs{Stream: "book:kis:" + s.Symbol, MaxLen: maxLen, Approx: true, Values: s.Values()}).Err()
 }
 
-// Latest reads the most recent full snapshot; no consumer group or cursor is
-// needed. Silence remains visible through the snapshot's original timestamps.
+// Latest reads the most recent full KRX snapshot; no consumer group or cursor
+// is needed. Silence remains visible through the snapshot's original
+// timestamps. An NXT book in the newest entry reads as no book.
 func Latest(ctx context.Context, r redis.Cmdable, symbol string) (Snapshot, bool, error) {
 	if !SymbolOK(symbol) {
 		return Snapshot{}, false, errors.New("bookfeed: invalid symbol")
@@ -159,6 +183,9 @@ func Latest(ctx context.Context, r redis.Cmdable, symbol string) (Snapshot, bool
 	}
 	if s.Symbol != symbol {
 		return s, false, fmt.Errorf("bookfeed: stream symbol mismatch")
+	}
+	if s.Venue == VenueNXT {
+		return Snapshot{}, false, nil
 	}
 	return s, true, nil
 }

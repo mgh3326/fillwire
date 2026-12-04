@@ -17,11 +17,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/bookfeed"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kisquote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/recording"
 	"github.com/mgh3326/fillwire/internal/testutil"
+	"github.com/redis/go-redis/v9"
 )
 
 // The fixture frames below are synthetic: their field layout matches the
@@ -798,4 +800,68 @@ func TestRefreshRegularSubscriptionsReclaimOwnNXTSlots(t *testing.T) {
 			t.Errorf("shared slots = %+v, want full budget including auction", held)
 		}
 	})
+}
+
+// Only a domestic book that stratrun's reader can decode reaches
+// book:kis:<symbol>, bounded by the mirror's MAXLEN; the tape keeps every line.
+func TestMirrorPublishesBooksBounded(t *testing.T) {
+	sink, err := recording.NewSink(t.TempDir(), StreamBook, StreamTrade)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sink.Close() })
+	mr, r := testutil.Redis(t)
+	t.Cleanup(func() { r.Close(); mr.Close() })
+	lane, err := New(Config{
+		Targets: []Target{
+			{Market: MarketKR, Symbol: "005930", Venue: "KRX"},
+			{Market: MarketUS, Symbol: "AAPL", Venue: "NASD"},
+		},
+		Slots: sharedBudget(t, 40, "fills"), Session: "mock", Sink: sink, Redis: r, MaxLen: 2,
+		Now: func() time.Time { return day1 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &fakeSession{}
+	if got := lane.Attach(context.Background(), session); got.Admitted != 4 {
+		t.Fatalf("attach = %+v", got)
+	}
+	defer lane.Close()
+	// Before the open every price and size is zero: recorded, not published.
+	empty := "0|H0STASP0|1|005930^085959^0" + strings.Repeat("^0", 42)
+	lane.Handle(ws.Event{TR: TRKRBook, Raw: []byte(empty), ReceivedAt: day1})
+	lane.Handle(ws.Event{TR: TRKRTrade, Raw: krTradeFrame(t, "005930", "100000"), ReceivedAt: day1})
+	lane.Handle(ws.Event{TR: TRUSBook, Raw: usBookFrame(t, "DNASAAPL", "AAPL"), ReceivedAt: day1})
+	for _, hour := range []string{"100001", "100002", "100003"} {
+		lane.Handle(ws.Event{TR: TRKRBook, Raw: krBookFrame(t, "005930", hour), ReceivedAt: day1})
+	}
+	ctx := context.Background()
+	deadline := time.Now().Add(2 * time.Second)
+	for r.XLen(ctx, "kistape:kis-book:kr").Val() < 2 || !latestExchangeHour(t, r, "100003") {
+		if time.Now().After(deadline) {
+			t.Fatalf("mirror did not catch up: keys %v", mr.Keys())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var books []string
+	for _, key := range mr.Keys() {
+		if strings.HasPrefix(key, "book:") {
+			books = append(books, key)
+		}
+	}
+	rows := r.XRange(ctx, "book:kis:005930", "-", "+").Val()
+	if !slices.Equal(books, []string{"book:kis:005930"}) || len(rows) != 2 ||
+		rows[0].Values["venue"] != "KRX" || rows[0].Values["session"] != "mock" {
+		t.Fatalf("book streams %v entries %v", books, rows)
+	}
+}
+
+func latestExchangeHour(t *testing.T, r *redis.Client, hour string) bool {
+	t.Helper()
+	snapshot, ok, err := bookfeed.Latest(context.Background(), r, "005930")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ok && snapshot.Exchange.In(bookfeed.KST).Format("150405") == hour
 }
