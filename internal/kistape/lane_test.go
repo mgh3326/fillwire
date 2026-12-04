@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
@@ -556,4 +560,120 @@ func TestLaneMirrorQueueFullDrops(t *testing.T) {
 		t.Fatalf("mirror dropped = %d", got)
 	}
 	lane.mirrorOne(item)
+}
+
+func TestRefreshTargetsDiff(t *testing.T) {
+	ctx := context.Background()
+	targets := []Target{
+		{Market: MarketKR, Venue: "KRX", Symbol: "005930"},
+		{Market: MarketKR, Venue: "KRX", Symbol: "000660"},
+	}
+	responses := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("market") == MarketUS {
+			response := <-responses
+			if response == "" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, response)
+			return
+		}
+		_, _ = io.WriteString(w, `{"targeted_symbols":["000660","041510","035420"]}`)
+	}))
+	defer server.Close()
+	slots := sharedBudget(t, 8, "fills")
+	if _, err := slots.Admit("auction", 0); err != nil {
+		t.Fatal(err)
+	}
+	lane, _, _ := newLane(t, targets, slots, func() time.Time {
+		return time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+	})
+	lane.cfg.FetchTargets = func(ctx context.Context) ([]Target, error) {
+		return FetchTargets(ctx, nil, server.URL, "", "", nil, nil)
+	}
+	lane.cfg.RefreshInterval = time.Hour
+	session := &fakeSession{}
+	defer lane.Close()
+	if got := lane.Attach(ctx, session); got.Admitted != 4 {
+		t.Fatalf("initial attach = %+v", got)
+	}
+
+	refresh := func(response string) {
+		t.Helper()
+		responses <- response
+		targets = lane.refreshTargets(ctx, session, targets)
+	}
+	checkCalls := func(added, removed []string) {
+		t.Helper()
+		if got := session.calls()[4:]; !slices.Equal(got, added) {
+			t.Errorf("refresh subscribe calls = %v, want %v", got, added)
+		}
+		got := session.unsubs()
+		slices.Sort(got)
+		if !slices.Equal(got, removed) {
+			t.Errorf("refresh unsubscribe calls = %v, want %v", got, removed)
+		}
+		held := slots.Held()
+		if len(held) != 8 || !slices.ContainsFunc(held, func(h ratebudget.Held) bool { return h.ID == "auction" }) {
+			t.Errorf("shared slots = %+v, want full budget including auction", held)
+		}
+	}
+
+	// A partial fetch must leave both the previous list and subscriptions in place.
+	refresh("")
+	checkCalls(nil, nil)
+	if targets[0].Symbol != "005930" {
+		t.Fatalf("failed refresh changed targets: %+v", targets)
+	}
+
+	added := []string{TRKRBook + ":041510", TRKRTrade + ":041510"}
+	removed := []string{TRKRBook + ":005930", TRKRTrade + ":005930"}
+	refresh(`{"targeted_symbols":[]}`)
+	checkCalls(added, removed)
+	if len(targets) != 3 || targets[1].Symbol != "041510" {
+		t.Fatalf("valid refresh did not update targets: %+v", targets)
+	}
+
+	refresh(`{"targeted_symbols":[]}`)
+	checkCalls(added, removed)
+	refresh(`{"targets":[{"market":"kr","symbol":"000660","venue":"KRX"}]}`)
+	checkCalls(added, removed)
+	if len(targets) != 3 {
+		t.Fatalf("duplicate response changed targets: %+v", targets)
+	}
+}
+
+func TestURLTapeRefreshRunsDuringSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initial := []Target{{Market: MarketKR, Venue: "KRX", Symbol: "005930"}}
+		slots := sharedBudget(t, 8, "fills")
+		lane, _, _ := newLane(t, initial, slots, func() time.Time {
+			return time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+		})
+		lane.cfg.RefreshInterval = time.Minute
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) {
+			return []Target{{Market: MarketKR, Venue: "KRX", Symbol: "041510"}}, nil
+		}
+		session := &fakeSession{}
+		defer lane.Close()
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		if got := session.calls(); len(got) != 2 {
+			t.Fatalf("subscriptions before refresh = %v", got)
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		want := []string{TRKRBook + ":005930", TRKRTrade + ":005930", TRKRBook + ":041510", TRKRTrade + ":041510"}
+		if got := session.calls(); !slices.Equal(got, want) {
+			t.Fatalf("subscriptions after refresh = %v, want %v", got, want)
+		}
+		if got := session.unsubs(); len(got) != 2 {
+			t.Fatalf("unsubscriptions after refresh = %v", got)
+		}
+	})
 }

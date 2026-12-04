@@ -32,8 +32,8 @@ func nxtSession(at time.Time) (active bool, next time.Time) {
 	}
 }
 
-func (l *Lane) updateNXT(ctx context.Context, session Session) {
-	for _, target := range l.cfg.Targets {
+func (l *Lane) updateNXT(ctx context.Context, session Session, targets []Target) {
+	for _, target := range targets {
 		if ctx.Err() != nil {
 			return
 		}
@@ -48,27 +48,13 @@ func (l *Lane) updateNXT(ctx context.Context, session Session) {
 		l.mu.Lock()
 		reg := l.regs[key]
 		stale := l.stale[id]
-		if !active && reg != nil {
-			delete(l.regs, key)
-			l.stats[statKey(key.tr, key.id)].subscribed = false
-		}
 		l.mu.Unlock()
 
 		if !active && reg != nil {
-			callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
-			err := session.Unsubscribe(callCtx, key.tr, key.id)
-			cancel()
-			if err != nil {
-				l.mu.Lock()
-				l.stale[id] = true
-				l.mu.Unlock()
-				l.log().Warn("KIS NXT 기록 구독 해제 실패", "key", key.id, "reason", err.Error())
-			} else {
-				l.cfg.Slots.Release(id)
-			}
+			l.removeSubscription(ctx, session, reg)
 		}
 		if active && reg == nil && !stale {
-			if err := l.subscribe(ctx, session, target, key.tr, key.id); err != nil {
+			if err := l.subscribe(ctx, session, target, key.tr, key.id, false); err != nil {
 				var refusal *ratebudget.Refusal
 				if errors.As(err, &refusal) {
 					l.refused.Add(1)
