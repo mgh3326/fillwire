@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kisfutures"
@@ -33,36 +34,38 @@ const kisTapeLimitMax = 40
 // kisTapeFileConfig is the [kis_book_tape] table, decoded strictly: an
 // unknown key (for example a credential) rejects the lane.
 type kisTapeFileConfig struct {
-	Enabled           bool   `toml:"enabled"`
-	RegistrationLimit int    `toml:"registration_limit"`
-	TargetsFile       string `toml:"targets_file"`
-	TargetsURL        string `toml:"targets_url"`
-	TokenEnv          string `toml:"token_env"`
-	TokenHeader       string `toml:"token_header"`
-	USVenuesFile      string `toml:"us_venues_file"`
-	Directory         string `toml:"directory"`
-	RedisMirror       bool   `toml:"redis_mirror"`
-	MaxLen            int64  `toml:"max_len"`
-	Buffer            int    `toml:"buffer"`
+	Enabled           bool    `toml:"enabled"`
+	RegistrationLimit int     `toml:"registration_limit"`
+	TargetsFile       string  `toml:"targets_file"`
+	TargetsURL        string  `toml:"targets_url"`
+	RefreshInterval   *string `toml:"refresh_interval"`
+	TokenEnv          string  `toml:"token_env"`
+	TokenHeader       string  `toml:"token_header"`
+	USVenuesFile      string  `toml:"us_venues_file"`
+	Directory         string  `toml:"directory"`
+	RedisMirror       bool    `toml:"redis_mirror"`
+	MaxLen            int64   `toml:"max_len"`
+	Buffer            int     `toml:"buffer"`
 }
 
 // kisTapeSettings is the resolved book-and-trade recorder. When err is set
 // the operator enabled it but the settings were rejected; the module fails
 // with a configuration error and the other lanes run unchanged.
 type kisTapeSettings struct {
-	enabled      bool
-	err          error
-	limit        int
-	targetsFile  string
-	targetsURL   string
-	tokenEnv     string
-	tokenHeader  string
-	usVenuesFile string
-	directory    string
-	redisMirror  bool
-	maxLen       int64
-	buffer       int
-	minuteBars   minuteBarSettings
+	enabled         bool
+	err             error
+	limit           int
+	targetsFile     string
+	targetsURL      string
+	refreshInterval time.Duration
+	tokenEnv        string
+	tokenHeader     string
+	usVenuesFile    string
+	directory       string
+	redisMirror     bool
+	maxLen          int64
+	buffer          int
+	minuteBars      minuteBarSettings
 	// minuteBarsErr rejects only the optional minute writer: the recorder
 	// and the shared budget keep running, and the writer stays off.
 	minuteBarsErr error
@@ -128,6 +131,14 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 		return reject("directory is required")
 	}
 	if settings.targetsURL != "" {
+		settings.refreshInterval = 5 * time.Minute
+		if f.RefreshInterval != nil {
+			interval, err := time.ParseDuration(*f.RefreshInterval)
+			if err != nil || interval < time.Minute {
+				return reject("refresh_interval must be a duration of at least 1m")
+			}
+			settings.refreshInterval = interval
+		}
 		settings.tokenEnv = strings.TrimSpace(f.TokenEnv)
 		if settings.tokenEnv == "" {
 			return reject("token_env is required with targets_url (the research-minutes ingest token's environment variable name)")
@@ -140,6 +151,8 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 			settings.tokenHeader = kistape.DefaultTargetsTokenHeader
 		}
 		settings.usVenuesFile = strings.TrimSpace(f.USVenuesFile)
+	} else if f.RefreshInterval != nil {
+		return reject("refresh_interval applies only with targets_url")
 	} else if f.TokenEnv != "" || f.TokenHeader != "" || f.USVenuesFile != "" {
 		return reject("token_env, token_header and us_venues_file apply only with targets_url")
 	}
@@ -320,6 +333,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	var targets []kistape.Target
+	var fetchTargets func(context.Context) ([]kistape.Target, error)
 	var err error
 	if settings.targetsFile != "" {
 		targets, err = kistape.LoadTargetsFile(settings.targetsFile)
@@ -336,8 +350,12 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 				return errors.Join(reader.ErrApprovalConfig, err)
 			}
 		}
-		targets, err = kistape.FetchTargets(ctx, nil, settings.targetsURL, settings.tokenHeader, os.Getenv(settings.tokenEnv), usVenues,
-			func(msg string, kv ...any) { logger.Warn(msg, kv...) })
+		token := os.Getenv(settings.tokenEnv)
+		fetchTargets = func(ctx context.Context) ([]kistape.Target, error) {
+			return kistape.FetchTargets(ctx, nil, settings.targetsURL, settings.tokenHeader, token, usVenues,
+				func(msg string, kv ...any) { logger.Warn(msg, kv...) })
+		}
+		targets, err = fetchTargets(ctx)
 		if err != nil {
 			// A malformed response is a configuration failure; a transport or
 			// upstream failure stays retriable so the supervisor retries.
@@ -361,14 +379,16 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 	}
 	defer closeMirror()
 	lane, err := kistape.New(kistape.Config{
-		Targets: targets,
-		Slots:   budget.slots,
-		Session: input.KIS.Endpoint,
-		Sink:    sink,
-		Redis:   mirror,
-		MaxLen:  settings.maxLen,
-		Buffer:  settings.buffer,
-		Logger:  logger,
+		Targets:         targets,
+		FetchTargets:    fetchTargets,
+		RefreshInterval: settings.refreshInterval,
+		Slots:           budget.slots,
+		Session:         input.KIS.Endpoint,
+		Sink:            sink,
+		Redis:           mirror,
+		MaxLen:          settings.maxLen,
+		Buffer:          settings.buffer,
+		Logger:          logger,
 	})
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)

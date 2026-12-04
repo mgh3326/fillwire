@@ -83,6 +83,9 @@ type Session interface {
 // have reserved their slots before this lane is built.
 type Config struct {
 	Targets []Target
+	// FetchTargets is optional. RefreshInterval controls its session cadence.
+	FetchTargets    func(context.Context) ([]Target, error)
+	RefreshInterval time.Duration
 	// Slots is required and shared: its capacity is the session registration
 	// limit the operator configured. The recorder admits at priority 0, so it
 	// can never evict another lane's entry.
@@ -189,16 +192,17 @@ type Lane struct {
 	cfg Config
 	now func() time.Time
 
-	mu      sync.Mutex
-	session Session
-	regs    map[regKey]*registration
-	stats   map[string]*symbolStat // key: "<tr>:<id>"
-	stale   map[string]bool        // slot ids retained after a failed unsubscribe
-	evicted map[string]bool        // slot ids demoted before their subscribe landed
-	closed  bool
-	queue   chan writeItem
-	mirror  chan writeItem
-	demote  chan string
+	mu        sync.Mutex
+	session   Session
+	regs      map[regKey]*registration
+	stats     map[string]*symbolStat // key: "<tr>:<id>"
+	stale     map[regKey]bool        // wire pairs with unconfirmed removal
+	evicted   map[string]bool        // slot ids demoted before their subscribe landed
+	closed    bool
+	queue     chan writeItem
+	mirror    chan writeItem
+	demote    chan string
+	reconnect chan struct{}
 
 	cancel   context.CancelFunc
 	workers  sync.WaitGroup
@@ -222,20 +226,11 @@ func New(cfg Config) (*Lane, error) {
 	if cfg.Sink == nil {
 		return nil, errors.New("kistape: recording sink is required")
 	}
-	if len(cfg.Targets) == 0 {
-		return nil, errors.New("kistape: targets are required")
+	if err := validateRegistrations(cfg.Targets); err != nil {
+		return nil, err
 	}
-	seen := make(map[[2]string]bool, len(cfg.Targets)*2)
-	for _, t := range cfg.Targets {
-		if err := ValidateTarget(t); err != nil {
-			return nil, err
-		}
-		for _, reg := range t.registrations() {
-			if seen[reg] {
-				return nil, fmt.Errorf("kistape: duplicate subscription %s %s", reg[0], reg[1])
-			}
-			seen[reg] = true
-		}
+	if cfg.FetchTargets != nil && cfg.RefreshInterval <= 0 {
+		return nil, errors.New("kistape: positive refresh interval is required")
 	}
 	if cfg.MaxLen <= 0 {
 		cfg.MaxLen = DefaultMaxLen
@@ -251,15 +246,16 @@ func New(cfg Config) (*Lane, error) {
 		now = time.Now
 	}
 	l := &Lane{
-		cfg:     cfg,
-		now:     now,
-		regs:    make(map[regKey]*registration),
-		stats:   make(map[string]*symbolStat),
-		stale:   make(map[string]bool),
-		evicted: make(map[string]bool),
-		queue:   make(chan writeItem, cfg.Buffer),
-		mirror:  make(chan writeItem, cfg.Buffer),
-		demote:  make(chan string, cfg.Buffer),
+		cfg:       cfg,
+		now:       now,
+		regs:      make(map[regKey]*registration),
+		stats:     make(map[string]*symbolStat),
+		stale:     make(map[regKey]bool),
+		evicted:   make(map[string]bool),
+		queue:     make(chan writeItem, cfg.Buffer),
+		mirror:    make(chan writeItem, cfg.Buffer),
+		demote:    make(chan string, cfg.Buffer),
+		reconnect: make(chan struct{}, 1),
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -271,6 +267,25 @@ func New(cfg Config) (*Lane, error) {
 		}
 	}
 	return l, nil
+}
+
+func validateRegistrations(targets []Target) error {
+	if len(targets) == 0 {
+		return errors.New("kistape: targets are required")
+	}
+	seen := make(map[[2]string]bool, len(targets)*2)
+	for _, t := range targets {
+		if err := ValidateTarget(t); err != nil {
+			return err
+		}
+		for _, reg := range t.registrations() {
+			if seen[reg] {
+				return fmt.Errorf("kistape: duplicate subscription %s %s", reg[0], reg[1])
+			}
+			seen[reg] = true
+		}
+	}
+	return nil
 }
 
 // Attach binds the lane to the live session and registers the configured
@@ -306,25 +321,30 @@ func (l *Lane) Attach(ctx context.Context, session Session) AttachResult {
 		}
 		for _, reg := range t.registrations() {
 			tr, key := reg[0], reg[1]
-			if err := l.subscribe(runCtx, session, t, tr, key); err != nil {
-				if errors.Is(err, ErrClosed) || runCtx.Err() != nil {
-					return result
-				}
-				var refusal *ratebudget.Refusal
-				if errors.As(err, &refusal) {
-					result.Refused++
-					l.refused.Add(1)
-					l.log().Warn("KIS 기록 구독 예산 거부", "tr", tr, "key", key, "code", string(refusal.Code))
-					continue
-				}
-				result.Failed++
-				l.log().Warn("KIS 기록 구독 실패", "tr", tr, "key", key, "reason", err.Error())
-				continue
-			}
-			result.Admitted++
+			err := l.subscribe(runCtx, session, t, tr, key, true)
+			l.countSubscribe(runCtx, tr, key, err, &result)
 		}
 	}
 	return result
+}
+
+func (l *Lane) countSubscribe(ctx context.Context, tr, key string, err error, result *AttachResult) {
+	if err == nil {
+		result.Admitted++
+		return
+	}
+	if errors.Is(err, ErrClosed) || ctx.Err() != nil {
+		return
+	}
+	var refusal *ratebudget.Refusal
+	if errors.As(err, &refusal) {
+		result.Refused++
+		l.refused.Add(1)
+		l.log().Warn("KIS 기록 구독 예산 거부", "tr", tr, "key", key, "code", string(refusal.Code))
+		return
+	}
+	result.Failed++
+	l.log().Warn("KIS 기록 구독 실패", "tr", tr, "key", key, "reason", err.Error())
 }
 
 func (l *Lane) log() *slog.Logger {
@@ -336,19 +356,24 @@ func (l *Lane) log() *slog.Logger {
 
 // subscribe takes a slot at the lowest priority, then registers on the
 // session. The slot is released when the subscribe fails, and a failed
-// rollback unsubscribe leaves the slot counted stale for the rest of the
-// session so the budget never treats a live registration as free.
-func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key string) error {
+// rollback unsubscribe keeps the slot charged until removal is confirmed.
+func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key string, allowDemotion bool) error {
 	id := slotID(tr, key)
 	priority := 0
 	if tr == TRNXTBook {
 		priority = -1
 	}
-	if _, err := l.cfg.Slots.Admit(id, priority); err != nil {
+	var err error
+	if allowDemotion {
+		_, err = l.cfg.Slots.Admit(id, priority)
+	} else {
+		err = l.cfg.Slots.AdmitWithoutDemotion(id, priority)
+	}
+	if err != nil {
 		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
-	err := session.Subscribe(callCtx, tr, key)
+	err = session.Subscribe(callCtx, tr, key)
 	cancel()
 	if err != nil {
 		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
@@ -356,10 +381,10 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		clean()
 		if uerr != nil {
 			// The wire registration may still be live: keep the slot charged
-			// for the rest of the session so the budget never hands out
+			// until cleanup confirms removal so the budget never hands out
 			// capacity the broker could still be holding.
 			l.mu.Lock()
-			l.stale[id] = true
+			l.stale[regKey{tr, key}] = true
 			l.mu.Unlock()
 			l.log().Warn("KIS 기록 구독 롤백 실패, 슬롯을 계속 점유합니다", "tr", tr, "key", key)
 		} else {
@@ -382,7 +407,7 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 		if uerr := session.Unsubscribe(cleanCtx, tr, key); uerr != nil {
 			l.log().Warn("KIS 기록 강등된 구독 해제 실패", "tr", tr, "key", key)
 			l.mu.Lock()
-			l.stale[id] = true
+			l.stale[regKey{tr, key}] = true
 			l.mu.Unlock()
 		}
 		clean()
@@ -562,6 +587,12 @@ func (l *Lane) enqueue(reg *registration, received time.Time, line recordLine) {
 // reconnect; go-kis already restored the registrations on the new socket.
 func (l *Lane) Reconnected() {
 	l.reconn.Add(1)
+	if l.cfg.FetchTargets != nil {
+		select {
+		case l.reconnect <- struct{}{}:
+		default:
+		}
+	}
 	l.mu.Lock()
 	type dest struct{ stream, market, venue, symbol string }
 	dests := make(map[dest]bool)
@@ -664,10 +695,12 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 			timer.Stop()
 		}
 	}()
+	targets := l.cfg.Targets
+	var refresh <-chan time.Time
+	var reconnect <-chan struct{}
 	var boundary <-chan time.Time
-	updateNXT := func() {
+	scheduleNXT := func() {
 		_, next := nxtSession(l.now())
-		l.updateNXT(ctx, session)
 		delay := next.Sub(l.now())
 		if timer == nil {
 			timer = time.NewTimer(delay)
@@ -682,20 +715,207 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 			return
 		case <-regularAttached:
 			regularAttached = nil
-			for _, target := range l.cfg.Targets {
+			l.mu.Lock()
+			l.evicted = nil
+			l.mu.Unlock()
+			if l.cfg.FetchTargets != nil {
+				ticker := time.NewTicker(l.cfg.RefreshInterval)
+				defer ticker.Stop()
+				refresh = ticker.C
+				reconnect = l.reconnect
+				scheduleNXT()
+			}
+			for _, target := range targets {
 				if target.NXTEligible {
-					updateNXT()
+					if timer == nil {
+						scheduleNXT()
+					}
+					l.updateNXT(ctx, session, targets)
 					break
 				}
 			}
+		case <-refresh:
+			targets = l.refreshTargets(ctx, session, targets)
+		case <-reconnect:
+			l.sweepStale(ctx, session)
 		case <-boundary:
-			updateNXT()
+			scheduleNXT()
+			l.updateNXT(ctx, session, targets)
 		case <-recheck.C:
 			l.reconcile(ctx)
 		case id := <-l.demote:
 			l.evictDemoted(ctx, id)
 		}
 	}
+}
+
+// refreshTargets replaces the desired list only after a complete, valid fetch.
+func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Target) []Target {
+	l.sweepStale(ctx, session)
+	targets, err := l.cfg.FetchTargets(ctx)
+	if err == nil {
+		err = validateRegistrations(targets)
+	}
+	if err != nil {
+		l.log().Warn("KIS 기록 대상 갱신 실패, 이전 목록을 유지합니다",
+			"targets", len(current), "added", 0, "removed", 0, "error", err.Error())
+		return current
+	}
+	if ctx.Err() != nil {
+		return current
+	}
+
+	type subscription struct {
+		target  Target
+		tr, key string
+	}
+	var regular, nxt []subscription
+	desired := make(map[regKey]bool)
+	active, _ := nxtSession(l.now())
+	for _, target := range targets {
+		for _, pair := range target.registrations() {
+			tr, key := pair[0], pair[1]
+			regular = append(regular, subscription{target, tr, key})
+			desired[regKey{tr, frameID(tr, key, target)}] = true
+		}
+		if active && target.NXTEligible {
+			nxt = append(nxt, subscription{target, TRNXTBook, target.Symbol})
+			desired[regKey{TRNXTBook, target.Symbol}] = true
+		}
+	}
+
+	l.mu.Lock()
+	var obsolete []*registration
+	for key, reg := range l.regs {
+		if !desired[key] {
+			obsolete = append(obsolete, reg)
+		}
+	}
+	l.mu.Unlock()
+
+	var added AttachResult
+	removed, removeFailed := 0, 0
+	for _, reg := range obsolete {
+		if ctx.Err() != nil {
+			break
+		}
+		if l.removeSubscription(ctx, session, reg) {
+			removed++
+		} else {
+			removeFailed++
+		}
+	}
+	for _, sub := range append(regular, nxt...) {
+		if ctx.Err() != nil {
+			break
+		}
+		key := regKey{sub.tr, frameID(sub.tr, sub.key, sub.target)}
+		l.mu.Lock()
+		skip := l.regs[key] != nil || l.stale[regKey{sub.tr, sub.key}]
+		l.mu.Unlock()
+		if skip {
+			continue
+		}
+		err := l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
+		var refusal *ratebudget.Refusal
+		if sub.tr != TRNXTBook && errors.As(err, &refusal) && ctx.Err() == nil {
+			if victim := l.lowestNXT(); victim != nil {
+				if l.removeSubscription(ctx, session, victim) {
+					removed++
+					err = l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
+				} else {
+					removeFailed++
+				}
+			}
+		}
+		l.countSubscribe(ctx, sub.tr, sub.key, err, &added)
+	}
+	l.log().Info("KIS 기록 대상 갱신",
+		"targets", len(targets), "added", added.Admitted, "removed", removed,
+		"refused", added.Refused, "subscribe_failed", added.Failed, "unsubscribe_failed", removeFailed)
+	return targets
+}
+
+// lowestNXT selects only a registration owned by this tape, with a stable
+// tie break when several NXT books share the same priority.
+func (l *Lane) lowestNXT() *registration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var victim *registration
+	for key, reg := range l.regs {
+		if key.tr == TRNXTBook && (victim == nil || reg.key > victim.key) {
+			victim = reg
+		}
+	}
+	return victim
+}
+
+// sweepStale retries pairs for which the tape has no session reference.
+// A rejection does not prove removal. With a charged slot, a subscribe
+// followed by a confirmed unsubscribe can establish that the pair is gone.
+func (l *Lane) sweepStale(ctx context.Context, session Session) {
+	l.mu.Lock()
+	pairs := make([]regKey, 0, len(l.stale))
+	for pair := range l.stale {
+		pairs = append(pairs, pair)
+	}
+	l.mu.Unlock()
+
+	for _, pair := range pairs {
+		if ctx.Err() != nil {
+			return
+		}
+		call := func(op func(context.Context, string, string) error) error {
+			callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
+			defer cancel()
+			return op(callCtx, pair.tr, pair.id)
+		}
+		id := slotID(pair.tr, pair.id)
+		err := call(session.UnsubscribeUnheld)
+		var rejection *ws.SubscribeError
+		if errors.As(err, &rejection) {
+			priority := 0
+			if pair.tr == TRNXTBook {
+				priority = -1
+			}
+			if l.cfg.Slots.AdmitWithoutDemotion(id, priority) == nil {
+				subscribeErr := call(session.Subscribe)
+				if subscribeErr == nil {
+					err = call(session.Unsubscribe)
+				} else if errors.As(subscribeErr, &rejection) {
+					err = call(session.UnsubscribeUnheld)
+				}
+			}
+		}
+		if err == nil {
+			l.mu.Lock()
+			delete(l.stale, pair)
+			l.mu.Unlock()
+			l.cfg.Slots.Release(id)
+		}
+	}
+}
+
+// removeSubscription keeps an unconfirmed removal charged to the budget.
+func (l *Lane) removeSubscription(ctx context.Context, session Session, reg *registration) bool {
+	l.mu.Lock()
+	delete(l.regs, regKey{reg.tr, reg.id})
+	l.stats[statKey(reg.tr, reg.id)].subscribed = false
+	l.mu.Unlock()
+
+	id := slotID(reg.tr, reg.key)
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
+	err := session.Unsubscribe(callCtx, reg.tr, reg.key)
+	cancel()
+	if err != nil {
+		l.mu.Lock()
+		l.stale[regKey{reg.tr, reg.key}] = true
+		l.mu.Unlock()
+		l.log().Warn("KIS 기록 구독 해제 실패", "tr", reg.tr, "key", reg.key, "reason", err.Error())
+		return false
+	}
+	l.cfg.Slots.Release(id)
+	return true
 }
 
 // reconcile is the backstop for a demotion signal the bounded demote channel
@@ -709,7 +929,7 @@ func (l *Lane) reconcile(ctx context.Context) {
 	l.mu.Lock()
 	var lost []string
 	for _, r := range l.regs {
-		if id := slotID(r.tr, r.key); !held[id] && !l.stale[id] {
+		if id := slotID(r.tr, r.key); !held[id] && !l.stale[regKey{r.tr, r.key}] {
 			lost = append(lost, id)
 		}
 	}
@@ -734,7 +954,7 @@ func (l *Lane) evictDemoted(ctx context.Context, id string) {
 	}
 	if reg == nil {
 		// Only regular Attach can have a wire subscribe in flight here.
-		if strings.HasPrefix(id, "tape-") && !strings.HasPrefix(id, "tape-"+TRNXTBook+"-") {
+		if l.evicted != nil && strings.HasPrefix(id, "tape-") && !strings.HasPrefix(id, "tape-"+TRNXTBook+"-") {
 			l.evicted[id] = true
 		}
 		l.mu.Unlock()
@@ -758,7 +978,7 @@ func (l *Lane) evictDemoted(ctx context.Context, id string) {
 		// The slot is already freed; the wire registration may persist
 		// unaccounted. Record it so a later reconcile does not loop on it.
 		l.mu.Lock()
-		l.stale[id] = true
+		l.stale[regKey{reg.tr, reg.key}] = true
 		l.mu.Unlock()
 		l.log().Warn("KIS 기록 강등 구독 해제 실패", "tr", reg.tr, "key", reg.key)
 	}
@@ -895,7 +1115,7 @@ func (l *Lane) Close() {
 			// The wire registration may persist: keep the slot charged so the
 			// budget never hands out capacity the broker could still hold.
 			l.mu.Lock()
-			l.stale[r.id] = true
+			l.stale[regKey{r.tr, r.key}] = true
 			l.mu.Unlock()
 			continue
 		}
