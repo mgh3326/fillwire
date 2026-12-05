@@ -52,7 +52,7 @@ func TestLevelPlanATIssueAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, _, err := decodeLevelPlanRows(data)
+	rows, _, err := decodeLevelPlanRows(data, levelPlansMarket)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("decode plans: %v, %v", rows, err)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/binancedemo"
 	"github.com/mgh3326/fillwire/internal/bookfeed"
+	upbitexec "github.com/mgh3326/fillwire/internal/exec/upbit"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/upbit"
 )
@@ -48,6 +49,14 @@ type feedEvent struct {
 	bookAskDepth         int64
 	redisStream, redisID string
 	redisError           error
+
+	// Upbit sizes at the touch are decimals of the base asset; zero when the
+	// frame carries none that can be read exactly.
+	bookBidSize, bookAskSize upbitexec.Qty
+	// recordedAt is when the recorder received an Upbit orderbook: the replay
+	// clock of level plans. bookReceived stays zero for Upbit, so trend-breakout
+	// keeps ordering these books by exchange time.
+	recordedAt time.Time
 }
 
 type feedReset struct {
@@ -149,8 +158,10 @@ func decodeUpbit(data []byte) (feedEvent, error) {
 		Price  json.Number `json:"trade_price"`
 		Qty    json.Number `json:"trade_volume"`
 		Levels []struct {
-			Bid json.Number `json:"bid_price"`
-			Ask json.Number `json:"ask_price"`
+			Bid     json.Number `json:"bid_price"`
+			Ask     json.Number `json:"ask_price"`
+			BidSize json.Number `json:"bid_size"`
+			AskSize json.Number `json:"ask_size"`
 		} `json:"orderbook_units"`
 	}
 	if err := json.Unmarshal(rec.Raw, &frame); err != nil {
@@ -166,7 +177,11 @@ func decodeUpbit(data []byte) (feedEvent, error) {
 	if rec.Kind == "trade" && frame.Stream != "SNAPSHOT" {
 		event, err = checkedTrade(i, at, frame.Price.String(), frame.Qty.String())
 	} else if rec.Kind == "orderbook" && len(frame.Levels) > 0 {
-		event, err = checkedBook(i, at, frame.Levels[0].Bid.String(), frame.Levels[0].Ask.String())
+		touch := frame.Levels[0]
+		event, err = checkedBook(i, at, touch.Bid.String(), touch.Ask.String())
+		event.recordedAt = rec.ReceivedAt
+		event.bookBidSize, _ = upbitexec.ParseQty(touch.BidSize.String())
+		event.bookAskSize, _ = upbitexec.ParseQty(touch.AskSize.String())
 	}
 	// The recorder preserves unusable raw rows. Skip those frames and keep
 	// consuming later records, as the replay decoder did.

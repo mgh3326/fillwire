@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/exec/e1"
+	upbitexec "github.com/mgh3326/fillwire/internal/exec/upbit"
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 )
@@ -43,7 +44,7 @@ type levelIssueQuote struct {
 	Venue      string    `json:"venue"`
 	ObservedAt time.Time `json:"observed_at"`
 	BestBid    string    `json:"best_bid"`
-	BidDepth   int64     `json:"bid_depth"`
+	BidDepth   any       `json:"bid_depth"` // KRX whole shares; Upbit a decimal string
 }
 
 type levelIssueLeg struct {
@@ -60,16 +61,43 @@ type levelIssueBody struct {
 }
 
 type levelIssuedIntent struct {
-	Leg        string          `json:"leg"`
-	Status     string          `json:"status"`
-	Reason     string          `json:"reason"`
-	Detail     json.RawMessage `json:"detail"`
-	ID         string          `json:"intent_id"`
-	Key        string          `json:"journal_key"`
-	Expires    time.Time       `json:"expires_at"`
-	Quantity   int64           `json:"max_quantity"`
-	Limit      int64           `json:"limit_price_krw"`
-	OrderPrice *int64          `json:"order_price"`
+	Leg     string          `json:"leg"`
+	Status  string          `json:"status"`
+	Reason  string          `json:"reason"`
+	Detail  json.RawMessage `json:"detail"`
+	ID      string          `json:"intent_id"`
+	Key     string          `json:"journal_key"`
+	Expires time.Time       `json:"expires_at"`
+	// MaxQuantity is a number of whole shares for KRX and a decimal string for
+	// Upbit, which repeats it in max_quantity_decimal.
+	MaxQuantity json.RawMessage `json:"max_quantity"`
+	Decimal     *string         `json:"max_quantity_decimal"`
+	Limit       int64           `json:"limit_price_krw"`
+	OrderPrice  *int64          `json:"order_price"`
+
+	Quantity int64         `json:"-"` // KRX
+	Size     upbitexec.Qty `json:"-"` // Upbit
+}
+
+// readShares reads a KRX entry's max_quantity as the integer it has to be; a
+// missing or null one stays zero. A string, a fraction or a decimal form is not
+// a KRX answer at all.
+func (in *levelIssuedIntent) readShares() bool {
+	return in.Decimal == nil && (len(in.MaxQuantity) == 0 || json.Unmarshal(in.MaxQuantity, &in.Quantity) == nil)
+}
+
+// sized reports a positive issued quantity, decoding the Upbit decimal.
+func (in *levelIssuedIntent) sized(market string) bool {
+	if market != upbitMarket {
+		return in.Quantity > 0
+	}
+	var text string
+	if in.Decimal == nil || json.Unmarshal(in.MaxQuantity, &text) != nil || text != *in.Decimal {
+		return false
+	}
+	var err error
+	in.Size, err = upbitexec.ParseQty(text)
+	return err == nil && !in.Size.IsZero()
 }
 
 var levelIntentUUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
@@ -83,6 +111,10 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 		Side    string              `json:"side"`
 		Intents []levelIssuedIntent `json:"intents"`
 	}
+	market := levelPlansMarket
+	if row.Venue == upbitVenue {
+		market = upbitMarket
+	}
 	path := fmt.Sprintf("/execution-intents/level-plans/%d/versions/%d/intents", row.PlanID, row.PlanVersion)
 	confirm := fmt.Sprintf("lp:%d:%d", row.PlanID, row.PlanVersion)
 	data, err := a.post(ctx, path, confirm, body)
@@ -90,10 +122,13 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 		return levelIssuedIntent{}, err
 	}
 	if jsonx.DecodeStrict(data, &out) != nil || len(out.Intents) != 1 || out.PlanID != row.PlanID ||
-		out.Version != row.PlanVersion || out.Market != levelPlansMarket || out.Symbol != row.Symbol || out.Side != row.Side {
+		out.Version != row.PlanVersion || out.Market != market || out.Symbol != row.Symbol || out.Side != row.Side {
 		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
 	}
 	intent := out.Intents[0]
+	if market != upbitMarket && !intent.readShares() {
+		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
+	}
 	leg := ""
 	if len(body.Legs) == 1 {
 		leg = body.Legs[0].Leg
@@ -106,7 +141,7 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 	}
 	if (intent.Status != "issued" && intent.Status != "existing") || intent.Reason != "" ||
 		!levelIntentUUID.MatchString(intent.ID) || intent.Key != "lps:"+intent.ID ||
-		intent.Expires.IsZero() || intent.Quantity <= 0 || intent.Limit <= 0 {
+		intent.Expires.IsZero() || !intent.sized(market) || intent.Limit <= 0 {
 		return levelIssuedIntent{}, errors.New("invalid level_plan intent")
 	}
 	return intent, nil
@@ -124,13 +159,24 @@ type e1Refused struct{ reason string }
 func (e *e1Refused) Error() string { return `E1 child status "refused"` }
 
 func (a *levelPlanAT) submit(ctx context.Context, in levelIssuedIntent, price int64) error {
-	body := struct {
+	var body any = struct {
 		Action   string `json:"action"`
 		IntentID string `json:"intent_id"`
 		Key      string `json:"idempotency_key"`
 		Quantity int64  `json:"quantity"`
 		Price    int64  `json:"limit_price_krw"`
 	}{"submit", in.ID, in.Key, in.Quantity, price}
+	if in.Decimal != nil {
+		// An upbit_live child has no integer quantity field. The size is sent
+		// exactly as AT issued it.
+		body = struct {
+			Action   string `json:"action"`
+			IntentID string `json:"intent_id"`
+			Key      string `json:"idempotency_key"`
+			Quantity string `json:"quantity_decimal"`
+			Price    int64  `json:"limit_price_krw"`
+		}{"submit", in.ID, in.Key, *in.Decimal, price}
+	}
 	data, err := a.post(ctx, levelChildrenPath, in.Key, body)
 	if err != nil {
 		return err

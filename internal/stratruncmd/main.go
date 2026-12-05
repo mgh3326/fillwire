@@ -17,7 +17,7 @@ import (
 const strategyName = "trend-breakout"
 
 type options struct {
-	strategy, mode, qty, redisURL                               string
+	strategy, market, mode, qty, redisURL                       string
 	registry, fixture, registryTokenEnv, plansURL, plansFixture string
 	gateway, gatewayTokenEnv, mandate, journal                  string
 	strategyRegistry, strategyRegistryTokenEnv, strategyID      string
@@ -33,14 +33,15 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout, level or level_plan")
-	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=kr is added)")
+	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, or upbit with -strategy level (v3 plans through AT E1; dry without -allow-live)")
+	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=<-market> is added)")
 	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")
 	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
 	fs.Int64Var(&opts.accountLimit, "account-limit-krw", 0, "total entry notional in won across level plans; 0 means no limit")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
 	fs.BoolVar(&opts.confirm, "confirm", false, "enable level_plan E1 writes in mock mode")
 	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (level_plan live also requires the strategy registry)")
-	fs.StringVar(&opts.strategyRegistry, "strategy-registry-url", "", "auto_trader /trading/api/strategy-registry/config endpoint (market=kr is added); level and level_plan send only while it lists -strategy-id")
+	fs.StringVar(&opts.strategyRegistry, "strategy-registry-url", "", "auto_trader /trading/api/strategy-registry/config endpoint (market=<-market> is added); level and level_plan send only while it lists -strategy-id")
 	fs.StringVar(&opts.strategyRegistryTokenEnv, "strategy-registry-token-env", "", "environment variable for the X-Strategy-Registry-Token value")
 	fs.StringVar(&opts.strategyID, "strategy-id", "", "registry strategy_id this run executes")
 	fs.StringVar(&opts.qty, "qty", "1", "desired quantity for the sample trend-breakout strategy")
@@ -66,6 +67,9 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	if fs.NArg() != 0 || opts.maxAge <= 0 {
 		fmt.Fprintln(stderr, "stratrun: unexpected arguments or nonpositive maximum age")
 		return 2
+	}
+	if opts.market != levelPlansMarket && (opts.market != upbitMarket || opts.strategy != "level") {
+		return fail(errors.New("-market takes kr, or upbit with -strategy level"))
 	}
 	usesRegistry := opts.strategyRegistry != "" || opts.strategyID != "" || opts.strategyRegistryTokenEnv != ""
 	bindRegistry := func() error {
@@ -112,10 +116,15 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		if err := bindRegistry(); err != nil {
 			return fail(err)
 		}
-		if opts.gate != nil {
+		// Upbit level plans are AT v3 plans: their intents come from the AT issue
+		// route, so they run on the v3 runner, without a mandate bundle.
+		run := runLevel
+		if opts.market == upbitMarket {
+			run = runLevelPlan
+		} else if opts.gate != nil {
 			opts.accountLimit = opts.gate.accountLimit(ctx, opts.accountLimit)
 		}
-		if err := runLevel(ctx, opts, input, output, stderr); err != nil && !errors.Is(err, context.Canceled) {
+		if err := run(ctx, opts, input, output, stderr); err != nil && !errors.Is(err, context.Canceled) {
 			return fail(err)
 		}
 		return 0
