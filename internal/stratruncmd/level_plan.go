@@ -298,7 +298,8 @@ type levelPlanRunner struct {
 	retryAt    map[v3PlanLeg]time.Time
 	superseded map[string]int64
 	gate       *registryGate
-	refused    map[v3PlanLeg]string
+	refused    map[v3PlanLeg]string // last reason written for a leg's no-send
+	unapproved map[v3PlanLeg]string // the same for registry refusals
 	quoteSeen  map[v3PlanLeg]time.Time
 	quoteGone  map[v3PlanLeg]bool
 }
@@ -324,10 +325,10 @@ func (r *levelPlanRunner) record(p v3LevelPlan, leg string, price int64, outcome
 // back for registryRetry, then lets a still-valid trigger ask the registry again.
 func (r *levelPlanRunner) registryRefusal(p v3LevelPlan, key v3PlanLeg, price int64, reason string, now time.Time) error {
 	r.retryAt[key] = now.Add(registryRetry)
-	if r.refused[key] == reason {
+	if r.unapproved[key] == reason {
 		return nil
 	}
-	r.refused[key] = reason
+	r.unapproved[key] = reason
 	return r.record(p, key.leg, price, reason, "")
 }
 
@@ -417,6 +418,7 @@ func (r *levelPlanRunner) startDay(now time.Time) string {
 		r.issued = make(map[v3PlanLeg]levelIssuedIntent)
 		r.retryAt = make(map[v3PlanLeg]time.Time)
 		r.refused = make(map[v3PlanLeg]string)
+		r.unapproved = make(map[v3PlanLeg]string)
 		r.quoteSeen = make(map[v3PlanLeg]time.Time)
 		r.quoteGone = make(map[v3PlanLeg]bool)
 	}
@@ -445,7 +447,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		if reason := r.gate.check(ctx); reason != "" {
 			return r.registryRefusal(p, key, price, reason, now)
 		}
-		delete(r.refused, key)
+		delete(r.unapproved, key)
 	}
 	reduce := p.row.Side == "reduce"
 	if r.at == nil || (reduce && !r.issuesReduce(p)) {
