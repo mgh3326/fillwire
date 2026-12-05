@@ -326,7 +326,9 @@ strategy registry (`-strategy-registry-url`, `-strategy-registry-token-env`,
   expiry within a day) and sends one `upbit_live` child with AT's
   `limit_price_krw`, its `max_quantity_decimal` as `quantity_decimal`, and the
   `lps:<intent_id>` key as idempotency key and confirm header. An intent outside
-  the plan stops the runner.
+  the plan stops the runner. AT may issue a reduce leg below the plan quantity
+  (a cap); the runner sends that one child and does not send the remainder
+  under the same intent. The runner sends no cancel of its own.
 - **No resend.** The journal marker is written before the POST. A refused or
   uncertain child keeps its key and is never sent again, including after a
   restart or a recorder reconnect.
