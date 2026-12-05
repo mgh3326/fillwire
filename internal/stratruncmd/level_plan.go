@@ -725,7 +725,11 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			return err
 		}
 		return readJSONL(ctx, input, func(event feedEvent) error {
-			r.now = func() time.Time { return event.bookReceived }
+			received := event.bookReceived
+			if upbit {
+				received = event.recordedAt
+			}
+			r.now = func() time.Time { return received }
 			return handle(event)
 		})
 	}

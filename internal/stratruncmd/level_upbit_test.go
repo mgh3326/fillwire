@@ -402,6 +402,32 @@ func TestUpbitReduceRefusalSendsNothingAndReusesTheKey(t *testing.T) {
 	h.want(4, 1, "stop:e1_refused:prior_intent_unsettled")
 }
 
+// Reading the recorder's receive time for the level runner must not change how
+// trend-breakout orders Upbit books: by exchange time, as before.
+func TestUpbitBooksKeepExchangeOrderForOtherStrategies(t *testing.T) {
+	w := &bookWitness{}
+	i := Instrument{"upbit", "UPBIT", "KRW-BTC"}
+	r := runner{strategy: w, watch: watchlist{i: {}}, lastBook: make(map[Instrument]time.Time)}
+	line := upbitBook("KRW-BTC", upbitStart, "99998000.0", "0.25", "99999000.0", "0.5")
+	later := strings.Replace(line, `"received_at":"`+upbitStart.Format(time.RFC3339Nano),
+		`"received_at":"`+upbitStart.Add(time.Second).Format(time.RFC3339Nano), 1)
+	if later == line {
+		t.Fatal("received_at was not moved")
+	}
+	for _, input := range []string{line, later} {
+		event, err := decodeLine([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.handle(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(w.books) != 1 {
+		t.Fatalf("books = %+v", w.books)
+	}
+}
+
 func TestUpbitLostStopAnswerHoldsTheTarget(t *testing.T) {
 	h := newUpbitHarness(t, "reduce")
 	h.at.issueHTTP = http.StatusServiceUnavailable

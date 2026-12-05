@@ -53,6 +53,10 @@ type feedEvent struct {
 	// Upbit sizes at the touch are decimals of the base asset; zero when the
 	// frame carries none that can be read exactly.
 	bookBidSize, bookAskSize upbitexec.Qty
+	// recordedAt is when the recorder received an Upbit orderbook: the replay
+	// clock of level plans. bookReceived stays zero for Upbit, so trend-breakout
+	// keeps ordering these books by exchange time.
+	recordedAt time.Time
 }
 
 type feedReset struct {
@@ -175,7 +179,7 @@ func decodeUpbit(data []byte) (feedEvent, error) {
 	} else if rec.Kind == "orderbook" && len(frame.Levels) > 0 {
 		touch := frame.Levels[0]
 		event, err = checkedBook(i, at, touch.Bid.String(), touch.Ask.String())
-		event.bookReceived = rec.ReceivedAt
+		event.recordedAt = rec.ReceivedAt
 		event.bookBidSize, _ = upbitexec.ParseQty(touch.BidSize.String())
 		event.bookAskSize, _ = upbitexec.ParseQty(touch.AskSize.String())
 	}
