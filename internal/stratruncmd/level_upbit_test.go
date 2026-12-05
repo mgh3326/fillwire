@@ -402,6 +402,24 @@ func TestUpbitReduceRefusalSendsNothingAndReusesTheKey(t *testing.T) {
 	h.want(4, 1, "stop:e1_refused:prior_intent_unsettled")
 }
 
+func TestUpbitLostStopAnswerHoldsTheTarget(t *testing.T) {
+	h := newUpbitHarness(t, "reduce")
+	h.at.issueHTTP = http.StatusServiceUnavailable
+	h.at.entry = func(string) string { return "" }
+	h.stop(0)
+	h.at.set(func() { h.at.issueHTTP = 0 })
+	target := func(step time.Duration) { h.quote(step, "110000000.0", "1", "110001000.0") }
+	target(time.Second)
+	reads := h.at.reads
+	for range 5 {
+		target(100 * time.Millisecond)
+	}
+	h.want(1, 0, "target:target_held:stop_unsent")
+	if h.at.reads != reads {
+		t.Fatalf("a held target read the registry %d more times within a second", h.at.reads-reads)
+	}
+}
+
 func TestUpbitChildIsNeverSentTwice(t *testing.T) {
 	for _, c := range []struct {
 		name, answer string

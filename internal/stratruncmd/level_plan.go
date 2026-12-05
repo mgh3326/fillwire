@@ -476,6 +476,10 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 			return fmt.Errorf("level_plan stop journal: %w", err)
 		}
 		if unsent {
+			if r.gates(p) {
+				// The hold can last the day; do not re-read the registry on every book.
+				r.retryAt[key] = now.Add(time.Second)
+			}
 			if r.refused[key] == "stop_unsent" {
 				return nil
 			}
