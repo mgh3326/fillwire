@@ -79,10 +79,17 @@ type levelIssuedIntent struct {
 	Size     upbitexec.Qty `json:"-"` // Upbit
 }
 
-// readSize decodes the issued quantity in the market's own form.
-func (in *levelIssuedIntent) readSize(market string) bool {
+// readShares reads a KRX entry's max_quantity as the integer it has to be; a
+// missing or null one stays zero. A string, a fraction or a decimal form is not
+// a KRX answer at all.
+func (in *levelIssuedIntent) readShares() bool {
+	return in.Decimal == nil && (len(in.MaxQuantity) == 0 || json.Unmarshal(in.MaxQuantity, &in.Quantity) == nil)
+}
+
+// sized reports a positive issued quantity, decoding the Upbit decimal.
+func (in *levelIssuedIntent) sized(market string) bool {
 	if market != upbitMarket {
-		return in.Decimal == nil && json.Unmarshal(in.MaxQuantity, &in.Quantity) == nil && in.Quantity > 0
+		return in.Quantity > 0
 	}
 	var text string
 	if in.Decimal == nil || json.Unmarshal(in.MaxQuantity, &text) != nil || text != *in.Decimal {
@@ -119,6 +126,9 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
 	}
 	intent := out.Intents[0]
+	if market != upbitMarket && !intent.readShares() {
+		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
+	}
 	leg := ""
 	if len(body.Legs) == 1 {
 		leg = body.Legs[0].Leg
@@ -131,7 +141,7 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 	}
 	if (intent.Status != "issued" && intent.Status != "existing") || intent.Reason != "" ||
 		!levelIntentUUID.MatchString(intent.ID) || intent.Key != "lps:"+intent.ID ||
-		intent.Expires.IsZero() || !intent.readSize(market) || intent.Limit <= 0 {
+		intent.Expires.IsZero() || !intent.sized(market) || intent.Limit <= 0 {
 		return levelIssuedIntent{}, errors.New("invalid level_plan intent")
 	}
 	return intent, nil
