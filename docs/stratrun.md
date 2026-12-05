@@ -28,6 +28,8 @@ reader when it moves to the next file.
 With `-redis URL`, the runner subscribes to the KIS watchlist's
 `minute:kis:<venue>:<symbol>` and KRX `book:kis:<symbol>` streams using XREAD
 from their startup tails. Upbit and Binance recorder inputs use stdin.
+[Upbit level plans](#upbit-level-plans) read the best bid and ask, and their
+sizes, from the recorder's orderbook lines.
 
 `book:kis:<symbol>` is written by the `[books]` producer
 ([book-feed.md](book-feed.md)) or, for every taped KR target, by
@@ -77,9 +79,11 @@ failed or uncertain POST consumes the reservation. Preserve the journal when res
 the runner. Resolve an uncertain child at the gateway before issuing a new
 mandate.
 
-Live requires `-allow-live` and currently fails closed because the available
-E1 client and intent schema support only KRX mock. US day, Upbit and Binance
-produce dry decisions with this gateway contract.
+For `trend-breakout`, live requires `-allow-live` and currently fails closed
+because the available E1 client and intent schema support only KRX mock. US day,
+Upbit and Binance produce dry decisions with this gateway contract. Upbit level
+plans send through their own route; see
+[Upbit level plans](#upbit-level-plans).
 
 ## Level plans
 
@@ -269,3 +273,77 @@ POST. A quote that meets another runner's turn is skipped with a warning, and a
 later quote retries. The hold ends when a quote fires the stop again and the
 stop is sent, or with the session day or plan version; a crash during that POST
 leaves it in place. Until then that plan version takes no profit.
+
+## Upbit level plans
+
+`stratrun -strategy level -market upbit` runs AT's Upbit level plans on the v3
+runner described above. It takes no mandate bundle: each intent comes from the
+AT issue route. It reads
+`GET /trading/api/level-plans/v2?market=upbit` through `-level-plans-url`, and
+runs stored, active, short-horizon `live` account rows for venue `UPBIT`,
+session `crypto_24h`, with whole-won prices and a decimal quantity. Upbit has no
+mock account.
+
+**Without `-allow-live` the run is dry.** The default mode `dry` (or `shadow`)
+writes one decision per plan version, leg and KST day and makes no issue or
+child request. `-mode live` without `-allow-live` refuses to start, and `-mode
+mock` is not accepted. Dry replay judges quote age on the recorder's receive
+clock.
+
+```sh
+tail -n0 -F "$UPBIT_RECORDING" | go run ./cmd/stratrun -strategy level -market upbit \
+  -level-plans-url "$AT/trading/api/level-plans/v2" -registry-token-env LEVEL_PLANS_TOKEN
+```
+
+Live needs all of `-mode live -confirm -allow-live`, `-level-plans-url`, the
+strategy registry (`-strategy-registry-url`, `-strategy-registry-token-env`,
+`-strategy-id`), a loopback `-gateway-url` ending in
+`/execution-intents/children`, `-gateway-token-env` and an existing
+`-journal-dir` shared by all runners on that gateway.
+
+- **Feed.** Pipe the recorder's lines into stdin; `-redis` is not accepted. The
+  runner re-reads the plans every `-level-plans-refresh` and exits when stdin
+  ends, so rotate the upstream reader with the recording file. Quote age is
+  judged on the wall clock.
+- **Registry.** The runner sends only while
+  `config?market=upbit` lists `-strategy-id` at stage `live`, for market
+  `upbit`, with this binary's code SHA. It checks before it asks AT to issue and
+  again before the child POST, for buys and for both reduce legs. A refusal is
+  written under its reason (`registry_stage_changed`, `registry_sha_mismatch`,
+  `registry_unreadable`) and the leg is checked again after ten seconds.
+- **Triggers.** A quote must be for the plan's market on `UPBIT` and younger
+  than `-max-age` (default 3 seconds; the plan's `max_quote_age_seconds` can
+  tighten it). A buy fires when the best ask has size and is at or below the
+  trigger price. The stop fires when the best bid has size and is at or below
+  the stop price. The target also needs the bid size to cover `min_bid_depth`.
+  A buy needs a whole-won ask and a reduce leg a whole-won bid. A price or size
+  written in exponent form is not read, so it fires nothing.
+- **Issue and child.** The issue request is the KRX one; a reduce leg's quote
+  carries `bid_depth` as a decimal string. AT sets the price: a buy intent may
+  be below the plan's entry (AT's own fresh best ask, floored to the tick), and
+  a replayed reduce intent keeps the price of the quote that first asked for it.
+  The runner checks the intent against the plan (price bounds and tick, quantity,
+  expiry within a day) and sends one `upbit_live` child with AT's
+  `limit_price_krw`, its `max_quantity_decimal` as `quantity_decimal`, and the
+  `lps:<intent_id>` key as idempotency key and confirm header. An intent outside
+  the plan stops the runner.
+- **No resend.** The journal marker is written before the POST. A refused or
+  uncertain child keeps its key and is never sent again, including after a
+  restart or a recorder reconnect.
+- **AT refusals** are written as `e1_refused` with AT's reason (`http_403` when
+  a route is closed) and are never answered with a runner-made key. A refused
+  buy is not asked again that KST day. A refused reduce leg asks the same issue
+  route again on a later firing quote, which AT answers under the same day's
+  key; the same reason is written once in a row. `plan_version_stale` ends the
+  version. Another HTTP or transport failure of the issue request is not a
+  refusal: a later quote asks again, and AT returns the intent it may already
+  hold.
+- **KST midnight.** Upbit trades around the clock, and AT's intent ids and
+  expiry are per KST day. On the new day a still-active plan asks again, and AT
+  issues a new intent only if its own journal allows one (it refuses, for
+  example, while an earlier order is working or unsettled). An intent that
+  expired before submit does not close the leg, so a runner clock slightly ahead
+  of AT's does not lose the day.
+
+The stop-before-target hold and the per-symbol reduce lock work as in
+[Reduce rows](#reduce-rows).
