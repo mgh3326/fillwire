@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/exec"
+	upbitexec "github.com/mgh3326/fillwire/internal/exec/upbit"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 )
 
@@ -23,7 +24,12 @@ type v3LevelPlan struct {
 	row planRowV2
 	levelPlan
 	minBidDepth int64
+	// An Upbit plan sizes in decimals of the base asset: size and minBidSize
+	// take the place of Quantity and minBidDepth.
+	size, minBidSize upbitexec.Qty
 }
+
+func (p v3LevelPlan) upbit() bool { return p.Market == upbitMarket }
 
 func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) { return compileV3LevelPlanFor(row, false) }
 
@@ -31,17 +37,27 @@ func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) { return compileV3Lev
 // Whether AT may issue an intent for a live plan stays AT's decision: today it
 // refuses, and the runner records that refusal as a no-send.
 func compileV3LevelPlanFor(row planRowV2, live bool) (v3LevelPlan, bool) {
+	return compileV3Row(row, levelPlansMarket, "KRX", krxSession, live)
+}
+
+// compileUpbitLevelPlan compiles an Upbit row. Upbit has no mock account, so
+// only live-account rows run.
+func compileUpbitLevelPlan(row planRowV2) (v3LevelPlan, bool) {
+	return compileV3Row(row, upbitMarket, upbitVenue, upbitSession, true)
+}
+
+func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3LevelPlan, bool) {
 	account := "mock"
 	if live {
 		account = "live"
 	}
 	p := v3LevelPlan{row: row, levelPlan: levelPlan{
-		Instrument: Instrument{levelPlansMarket, row.Venue, row.Symbol},
+		Instrument: Instrument{market, row.Venue, row.Symbol},
 		Session:    row.Session, Version: row.PlanVersion,
 	}}
 	if row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
-		row.Horizon != "short" || row.QuoteCurrency != "KRW" || row.Venue != "KRX" ||
-		row.Session != "krx_regular" || !p.Instrument.valid() ||
+		row.Horizon != "short" || row.QuoteCurrency != "KRW" || row.Venue != venue ||
+		row.Session != session || !p.Instrument.valid() ||
 		row.Expiry == nil || row.Expiry.IsZero() || row.Trigger == nil || row.OrderPrice == nil {
 		return p, false
 	}
@@ -53,7 +69,11 @@ func compileV3LevelPlanFor(row planRowV2, live bool) (v3LevelPlan, bool) {
 	}
 	p.MaxQuoteAge = time.Duration(seconds) * time.Second
 	var quantityOK, lowerOK, upperOK bool
-	p.Quantity, quantityOK = wholeWon(row.Quantity)
+	if p.upbit() {
+		p.size, quantityOK = upbitSize(row.Quantity)
+	} else {
+		p.Quantity, quantityOK = wholeWon(row.Quantity)
+	}
 	p.Buy, lowerOK = wholeWon(&row.OrderPrice.LowerBound)
 	p.BuyMax, upperOK = wholeWon(&row.OrderPrice.UpperBound)
 	if !quantityOK || !lowerOK || !upperOK || p.Buy > p.BuyMax {
@@ -70,9 +90,17 @@ func compileV3LevelPlanFor(row planRowV2, live bool) (v3LevelPlan, bool) {
 		return p, row.Trigger.Kind == "ask_at_or_below" && row.OrderPrice.Method == "limit_at_plan" &&
 			p.TriggerPrice == p.Buy
 	case "reduce":
-		p.Target, p.Stop, p.minBidDepth = number("target_price"), number("stop_price"), number("min_bid_depth")
+		p.Target, p.Stop = number("target_price"), number("stop_price")
+		var depthOK bool
+		if p.upbit() {
+			depth := params["min_bid_depth"]
+			p.minBidSize, depthOK = upbitSize(&depth)
+		} else {
+			p.minBidDepth = number("min_bid_depth")
+			depthOK = p.minBidDepth > 0
+		}
 		return p, row.Trigger.Kind == "bid_target_or_stop" && row.OrderPrice.Method == "limit_at_bid" &&
-			p.Buy <= p.Stop && p.Stop < p.Target && p.Target == p.BuyMax && p.minBidDepth > 0
+			p.Buy <= p.Stop && p.Stop < p.Target && p.Target == p.BuyMax && depthOK
 	}
 	return p, false
 }
@@ -82,25 +110,49 @@ func (p v3LevelPlan) trigger(event feedEvent, now time.Time, maxAge time.Duratio
 		!quoteUsable(p.levelPlan, event.book, now, maxAge) {
 		return "", 0
 	}
-	book := event.book
+	t := p.touch(event)
 	if p.row.Side == "buy" {
-		if ask, ok := wholeWon(&book.Ask); ok && event.bookAskDepth > 0 && ask <= p.TriggerPrice {
+		if t.ask > 0 && t.askSized && t.ask <= p.TriggerPrice {
 			return "entry", p.Buy
 		}
 		return "", 0
 	}
-	bid, ok := wholeWon(&book.Bid)
-	if !ok || event.bookBidDepth <= 0 {
+	if t.bid == 0 || !t.bidSized {
 		return "", 0
 	}
 	switch {
-	case bid <= p.Stop:
-		return "stop", max(bid, p.Buy)
-	case bid >= p.Target && event.bookBidDepth >= p.minBidDepth:
+	case t.bid <= p.Stop:
+		return "stop", max(t.bid, p.Buy)
+	case t.bid >= p.Target && t.deepBid:
 		return "target", p.Target
 	default:
 		return "", 0
 	}
+}
+
+// bookTouch is the best bid and ask of a quote in whole won (0 for a price
+// that is not), whether each side shows a size, and whether the best bid covers
+// the reduce target's minimum.
+type bookTouch struct {
+	bid, ask                    int64
+	bidSized, askSized, deepBid bool
+}
+
+func (p v3LevelPlan) touch(event feedEvent) bookTouch {
+	if p.upbit() {
+		return bookTouch{upbitWon(event.book.Bid), upbitWon(event.book.Ask),
+			!event.bookBidSize.IsZero(), !event.bookAskSize.IsZero(),
+			event.bookBidSize.Cmp(p.minBidSize) >= 0}
+	}
+	t := bookTouch{bidSized: event.bookBidDepth > 0, askSized: event.bookAskDepth > 0,
+		deepBid: event.bookBidDepth >= p.minBidDepth}
+	if bid, ok := wholeWon(&event.book.Bid); ok {
+		t.bid = bid
+	}
+	if ask, ok := wholeWon(&event.book.Ask); ok {
+		t.ask = ask
+	}
+	return t
 }
 
 // issueBody is the AT issue request for a fired leg: empty for a buy, and for a
@@ -109,10 +161,15 @@ func (p v3LevelPlan) issueBody(leg string, event feedEvent) levelIssueBody {
 	if p.row.Side != "reduce" {
 		return levelIssueBody{}
 	}
-	return levelIssueBody{Delivery: "trigger", Legs: []levelIssueLeg{{leg, levelIssueQuote{
+	quote := levelIssueQuote{
 		Session: p.Session, Venue: event.book.Venue, ObservedAt: event.book.At,
 		BestBid: event.book.Bid, BidDepth: event.bookBidDepth,
-	}}}}
+	}
+	if p.upbit() {
+		quote.BestBid = strconv.FormatInt(p.touch(event).bid, 10)
+		quote.BidDepth = event.bookBidSize.String()
+	}
+	return levelIssueBody{Delivery: "trigger", Legs: []levelIssueLeg{{leg, quote}}}
 }
 
 // intentLimit is the limit_price_krw AT binds to the intent of a fired leg. A buy
@@ -126,6 +183,24 @@ func (p v3LevelPlan) intentLimit(leg string, price int64) int64 {
 		return p.Buy
 	}
 	return price
+}
+
+// childLimit checks an issued intent against the plan and the quote that fired
+// leg, and returns the price its child is sent at. fresh means AT answered the
+// request made for this quote; day is the KST day the leg is being worked.
+func (p v3LevelPlan) childLimit(in levelIssuedIntent, leg string, price int64, fresh bool, now time.Time, day string) (int64, bool) {
+	if p.upbit() {
+		return p.upbitChildLimit(in, leg, price, fresh, now)
+	}
+	reduce := p.row.Side == "reduce"
+	// AT's order_price answers the quote of this request; a retained intent is
+	// sent at the price of the later quote that fires it.
+	priceDiffers := fresh && reduce && in.OrderPrice != nil && *in.OrderPrice != price
+	// Only a buy is tick checked here: AT binds the reduce prices, and a stop goes
+	// at the book's own bid.
+	return price, !in.Expires.After(p.Expires) && in.Expires.In(krxZone).Format(time.DateOnly) == day &&
+		in.Quantity <= p.Quantity && in.Limit == p.intentLimit(leg, price) && !priceDiffers &&
+		(reduce || exec.FloorTick(price) == price)
 }
 
 // A marker is durable before the HTTP call. A crash, timeout or unknown response
@@ -268,9 +343,16 @@ func (r *levelPlanRunner) reduceRefusal(p v3LevelPlan, key v3PlanLeg, price int6
 }
 
 // issuesReduce reports whether this run asks AT for the reduce legs of p. AT
-// proves position and sellable quantity for the mock account only.
+// proves position and sellable quantity for the KRX mock account and for Upbit.
 func (r *levelPlanRunner) issuesReduce(p v3LevelPlan) bool {
-	return r.at != nil && p.row.Side == "reduce" && p.row.AccountType == "mock"
+	return r.at != nil && p.row.Side == "reduce" && (p.row.AccountType == "mock" || p.upbit())
+}
+
+// gates reports whether the strategy registry must approve p before it is
+// issued and again before it is sent. KRX reduce legs only lower exposure and
+// go ungated; AT authorizes every upbit_live intent by the registry.
+func (r *levelPlanRunner) gates(p v3LevelPlan) bool {
+	return r.gate != nil && (p.row.Side == "buy" || p.upbit())
 }
 
 // quoteGap records that a reduce row cannot be judged, once until a usable quote
@@ -297,7 +379,7 @@ func (r *levelPlanRunner) watchQuote(p v3LevelPlan, event feedEvent, now time.Ti
 	if !quoteUsable(p.levelPlan, event.book, now, r.maxAge) {
 		return r.quoteGap(p, "stale")
 	}
-	if _, ok := wholeWon(&event.book.Bid); !ok || event.bookBidDepth <= 0 {
+	if t := p.touch(event); t.bid == 0 || !t.bidSized {
 		return r.quoteGap(p, "missing")
 	}
 	key := v3PlanLeg{p.Symbol, p.Version, ""}
@@ -359,7 +441,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	if r.handled[key] || now.Before(r.retryAt[key]) {
 		return nil
 	}
-	if r.gate != nil && p.row.Side == "buy" {
+	if r.gates(p) {
 		if reason := r.gate.check(ctx); reason != "" {
 			return r.registryRefusal(p, key, price, reason, now)
 		}
@@ -443,7 +525,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 				return r.reduceRefusal(p, key, price, intent.Reason)
 			}
 			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue refused: %s\n", p.Symbol, intent.Reason)
-			if r.gate != nil && intent.Reason != "plan_version_stale" {
+			if r.gate != nil && (intent.Reason != "plan_version_stale" || p.upbit()) {
 				r.handled[key] = true
 				return r.record(p, leg, price, "e1_refused", intent.Reason)
 			}
@@ -451,19 +533,17 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 	}
 	now = r.now()
-	// AT's order_price answers the quote of this request; a retained intent is
-	// sent at the price of the later quote that fires it.
-	priceDiffers := !issued && reduce && intent.OrderPrice != nil && *intent.OrderPrice != price
-	// Only a buy is tick checked here: AT binds the reduce prices, and a stop goes
-	// at the book's own bid.
-	if intent.Expires.After(p.Expires) || intent.Expires.In(krxZone).Format(time.DateOnly) != day ||
-		intent.Quantity > p.Quantity || intent.Limit != p.intentLimit(leg, price) || priceDiffers ||
-		(!reduce && exec.FloorTick(price) != price) {
+	limit, matches := p.childLimit(intent, leg, price, !issued, now, day)
+	if !matches {
 		return errors.New("level_plan issued intent does not match the triggered plan")
 	}
 	if !now.Before(intent.Expires) {
 		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s expired before submit\n", p.Symbol, intent.Key)
-		r.handled[key] = true
+		// Upbit has no session close: its authorizations end at AT's KST
+		// midnight, which may trail this clock, so a later quote asks again.
+		if !p.upbit() {
+			r.handled[key] = true
+		}
 		delete(r.issued, key)
 		return nil
 	}
@@ -486,7 +566,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 		return syncLevelPlanJournal(r.journal)
 	}
-	if r.gate != nil && !reduce {
+	if r.gates(p) {
 		// The last look before the POST: the registry may have changed since the
 		// plan was triggered and issued. Nothing was sent, so the marker is freed.
 		if reason := r.gate.check(ctx); reason != "" {
@@ -502,7 +582,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	}
 	r.handled[key] = true
 	delete(r.issued, key)
-	err = r.at.submit(ctx, intent, price)
+	err = r.at.submit(ctx, intent, limit)
 	if leg == "stop" {
 		// The stop's key is used up whatever the answer: the target is free.
 		if _, markErr := reserveLevelPlanChild(r.journal, sentStop); markErr != nil {
@@ -515,7 +595,11 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		if (r.gate != nil || reduce) && errors.As(err, &refused) {
 			// E1 said no: a recorded no-send. The key stays consumed, so it is
 			// never sent again, and no other route is tried.
-			return r.record(p, leg, price, "e1_refused", refused.reason)
+			return r.record(p, leg, limit, "e1_refused", refused.reason)
+		}
+		var httpErr *e1HTTPError
+		if p.upbit() && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
+			return r.record(p, leg, limit, "e1_refused", "http_403")
 		}
 		return nil
 	}
@@ -533,14 +617,22 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 	if opts.clock != nil {
 		r.now = opts.clock
 	}
+	upbit := opts.planMarket() == upbitMarket
+	if upbit && (opts.redisURL != "" || opts.mode == "mock") {
+		return errors.New("-market upbit reads the recorder feed on stdin and has no mock account: use dry, shadow or live without -redis")
+	}
 	switch opts.mode {
 	case "dry", "shadow":
 		if opts.confirm {
 			return errors.New("level_plan -confirm requires -mode mock")
 		}
 	case "mock", "live":
-		if !opts.confirm || opts.redisURL == "" || opts.plansURL == "" || opts.journal == "" {
-			return errors.New("level_plan " + opts.mode + " requires -confirm, Redis, level plans URL and a shared journal directory")
+		if !opts.confirm || (opts.redisURL == "" && !upbit) || opts.plansURL == "" || opts.journal == "" {
+			feed := "Redis, "
+			if upbit {
+				feed = ""
+			}
+			return errors.New("level_plan " + opts.mode + " requires -confirm, " + feed + "level plans URL and a shared journal directory")
 		}
 		if opts.mode == "live" && (!opts.allowLive || opts.gate == nil) {
 			return errors.New("level_plan live requires -allow-live and the strategy registry")
@@ -568,7 +660,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		if err != nil {
 			return err
 		}
-		rows, _, err := decodeLevelPlanRows(data)
+		rows, _, err := decodeLevelPlanRows(data, opts.planMarket())
 		if errors.Is(err, errNoBatch) {
 			streams = nil
 			return nil
@@ -578,7 +670,11 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		}
 		streams = nil
 		for _, row := range rows {
-			if p, ok := compileV3LevelPlanFor(row, opts.mode == "live"); ok {
+			p, ok := compileV3LevelPlanFor(row, opts.mode == "live")
+			if upbit {
+				p, ok = compileUpbitLevelPlan(row)
+			}
+			if ok {
 				plans[p.Instrument] = p
 				streams = append(streams, "book:kis:"+p.Symbol)
 			}
@@ -594,6 +690,30 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		}
 		return nil
 	}
+	refreshFeed := func() {
+		if err := refresh(); err != nil {
+			fmt.Fprintf(stderr, "stratrun: level_plan refresh: %v\n", err)
+		}
+	}
+	watchSilence := func() error {
+		for _, p := range plans {
+			if err := r.watchSilence(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if upbit && opts.mode == "live" {
+		// Live follows the recorder as it writes: quote age is judged on the wall
+		// clock, so lines replayed from earlier in the file trigger nothing.
+		refreshFeed()
+		return runLevelRecorder(ctx, input, handle, func() error {
+			if !time.Now().Before(next) {
+				refreshFeed()
+			}
+			return watchSilence()
+		}, time.Second)
+	}
 	if opts.redisURL == "" {
 		if err := refresh(); err != nil {
 			return err
@@ -605,11 +725,6 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 	}
 	if err := netpolicy.ValidateRedisURL(opts.redisURL); err != nil {
 		return err
-	}
-	refreshFeed := func() {
-		if err := refresh(); err != nil {
-			fmt.Fprintf(stderr, "stratrun: level_plan refresh: %v\n", err)
-		}
 	}
 	refreshFeed()
 	changed := errors.New("level_plan subscriptions changed")
@@ -635,12 +750,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 					return changed
 				}
 			}
-			for _, p := range plans {
-				if err := r.watchSilence(p); err != nil {
-					return err
-				}
-			}
-			return nil
+			return watchSilence()
 		}, func() error { return nil }, time.Second)
 		if !errors.Is(err, changed) {
 			return err

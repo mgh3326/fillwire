@@ -22,7 +22,6 @@ import (
 const (
 	strategyRegistryPath        = "/trading/api/strategy-registry/config"
 	strategyRegistryTokenHeader = "X-Strategy-Registry-Token"
-	registryMarket              = levelPlansMarket
 
 	stageMockRunning = "mock_running"
 	stageLive        = "live"
@@ -76,6 +75,7 @@ type registrySnapshot struct {
 
 type registryGate struct {
 	read   func(context.Context) (registrySnapshot, error)
+	market string // the level plans market the entry must list
 	id     string
 	sha    string
 	stages []string // stages this run may send at
@@ -102,18 +102,19 @@ func newRegistryGate(opts options) (*registryGate, error) {
 		return nil, errors.New("strategy registry requires -strategy-registry-url (path " + strategyRegistryPath +
 			"), -strategy-id and a set -strategy-registry-token-env")
 	}
-	q := url.Values{"market": {registryMarket}}
+	market := opts.planMarket()
+	q := url.Values{"market": {market}}
 	u.RawQuery = q.Encode()
 	endpoint := u.String()
 	return &registryGate{
-		id: opts.strategyID, sha: binaryStrategySHA(), stages: registryStagesFor(opts.mode),
+		market: market, id: opts.strategyID, sha: binaryStrategySHA(), stages: registryStagesFor(opts.mode),
 		read: func(ctx context.Context) (registrySnapshot, error) {
 			data, err := readRegistry(ctx, endpoint, "", token, strategyRegistryTokenHeader)
 			if err != nil {
 				return registrySnapshot{}, err
 			}
 			var snap registrySnapshot
-			if json.Unmarshal(data, &snap) != nil || snap.Market != registryMarket {
+			if json.Unmarshal(data, &snap) != nil || snap.Market != market {
 				return registrySnapshot{}, errors.New("invalid strategy registry response")
 			}
 			return snap, nil
@@ -138,7 +139,7 @@ func (g *registryGate) check(ctx context.Context) string {
 		}
 	}
 	switch {
-	case found == nil || !slices.Contains(found.Markets, registryMarket) || !slices.Contains(g.stages, found.Stage):
+	case found == nil || !slices.Contains(found.Markets, g.market) || !slices.Contains(g.stages, found.Stage):
 		return reasonStageChanged
 	case g.sha == "" || found.SHA != g.sha:
 		return reasonSHAMismatch

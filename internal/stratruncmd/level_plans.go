@@ -31,7 +31,19 @@ const (
 	levelPlansTokenHeader = "X-Level-Plans-Token"
 	levelPlansSchema      = "level-plans/v2"
 	levelPlansMarket      = "kr"
+	upbitMarket           = "upbit"
+	krxSession            = "krx_regular"
+	upbitVenue            = "UPBIT"
+	upbitSession          = "crypto_24h"
 )
+
+// planMarket is the level plans market of the run: kr unless -market upbit.
+func (o options) planMarket() string {
+	if o.market == upbitMarket {
+		return upbitMarket
+	}
+	return levelPlansMarket
+}
 
 // levelPlan is the executable subset of one level-plans/v2 row. Fillwire does
 // not decide prices: the entry is the order price lower bound, never above the
@@ -217,7 +229,7 @@ func (r planRowV2) toPlan() (levelPlan, string) {
 // per symbol (an older version never triggers, even when the newest row is a
 // watch row), and reports each skipped row.
 func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err error) {
-	rows, skipped, err := decodeLevelPlanRows(data)
+	rows, skipped, err := decodeLevelPlanRows(data, levelPlansMarket)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -232,18 +244,18 @@ func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err erro
 	return plans, skipped, nil
 }
 
-func decodeLevelPlanRows(data []byte) (rows []planRowV2, skipped []string, err error) {
+func decodeLevelPlanRows(data []byte, market string) (rows []planRowV2, skipped []string, err error) {
 	var resp plansResponseV2
 	if err := jsonx.DecodeStrict(data, &resp); err != nil {
 		return nil, nil, errors.New("invalid level plans JSON")
 	}
 	if !resp.Success {
-		if resp.Error == "no_batch" && resp.Market == levelPlansMarket {
+		if resp.Error == "no_batch" && resp.Market == market {
 			return nil, nil, errNoBatch
 		}
 		return nil, nil, errors.New("level plans response was not successful")
 	}
-	if resp.SchemaVersion != levelPlansSchema || resp.Market != levelPlansMarket || resp.PlanCount != len(resp.Plans) {
+	if resp.SchemaVersion != levelPlansSchema || resp.Market != market || resp.PlanCount != len(resp.Plans) {
 		return nil, nil, errors.New("unexpected level plans schema, market or plan count")
 	}
 	newest := map[string]planRowV2{}
@@ -274,12 +286,12 @@ func decodeLevelPlanRows(data []byte) (rows []planRowV2, skipped []string, err e
 	return rows, skipped, nil
 }
 
-func levelPlansEndpoint(raw string) (string, error) {
+func levelPlansEndpoint(raw, market string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.EscapedPath() != levelPlansPath || u.RawQuery != "" || u.ForceQuery {
 		return "", errors.New("invalid level plans endpoint")
 	}
-	u.RawQuery = "market=" + levelPlansMarket
+	u.RawQuery = "market=" + market
 	return u.String(), nil
 }
 
@@ -295,7 +307,7 @@ func readLevelPlanRows(ctx context.Context, opts options) ([]byte, error) {
 	endpoint, token := "", ""
 	if opts.plansURL != "" {
 		var err error
-		if endpoint, err = levelPlansEndpoint(opts.plansURL); err != nil {
+		if endpoint, err = levelPlansEndpoint(opts.plansURL, opts.planMarket()); err != nil {
 			return nil, err
 		}
 		if opts.registryTokenEnv == "" {
@@ -310,7 +322,10 @@ func readLevelPlanRows(ctx context.Context, opts options) ([]byte, error) {
 
 // inSession reports whether t falls inside the plan's session window.
 func inSession(session string, t time.Time) bool {
-	if session != "krx_regular" {
+	if session == upbitSession {
+		return true // Upbit trades around the clock
+	}
+	if session != krxSession {
 		return false
 	}
 	kst := t.In(krxZone)
