@@ -201,7 +201,8 @@ compatible live route and mandate.
 `stratrun -strategy level_plan` reads the current KR batch of AT
 `/trading/api/level-plans/v2` through `-level-plans-url` and
 `-registry-token-env`. It evaluates stored, active KRX regular-session mock
-plans against the order book. An entry uses the best ask. A reduction uses the
+plans (with `-mode live`, live plans: see [KR live entries](#kr-live-entries))
+against the order book. An entry uses the best ask. A reduction uses the
 best bid and requires the plan's minimum best-bid depth at the target. Quotes
 must satisfy the plan's venue, session and freshness rules. `-max-age` can
 tighten the plan's freshness limit.
@@ -238,7 +239,7 @@ key, with the attempt recorded before the POST and no resend after an uncertain
 response or restart. Each leg is sent at most once per plan version and session
 day. Reduce legs are not held back by the strategy registry, which gates new
 entries. Live runs still report `sellable_unproven` for reduce triggers and send
-nothing. Shadow shows them.
+nothing (see [KR live entries](#kr-live-entries)). Shadow shows them.
 
 The decision log of a confirmed mock run separates three cases:
 
@@ -273,6 +274,76 @@ POST. A quote that meets another runner's turn is skipped with a warning, and a
 later quote retries. The hold ends when a quote fires the stop again and the
 stop is sent, or with the session day or plan version; a crash during that POST
 leaves it in place. Until then that plan version takes no profit.
+
+### KR live entries
+
+`-mode live` buys KRX shares on the live account from `account_type=live`
+plan rows. AT issues the intent for `kis_live` and the runner sends that one
+child. Live is opt-in on every level: it needs all of `-mode live -confirm
+-allow-live`, a Redis feed (`-redis`), `-level-plans-url` with
+`-registry-token-env`, the strategy registry (`-strategy-registry-url`,
+`-strategy-registry-token-env`, `-strategy-id`), a loopback `-gateway-url`
+ending in `/execution-intents/children` with `-gateway-token-env`, and an
+existing `-journal-dir` shared by all runners on that gateway. Without
+`-allow-live`, or without the registry, the run refuses to start and makes no
+request. Shadow stays the default mode. `-mandate` and `-account-limit-krw` are
+not accepted: AT sets quantity and cash, and the runner adds no cap of its own.
+
+```sh
+go run ./cmd/stratrun -strategy level_plan -mode live -confirm -allow-live \
+  -redis "$KIS_BOOK_REDIS" \
+  -level-plans-url "$AT/trading/api/level-plans/v2" -registry-token-env LEVEL_PLANS_TOKEN \
+  -strategy-registry-url "$AT/trading/api/strategy-registry/config" \
+  -strategy-registry-token-env STRATEGY_REGISTRY_TOKEN -strategy-id "$STRATEGY_ID" \
+  -gateway-url "$E1/execution-intents/children" -gateway-token-env E1_TOKEN \
+  -journal-dir "$JOURNAL"
+```
+
+- **Rows.** A live run compiles only stored, active, short-horizon `buy` rows
+  with `account_type=live` and `mock_only=false` for venue `KRX`, session
+  `krx_regular`, quoted in KRW. A mock row never runs in a live run, and a live
+  row never runs in a mock run. A reduce row is judged but sends nothing.
+- **Registry.** The runner sends only while
+  `config?market=kr` lists `-strategy-id` for market `kr` at stage `live` with
+  this binary's code SHA (`strategyCodeSHA`, set at build time with `-ldflags
+  "-X .../stratruncmd.strategyCodeSHA=<sha>"`, else the VCS revision of a clean
+  build). It checks before it asks AT to issue and again before the child POST.
+  A refusal is written under its reason (`registry_stage_changed`,
+  `registry_sha_mismatch`, `registry_unreadable`) once, makes no request, and
+  the leg is checked again after ten seconds. A reservation made before a
+  refused last look is released, so the same issued intent can still be sent.
+- **Triggers.** A quote must be for the plan's market on `KRX`, inside
+  `krx_regular` (weekdays 09:00 to 15:30 KST on the quote's exchange time) and
+  younger than `-max-age` (default 3 seconds; the plan's `max_quote_age_seconds`
+  can tighten it). An NXT book of the same symbol fires nothing. A buy fires when
+  the best ask has size and is at or below the trigger price. The quote is
+  judged again after AT answers and once more after the registry's last look.
+- **Issue and child.** The issue request for a buy row is `{}` with confirm
+  header `lp:<plan_id>:<version>`; AT picks `kis_live` from the stored row. The
+  runner checks the intent against the plan (the plan's limit price on the tick,
+  at most the plan quantity, expiry no later than the plan's and on the KST day
+  being worked) and sends one child with AT's `limit_price_krw`, its
+  `max_quantity` and the `lps:<intent_id>` key as idempotency key and confirm
+  header. An intent outside the plan stops the runner. AT expires an intent at
+  the earlier of the plan's expiry and the KRX close of its issue day. The runner
+  sends no cancel and never POSTs at or after that expiry; a resting order is
+  AT's to settle.
+- **No resend.** The journal marker (`lps:<intent_id>`) is written and synced
+  before the POST and stays after a refused, uncertain or lost answer, so the
+  child is never sent again, including after a restart. A restarted runner asks
+  AT once more (AT answers the same intent), finds the marker and sends
+  nothing. Reconcile an uncertain child through AT's journal. A leg fires at most
+  once per plan version and KST day; on a new day a still-active plan asks again
+  and AT issues that day's intent only if its own journal allows one.
+- **AT refusals** are written as `e1_refused` with AT's reason (`http_403` when
+  the issue or children route is closed). A refused issue ends that leg for the
+  KST day. `plan_version_stale` ends the version: nothing is sent for it and the
+  next batch carries the newer one. Another HTTP or transport failure of the
+  issue request is not a refusal: a later quote asks again. AT, not the runner,
+  decides the calendar, supersession, remaining quantity and cash reservation.
+- **Reduce legs.** Take profit and stop on a live row are written as
+  `sellable_unproven` once per leg and KST day. They ask neither the registry
+  nor AT, and send nothing.
 
 ## Upbit level plans
 

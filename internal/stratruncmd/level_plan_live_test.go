@@ -955,8 +955,12 @@ func TestKRLiveRunSendsOneChildAcrossQuotesAndRestart(t *testing.T) {
 	defer func() { stop() }()
 
 	// An NXT book for the symbol shares its stream and fires nothing.
-	for range 20 {
+	for range 15 {
 		r.publish(bookfeed.VenueNXT, 70000)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if issues, children := r.counts(); issues != 0 || children != 0 {
+		t.Fatalf("an NXT book fired: issues %d children %d", issues, children)
 	}
 	// The KRX quote that meets the plan fires once.
 	r.until("child", "", 70000, func() bool { _, c := r.counts(); return c == 1 })
