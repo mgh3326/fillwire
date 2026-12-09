@@ -302,6 +302,7 @@ type levelPlanRunner struct {
 	unapproved map[v3PlanLeg]string // the same for registry refusals
 	quoteSeen  map[v3PlanLeg]time.Time
 	quoteGone  map[v3PlanLeg]bool
+	status     *levelStatus // Upbit dry and shadow runs: why a symbol did not trade
 }
 
 // registryRetry spaces the re-reads of a refusing registry for one leg.
@@ -456,7 +457,10 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		if r.at != nil {
 			outcome = "sellable_unproven"
 		}
-		return r.record(p, leg, price, outcome, "")
+		if err := r.record(p, leg, price, outcome, ""); err != nil {
+			return err
+		}
+		return r.statusFired(p, leg, event)
 	}
 	if reduce {
 		unlock, locked, err := lockReduce(r.journal, p.Symbol)
@@ -656,12 +660,16 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		return errors.New("level_plan supports shadow, dry, confirmed mock and registry-approved live modes")
 	}
 
+	if upbit && (opts.mode == "dry" || opts.mode == "shadow") {
+		r.status = newLevelStatus()
+	}
 	var plans map[Instrument]v3LevelPlan
 	var streams []string
 	var next time.Time
 	refresh := func() error {
 		next = time.Now().Add(opts.plansRefresh)
 		plans = make(map[Instrument]v3LevelPlan)
+		r.statusLoad(nil, nil, false)
 		data, err := readLevelPlanRows(ctx, opts)
 		if err != nil {
 			return err
@@ -669,6 +677,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		rows, _, err := decodeLevelPlanRows(data, opts.planMarket())
 		if errors.Is(err, errNoBatch) {
 			streams = nil
+			r.statusLoad(nil, plans, true)
 			return nil
 		}
 		if err != nil {
@@ -686,9 +695,11 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			}
 		}
 		slices.Sort(streams)
+		r.statusLoad(rows, plans, true)
 		return nil
 	}
 	handle := func(event feedEvent) error {
+		r.statusSee(event)
 		if event.book != nil {
 			if p, ok := plans[event.book.Instrument]; ok {
 				return r.handle(ctx, p, event)
@@ -709,13 +720,20 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		}
 		return nil
 	}
-	if upbit && opts.mode == "live" {
-		// Live follows the recorder as it writes: quote age is judged on the wall
-		// clock, so lines replayed from earlier in the file trigger nothing.
+	if upbit && opts.mode != "dry" {
+		// Live and shadow follow the recorder as it writes: quote age is judged on
+		// the wall clock, so lines replayed from earlier in the file trigger
+		// nothing. Shadow writes a status record after each plan refresh.
 		refreshFeed()
+		if err := r.statusCycle(ctx); err != nil {
+			return err
+		}
 		return runLevelRecorder(ctx, input, handle, func() error {
 			if !time.Now().Before(next) {
 				refreshFeed()
+				if err := r.statusCycle(ctx); err != nil {
+					return err
+				}
 			}
 			return watchSilence()
 		}, time.Second)
@@ -730,7 +748,10 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 				received = event.recordedAt
 			}
 			r.now = func() time.Time { return received }
-			return handle(event)
+			if err := handle(event); err != nil || event.book == nil || event.book.Market != upbitMarket {
+				return err
+			}
+			return r.statusSymbol(ctx, event.book.Symbol)
 		})
 	}
 	if err := netpolicy.ValidateRedisURL(opts.redisURL); err != nil {
