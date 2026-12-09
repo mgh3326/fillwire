@@ -31,11 +31,16 @@ type v3LevelPlan struct {
 
 func (p v3LevelPlan) upbit() bool { return p.Market == upbitMarket }
 
+// live reports a plan for a live account: every Upbit plan, and a KRX plan that
+// a -mode live run compiled.
+func (p v3LevelPlan) live() bool { return p.row.AccountType == "live" }
+
 func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) { return compileV3LevelPlanFor(row, false) }
 
 // compileV3LevelPlanFor compiles a mock plan, or with live a live-account plan.
-// Whether AT may issue an intent for a live plan stays AT's decision: today it
-// refuses, and the runner records that refusal as a no-send.
+// A live plan is issued for kis_live by AT (hk 8352), and only for a strategy the
+// registry lists at stage live. Whether AT issues stays AT's decision: a refusal
+// is recorded as a no-send.
 func compileV3LevelPlanFor(row planRowV2, live bool) (v3LevelPlan, bool) {
 	return compileV3Row(row, levelPlansMarket, "KRX", krxSession, live)
 }
@@ -607,8 +612,9 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 			// never sent again, and no other route is tried.
 			return r.record(p, leg, limit, "e1_refused", refused.reason)
 		}
+		// A closed children route on a live account is a recorded no-send too.
 		var httpErr *e1HTTPError
-		if p.upbit() && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
+		if p.live() && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
 			return r.record(p, leg, limit, "e1_refused", "http_403")
 		}
 		return nil

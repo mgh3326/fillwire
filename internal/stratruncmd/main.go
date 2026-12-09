@@ -39,7 +39,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
 	fs.Int64Var(&opts.accountLimit, "account-limit-krw", 0, "total entry notional in won across level plans; 0 means no limit")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
-	fs.BoolVar(&opts.confirm, "confirm", false, "enable level_plan E1 writes in mock mode")
+	fs.BoolVar(&opts.confirm, "confirm", false, "enable level_plan E1 writes in mock or live mode")
 	fs.BoolVar(&opts.allowLive, "allow-live", false, "explicit live opt-in (level_plan live also requires the strategy registry)")
 	fs.StringVar(&opts.strategyRegistry, "strategy-registry-url", "", "auto_trader /trading/api/strategy-registry/config endpoint (market=<-market> is added); level and level_plan send only while it lists -strategy-id")
 	fs.StringVar(&opts.strategyRegistryTokenEnv, "strategy-registry-token-env", "", "environment variable for the X-Strategy-Registry-Token value")
