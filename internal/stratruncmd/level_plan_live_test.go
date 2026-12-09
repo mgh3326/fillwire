@@ -598,6 +598,53 @@ func TestKRLiveQuoteThatTurnsStaleWhileIssuingSendsNothing(t *testing.T) {
 	h.want(1, 1)
 }
 
+// afterRegistryRead runs do once the nth registry read has been answered.
+func (h *krLiveHarness) afterRegistryRead(nth int, do func()) {
+	read, reads := h.gate.read, 0
+	h.gate.read = func(ctx context.Context) (registrySnapshot, error) {
+		snap, err := read(ctx)
+		if reads++; reads == nth {
+			do()
+		}
+		return snap, err
+	}
+}
+
+// The last look before the POST reads the registry; the quote and the intent are
+// judged again after it.
+func TestKRLiveQuoteTurnsStaleBeforeThePOSTSendsNothing(t *testing.T) {
+	h := newKRLiveHarness(t)
+	h.afterRegistryRead(2, func() { h.advance(2*time.Second + time.Millisecond) })
+	h.buy(0)
+	h.want(1, 0)
+	if len(h.markers()) != 0 {
+		t.Fatalf("an unsent child kept its reservation: %v", h.markers())
+	}
+	// The next fresh quote sends the issued intent, without asking AT again.
+	h.buy(0)
+	h.want(1, 1)
+}
+
+func TestKRLiveIntentExpiringBeforeThePOSTSendsNothing(t *testing.T) {
+	h := newKRLiveHarness(t)
+	h.at.set(func() {
+		h.at.issueAnswer = func(day string, _ bool) string {
+			id := krLiveID(day)
+			return fmt.Sprintf(`{"leg":null,"status":"issued","intent_id":%q,"journal_key":"lps:%s","expires_at":%q,"max_quantity":1,"limit_price_krw":70000,"order_price":null}`,
+				id, id, h.now.Add(time.Second).UTC().Format(time.RFC3339))
+		}
+	})
+	// The quote is still fresh after the registry read, the intent is not.
+	h.afterRegistryRead(2, func() { h.advance(1500 * time.Millisecond) })
+	h.buy(0)
+	h.buy(0)
+	h.buy(registryRetry)
+	h.want(1, 0)
+	if len(h.markers()) != 0 {
+		t.Fatalf("journal = %v", h.markers())
+	}
+}
+
 func TestKRLiveSupersededVersionSendsNothing(t *testing.T) {
 	h := newKRLiveHarness(t)
 	h.at.set(func() {
@@ -987,9 +1034,14 @@ func TestKRLiveStartRefusals(t *testing.T) {
 		edit func(map[string]string)
 		want string
 	}{
-		"no allow-live":            {func(m map[string]string) { delete(m, "-allow-live") }, "level_plan live requires -allow-live"},
-		"no confirm":               {func(m map[string]string) { delete(m, "-confirm") }, "level_plan live requires -confirm"},
-		"no registry":              {func(m map[string]string) { delete(m, "-strategy-registry-url") }, "strategy registry requires"},
+		"no allow-live": {func(m map[string]string) { delete(m, "-allow-live") }, "level_plan live requires -allow-live"},
+		"no confirm":    {func(m map[string]string) { delete(m, "-confirm") }, "level_plan live requires -confirm"},
+		"no registry flags": {func(m map[string]string) {
+			delete(m, "-strategy-registry-url")
+			delete(m, "-strategy-registry-token-env")
+			delete(m, "-strategy-id")
+		}, "level_plan live requires -allow-live and the strategy registry"},
+		"no registry url":          {func(m map[string]string) { delete(m, "-strategy-registry-url") }, "strategy registry requires"},
 		"no strategy id":           {func(m map[string]string) { delete(m, "-strategy-id") }, "strategy registry requires"},
 		"no registry token":        {func(m map[string]string) { delete(m, "-strategy-registry-token-env") }, "strategy registry requires"},
 		"no redis":                 {func(m map[string]string) { delete(m, "-redis") }, "level_plan live requires -confirm, Redis"},
@@ -1023,7 +1075,10 @@ func TestKRLiveStartRefusals(t *testing.T) {
 			mu.Lock()
 			before := hits
 			mu.Unlock()
-			rc := Run(context.Background(), argv, strings.NewReader(""), &out, &errOut)
+			// A run that wrongly starts would wait on Redis for ever: bound it.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rc := Run(ctx, argv, strings.NewReader(""), &out, &errOut)
 			mu.Lock()
 			after := hits
 			mu.Unlock()
