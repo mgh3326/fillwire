@@ -288,7 +288,10 @@ mock account.
 writes one decision per plan version, leg and KST day and makes no issue or
 child request. `-mode live` without `-allow-live` refuses to start, and `-mode
 mock` is not accepted. Dry replay judges quote age on the recorder's receive
-clock.
+clock. `-mode shadow` follows the recorder like live: it judges quote age on the
+wall clock, re-reads the plans every `-level-plans-refresh`, and with
+`-strategy-registry-url` reads the registry too (any approved stage keeps it
+running). Dry and shadow also write [status records](#shadow-status).
 
 ```sh
 tail -n0 -F "$UPBIT_RECORDING" | go run ./cmd/stratrun -strategy level -market upbit \
@@ -349,3 +352,52 @@ strategy registry (`-strategy-registry-url`, `-strategy-registry-token-env`,
 
 The stop-before-target hold and the per-symbol reduce lock work as in
 [Reduce rows](#reduce-rows).
+
+### Shadow status
+
+A dry or shadow run writes a decision only when a leg fires, so a silent run
+does not say why nothing traded. It also writes one `level_plan_status` JSON
+line per symbol, **when that symbol's status changes**: in shadow after each
+plan refresh (so the first line follows start-up), in dry replay after each
+book. A fired leg writes `would_submit` at once, beside its `shadow` decision.
+Nothing is sent in either mode. The record's `status` is one of:
+
+| status | meaning (`reason`) |
+|---|---|
+| `no_plan` | the symbol is on the recorder feed but the batch has no row for it |
+| `plan_not_runnable` | the newest row cannot run: `state_<state>` (for example `state_watch`), `mock_only`, `unsupported_row`, `expired`, or `superseded` (the batch no longer carries a plan the run was watching). `plan_reason` carries the row's own `reason_code` |
+| `policy_blocked` | the registry refuses: `registry_stage_changed`, `registry_sha_mismatch`, `registry_unreadable`. Only with `-strategy-registry-url`. A closed E1 gate is not known without a request, so it is never reported here |
+| `book_unverifiable` | no usable two-sided book with a size on both sides: `missing` (none seen, one side, or no size) or `stale` (older than `-max-age` or the plan's limit) |
+| `price_not_reached` | a fresh two-sided book that fires no leg |
+| `would_submit` | a leg fired (`leg`); dry, so nothing is sent |
+
+Each record names the `symbol`, `plan_id` and `plan_version` (absent for
+`no_plan`), the `leg` (`entry` or `exit` for a buy or reduce row until one
+fires, then `entry`, `target` or `stop`), and the last book's
+`quote_exchange_at`, `quote_received_at`, `best_bid`, `bid_size`, `best_ask` and
+`ask_size` as the recorder wrote them. A refresh that fails writes nothing: the
+symbols stay unjudged until the next one. A new plan version or a new reason is a
+change and writes a line.
+
+Run the shadow from the image, which ships `stratrun` beside `fillwire`
+(`fillwire` stays the entrypoint). The token files stay on the host and reach the
+container only through `--env-file`; the file holds `LEVEL_PLANS_TOKEN=...` and,
+for the registry, `STRATEGY_REGISTRY_TOKEN=...`.
+
+```sh
+tail -n0 -F "$UPBIT_RECORDING" | docker run --rm -i --network host \
+  --env-file /etc/fillwire/stratrun-shadow.env \
+  --entrypoint /usr/local/bin/stratrun "$IMAGE" \
+  -strategy level -market upbit -mode shadow \
+  -level-plans-url "$AT/trading/api/level-plans/v2" -registry-token-env LEVEL_PLANS_TOKEN \
+  -strategy-registry-url "$AT/trading/api/strategy-registry/config" \
+  -strategy-registry-token-env STRATEGY_REGISTRY_TOKEN -strategy-id "$STRATEGY_ID" \
+  > shadow.jsonl
+```
+
+`-i` keeps stdin open for the recorder pipe. Drop the three registry flags to
+run without the registry check (`policy_blocked` is then never written). Read the
+result with `jq -c 'select(.strategy == "level_plan_status")' shadow.jsonl`. The
+image's `stratrun` carries no code SHA (the image build has neither `.git` nor
+`-X ...strategyCodeSHA`), so a run with the registry flags reports `policy_blocked`
+with `registry_sha_mismatch` until the build sets one.

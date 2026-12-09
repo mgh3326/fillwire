@@ -76,6 +76,9 @@ jobs:
       - name: container build
         if: github.event_name == 'pull_request'
         run: docker buildx build --load --platform linux/amd64 --tag "fillwire:pr-${GITHUB_SHA}" .
+      - name: stratrun runs from the image
+        if: github.event_name == 'pull_request'
+        run: docker run --rm --entrypoint /usr/local/bin/stratrun "fillwire:pr-${GITHUB_SHA}" -h
       - name: edge container build
         if: github.event_name == 'pull_request'
         run: docker buildx build --load --platform linux/amd64 --file Dockerfile.edge --tag "broker-edge:pr-${GITHUB_SHA}" .
