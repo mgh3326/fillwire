@@ -636,10 +636,20 @@ go run ./cmd/stratrun -strategy level_plan -market binance -mode mock -confirm \
 ### Switching from the Python mock executor
 
 `scripts/level_plan_mock_executor.py` (the `at-lpm-binance` container) and this
-runner must never trade the same plan. Use a registry entry of its own
-(`-strategy-id`, a different id from the executor's) at stage `mock_running`, and
-switch in this order: start the runner in `shadow` against the live feed and check
-its decisions against the executor's orders; stop the executor and wait for its
-working orders to settle; start `-mode mock -confirm` with the same plans. To go
-back, stop the runner first. AT answers the same intent for a plan version and KST
-day, so a runner restarted on the same `-journal-dir` sends nothing twice.
+runner must never trade the same plan. Use the registry entry matching the
+plan's derived `-strategy-id` at stage `mock_running`.
+
+1. Run in `shadow` against the live feed and compare its decisions with the
+   Python executor's orders.
+2. Verify that [AT #3091](https://github.com/mgh3326/auto_trader/pull/3091)
+   is deployed before enabling mock mode.
+3. Stop `at-lpm-binance` and wait for its working orders to settle. Verify
+   that Python-owned positions are flat or have separately arranged exit
+   coverage. A new plan version does not transfer a Python holding into E1.
+4. Start `-mode mock -confirm` only on current plan versions that the Python
+   executor has never traded. AT retains Python ownership of previously traded
+   versions after their orders settle.
+
+To roll back, stop stratrun before restarting the Python executor. AT answers
+the same intent for a plan version and KST day, so a runner restarted on the
+same `-journal-dir` sends nothing twice.
