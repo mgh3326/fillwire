@@ -74,33 +74,9 @@ type levelIssuedIntent struct {
 	Decimal     *string         `json:"max_quantity_decimal"`
 	Limit       int64           `json:"limit_price_krw"`
 	OrderPrice  *int64          `json:"order_price"`
-	// A binance_spot_demo intent prices in USDT decimals instead; issue reads
-	// them into Limit and OrderPrice as 1e-8 USDT units.
-	LimitUSDT      *string `json:"limit_price_usdt"`
-	OrderPriceUSDT *string `json:"order_price_usdt"`
 
 	Quantity int64         `json:"-"` // KRX
-	Size     upbitexec.Qty `json:"-"` // Upbit and Binance
-	usdt     bool          // priced in USDT: its child is sent with limit_price_usdt
-}
-
-// readUSDT turns a binance intent's decimal prices into units. An intent that
-// also carries a won price, or whose price is not exact, is not an answer.
-func (in *levelIssuedIntent) readUSDT() bool {
-	in.usdt = true
-	if in.LimitUSDT == nil || in.Limit != 0 || in.OrderPrice != nil {
-		return false
-	}
-	var ok bool
-	if in.Limit, ok = usdtPrice(in.LimitUSDT); !ok {
-		return false
-	}
-	if in.OrderPriceUSDT != nil {
-		order, ok := usdtPrice(in.OrderPriceUSDT)
-		in.OrderPrice = &order
-		return ok
-	}
-	return true
+	Size     upbitexec.Qty `json:"-"` // Upbit
 }
 
 // readShares reads a KRX entry's max_quantity as the integer it has to be; a
@@ -110,10 +86,9 @@ func (in *levelIssuedIntent) readShares() bool {
 	return in.Decimal == nil && (len(in.MaxQuantity) == 0 || json.Unmarshal(in.MaxQuantity, &in.Quantity) == nil)
 }
 
-// sized reports a positive issued quantity, decoding the Upbit or Binance
-// decimal.
+// sized reports a positive issued quantity, decoding the Upbit decimal.
 func (in *levelIssuedIntent) sized(market string) bool {
-	if market == levelPlansMarket {
+	if market != upbitMarket {
 		return in.Quantity > 0
 	}
 	var text string
@@ -137,11 +112,10 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 		Intents []levelIssuedIntent `json:"intents"`
 	}
 	market := levelPlansMarket
-	switch row.Venue {
-	case upbitVenue:
+	if row.Venue == upbitVenue {
 		market = upbitMarket
-	case binanceVenue:
-		market = binanceMarket
+	} else if row.Venue == usVenue {
+		market = usMarket
 	}
 	path := fmt.Sprintf("/execution-intents/level-plans/%d/versions/%d/intents", row.PlanID, row.PlanVersion)
 	confirm := fmt.Sprintf("lp:%d:%d", row.PlanID, row.PlanVersion)
@@ -154,7 +128,7 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
 	}
 	intent := out.Intents[0]
-	if market == levelPlansMarket && !intent.readShares() {
+	if market != upbitMarket && !intent.readShares() {
 		return levelIssuedIntent{}, errors.New("invalid level_plan issuance response")
 	}
 	leg := ""
@@ -166,9 +140,6 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 	}
 	if intent.Status == "refused" && intent.Reason != "" {
 		return intent, nil
-	}
-	if market == binanceMarket && !intent.readUSDT() {
-		return levelIssuedIntent{}, errors.New("invalid level_plan intent")
 	}
 	if (intent.Status != "issued" && intent.Status != "existing") || intent.Reason != "" ||
 		!levelIntentUUID.MatchString(intent.ID) || intent.Key != "lps:"+intent.ID ||
@@ -197,15 +168,7 @@ func (a *levelPlanAT) submit(ctx context.Context, in levelIssuedIntent, price in
 		Quantity int64  `json:"quantity"`
 		Price    int64  `json:"limit_price_krw"`
 	}{"submit", in.ID, in.Key, in.Quantity, price}
-	if in.usdt {
-		body = struct {
-			Action   string `json:"action"`
-			IntentID string `json:"intent_id"`
-			Key      string `json:"idempotency_key"`
-			Quantity string `json:"quantity_decimal"`
-			Price    string `json:"limit_price_usdt"`
-		}{"submit", in.ID, in.Key, *in.Decimal, formatUSDT(price)}
-	} else if in.Decimal != nil {
+	if in.Decimal != nil {
 		// An upbit_live child has no integer quantity field. The size is sent
 		// exactly as AT issued it.
 		body = struct {

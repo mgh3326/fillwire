@@ -35,18 +35,11 @@ const (
 	krxSession            = "krx_regular"
 	upbitVenue            = "UPBIT"
 	upbitSession          = "crypto_24h"
-	binanceMarket         = "binance"
-	binanceVenue          = "BINANCE"
-	// binanceFeedVenue is the venue of the Spot Demo books the runner reads: the
-	// plan's own venue BINANCE names the market data its trigger was written for.
-	binanceFeedVenue = "BINANCE_SPOT_DEMO"
-	binanceBookKey   = "book:binance_spot_demo:"
 )
 
-// planMarket is the level plans market of the run: kr unless -market upbit or
-// binance.
+// planMarket defaults to KR for callers constructing options directly.
 func (o options) planMarket() string {
-	if o.market == upbitMarket || o.market == binanceMarket {
+	if o.market == upbitMarket || o.market == usMarket {
 		return o.market
 	}
 	return levelPlansMarket
@@ -352,7 +345,11 @@ var krxZone = time.FixedZone("KST", 9*3600)
 // the NXT H0NXASP0 book under venue NXT. The instrument check rejects an NXT
 // book for a KRX plan.
 func quoteUsable(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duration) bool {
-	if book == nil || book.Instrument != p.Instrument || !inSession(p.Session, book.At) {
+	return book != nil && inSession(p.Session, book.At) && quoteFresh(p, book, ref, flagMaxAge)
+}
+
+func quoteFresh(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duration) bool {
+	if book == nil || book.Instrument != p.Instrument {
 		return false
 	}
 	age := ref.Sub(book.At)
