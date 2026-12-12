@@ -650,6 +650,17 @@ plan's derived `-strategy-id` at stage `mock_running`.
    executor has never traded. AT retains Python ownership of previously traded
    versions after their orders settle.
 
-To roll back, stop stratrun before restarting the Python executor. AT answers
-the same intent for a plan version and KST day, so a runner restarted on the
-same `-journal-dir` sends nothing twice.
+To roll back, stop stratrun first, and do not restart the Python executor as
+soon as it has stopped. The executor builds its episodes from its own journal,
+so after a Binance E1 entry it still sees an empty episode for that symbol and
+plan version: it can buy the same version again under its own order ids and it
+cannot manage the E1 position. Before restarting it:
+
+1. Reconcile every outstanding E1 child through AT's journal.
+2. Confirm that each position stratrun opened is flat or has separately
+   arranged exit coverage.
+3. Restart the Python executor only on plan versions that E1 has never traded.
+
+A restart of stratrun itself is safe: AT answers the same intent for a plan
+version and KST day, so a runner restarted on the same `-journal-dir` sends
+nothing twice.
