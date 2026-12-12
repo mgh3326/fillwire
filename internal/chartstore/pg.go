@@ -14,10 +14,15 @@
 //   - public.crypto_candles_1d (app/services/daily_candles/repository.py
 //     _build_insert_sql): key (instrument_id, time); ingested_at and
 //     first_received_at are statement_timestamp().
-//   - public.crypto_instruments: (venue 'upbit', product 'spot', venue_symbol)
-//     resolves instrument_id. A missing KRW- instrument is seeded with ON
-//     CONFLICT DO NOTHING as both Python writers do; any other quote fails
-//     closed, as the daily repository does.
+//   - public.crypto_instruments: (venue, product 'spot', venue_symbol) resolves
+//     instrument_id. A missing Upbit KRW- instrument is seeded with ON
+//     CONFLICT DO NOTHING as both Python writers do; any other Upbit quote
+//     fails closed, as the daily repository does. Binance spot is lookup-only
+//     (writer contract: "For Binance and other lookup-only writer paths,
+//     report and skip unresolvable identity"): a missing instrument is never
+//     seeded, the write is refused with ErrInstrumentUnresolved, and the
+//     response carries it as write_error while the fetched bars are still
+//     answered.
 //   - public.upbit_minute_collection_coverage (read only): walked minute
 //     ranges the Python collector certified, read as no-trade evidence.
 package chartstore
@@ -61,6 +66,8 @@ var snapshotRead = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.R
 // table describes one market-data table the store serves.
 type table struct {
 	name string
+	// venue is the crypto_instruments venue of the series' rows.
+	venue string
 	// receivedColumn is the stored first-receipt column.
 	receivedColumn string
 	// coverage reads public.upbit_minute_collection_coverage.
@@ -70,8 +77,10 @@ type table struct {
 }
 
 var tables = map[string]table{
-	"crypto|upbit|1m": {name: "public.crypto_candles_1m", receivedColumn: "source_event_at", coverage: true, insert: insertMinuteSQL},
-	"crypto|upbit|1d": {name: "public.crypto_candles_1d", receivedColumn: "first_received_at", insert: insertDaySQL},
+	"crypto|upbit|1m":   {name: "public.crypto_candles_1m", venue: "upbit", receivedColumn: "source_event_at", coverage: true, insert: insertMinuteSQL},
+	"crypto|upbit|1d":   {name: "public.crypto_candles_1d", venue: "upbit", receivedColumn: "first_received_at", insert: insertDaySQL},
+	"crypto|binance|1m": {name: "public.crypto_candles_1m", venue: "binance", receivedColumn: "source_event_at", insert: insertMinuteSQL},
+	"crypto|binance|1d": {name: "public.crypto_candles_1d", venue: "binance", receivedColumn: "first_received_at", insert: insertDaySQL},
 }
 
 func lookup(s chartapi.Series) (table, error) {
@@ -122,7 +131,7 @@ func readSQL(t table) string {
        c.base_volume::text, c.quote_volume::text, c.source, c.` + t.receivedColumn + `, c.is_closed
 FROM ` + t.name + ` AS c
 JOIN public.crypto_instruments AS i ON i.id = c.instrument_id
-WHERE i.venue = 'upbit' AND i.product = 'spot' AND i.venue_symbol = $1
+WHERE i.venue = $4 AND i.product = 'spot' AND i.venue_symbol = $1
   AND c.time >= $2 AND c.time < $3
 ORDER BY c.time`
 }
@@ -162,7 +171,7 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 }
 
 func readBars(ctx context.Context, q queryer, t table, symbol string, r chartapi.Range) ([]chartapi.Bar, error) {
-	rows, err := q.Query(ctx, readSQL(t), symbol, r.From, r.Until)
+	rows, err := q.Query(ctx, readSQL(t), symbol, r.From, r.Until, t.venue)
 	if err != nil {
 		return nil, fmt.Errorf("chartstore: read %s: %w", t.name, err)
 	}
@@ -246,7 +255,7 @@ func (w DBWriter) Write(ctx context.Context, s chartapi.Series, bars []chartapi.
 			return 0, err
 		}
 	}
-	id, err := w.PG.instrumentID(ctx, s.Symbol)
+	id, err := w.PG.instrumentID(ctx, t.venue, s.Symbol)
 	if err != nil {
 		return 0, err
 	}
@@ -284,21 +293,30 @@ func CheckBar(b chartapi.Bar) error {
 }
 
 const (
-	selectInstrumentSQL = `SELECT id FROM public.crypto_instruments WHERE venue = 'upbit' AND product = 'spot' AND venue_symbol = $1`
+	selectInstrumentSQL = `SELECT id FROM public.crypto_instruments WHERE venue = $1 AND product = 'spot' AND venue_symbol = $2`
 	seedInstrumentSQL   = `INSERT INTO public.crypto_instruments (venue, product, venue_symbol, base_asset, quote_asset, status)
 VALUES ('upbit', 'spot', $1, $2, 'KRW', 'active')
 ON CONFLICT (venue, product, venue_symbol) DO NOTHING`
 )
 
-func (p *PG) instrumentID(ctx context.Context, symbol string) (int64, error) {
+// ErrInstrumentUnresolved marks a lookup-only venue whose crypto_instruments
+// row does not exist: auto_trader owns that row, so the writer reports it and
+// writes nothing.
+var ErrInstrumentUnresolved = errors.New("chartstore: no crypto_instruments row")
+
+func (p *PG) instrumentID(ctx context.Context, venue, symbol string) (int64, error) {
+	cacheKey := venue + "|" + symbol
 	p.mu.Lock()
-	id, ok := p.instruments[symbol]
+	id, ok := p.instruments[cacheKey]
 	p.mu.Unlock()
 	if ok {
 		return id, nil
 	}
-	err := p.db.QueryRow(ctx, selectInstrumentSQL, symbol).Scan(&id)
+	err := p.db.QueryRow(ctx, selectInstrumentSQL, venue, symbol).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if venue != "upbit" {
+			return 0, fmt.Errorf("%w for %s spot %s; auto_trader seeds it, this writer only looks it up", ErrInstrumentUnresolved, venue, symbol)
+		}
 		base, isKRW := strings.CutPrefix(symbol, "KRW-")
 		if !isKRW {
 			return 0, fmt.Errorf("chartstore: no crypto_instruments row for upbit %s; seed the instrument before writing candles", symbol)
@@ -311,13 +329,13 @@ func (p *PG) instrumentID(ctx context.Context, symbol string) (int64, error) {
 		if qerr = rows.Err(); qerr != nil {
 			return 0, fmt.Errorf("chartstore: seed instrument: %w", qerr)
 		}
-		err = p.db.QueryRow(ctx, selectInstrumentSQL, symbol).Scan(&id)
+		err = p.db.QueryRow(ctx, selectInstrumentSQL, venue, symbol).Scan(&id)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("chartstore: resolve instrument: %w", err)
 	}
 	p.mu.Lock()
-	p.instruments[symbol] = id
+	p.instruments[cacheKey] = id
 	p.mu.Unlock()
 	return id, nil
 }
