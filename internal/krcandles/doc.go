@@ -1,13 +1,16 @@
-// Package krcandles writes closed KR one-minute bars to research.kr_candles_1m
-// (hk 7492), the table auto_trader's session-minutes collector writes today.
+// Package krcandles writes closed KR one-minute bars to public.kr_candles_1m
+// (hk 7492; hk 8719 moved it from research), the operational minute store
+// auto_trader's session-minutes collector writes (hk 8715).
 //
 // The rules mirror auto_trader app/services/research_candles/
 // session_minutes_collector.py (SqlMinuteWriter, _auction_window,
 // _KR_INSERT, _KR_AUCTION_REVISION) at auto_trader@e6f8cd27b:
 //
-//   - insert-only: INSERT ... ON CONFLICT (time_utc, symbol, venue) DO
-//     NOTHING, so retrieved_at is the first receipt and a re-read never
-//     changes an existing row;
+//   - first receipt: INSERT ... ON CONFLICT (time, symbol, venue) DO UPDATE
+//     of the receipt columns only while the stored row has no genuine receipt
+//     (legacy NULL batch, backfill or promotion), so a re-read never changes a
+//     first receipt. The result counts such an attachment as inserted, as
+//     auto_trader does;
 //   - one transaction per symbol x venue read;
 //   - a KRX bar of the opening (08:59-09:00 KST) or closing (15:19-15:30 KST)
 //     auction that was already stored is offered to

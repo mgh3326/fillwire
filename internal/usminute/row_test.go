@@ -118,8 +118,11 @@ func TestRowJSONRoundTripsAndKeepsColumnOrder(t *testing.T) {
 	for _, part := range strings.Split(strings.Trim(string(data), "{}"), ",\"") {
 		keys = append(keys, strings.Trim(strings.SplitN(part, ":", 2)[0], `"`))
 	}
-	if strings.Join(keys, ",") != strings.Join(Columns, ",") {
-		t.Fatalf("keys %v, want the insert columns %v", keys, Columns)
+	// The shadow format keeps time_utc and venue where the public table's
+	// columns are time and exchange; every other key is the column, in order.
+	want = strings.NewReplacer("time,", "time_utc,", ",exchange,", ",venue,").Replace(strings.Join(Columns, ","))
+	if strings.Join(keys, ",") != want {
+		t.Fatalf("keys %v, want %s", keys, want)
 	}
 	var back Row
 	if err := json.Unmarshal(data, &back); err != nil {

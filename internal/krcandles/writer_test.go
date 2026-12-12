@@ -52,8 +52,10 @@ func bar(t *testing.T, venue, start, segment, volume string) marketminute.Bar {
 	}
 }
 
-// fakeTable models the two tables' INSERT semantics: the UNIQUE key with ON
-// CONFLICT DO NOTHING, and the revision INSERT ... SELECT filter.
+// fakeTable models the two tables' INSERT semantics for genuine receipts: the
+// UNIQUE key keeps the stored receipt, and the revision INSERT ... SELECT
+// filter. The legacy-row attachment is SQL only
+// (TestInsertStatementTargetsThePublicStore).
 type fakeTable struct {
 	rows      map[string]storedRow
 	revisions map[string][]any
@@ -139,6 +141,47 @@ func (tx *fakeTx) Rollback(context.Context) error {
 }
 
 func clockAt(at time.Time) func() time.Time { return func() time.Time { return at } }
+
+// The insert writes the public store with its column names and ends with the
+// hk 8715 bridge's KR conflict clause (auto_trader 407635618,
+// 20261211_hk8715_public_minutes.py, placeholders filled in). The revision
+// reads its first receipt from the same store and stays in research.
+func TestInsertStatementTargetsThePublicStore(t *testing.T) {
+	const bridgeConflict = `ON CONFLICT (time, symbol, venue) DO UPDATE SET
+	    session_date_kst = EXCLUDED.session_date_kst, session_segment = EXCLUDED.session_segment,
+	    source = EXCLUDED.source, retrieved_at = EXCLUDED.retrieved_at,
+	    batch_id = EXCLUDED.batch_id,
+	    receipt_ohlcv = jsonb_build_array(
+	        EXCLUDED.open, EXCLUDED.high, EXCLUDED.low,
+	        EXCLUDED.close, EXCLUDED.volume, EXCLUDED.value
+	    )
+	WHERE kr_candles_1m.batch_id IS NULL
+	   OR ((kr_candles_1m.batch_id ILIKE '%backfill%' OR kr_candles_1m.batch_id ILIKE 'promote-%')
+	       AND EXCLUDED.batch_id NOT ILIKE '%backfill%'
+	       AND EXCLUDED.batch_id NOT ILIKE 'promote-%')`
+	squash := func(sql string) string { return strings.Join(strings.Fields(sql), " ") }
+	insert := squash(insertSQL)
+	if want := "INSERT INTO public.kr_candles_1m (time, session_date_kst, symbol, venue, session_segment, source, open, high, low, close, volume, value, retrieved_at, batch_id) VALUES"; !strings.HasPrefix(insert, want) {
+		t.Fatalf("insert SQL does not start with %q:\n%s", want, insertSQL)
+	}
+	if !strings.HasSuffix(insert, squash(bridgeConflict)) {
+		t.Fatalf("conflict clause differs from the hk 8715 bridge:\n%s", insertSQL)
+	}
+	if strings.Contains(insert, "research.") || strings.Contains(insert, "time_utc") || strings.Contains(insert, "DELETE") {
+		t.Fatalf("insert SQL:\n%s", insertSQL)
+	}
+	revision := squash(revisionSQL)
+	for _, want := range []string{
+		"INSERT INTO research.kr_auction_minute_revisions (time_utc, symbol, venue,",
+		"SELECT time, symbol, venue,",
+		"FROM public.kr_candles_1m WHERE (time, symbol, venue) = ($1::timestamptz, $2::text, $3::text)",
+		"ON CONFLICT (time_utc, symbol, venue) DO NOTHING",
+	} {
+		if !strings.Contains(revision, want) {
+			t.Fatalf("revision SQL lacks %q:\n%s", want, revisionSQL)
+		}
+	}
+}
 
 func TestInsertIsFirstReceiptOnly(t *testing.T) {
 	table := newFakeTable()

@@ -173,7 +173,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	shadow := flags.String("shadow", "", "fillwire writer shadow JSONL (-db-shadow-out)")
 	pythonFile := flags.String("python", "", "Python rows as JSONL in the shadow shape, instead of reading the table")
-	dsnEnv := flags.String("db-dsn-env", "", "environment variable holding a DSN that can SELECT research.us_candles_1m")
+	dsnEnv := flags.String("db-dsn-env", "", "environment variable holding a DSN that can SELECT public.us_candles_1m")
 	role := flags.String("db-role", usminute.DefaultRole, "database role the DSN must connect as (empty: any)")
 	fromRaw := flags.String("from", "", "window start, RFC3339 (default: first fillwire minute)")
 	toRaw := flags.String("to", "", "window end, RFC3339, exclusive (default: after the last fillwire minute)")

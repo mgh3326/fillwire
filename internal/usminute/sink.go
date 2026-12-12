@@ -40,8 +40,9 @@ func ParseMode(raw string) (Mode, error) {
 }
 
 // Store inserts one group of rows of a single symbol and venue in one
-// transaction and returns how many were new. A row already present is left
-// as it is (ON CONFLICT DO NOTHING).
+// transaction and returns how many rows it wrote: new keys, and stored rows
+// that had no genuine receipt and took this one. A genuine first receipt is
+// left as it is.
 type Store interface {
 	Insert(ctx context.Context, rows []Row) (int, error)
 }
@@ -107,7 +108,8 @@ type Sink struct {
 	// retry holds rows of groups the store refused. The poller never
 	// re-emits a row below its watermark, so without this a failed insert
 	// would stay missing until a restart, where the Python collector's next
-	// run would have read it again. Re-inserting is safe: DO NOTHING.
+	// run would have read it again. Re-inserting is safe: a genuine first receipt
+	// is never replaced.
 	retry  []Row
 	report Report
 }

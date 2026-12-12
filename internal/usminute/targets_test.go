@@ -102,6 +102,19 @@ func TestUniverseQueryIsActiveOnlyAndReadOnly(t *testing.T) {
 	if !strings.HasPrefix(strings.TrimSpace(selectSQL), "SELECT ") || strings.Contains(strings.ToUpper(selectSQL), "UPDATE") {
 		t.Fatalf("compare SQL: %s", selectSQL)
 	}
+	// It reads the public store's columns and skips rows without a receipt,
+	// whose NULL metadata would not scan.
+	got := squash(selectSQL)
+	for _, want := range []string{
+		"SELECT time, session_date::text, symbol, exchange,",
+		"FROM public.us_candles_1m WHERE symbol = ANY($1::text[]) AND time >= $2 AND time < $3",
+		"retrieved_at IS NOT NULL", "batch_id IS NOT NULL", "session_date IS NOT NULL",
+		"session_segment IS NOT NULL", "source IS NOT NULL",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("compare SQL lacks %q: %s", want, selectSQL)
+		}
+	}
 }
 
 // The cleartext loopback request carries the ingest token and must not go

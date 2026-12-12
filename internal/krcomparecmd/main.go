@@ -55,13 +55,17 @@ const (
 
 const usage = "usage: kr-minute-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-symbols A,B] [-venues KRX,NTX] [-calendar FILE] [-late-after DURATION] [-fillwire-batch-prefix P] [-python-batch-prefix P] (-fillwire-jsonl FILE | -fillwire-db) (-python-jsonl FILE | -python-db) [-dsn-env NAME]\n"
 
-const selectSQL = `SELECT time_utc, session_date_kst::text, symbol, venue, session_segment, source,
+// selectSQL reads the public base table, not its _evidence view: the writer
+// role can SELECT only the former. Rows without a receipt (cache and legacy
+// rows) have NULL metadata and are not read.
+const selectSQL = `SELECT time, session_date_kst::text, symbol, venue, session_segment, source,
        open::text, high::text, low::text, close::text, volume::text, value::text, retrieved_at, batch_id
-FROM research.kr_candles_1m
+FROM public.kr_candles_1m
 WHERE session_date_kst BETWEEN $1::date AND $2::date
+  AND retrieved_at IS NOT NULL
   AND starts_with(batch_id, $3::text)
   AND (cardinality($4::text[]) = 0 OR symbol = ANY($4::text[]))
-ORDER BY symbol, venue, time_utc`
+ORDER BY symbol, venue, time`
 
 type options struct {
 	from, to      string
@@ -88,9 +92,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&opts.symbols, "symbols", "", "comma-separated KR symbols (default all)")
 	flags.StringVar(&opts.venues, "venues", "", "comma-separated venues, KRX and/or NTX (default both); use KRX when the fillwire run had no nxt_eligible source")
 	flags.StringVar(&opts.fillwireJSONL, "fillwire-jsonl", "", "fillwire rows: the -kr-writer shadow JSONL")
-	flags.BoolVar(&opts.fillwireDB, "fillwire-db", false, "fillwire rows: research.kr_candles_1m rows with a fillwire- batch")
+	flags.BoolVar(&opts.fillwireDB, "fillwire-db", false, "fillwire rows: public.kr_candles_1m rows with a fillwire- batch")
 	flags.StringVar(&opts.pythonJSONL, "python-jsonl", "", "Python rows exported as JSONL in the same shape")
-	flags.BoolVar(&opts.pythonDB, "python-db", false, "Python rows: research.kr_candles_1m rows with a session-minutes-kr- batch")
+	flags.BoolVar(&opts.pythonDB, "python-db", false, "Python rows: public.kr_candles_1m rows with a session-minutes-kr- batch")
 	flags.StringVar(&opts.dsnEnv, "dsn-env", "", "environment variable holding the Postgres DSN for -*-db")
 	flags.StringVar(&opts.calendar, "calendar", "", "market-tap calendar JSON: report coverage of the expected labelled minutes")
 	flags.DurationVar(&opts.lateAfter, "late-after", krcompare.DefaultLateAfter, "post-close latency past which a first receipt counts as a recovered gap")

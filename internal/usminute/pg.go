@@ -15,21 +15,55 @@ import (
 )
 
 // DefaultRole is the auto_trader market-data writer role (decision §3): SELECT
-// and INSERT on the market-data tables only.
+// and INSERT on the market-data tables, and UPDATE only on the public minute
+// tables' receipt columns (hk 8857).
 const DefaultRole = "at_marketdata_writer"
 
 // insertSQL is the Python collector's _US_INSERT as one statement per group:
 // the rows travel as parallel text arrays so every decimal stays the exact
-// string KIS sent, and ON CONFLICT keeps the first receipt.
+// string KIS sent. The conflict clause is the SET list and WHERE of
+// auto_trader's hk 8715 bridge: a key holding a legacy, backfill or promotion
+// row takes this receipt once, and a genuine first receipt is never replaced.
+// PostgreSQL refuses the whole statement without column UPDATE on the SET list.
 var insertSQL = `INSERT INTO ` + Table + ` (` + strings.Join(Columns, ", ") + `)
-SELECT u.time_utc, u.session_date::date, u.symbol, u.venue, u.session_segment, u.source,
+SELECT u.time, u.session_date::date, u.symbol, u.exchange, u.session_segment, u.source,
        u.open::numeric, u.high::numeric, u.low::numeric, u.close::numeric,
        u.volume::numeric, u.value::numeric, u.retrieved_at, u.batch_id
 FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[],
             $13::timestamptz[], $14::text[])
      AS u(` + strings.Join(Columns, ", ") + `)
-ON CONFLICT (` + strings.Join(ConflictKey, ", ") + `) DO NOTHING`
+ON CONFLICT (` + strings.Join(ConflictKey, ", ") + `) DO UPDATE SET
+    session_date = EXCLUDED.session_date, session_segment = EXCLUDED.session_segment,
+    source = EXCLUDED.source, retrieved_at = EXCLUDED.retrieved_at,
+    batch_id = EXCLUDED.batch_id,
+    receipt_ohlcv = jsonb_build_array(
+        EXCLUDED.open, EXCLUDED.high, EXCLUDED.low,
+        EXCLUDED.close, EXCLUDED.volume, EXCLUDED.value
+    )
+WHERE us_candles_1m.batch_id IS NULL
+   OR ((us_candles_1m.batch_id ILIKE '%backfill%' OR us_candles_1m.batch_id ILIKE 'promote-%')
+       AND EXCLUDED.batch_id NOT ILIKE '%backfill%'
+       AND EXCLUDED.batch_id NOT ILIKE 'promote-%')`
+
+// onePerKey keeps one row per key, the earliest receipt, in first-seen order.
+// A DO UPDATE statement may not propose a key twice: PostgreSQL would refuse
+// the whole group, and the retry queue would offer the same group again.
+func onePerKey(rows []Row) []Row {
+	index := make(map[Key]int, len(rows))
+	out := make([]Row, 0, len(rows))
+	for _, row := range rows {
+		position, seen := index[row.Key()]
+		switch {
+		case !seen:
+			index[row.Key()] = len(out)
+			out = append(out, row)
+		case row.RetrievedAt.Before(out[position].RetrievedAt):
+			out[position] = row
+		}
+	}
+	return out
+}
 
 // insertArgs builds the fourteen array parameters of insertSQL.
 func insertArgs(rows []Row) []any {
@@ -90,7 +124,7 @@ func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
 }
 
 func insertGroup(ctx context.Context, db execer, rows []Row) (int, error) {
-	tag, err := db.Exec(ctx, insertSQL, insertArgs(rows)...)
+	tag, err := db.Exec(ctx, insertSQL, insertArgs(onePerKey(rows))...)
 	if err != nil {
 		return 0, err
 	}

@@ -13,7 +13,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
-// Row is one research.us_candles_1m row. Decimal fields are exact decimal
+// Row is one public.us_candles_1m row; Venue is its exchange column. Decimal fields are exact decimal
 // strings; Value is nil only for a source that has no per-bar value (never
 // for KIS).
 type Row struct {
@@ -33,7 +33,9 @@ type Row struct {
 	BatchID        string
 }
 
-// rowJSON is the shadow line. Its keys are the table columns in insert order.
+// rowJSON is the shadow line. Its keys follow the insert's column order. The
+// bar start and venue keys stay time_utc and venue (the table columns are time
+// and exchange): they are the compare tool's format.
 type rowJSON struct {
 	TimeUTC        string  `json:"time_utc"`
 	SessionDate    string  `json:"session_date"`

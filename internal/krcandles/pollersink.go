@@ -75,7 +75,7 @@ func (s *PollerSink) Failures() int {
 }
 
 // WriteRead implements marketminute.ReadSink. A non-KR target is refused:
-// this sink feeds research.kr_candles_1m only.
+// this sink feeds public.kr_candles_1m only.
 func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
 	if target.Market != "kr" {
 		s.mu.Lock()

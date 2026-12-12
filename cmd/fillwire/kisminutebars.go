@@ -17,7 +17,7 @@ import (
 
 // minuteBarSettings are the [kis_book_tape] minute_bars_* keys (hk 7492):
 // closed KRX bars built from the tape's H0STCNT0 feed and written to
-// research.kr_candles_1m. Off unless minute_bars names a mode.
+// public.kr_candles_1m. Off unless minute_bars names a mode.
 type minuteBarSettings struct {
 	mode     krcandles.Mode
 	out      string
