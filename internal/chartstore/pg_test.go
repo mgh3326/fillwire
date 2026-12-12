@@ -493,3 +493,35 @@ func TestInstrumentCacheIsPerVenue(t *testing.T) {
 		t.Fatalf("ids %d %d, %v %v", up, bn, err1, err2)
 	}
 }
+
+// A KRW market no collector has stored yet gets its instrument row seeded with
+// its own base asset, the same as the Python writers do.
+func TestWriteSeedsAnyNewKRWMarketWithItsBaseAsset(t *testing.T) {
+	db := &fakeDB{t: t}
+	selects := 0
+	db.on("SELECT id FROM public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
+		if args[0] != "upbit" || args[1] != "KRW-NEWCOIN" {
+			t.Errorf("select args = %v", args)
+		}
+		selects++
+		if selects == 1 {
+			return nil, nil
+		}
+		return [][]any{{int64(77)}}, nil
+	})
+	var seeded []any
+	db.on("INSERT INTO public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
+		seeded = args
+		return nil, nil
+	})
+	db.on("INSERT INTO public.crypto_candles_1d", func([]any, int) ([][]any, error) { return [][]any{{t0}}, nil })
+	s := chartapi.Series{Market: "crypto", Venue: "upbit", Symbol: "KRW-NEWCOIN", Interval: chartapi.Interval1d}
+	b := closedBar(t0, "1")
+	b.Source = "upbit"
+	if n, err := (DBWriter{PG: NewPG(db, nil)}).Write(context.Background(), s, []chartapi.Bar{b}); err != nil || n != 1 {
+		t.Fatalf("inserted %d, %v", n, err)
+	}
+	if len(seeded) != 2 || seeded[0] != "KRW-NEWCOIN" || seeded[1] != "NEWCOIN" {
+		t.Fatalf("seed args = %v", seeded)
+	}
+}

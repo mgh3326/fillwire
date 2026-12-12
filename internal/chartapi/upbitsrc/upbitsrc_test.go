@@ -344,3 +344,23 @@ func TestFirstRateLimitAnswerIsRateLimited(t *testing.T) {
 		}
 	}
 }
+
+// Any KRW market is served, not only the coins a collector walks: the symbol
+// rule is the quote prefix, not a list. (KRW-MOC is an illiquid market the
+// service test above fills end to end.)
+func TestAnyKRWMarketIsServed(t *testing.T) {
+	c, _ := newClient(t, nil, utc("2026-11-30T03:05:00Z"))
+	for _, interval := range []chartapi.Interval{chartapi.Interval1m, chartapi.Interval1d} {
+		a := adapter(t, c, interval)
+		for raw, want := range map[string]string{"KRW-BTC": "KRW-BTC", "krw-moc": "KRW-MOC", " KRW-1INCH ": "KRW-1INCH", "KRW-NEWCOIN": "KRW-NEWCOIN"} {
+			if got, err := a.Symbol(raw); err != nil || got != want {
+				t.Errorf("%s %q: %q, %v", interval, raw, got, err)
+			}
+		}
+		for _, raw := range []string{"", "KRW-", "BTC-ETH", "KRW-BTC&to=1", "KRW BTC", "BTCKRW"} {
+			if _, err := a.Symbol(raw); err == nil {
+				t.Errorf("%s %q was accepted", interval, raw)
+			}
+		}
+	}
+}

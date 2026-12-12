@@ -5,9 +5,9 @@ hk 7490 / 결정 `decision/2026-11-30/at-market-data-to-fillwire` §7. auto_trad
 REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응답합니다. fillwire 가 응답하지
 않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
 
-첫 어댑터는 Upbit 1분봉(KRW-)과 일봉(KRW-/USDT-)입니다. KIS KR(hk 7492)·KIS US(hk 7493)·
-Binance(hk 7494)·일봉 writer(hk 7495)는 같은 `chartapi.Adapter`(Schedule + Fetcher)로
-붙습니다.
+어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·일봉(hk 8838)
+입니다. KIS KR(hk 7492)·KIS US(hk 7493)·일봉 writer(hk 7495)는 같은 `chartapi.Adapter`
+(Schedule + Fetcher)로 붙습니다.
 
 ## 실행
 
@@ -31,6 +31,8 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-max-fills` | 8 | 동시 채우기 수. 넘으면 `busy` 로 즉시 응답 |
 | `-upbit-rate` / `-upbit-burst` | 4 / 4 | 이 프로세스의 Upbit 캔들 요청 예산(IP 당 그룹 한도 10/s 를 다른 Upbit 리더와 나눠 씀) |
 | `-upbit-base-url` | `https://api.upbit.com` | https 또는 loopback http 만 |
+| `-binance-rate` / `-binance-burst` | 2 / 2 | 이 프로세스의 Binance klines 요청 예산. 1000봉 요청의 가중치는 5 이므로 기본값은 분당 최대 600(IP 당 6000/분 한도의 10%) |
+| `-binance-base-url` | `https://api.binance.com` | https 또는 loopback http 만 |
 
 종료 코드: `0` 정상, `1` 실행 실패(DB 연결 포함), `2` 명령줄 오류, `78` 설정 거부.
 `GET /healthz` 는 토큰 없이 `{"state":"ok","write_mode":...}` 를 돌려줍니다.
@@ -107,6 +109,27 @@ hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader
 - 응답 본문이 JSON 배열 하나가 아니면(`null`, 뒤에 붙은 자료) 잘못된 페이지로 거부하고 그 구간을
   다 읽은 것으로 보지 않습니다.
 
+### Binance 현물 (hk 8838)
+
+`market=crypto&venue=binance&symbol=BTCUSDT`, 간격 1m·1d. 공개 `GET /api/v3/klines` 만 쓰고(키 없음,
+고정 호스트, 리다이렉트 안 따름) `startTime` 으로 앞으로 걸으며 페이지당 1000봉, 채우기당 3쪽입니다.
+
+- **봉 시각·확정**: 봉 시각은 응답 행의 open time. 1m 은 시작 + 62초(쓰기 계약의 REST 여유), 1d 는
+  다음 00:00 UTC 부터 확정. 거기에 더해 kline close time 이 페이지 수신 시각 전이어야 `closed` 이고,
+  아니면 쓰지 않습니다. 값은 거래소 10진 문자열 그대로, `value` 는 quote asset volume.
+- **빠진 봉**: Binance 는 무체결 분의 생략을 증명하지 않으므로 `no_trade` 로 답하지 않습니다. 확정
+  시각이 지난 빠진 봉은 `not_collected`.
+- **한도**: 429·418 은 그 채우기를 바로 멈추고(재시도 없음) `Retry-After`(없으면 60초) 동안 endpoint 를
+  닫습니다. 그동안의 요청은 HTTP 호출 없이 `rate_limited` + `not_collected`.
+- **저장**: `public.crypto_candles_1m`/`1d` 에 `crypto_instruments (venue 'binance', product 'spot')`
+  로 INSERT(`ON CONFLICT DO NOTHING`). 출처는 1m `binance_rest_1m`(쓰기 계약의 REST 복구 태그), 1d
+  `binance_rest_1d`(계약에 Binance 일봉 태그가 아직 없어 같은 규칙으로 붙인 이름). 최초 수신 시각은
+  Upbit 와 같습니다(1m `source_event_at` = 페이지 수신 시각, 1d `first_received_at` = `statement_timestamp()`).
+  **종목 행은 조회 전용**입니다(계약: "Binance and other lookup-only writer paths, report and skip
+  unresolvable identity"): 행이 없으면 시드하지 않고 쓰기를 건너뛰며 응답의 `fill.write_error` 로
+  알립니다. 봉 자체는 그대로 응답합니다. auto_trader 가 종목 행을 만들면 다음 요청부터 저장됩니다.
+- Upbit 1m 의 Python 체크포인트 문제는 Binance 에 없어 write 모드에서 바로 씁니다(`-write-minutes` 불필요).
+
 ### Upbit 1분봉 쓰기는 전환 뒤에만
 
 Python Upbit 1m 수집기는 자기 출처 `upbit_rest_1m` 의 `MAX(time)` 에서 이어 읽고 같은 키
@@ -138,7 +161,8 @@ go test ./internal/chartapi/... ./internal/chartstore ./internal/chartapicmd ./c
 ```
 
 `internal/chartapi/upbitsrc/testdata` 는 2026-11-30 에 기록한 Upbit 공개 응답입니다(연속
-두 페이지, 무체결 분이 많은 KRW-MOC, 일봉, 404). DB 경로는 가짜 querier 로 SQL 문장과
+두 페이지, 무체결 분이 많은 KRW-MOC, 일봉, 404). `internal/chartapi/binancesrc/testdata` 는
+2026-12-13 에 기록한 Binance 공개 klines 응답입니다(1m 두 페이지, 1d, 400, 빈 구간). DB 경로는 가짜 querier 로 SQL 문장과
 인자를 Python 문장과 대조합니다. 실제 DB 대조는 hk 7488 역할이 생긴 뒤 shadow → compare 로
 합니다. `cmd/chart-api/noorder_test.go` 는 주문·자격증명·토큰 발급 패키지가 링크되지 않음을
 확인합니다.
