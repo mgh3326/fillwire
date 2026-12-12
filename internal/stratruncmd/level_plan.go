@@ -551,6 +551,11 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	}
 	intent, issued := r.issued[key]
 	if !issued {
+		// The registry read above takes time: ask AT, which may settle or cancel an
+		// earlier order, only about a quote that still fires the leg now.
+		if currentLeg, _ := p.trigger(event, r.now(), r.maxAge); currentLeg != leg {
+			return nil
+		}
 		r.retryAt[key] = now.Add(time.Second)
 		var err error
 		firstAsk := false

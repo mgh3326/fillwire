@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,6 +92,7 @@ type fakeBinanceAT struct {
 	childAnswer          string
 	issues, children     []string
 	childKeys            []string
+	onRegistry           func() // runs while a registry read is served
 }
 
 func newFakeBinanceAT(t *testing.T, side string, expiry time.Time) *fakeBinanceAT {
@@ -121,6 +123,9 @@ func (f *fakeBinanceAT) serve(w http.ResponseWriter, req *http.Request) {
 	case "GET " + strategyRegistryPath + "?market=binance":
 		if req.Header.Get(strategyRegistryTokenHeader) != testRegistryToken {
 			f.t.Error("wrong registry token")
+		}
+		if f.onRegistry != nil {
+			f.onRegistry()
 		}
 		strategies := ""
 		if f.stage != "" {
@@ -183,6 +188,7 @@ type binanceHarness struct {
 	journal string
 	log     bytes.Buffer
 	runner  *levelPlanRunner
+	skew    atomic.Int64 // time the runner's clock runs ahead of now, in nanoseconds
 }
 
 var binanceStart = time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC) // a Saturday: crypto trades
@@ -212,7 +218,8 @@ func (h *binanceHarness) restart() {
 		h.t.Fatal(err)
 	}
 	h.runner = &levelPlanRunner{at: client, gate: gate, journal: h.journal, maxAge: 3 * time.Second, warn: io.Discard,
-		log: json.NewEncoder(&h.log), superseded: make(map[string]int64), now: func() time.Time { return h.now }}
+		log: json.NewEncoder(&h.log), superseded: make(map[string]int64),
+		now: func() time.Time { return h.now.Add(time.Duration(h.skew.Load())) }}
 }
 
 // quote advances the clock by step and delivers a book received at that instant.
@@ -898,6 +905,47 @@ func TestBinanceRegistryGatesReduceLegsBeforeIssueAndBeforeTheChild(t *testing.T
 			if _, err := os.Stat(filepath.Join(h.journal, "lps:"+c.id)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("a reservation was kept for an unsent child: %v", err)
 			}
+		})
+	}
+}
+
+func TestBinanceQuoteThatTurnsStaleDuringTheRegistryReadAsksAtNothing(t *testing.T) {
+	for _, side := range []string{"buy", "reduce"} {
+		t.Run(side, func(t *testing.T) {
+			h := newBinanceHarness(t, side)
+			h.at.entry = func(leg string) string {
+				if leg == "null" {
+					return binanceEntry("null", "issued", binBuyID, "0.002", "67000.5", h.now.Add(time.Hour))
+				}
+				return binanceEntry(leg, "issued", binStopID, "0.002", "65900", h.now.Add(time.Hour))
+			}
+			// The registry approves, but its answer arrives after the quote's age limit.
+			h.at.set(func() { h.at.onRegistry = func() { h.skew.Store(int64(4 * time.Second)) } })
+			bid, ask := "67000", "67000.5"
+			if side == "reduce" {
+				bid, ask = "65900", "70000"
+			}
+			if err := h.quote(time.Second, bid, "0.5", ask, "0.3"); err != nil {
+				t.Fatal(err)
+			}
+			h.want(0, 0)
+			// No stop-asked or child marker: only a reduce leg's lock file may exist.
+			entries, err := os.ReadDir(h.journal)
+			for _, e := range entries {
+				if e.Name() != "lp-reduce-BTCUSDT.lock" {
+					t.Fatalf("journal entry %s", e.Name())
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A fresh quote after the read is asked about as usual.
+			h.at.set(func() { h.at.onRegistry = nil })
+			h.skew.Store(0)
+			if err := h.quote(11*time.Second, bid, "0.5", ask, "0.3"); err != nil {
+				t.Fatal(err)
+			}
+			h.want(1, 1)
 		})
 	}
 }
