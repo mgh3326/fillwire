@@ -659,7 +659,12 @@ cannot manage the E1 position. Before restarting it:
 1. Reconcile every outstanding E1 child through AT's journal.
 2. Confirm that each position stratrun opened is flat or has separately
    arranged exit coverage.
-3. Restart the Python executor only on plan versions that E1 has never traded.
+3. Compare every active row in the entire current Binance batch with AT's E1
+   trade history by symbol and plan version. Restart `at-lpm-binance` only
+   after confirming that none of those versions has been traded by E1. The
+   Python executor reads the full batch and has no plan-version selector.
+   Keep it stopped while any E1-traded version is active or while the batch
+   or trade history cannot be verified.
 
 A restart of stratrun itself is safe: AT answers the same intent for a plan
 version and KST day, so a runner restarted on the same `-journal-dir` sends
