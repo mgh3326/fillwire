@@ -113,6 +113,9 @@ func decodeRedis(key string, values map[string]any) (feedEvent, error) {
 		v, _ := values[k].(string)
 		return v
 	}
+	if symbol, ok := strings.CutPrefix(key, binanceBookKey); ok {
+		return decodeBinanceBook(symbol, values)
+	}
 	if rest, ok := strings.CutPrefix(key, "book:kis:"); ok {
 		if rest != get("symbol") {
 			return feedEvent{}, errors.New("book stream identity mismatch")

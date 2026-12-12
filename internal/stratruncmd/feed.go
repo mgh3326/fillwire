@@ -204,7 +204,9 @@ func decodeBinance(data []byte) (feedEvent, error) {
 		Data   struct {
 			Symbol string          `json:"s"`
 			Bid    json.Number     `json:"b"`
+			BidQty json.Number     `json:"B"`
 			Ask    json.RawMessage `json:"a"`
+			AskQty json.Number     `json:"A"`
 			Price  json.Number     `json:"p"`
 			Qty    json.Number     `json:"q"`
 			At     int64           `json:"T"`
@@ -229,7 +231,14 @@ func decodeBinance(data []byte) (feedEvent, error) {
 		if err := json.Unmarshal(frame.Data.Ask, &ask); err != nil {
 			return feedEvent{}, err
 		}
-		return checkedBook(i, rec.ReceivedAt, frame.Data.Bid.String(), ask.String())
+		event, err := checkedBook(i, rec.ReceivedAt, frame.Data.Bid.String(), ask.String())
+		if err == nil {
+			// The recorder keeps the arrival time: level plans replay on it.
+			event.bookReceived = rec.ReceivedAt
+			event.bookBidSize, _ = upbitexec.ParseQty(frame.Data.BidQty.String())
+			event.bookAskSize, _ = upbitexec.ParseQty(frame.Data.AskQty.String())
+		}
+		return event, err
 	case "aggTrade":
 		if frame.Data.At <= 0 {
 			return feedEvent{}, errors.New("invalid Binance trade clock")

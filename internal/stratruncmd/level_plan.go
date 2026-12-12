@@ -31,6 +31,13 @@ type v3LevelPlan struct {
 
 func (p v3LevelPlan) upbit() bool { return p.Market == upbitMarket }
 
+func (p v3LevelPlan) binance() bool { return p.Market == binanceMarket }
+
+// crypto reports a plan sized in decimals of the base asset (size, minBidSize).
+// A binance plan prices in 1e-8 USDT units where the others use whole won; every
+// comparison below holds on either scale.
+func (p v3LevelPlan) crypto() bool { return p.upbit() || p.binance() }
+
 // live reports a plan for a live account: every Upbit plan, and a KRX plan that
 // a -mode live run compiled.
 func (p v3LevelPlan) live() bool { return p.row.AccountType == "live" }
@@ -42,27 +49,43 @@ func compileV3LevelPlan(row planRowV2) (v3LevelPlan, bool) { return compileV3Lev
 // registry lists at stage live. Whether AT issues stays AT's decision: a refusal
 // is recorded as a no-send.
 func compileV3LevelPlanFor(row planRowV2, live bool) (v3LevelPlan, bool) {
-	return compileV3Row(row, levelPlansMarket, "KRX", krxSession, live)
+	account := "mock"
+	if live {
+		account = "live"
+	}
+	return compileV3Row(row, planScope{market: levelPlansMarket, venue: "KRX", feedVenue: "KRX", session: krxSession,
+		account: account, quote: "KRW", mockOnly: !live, price: wholeWon})
 }
 
 // compileUpbitLevelPlan compiles an Upbit row. Upbit has no mock account, so
 // only live-account rows run.
 func compileUpbitLevelPlan(row planRowV2) (v3LevelPlan, bool) {
-	return compileV3Row(row, upbitMarket, upbitVenue, upbitSession, true)
+	return compileV3Row(row, planScope{market: upbitMarket, venue: upbitVenue, feedVenue: upbitVenue, session: upbitSession,
+		account: "live", quote: "KRW", price: wholeWon})
 }
 
-func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3LevelPlan, bool) {
-	account := "mock"
-	if live {
-		account = "live"
-	}
+// compileBinanceLevelPlan compiles a Binance row. AT stores every binance plan
+// for the demo account (mock_only), quoted in USDT.
+func compileBinanceLevelPlan(row planRowV2) (v3LevelPlan, bool) {
+	return compileV3Row(row, planScope{market: binanceMarket, venue: binanceVenue, feedVenue: binanceFeedVenue,
+		session: upbitSession, account: "demo", quote: "USDT", mockOnly: true, price: usdtPrice})
+}
+
+// planScope is what one market requires of a row and how it reads a price.
+type planScope struct {
+	market, venue, feedVenue, session, account, quote string
+	mockOnly                                          bool
+	price                                             func(*string) (int64, bool)
+}
+
+func compileV3Row(row planRowV2, scope planScope) (v3LevelPlan, bool) {
 	p := v3LevelPlan{row: row, levelPlan: levelPlan{
-		Instrument: Instrument{market, row.Venue, row.Symbol},
+		Instrument: Instrument{scope.market, scope.feedVenue, row.Symbol},
 		Session:    row.Session, Version: row.PlanVersion,
 	}}
-	if row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
-		row.Horizon != "short" || row.QuoteCurrency != "KRW" || row.Venue != venue ||
-		row.Session != session || !p.Instrument.valid() ||
+	if row.State != "active" || row.V2Source != "stored" || row.AccountType != scope.account || row.MockOnly != scope.mockOnly ||
+		row.Horizon != "short" || row.QuoteCurrency != scope.quote || row.Venue != scope.venue ||
+		row.Session != scope.session || !p.Instrument.valid() ||
 		row.Expiry == nil || row.Expiry.IsZero() || row.Trigger == nil || row.OrderPrice == nil {
 		return p, false
 	}
@@ -74,19 +97,19 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 	}
 	p.MaxQuoteAge = time.Duration(seconds) * time.Second
 	var quantityOK, lowerOK, upperOK bool
-	if p.upbit() {
+	if p.crypto() {
 		p.size, quantityOK = upbitSize(row.Quantity)
 	} else {
 		p.Quantity, quantityOK = wholeWon(row.Quantity)
 	}
-	p.Buy, lowerOK = wholeWon(&row.OrderPrice.LowerBound)
-	p.BuyMax, upperOK = wholeWon(&row.OrderPrice.UpperBound)
+	p.Buy, lowerOK = scope.price(&row.OrderPrice.LowerBound)
+	p.BuyMax, upperOK = scope.price(&row.OrderPrice.UpperBound)
 	if !quantityOK || !lowerOK || !upperOK || p.Buy > p.BuyMax {
 		return p, false
 	}
 	number := func(key string) int64 {
 		value := params[key]
-		n, _ := wholeWon(&value)
+		n, _ := scope.price(&value)
 		return n
 	}
 	switch row.Side {
@@ -97,7 +120,7 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 	case "reduce":
 		p.Target, p.Stop = number("target_price"), number("stop_price")
 		var depthOK bool
-		if p.upbit() {
+		if p.crypto() {
 			depth := params["min_bid_depth"]
 			p.minBidSize, depthOK = upbitSize(&depth)
 		} else {
@@ -135,8 +158,8 @@ func (p v3LevelPlan) trigger(event feedEvent, now time.Time, maxAge time.Duratio
 	}
 }
 
-// bookTouch is the best bid and ask of a quote in whole won (0 for a price
-// that is not), whether each side shows a size, and whether the best bid covers
+// bookTouch is the best bid and ask of a quote in whole won, or for a binance
+// plan in 1e-8 USDT (0 for a price that is not), whether each side shows a size, and whether the best bid covers
 // the reduce target's minimum.
 type bookTouch struct {
 	bid, ask                    int64
@@ -144,8 +167,12 @@ type bookTouch struct {
 }
 
 func (p v3LevelPlan) touch(event feedEvent) bookTouch {
-	if p.upbit() {
-		return bookTouch{upbitWon(event.book.Bid), upbitWon(event.book.Ask),
+	if p.crypto() {
+		units := upbitWon
+		if p.binance() {
+			units = usdtUnits
+		}
+		return bookTouch{units(event.book.Bid), units(event.book.Ask),
 			!event.bookBidSize.IsZero(), !event.bookAskSize.IsZero(),
 			event.bookBidSize.Cmp(p.minBidSize) >= 0}
 	}
@@ -174,6 +201,12 @@ func (p v3LevelPlan) issueBody(leg string, event feedEvent) levelIssueBody {
 		quote.BestBid = strconv.FormatInt(p.touch(event).bid, 10)
 		quote.BidDepth = event.bookBidSize.String()
 	}
+	if p.binance() {
+		// The plan's trigger names venue BINANCE; the book came from its Spot Demo.
+		quote.Venue = p.row.Venue
+		quote.BestBid = formatUSDT(p.touch(event).bid)
+		quote.BidDepth = event.bookBidSize.String()
+	}
 	return levelIssueBody{Delivery: "trigger", Legs: []levelIssueLeg{{leg, quote}}}
 }
 
@@ -194,8 +227,8 @@ func (p v3LevelPlan) intentLimit(leg string, price int64) int64 {
 // leg, and returns the price its child is sent at. fresh means AT answered the
 // request made for this quote; day is the KST day the leg is being worked.
 func (p v3LevelPlan) childLimit(in levelIssuedIntent, leg string, price int64, fresh bool, now time.Time, day string) (int64, bool) {
-	if p.upbit() {
-		return p.upbitChildLimit(in, leg, price, fresh, now)
+	if p.crypto() {
+		return p.cryptoChildLimit(in, leg, price, fresh, now)
 	}
 	reduce := p.row.Side == "reduce"
 	// AT's order_price answers the quote of this request; a retained intent is
@@ -323,7 +356,25 @@ type levelPlanRecord struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// levelPlanRecordUSDT is the record of a binance plan, whose prices are decimals.
+type levelPlanRecordUSDT struct {
+	Strategy string `json:"strategy"`
+	Symbol   string `json:"symbol"`
+	Version  int64  `json:"plan_version"`
+	Leg      string `json:"leg"`
+	Price    string `json:"limit_price_usdt,omitempty"`
+	Outcome  string `json:"outcome"`
+	Reason   string `json:"reason,omitempty"`
+}
+
 func (r *levelPlanRunner) record(p v3LevelPlan, leg string, price int64, outcome, reason string) error {
+	if p.binance() {
+		text := ""
+		if price != 0 {
+			text = formatUSDT(price)
+		}
+		return r.log.Encode(levelPlanRecordUSDT{"level_plan", p.Symbol, p.Version, leg, text, outcome, reason})
+	}
 	return r.log.Encode(levelPlanRecord{"level_plan", p.Symbol, p.Version, leg, price, outcome, reason})
 }
 
@@ -350,9 +401,10 @@ func (r *levelPlanRunner) reduceRefusal(p v3LevelPlan, key v3PlanLeg, price int6
 }
 
 // issuesReduce reports whether this run asks AT for the reduce legs of p. AT
-// proves position and sellable quantity for the KRX mock account and for Upbit.
+// proves position and sellable quantity for the KRX mock account, Upbit and the
+// Binance demo account.
 func (r *levelPlanRunner) issuesReduce(p v3LevelPlan) bool {
-	return r.at != nil && p.row.Side == "reduce" && (p.row.AccountType == "mock" || p.upbit())
+	return r.at != nil && p.row.Side == "reduce" && (p.row.AccountType == "mock" || p.crypto())
 }
 
 // gates reports whether the strategy registry must approve p before it is
@@ -540,7 +592,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 				return r.reduceRefusal(p, key, price, intent.Reason)
 			}
 			fmt.Fprintf(r.warn, "stratrun: level_plan %s issue refused: %s\n", p.Symbol, intent.Reason)
-			if r.gate != nil && (intent.Reason != "plan_version_stale" || p.upbit()) {
+			if r.gate != nil && (intent.Reason != "plan_version_stale" || p.crypto()) {
 				r.handled[key] = true
 				return r.record(p, leg, price, "e1_refused", intent.Reason)
 			}
@@ -554,9 +606,9 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	}
 	if !now.Before(intent.Expires) {
 		fmt.Fprintf(r.warn, "stratrun: level_plan %s child %s expired before submit\n", p.Symbol, intent.Key)
-		// Upbit has no session close: its authorizations end at AT's KST
-		// midnight, which may trail this clock, so a later quote asks again.
-		if !p.upbit() {
+		// Upbit and Binance have no session close: their authorizations end at AT's
+		// KST midnight, which may trail this clock, so a later quote asks again.
+		if !p.crypto() {
 			r.handled[key] = true
 		}
 		delete(r.issued, key)
@@ -614,7 +666,7 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		}
 		// A closed children route on a live account is a recorded no-send too.
 		var httpErr *e1HTTPError
-		if p.live() && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
+		if (p.live() || p.binance()) && errors.As(err, &httpErr) && httpErr.status == http.StatusForbidden {
 			return r.record(p, leg, limit, "e1_refused", "http_403")
 		}
 		return nil
@@ -634,8 +686,15 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		r.now = opts.clock
 	}
 	upbit := opts.planMarket() == upbitMarket
+	binance := opts.planMarket() == binanceMarket
 	if upbit && (opts.redisURL != "" || opts.mode == "mock") {
 		return errors.New("-market upbit reads the recorder feed on stdin and has no mock account: use dry, shadow or live without -redis")
+	}
+	if binance && (opts.mode == "live" || opts.allowLive) {
+		return errors.New("-market binance has no live account: use dry, shadow or mock")
+	}
+	if binance && opts.mode == "mock" && opts.gate == nil {
+		return errors.New("level_plan -market binance mock requires the strategy registry")
 	}
 	switch opts.mode {
 	case "dry", "shadow":
@@ -692,12 +751,17 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		streams = nil
 		for _, row := range rows {
 			p, ok := compileV3LevelPlanFor(row, opts.mode == "live")
-			if upbit {
+			stream := "book:kis:"
+			switch {
+			case upbit:
 				p, ok = compileUpbitLevelPlan(row)
+			case binance:
+				p, ok = compileBinanceLevelPlan(row)
+				stream = binanceBookKey
 			}
 			if ok {
 				plans[p.Instrument] = p
-				streams = append(streams, "book:kis:"+p.Symbol)
+				streams = append(streams, stream+p.Symbol)
 			}
 		}
 		slices.Sort(streams)

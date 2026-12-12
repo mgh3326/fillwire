@@ -33,7 +33,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout, level or level_plan")
-	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, or upbit with -strategy level (v3 plans through AT E1; dry without -allow-live)")
+	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, or upbit or binance with -strategy level (v3 plans through AT E1; upbit is dry without -allow-live, binance mock needs -confirm)")
 	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=<-market> is added)")
 	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")
 	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
@@ -68,8 +68,8 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		fmt.Fprintln(stderr, "stratrun: unexpected arguments or nonpositive maximum age")
 		return 2
 	}
-	if opts.market != levelPlansMarket && (opts.market != upbitMarket || opts.strategy != "level") {
-		return fail(errors.New("-market takes kr, or upbit with -strategy level"))
+	if opts.market != levelPlansMarket && (opts.market != upbitMarket && opts.market != binanceMarket || opts.strategy != "level" && !(opts.market == binanceMarket && opts.strategy == "level_plan")) {
+		return fail(errors.New("-market takes kr, or upbit or binance with -strategy level (binance also with level_plan)"))
 	}
 	usesRegistry := opts.strategyRegistry != "" || opts.strategyID != "" || opts.strategyRegistryTokenEnv != ""
 	bindRegistry := func() error {
@@ -116,10 +116,10 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		if err := bindRegistry(); err != nil {
 			return fail(err)
 		}
-		// Upbit level plans are AT v3 plans: their intents come from the AT issue
-		// route, so they run on the v3 runner, without a mandate bundle.
+		// Upbit and Binance level plans are AT v3 plans: their intents come from
+		// the AT issue route, so they run on the v3 runner, without a mandate bundle.
 		run := runLevel
-		if opts.market == upbitMarket {
+		if opts.market == upbitMarket || opts.market == binanceMarket {
 			run = runLevelPlan
 		} else if opts.gate != nil {
 			opts.accountLimit = opts.gate.accountLimit(ctx, opts.accountLimit)

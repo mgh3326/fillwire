@@ -1,0 +1,8 @@
+[
+  {"key": "book:binance_spot_demo:BTCUSDT", "fields": {"ts_received_ms": "1765508400000", "kind": "depth", "json": "{\"kind\":\"depth\",\"symbol\":\"BTCUSDT\",\"last_update_id\":1,\"bids\":[[\"67000.00000000\",\"0.50000000\"]],\"asks\":[[\"67000.50000000\",\"0.30000000\"]]}"}},
+  {"key": "book:binance_spot_demo:BTCUSDT", "fields": {"ts_received_ms": "1765508400100", "kind": "bookticker", "json": "{\"kind\":\"bookticker\",\"symbol\":\"BTCUSDT\",\"update_id\":400900217,\"bid\":\"67000.00000000\",\"bid_qty\":\"0.50000000\",\"ask\":\"67000.50000000\",\"ask_qty\":\"0.30000000\"}"}},
+  {"key": "book:binance_spot_demo:BTCUSDT", "fields": {"ts_received_ms": "1765508400200", "kind": "trade", "json": "{\"kind\":\"trade\",\"symbol\":\"BTCUSDT\",\"agg_trade_id\":5,\"price\":\"67000.50000000\",\"qty\":\"0.01000000\",\"trade_time_ms\":1765508400190,\"buyer_is_maker\":false}"}},
+  {"key": "book:binance_spot_demo:BTCUSDT", "fields": {"ts_received_ms": "1765508400300", "kind": "bookticker", "json": "{\"kind\":\"bookticker\",\"symbol\":\"BTCUSDT\",\"update_id\":400900218,\"bid\":\"66999.99000000\",\"bid_qty\":\"0.00100000\",\"ask\":\"67000.00000000\",\"ask_qty\":\"0\"}"}},
+  {"key": "book:binance_spot_demo:ETHUSDT", "fields": {"ts_received_ms": "1765508400400", "kind": "bookticker", "json": "{\"kind\":\"bookticker\",\"symbol\":\"BTCUSDT\",\"update_id\":1,\"bid\":\"3500.10\",\"bid_qty\":\"1\",\"ask\":\"3500.20\",\"ask_qty\":\"1\"}"}},
+  {"key": "book:binance_spot_demo:ETHUSDT", "fields": {"ts_received_ms": "1765508400500", "kind": "bookticker", "json": "{\"kind\":\"bookticker\",\"symbol\":\"ETHUSDT\",\"update_id\":2,\"bid\":\"3500.30\",\"bid_qty\":\"1\",\"ask\":\"3500.20\",\"ask_qty\":\"1\"}"}}
+]
