@@ -41,16 +41,14 @@ func upbitOnTick(price int64) bool {
 // hours. The extra minute allows for a difference between the two clocks.
 const upbitIntentLife = 24*time.Hour + time.Minute
 
-// cryptoChildLimit: AT prices an upbit_live or binance_spot_demo intent itself,
-// inside the plan, and takes a child only at that price. A buy may sit below the
-// plan's entry (AT's own fresh best ask, floored to the tick). A reduce intent
-// keeps the price of the quote that first asked for it, so only a new one must
-// match this quote. Only Upbit's tick grid is known here; AT checks a Binance
-// symbol's own PRICE_FILTER.
-func (p v3LevelPlan) cryptoChildLimit(in levelIssuedIntent, leg string, price int64, fresh bool, now time.Time) (int64, bool) {
+// upbitChildLimit: AT prices an upbit_live intent itself, inside the plan, and
+// takes a child only at that price. A buy may sit below the plan's entry (AT's
+// own fresh best ask, floored to the tick). A reduce intent keeps the price of
+// the quote that first asked for it, so only a new one must match this quote.
+func (p v3LevelPlan) upbitChildLimit(in levelIssuedIntent, leg string, price int64, fresh bool, now time.Time) (int64, bool) {
 	limit := in.Limit
 	if in.Expires.After(p.Expires) || in.Expires.After(now.Add(upbitIntentLife)) ||
-		in.Size.Cmp(p.size) > 0 || limit <= 0 || (p.upbit() && !upbitOnTick(limit)) ||
+		in.Size.Cmp(p.size) > 0 || !upbitOnTick(limit) ||
 		(in.OrderPrice != nil && *in.OrderPrice != limit) {
 		return 0, false
 	}

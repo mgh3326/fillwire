@@ -553,7 +553,7 @@ fires nothing. Plan rows carry `price`, `lower_bound`, `upper_bound`,
 |---|---|---|
 | `dry` | a plan source (`-level-plans-url`, or `-level-plans-fixture`); the Binance recorder's `bookTicker` lines on stdin | one decision per plan version, leg and KST day; no request to AT. Quote age is judged on the line's `received_at`. |
 | `shadow` (default of `level_plan`) | a plan source and `-redis`, or stdin as in dry; optional registry | the same decisions; on Redis quote age is judged on the wall clock, on stdin as in dry; no issue and no child. |
-| `mock` | `-mode mock -confirm`, `-redis`, `-level-plans-url` with `-registry-token-env`, the strategy registry (`-strategy-registry-url`, `-strategy-registry-token-env`, `-strategy-id`), a loopback `-gateway-url` ending in `/execution-intents/children` with `-gateway-token-env`, and an existing `-journal-dir` shared by all runners on that gateway | asks AT to issue, then sends one child, as below. |
+| `mock` | `-mode mock -confirm`, `-redis`, `-level-plans-url` with `-registry-token-env`, the strategy registry (`-strategy-registry-url`, `-strategy-registry-token-env`, `-strategy-id level_plan_e1.<rule_version>`), a loopback `-gateway-url` ending in `/execution-intents/children` with `-gateway-token-env`, and an existing `-journal-dir` shared by all runners on that gateway | asks AT to issue, then sends one child, as below. |
 
 A run missing any of these refuses to start and makes no request.
 `-mandate`, `-account-limit-krw` and `-allow-live` are not accepted.
@@ -584,9 +584,13 @@ go run ./cmd/stratrun -strategy level_plan -market binance -mode mock -confirm \
   `-max-age` (default 3 seconds; the plan's `max_quote_age_seconds` can tighten
   it). The runner reads the Spot Demo book as venue `BINANCE`, the venue the plan's
   trigger names, in the reduce issue request.
-- **Registry.** Mock sends only while `config?market=binance` lists
-  `-strategy-id` for market `binance` at stage `mock_running` with this binary's
-  code SHA. A buy and both reduce legs check before AT is asked and again before
+- **Registry.** AT authorizes the strategy it derives from a row,
+  `level_plan_e1.<rule_version>`, at `mock_running` or `live` and does not check
+  this binary's SHA. So the run takes only rows whose derived strategy is
+  `-strategy-id` (a mock run refuses an id without the `level_plan_e1.` prefix, and
+  rows of another rule version are not run), and sends only while
+  `config?market=binance` lists that id for market `binance` at stage
+  `mock_running` with this binary's code SHA. A buy and both reduce legs check before AT is asked and again before
   the child POST, as AT authorizes every `binance_spot_demo` intent by the
   registry; a refusal is written under its reason (`registry_stage_changed`,
   `registry_sha_mismatch`, `registry_unreadable`) and retried after ten seconds.
@@ -600,15 +604,23 @@ go run ./cmd/stratrun -strategy level_plan -market binance -mode mock -confirm \
   `bid_depth` as decimal strings. An answered intent carries `limit_price_usdt`
   (decimal string), `order_price_usdt` (decimal string or null), `max_quantity` and
   `max_quantity_decimal` (the same decimal string), `journal_key` `lps:<uuid>` and
-  `expires_at`; it must not carry `limit_price_krw`. The runner checks the intent
-  against the plan (quantity at most the plan's, expiry no later than the plan's
-  and within a day, a buy at or below the plan's buy limit, a target at the plan's
-  target, a stop between the plan's lower bound and its stop price, and the stop at
-  the quote's price on a first issue) and sends one child
-  `{action: "submit", intent_id, idempotency_key: "lps:<uuid>", quantity_decimal,
-  limit_price_usdt}` with the same key as confirm header. AT checks the symbol's
-  own price tick, lot size and minimum notional; the runner does not. An intent
-  outside the plan stops the runner. The runner sends no cancel of its own.
+  `expires_at`; it must not carry `limit_price_krw`. A buy's `limit_price_usdt` is
+  the price it is sent at. A reduce intent's `limit_price_usdt` is its floor and
+  `order_price_usdt` the price the order goes at: the firing bid lifted to the
+  floor and capped at the stop, or for the target the target itself. A replayed
+  intent has no order price. AT rounds the plan's prices to the symbol's price
+  grid (the buy limit and the stop down, the floor and the target up), so the
+  runner compares with the plan within that rounding. It checks the intent against
+  the plan (quantity at most the plan's, expiry no later than the plan's and within
+  a day; a buy at or below the plan's buy limit; a stop whose floor lies between the
+  plan's lower bound and its stop price; a target at or above the plan's, by at
+  most 1% of it) and, on a first issue, that the order price is the firing bid
+  lifted to the floor. It sends one child `{action: "submit", intent_id,
+  idempotency_key: "lps:<uuid>", quantity_decimal, limit_price_usdt}` with the same
+  key as confirm header, at that order price, or for a replayed stop at the later
+  quote's bid lifted to the floor. AT checks the symbol's own price tick, lot size
+  and minimum notional; the runner does not. An intent outside the plan stops the
+  runner. The runner sends no cancel of its own.
 - **No resend, refusals, KST day.** As for [Upbit](#upbit-level-plans): the journal
   marker is written before the POST and stays after a refused, uncertain or lost
   answer, so a child is never sent twice, including after a restart. A refused buy

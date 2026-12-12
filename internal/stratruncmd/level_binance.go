@@ -15,6 +15,12 @@ import (
 // prices as exact 1e-8 units, and the books auto_trader's collector writes to
 // Redis (scripts/binance_spot_demo_streams.py, hk 6067).
 
+// binanceStrategyPrefix starts the registry strategy AT derives for a Binance
+// plan row (hk 8793): the issue route and the child both authorize that id.
+const binanceStrategyPrefix = "level_plan_e1."
+
+func binanceStrategy(row planRowV2) string { return binanceStrategyPrefix + row.RuleVersion }
+
 const (
 	usdtPerUnit  = 100_000_000
 	maxUSDTUnits = 100_000_000_000_000_000 // 1e9 USDT
@@ -88,4 +94,40 @@ func decodeBinanceBook(symbol string, values map[string]any) (feedEvent, error) 
 	event.bookBidSize, _ = upbitexec.ParseQty(record.BidQty)
 	event.bookAskSize, _ = upbitexec.ParseQty(record.AskQty)
 	return event, nil
+}
+
+// binanceRoundingBP bounds how far AT's rounding of the plan's target to the
+// symbol's price grid may take the issued target above the plan's, in basis
+// points of the target.
+const binanceRoundingBP = 100
+
+// binanceChildLimit checks an issued binance_spot_demo intent against the plan
+// and returns the price its child is sent at. AT rounds the plan's prices to the
+// symbol's grid: a buy limit and a stop down, a target and the protective floor
+// up. A reduce intent holds a floor in limit_price_usdt, which AT's child check
+// takes as the lowest price it sends at, and the price the order goes at (the
+// firing bid, within the floor and the stop or target) in order_price_usdt. A
+// replayed intent has no order price; it is sent at the later quote's price.
+func (p v3LevelPlan) binanceChildLimit(in levelIssuedIntent, leg string, price int64, fresh bool, now time.Time) (int64, bool) {
+	limit := in.Limit
+	if in.Expires.After(p.Expires) || in.Expires.After(now.Add(upbitIntentLife)) ||
+		in.Size.Cmp(p.size) > 0 || limit <= 0 {
+		return 0, false
+	}
+	switch leg {
+	case "entry":
+		// AT prices a buy at or below the plan's entry, and orders at that price.
+		return limit, limit <= p.Buy && (in.OrderPrice == nil || *in.OrderPrice == limit)
+	case "target":
+		// The floor and the ceiling of a target leg are both the target.
+		return limit, limit >= p.Target && limit <= p.Target+p.Target*binanceRoundingBP/10_000 &&
+			(in.OrderPrice == nil || *in.OrderPrice == limit)
+	case "stop":
+		// The floor is the plan's lower bound; the order goes at the firing bid
+		// lifted to the floor, and never above the stop.
+		order := max(price, limit)
+		return order, limit >= p.Buy && limit <= p.Stop && order <= p.Stop &&
+			(!fresh || in.OrderPrice == nil || *in.OrderPrice == order)
+	}
+	return 0, false
 }

@@ -34,9 +34,11 @@ const (
 	binBuyID     = "dddddddd-1111-5222-8333-123456789abc"
 	binStopID    = "eeeeeeee-1111-5222-8333-123456789abc"
 	binTargetID  = "ffffffff-1111-5222-8333-123456789abc"
-	binAccepted  = `{"status":"accepted","reason":null,"child_id":"c","broker_order_id":"1","result":null,"outcome_not_recorded":false}`
-	binBuyRule   = `"trigger":{"kind":"ask_at_or_below","params":{"quote_field":"best_ask","comparison":"lte","price":"67000.5","session":"crypto_24h","venue":"BINANCE","max_quote_age_seconds":"5"}},"order_price":{"method":"limit_at_plan","lower_bound":"67000.5","upper_bound":"67100","params":{}},"invalidation_price":"66000","stop_price":null,"sell_target_price":null`
-	binSellRule  = `"trigger":{"kind":"bid_target_or_stop","params":{"quote_field":"best_bid","target_price":"68500","stop_price":"66000","min_bid_depth":"0.002","session":"crypto_24h","venue":"BINANCE","max_quote_age_seconds":"5"}},"order_price":{"method":"limit_at_bid","lower_bound":"65340","upper_bound":"68500","params":{"stop_price":"66000","max_slippage_bps":"100"}},"invalidation_price":null,"stop_price":"66000","sell_target_price":"68500"`
+	// binStrategy is the registry strategy AT derives from the row (level_plan_e1.<rule_version>).
+	binStrategy = "level_plan_e1.level-plan-v2-rule-1"
+	binAccepted = `{"status":"accepted","reason":null,"child_id":"c","broker_order_id":"1","result":null,"outcome_not_recorded":false}`
+	binBuyRule  = `"trigger":{"kind":"ask_at_or_below","params":{"quote_field":"best_ask","comparison":"lte","price":"67000.5","session":"crypto_24h","venue":"BINANCE","max_quote_age_seconds":"5"}},"order_price":{"method":"limit_at_plan","lower_bound":"67000.5","upper_bound":"67100","params":{}},"invalidation_price":"66000","stop_price":null,"sell_target_price":null`
+	binSellRule = `"trigger":{"kind":"bid_target_or_stop","params":{"quote_field":"best_bid","target_price":"68500","stop_price":"66000","min_bid_depth":"0.002","session":"crypto_24h","venue":"BINANCE","max_quote_age_seconds":"5"}},"order_price":{"method":"limit_at_bid","lower_bound":"65340","upper_bound":"68500","params":{"stop_price":"66000","max_slippage_bps":"100"}},"invalidation_price":null,"stop_price":"66000","sell_target_price":"68500"`
 )
 
 func binanceRowJSON(side string, expiry time.Time) string {
@@ -64,6 +66,17 @@ func binanceEntry(leg, status, id, quantity, limit string, expires time.Time) st
 	}
 	return fmt.Sprintf(`{"leg":%s,"status":%q,"intent_id":%q,"journal_key":"lps:%s","expires_at":%q,"max_quantity":%q,"max_quantity_decimal":%q,"limit_price_usdt":%q,"order_price_usdt":null}`,
 		leg, status, id, id, expires.UTC().Format(time.RFC3339Nano), quantity, quantity, limit)
+}
+
+// binanceReduceEntry is a reduce intent as AT answers it: the floor in
+// limit_price_usdt and the price the order goes at in order_price_usdt (null for
+// an intent that already existed).
+func binanceReduceEntry(leg, status, id, quantity, floor, order string, expires time.Time) string {
+	entry := binanceEntry(leg, status, id, quantity, floor, expires)
+	if order == "" {
+		return entry
+	}
+	return strings.Replace(entry, `"order_price_usdt":null`, fmt.Sprintf(`"order_price_usdt":%q`, order), 1)
 }
 
 func binanceRefusal(leg, reason string) string {
@@ -94,6 +107,7 @@ type fakeBinanceAT struct {
 	childKeys            []string
 	onRegistry           func() // runs while a registry read is served
 	onIssue              func() // runs when an issue request arrives
+	registryID           string // the strategy the registry lists; binStrategy when empty
 }
 
 func newFakeBinanceAT(t *testing.T, side string, expiry time.Time) *fakeBinanceAT {
@@ -130,7 +144,8 @@ func (f *fakeBinanceAT) serve(w http.ResponseWriter, req *http.Request) {
 		}
 		strategies := ""
 		if f.stage != "" {
-			strategies = fmt.Sprintf(`{"strategy_id":%q,"code_sha":%q,"markets":["binance"],"stage":%q,"version":1}`, testRegistryID, testRegistrySHA, f.stage)
+			id := cmpOr(f.registryID, binStrategy)
+			strategies = fmt.Sprintf(`{"strategy_id":%q,"code_sha":%q,"markets":["binance"],"stage":%q,"version":1}`, id, testRegistrySHA, f.stage)
 		}
 		fmt.Fprintf(w, `{"market":"binance","market_budget_krw":"0","watchlist":[],"strategies":[%s]}`, strategies)
 	case "POST " + binIssuePath:
@@ -216,7 +231,7 @@ func (h *binanceHarness) restart() {
 		h.t.Fatal(err)
 	}
 	h.t.Cleanup(client.http.CloseIdleConnections)
-	gate, err := newRegistryGate(options{market: binanceMarket, mode: "mock", strategyID: testRegistryID,
+	gate, err := newRegistryGate(options{market: binanceMarket, mode: "mock", strategyID: binStrategy,
 		strategyRegistry: h.at.url + strategyRegistryPath, strategyRegistryTokenEnv: "STRATRUN_TEST_REGISTRY_TOKEN"})
 	if err != nil {
 		h.t.Fatal(err)
@@ -368,6 +383,7 @@ func TestBinanceCompilesOnlyDemoUSDTRows(t *testing.T) {
 		"trigger off limit": func(r *planRowV2) { r.Trigger.Params["price"] = "67000.6" },
 		"bounds inverted":   func(r *planRowV2) { r.OrderPrice.UpperBound = "67000" },
 		"no quote age":      func(r *planRowV2) { delete(r.Trigger.Params, "max_quote_age_seconds") },
+		"no rule version":   func(r *planRowV2) { r.RuleVersion = "" },
 		"trigger venue":     func(r *planRowV2) { r.Trigger.Params["venue"] = "UPBIT" },
 		"trigger session":   func(r *planRowV2) { r.Trigger.Params["session"] = "us_regular" },
 	} {
@@ -558,21 +574,25 @@ func TestBinanceRefusalsAreRecordedInUSDT(t *testing.T) {
 }
 
 func TestBinanceReduceLegsIssueAndSend(t *testing.T) {
-	for _, c := range []struct {
-		leg, bid, bidQty, limit, id string
+	// AT's answers for the plan's floor 65340, stop 66000 and target 68500, as
+	// binance_demo_issuer returns them: the floor is the intent's limit, the
+	// order price is the firing bid lifted to the floor.
+	for name, c := range map[string]struct {
+		leg, bid, bidQty, floor, order, id, sentAt string
 	}{
-		{"stop", "65900", "0.5", "65900", binStopID},
-		// Below the plan's floor the stop rests at the floor.
-		{"stop", "65000", "0.5", "65340", binStopID},
-		{"target", "68500.1", "0.002", "68500", binTargetID},
+		"stop above the floor":      {"stop", "65900", "0.5", "65340", "65900", binStopID, "65900"},
+		"stop below the floor":      {"stop", "65000", "0.5", "65340", "65340", binStopID, "65340"},
+		"stop with a rounded floor": {"stop", "65900", "0.5", "65340.01", "65900", binStopID, "65900"},
+		"target":                    {"target", "68500.1", "0.002", "68500", "68500", binTargetID, "68500"},
+		"target on a coarse grid":   {"target", "68500.1", "0.002", "68500.05", "68500.05", binTargetID, "68500.05"},
 	} {
-		t.Run(c.leg+"@"+c.bid, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			h := newBinanceHarness(t, "reduce")
 			h.at.entry = func(leg string) string {
 				if leg != c.leg {
 					t.Errorf("asked for leg %q", leg)
 				}
-				return binanceEntry(leg, "issued", c.id, "0.002", c.limit, h.now.Add(time.Hour))
+				return binanceReduceEntry(leg, "issued", c.id, "0.002", c.floor, c.order, h.now.Add(time.Hour))
 			}
 			if err := h.quote(time.Second, c.bid, c.bidQty, "70000", "1"); err != nil {
 				t.Fatal(err)
@@ -590,11 +610,49 @@ func TestBinanceReduceLegsIssueAndSend(t *testing.T) {
 				bidDepth != strings.TrimRight(strings.TrimRight(c.bidQty, "0"), ".") || !quote.ObservedAt.Equal(h.now) {
 				t.Fatalf("issue body %s", issues[0])
 			}
-			if children[0] != binanceChild(c.id, "0.002", c.limit) || keys[0] != "lps:"+c.id {
+			if children[0] != binanceChild(c.id, "0.002", c.sentAt) || keys[0] != "lps:"+c.id {
 				t.Fatalf("child %s key %s", children[0], keys[0])
 			}
 		})
 	}
+	t.Run("a replayed intent is sent at the later quote's price", func(t *testing.T) {
+		for bid, sentAt := range map[string]string{"65900": "65900", "65000": "65340"} {
+			h := newBinanceHarness(t, "reduce")
+			h.at.entry = func(leg string) string {
+				return binanceReduceEntry(leg, "existing", binStopID, "0.002", "65340", "", h.now.Add(time.Hour))
+			}
+			if err := h.quote(time.Second, bid, "0.5", "70000", "1"); err != nil {
+				t.Fatal(err)
+			}
+			if _, children, _ := h.at.sent(); !slices.Equal(children, []string{binanceChild(binStopID, "0.002", sentAt)}) {
+				t.Errorf("bid %s: children %q", bid, children)
+			}
+		}
+	})
+	t.Run("an intent outside the plan stops the runner", func(t *testing.T) {
+		for name, c := range map[string]struct{ leg, bid, floor, order string }{
+			"floor under the plan's lower bound": {"stop", "65900", "65339.99", "65900"},
+			"floor above the stop":               {"stop", "65900", "66000.01", "66000.01"},
+			"order not the lifted bid":           {"stop", "65900", "65340", "65901"},
+			"order under the floor":              {"stop", "65000", "65340", "65000"},
+			"target under the plan's":            {"target", "68500.1", "68499.99", "68499.99"},
+			"target far above the plan's":        {"target", "68500.1", "69300", "69300"},
+			"target order off the floor":         {"target", "68500.1", "68500", "68501"},
+		} {
+			h := newBinanceHarness(t, "reduce")
+			h.at.entry = func(leg string) string {
+				return binanceReduceEntry(leg, "issued", binStopID, "0.002", c.floor, c.order, h.now.Add(time.Hour))
+			}
+			qty := "0.5"
+			if c.leg == "target" {
+				qty = "0.002"
+			}
+			err := h.quote(time.Second, c.bid, qty, "70000", "1")
+			if _, children, _ := h.at.sent(); err == nil || !strings.Contains(err.Error(), "does not match the triggered plan") || len(children) != 0 {
+				t.Errorf("%s: err %v children %q", name, err, children)
+			}
+		}
+	})
 	t.Run("target needs the depth", func(t *testing.T) {
 		h := newBinanceHarness(t, "reduce")
 		if err := h.quote(time.Second, "68500.1", "0.001", "70000", "1"); err != nil {
@@ -635,15 +693,15 @@ func newBinanceRun(t *testing.T, mode string) *binanceRun {
 		return binanceEntry("null", "issued", binBuyID, "0.002", "67000.5", r.now.Add(time.Hour))
 	}
 	if mode != "shadow" {
-		r.gate = testRegistryGateFor(t, r.at.url+strategyRegistryPath, binanceMarket, mode)
+		r.gate = testRegistryGateFor(t, r.at.url+strategyRegistryPath, binanceMarket, mode, binStrategy)
 	}
 	return r
 }
 
-func testRegistryGateFor(t *testing.T, url, market, mode string) *registryGate {
+func testRegistryGateFor(t *testing.T, url, market, mode, strategy string) *registryGate {
 	t.Helper()
 	g, err := newRegistryGate(options{market: market, mode: mode, strategyRegistry: url,
-		strategyRegistryTokenEnv: "STRATRUN_TEST_REGISTRY_TOKEN", strategyID: testRegistryID})
+		strategyRegistryTokenEnv: "STRATRUN_TEST_REGISTRY_TOKEN", strategyID: strategy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +712,7 @@ func (r *binanceRun) start() (stop func()) {
 	r.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	opts := options{market: binanceMarket, mode: r.mode, gate: r.gate, redisURL: "redis://" + r.mini.Addr(),
+	opts := options{market: binanceMarket, mode: r.mode, gate: r.gate, strategyID: binStrategy, redisURL: "redis://" + r.mini.Addr(),
 		plansURL: r.at.url + levelPlansPath, registryTokenEnv: "STRATRUN_TEST_PLANS_TOKEN", plansRefresh: time.Hour,
 		maxAge: 3 * time.Second, clock: func() time.Time { return r.now }}
 	if r.mode == "mock" {
@@ -796,7 +854,7 @@ func TestBinanceStartRefusals(t *testing.T) {
 			"-strategy": "level_plan", "-market": "binance", "-mode": "mock", "-confirm": "",
 			"-redis": "redis://127.0.0.1:1", "-level-plans-url": srv.URL + levelPlansPath, "-registry-token-env": "STRATRUN_TEST_PLANS_TOKEN",
 			"-strategy-registry-url": srv.URL + strategyRegistryPath, "-strategy-registry-token-env": "STRATRUN_TEST_REGISTRY_TOKEN",
-			"-strategy-id": testRegistryID, "-gateway-url": srv.URL + levelChildrenPath, "-gateway-token-env": "STRATRUN_TEST_REGISTRY_TOKEN",
+			"-strategy-id": binStrategy, "-gateway-url": srv.URL + levelChildrenPath, "-gateway-token-env": "STRATRUN_TEST_REGISTRY_TOKEN",
 			"-journal-dir": journal,
 		}
 	}
@@ -811,20 +869,21 @@ func TestBinanceStartRefusals(t *testing.T) {
 			delete(m, "-strategy-registry-token-env")
 			delete(m, "-strategy-id")
 		}, "level_plan -market binance mock requires the strategy registry"},
-		"no registry url":          {func(m map[string]string) { delete(m, "-strategy-registry-url") }, "strategy registry requires"},
-		"no strategy id":           {func(m map[string]string) { delete(m, "-strategy-id") }, "strategy registry requires"},
-		"no plans url":             {func(m map[string]string) { delete(m, "-level-plans-url") }, "level_plan requires one level plan source"},
-		"no journal":               {func(m map[string]string) { delete(m, "-journal-dir") }, "shared journal directory"},
-		"journal is not a dir":     {func(m map[string]string) { m["-journal-dir"] = filepath.Join(journal, "missing") }, "existing journal directory"},
-		"gateway on a remote host": {func(m map[string]string) { m["-gateway-url"] = "https://example.com" + levelChildrenPath }, "loopback E1 children URL"},
-		"gateway on another path":  {func(m map[string]string) { m["-gateway-url"] = srv.URL + "/execution-intents" }, "loopback E1 children URL"},
-		"no gateway token":         {func(m map[string]string) { m["-gateway-token-env"] = "STRATRUN_TEST_UNSET" }, "loopback E1 children URL"},
-		"live mode":                {func(m map[string]string) { m["-mode"], m["-allow-live"] = "live", "" }, "-market binance has no live account"},
-		"allow-live in mock":       {func(m map[string]string) { m["-allow-live"] = "" }, "level_plan requires one level plan source"},
-		"with a mandate":           {func(m map[string]string) { m["-mandate"] = "mandate.json" }, "level_plan requires one level plan source"},
-		"with an account cap":      {func(m map[string]string) { m["-account-limit-krw"] = "1000000" }, "level_plan requires one level plan source"},
-		"confirm without mock":     {func(m map[string]string) { m["-mode"] = "shadow" }, "level_plan -confirm requires -mode mock"},
-		"upbit level_plan":         {func(m map[string]string) { m["-market"] = "upbit" }, "-market takes kr"},
+		"no registry url":              {func(m map[string]string) { delete(m, "-strategy-registry-url") }, "strategy registry requires"},
+		"no strategy id":               {func(m map[string]string) { delete(m, "-strategy-id") }, "strategy registry requires"},
+		"strategy id of another shape": {func(m map[string]string) { m["-strategy-id"] = "level_plan_v3" }, "-strategy-id level_plan_e1."},
+		"no plans url":                 {func(m map[string]string) { delete(m, "-level-plans-url") }, "level_plan requires one level plan source"},
+		"no journal":                   {func(m map[string]string) { delete(m, "-journal-dir") }, "shared journal directory"},
+		"journal is not a dir":         {func(m map[string]string) { m["-journal-dir"] = filepath.Join(journal, "missing") }, "existing journal directory"},
+		"gateway on a remote host":     {func(m map[string]string) { m["-gateway-url"] = "https://example.com" + levelChildrenPath }, "loopback E1 children URL"},
+		"gateway on another path":      {func(m map[string]string) { m["-gateway-url"] = srv.URL + "/execution-intents" }, "loopback E1 children URL"},
+		"no gateway token":             {func(m map[string]string) { m["-gateway-token-env"] = "STRATRUN_TEST_UNSET" }, "loopback E1 children URL"},
+		"live mode":                    {func(m map[string]string) { m["-mode"], m["-allow-live"] = "live", "" }, "-market binance has no live account"},
+		"allow-live in mock":           {func(m map[string]string) { m["-allow-live"] = "" }, "level_plan requires one level plan source"},
+		"with a mandate":               {func(m map[string]string) { m["-mandate"] = "mandate.json" }, "level_plan requires one level plan source"},
+		"with an account cap":          {func(m map[string]string) { m["-account-limit-krw"] = "1000000" }, "level_plan requires one level plan source"},
+		"confirm without mock":         {func(m map[string]string) { m["-mode"] = "shadow" }, "level_plan -confirm requires -mode mock"},
+		"upbit level_plan":             {func(m map[string]string) { m["-market"] = "upbit" }, "-market takes kr"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			args := full()
@@ -1046,4 +1105,40 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// TestBinanceRunsOnlyRowsOfTheStrategyTheRegistryApproved: AT authorizes the
+// strategy it derives from a row's rule version, at mock_running or live and
+// without the binary's SHA. The run's -strategy-id must be that strategy, or the
+// registry check the runner makes would approve a different one.
+func TestBinanceRunsOnlyRowsOfTheStrategyTheRegistryApproved(t *testing.T) {
+	r := newBinanceRun(t, "mock")
+	other := "level_plan_e1.some-other-rule"
+	r.at.set(func() { r.at.registryID = other })
+	r.gate = testRegistryGateFor(t, r.at.url+strategyRegistryPath, binanceMarket, "mock", other)
+	opts := options{market: binanceMarket, mode: "mock", gate: r.gate, strategyID: other, redisURL: "redis://" + r.mini.Addr(),
+		plansURL: r.at.url + levelPlansPath, registryTokenEnv: "STRATRUN_TEST_PLANS_TOKEN", plansRefresh: time.Hour, confirm: true,
+		journal: r.journal, gateway: r.at.url + levelChildrenPath, gatewayTokenEnv: "STRATRUN_TEST_GATEWAY_TOKEN",
+		maxAge: 3 * time.Second, clock: func() time.Time { return r.now }}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runLevelPlan(ctx, opts, nil, &r.out, &r.warn) }()
+	for range 40 {
+		r.publish("67000.5")
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("run ended: %v", err)
+	}
+	if issues, children := r.counts(); issues != 0 || children != 0 || r.out.String() != "" {
+		t.Fatalf("a row of another strategy was run: issues %d children %d output %s", issues, children, r.out.String())
+	}
 }

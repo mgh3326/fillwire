@@ -90,7 +90,7 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 		// AT keeps every binance plan on the demo account, mock only.
 		currency, account = "USDT", "demo"
 	}
-	if (market == usMarket && row.RuleVersion == "") || row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
+	if ((market == usMarket || market == binanceMarket) && row.RuleVersion == "") || row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
 		row.Horizon != "short" || row.QuoteCurrency != currency || row.Venue != venue ||
 		!sessionOK || !p.Instrument.valid() ||
 		row.Expiry == nil || row.Expiry.IsZero() || row.Trigger == nil || row.OrderPrice == nil {
@@ -255,8 +255,11 @@ func (p v3LevelPlan) intentLimit(leg string, price int64) int64 {
 // leg, and returns the price its child is sent at. fresh means AT answered the
 // request made for this quote; day is the KST day the leg is being worked.
 func (p v3LevelPlan) childLimit(in levelIssuedIntent, leg string, price int64, fresh bool, now time.Time, day string) (int64, bool) {
-	if p.crypto() {
-		return p.cryptoChildLimit(in, leg, price, fresh, now)
+	if p.upbit() {
+		return p.upbitChildLimit(in, leg, price, fresh, now)
+	}
+	if p.binance() {
+		return p.binanceChildLimit(in, leg, price, fresh, now)
 	}
 	reduce := p.row.Side == "reduce"
 	// AT's order_price answers the quote of this request; a retained intent is
@@ -786,8 +789,8 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 	if binance && (opts.mode == "live" || opts.allowLive) {
 		return errors.New("-market binance has no live account: use dry, shadow or mock")
 	}
-	if binance && opts.mode == "mock" && opts.gate == nil {
-		return errors.New("level_plan -market binance mock requires the strategy registry")
+	if binance && opts.mode == "mock" && (opts.gate == nil || !strings.HasPrefix(opts.strategyID, binanceStrategyPrefix)) {
+		return errors.New("level_plan -market binance mock requires the strategy registry and -strategy-id " + binanceStrategyPrefix + "<rule_version>")
 	}
 	switch opts.mode {
 	case "dry", "shadow":
@@ -848,6 +851,11 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			if upbit {
 				p, ok = compileUpbitLevelPlan(row)
 			} else if binance {
+				// AT authorizes the strategy it derives from the row, so only that row
+				// can run under the strategy the registry approved for this run.
+				if opts.strategyID != "" && opts.strategyID != binanceStrategy(row) {
+					continue
+				}
 				p, ok = compileBinanceLevelPlan(row)
 				stream = binanceBookKey
 			} else if us {
