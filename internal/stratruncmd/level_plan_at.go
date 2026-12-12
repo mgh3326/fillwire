@@ -114,6 +114,8 @@ func (a *levelPlanAT) issue(ctx context.Context, row planRowV2, body levelIssueB
 	market := levelPlansMarket
 	if row.Venue == upbitVenue {
 		market = upbitMarket
+	} else if row.Venue == usVenue {
+		market = usMarket
 	}
 	path := fmt.Sprintf("/execution-intents/level-plans/%d/versions/%d/intents", row.PlanID, row.PlanVersion)
 	confirm := fmt.Sprintf("lp:%d:%d", row.PlanID, row.PlanVersion)

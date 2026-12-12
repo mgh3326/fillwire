@@ -223,6 +223,51 @@ submits at the issued limit with the issued `lps:<intent_id>` key. It records
 the attempt before the POST and retains the marker after an uncertain response
 or restart. Reconcile uncertain requests through the AT journal.
 
+### US Alpaca paper
+
+Use `-strategy level_plan -market us` for stored, active, short-horizon
+`US` plans in USD with `account_type: mock` and `mock_only: true`.
+The runner reads `?market=us` from the same AT level-plans endpoint. It
+polls Alpaca's [latest stock quotes](https://docs.alpaca.markets/us/reference/stocklatestquotes-1)
+directly once per second with `feed=iex` and `currency=USD`, for symbols with
+unexpired plans in their current session. Set `-alpaca-data-key-env` and
+`-alpaca-data-secret-env` to the names of the paper data credential variables.
+There is no Redis or trading-stream dependency.
+
+Both the current clock and the exchange quote timestamp must be in the plan's
+session on a New York weekday. The IEX quote window covers **08:00–09:30 ET**
+for `us_pre`, **09:30–16:00 ET** for `us_regular` and **16:00–17:00 ET**
+for `us_post`, with end times excluded. AT E1 applies the exchange calendar.
+A quote must be two-sided and its age must be between zero and the smaller of
+the plan's `max_quote_age_seconds` and `-max-age`. Size is in shares, and the
+price on the triggering side must be expressible in whole cents.
+
+Dry reads recorder `market_data` quote JSONL from stdin when the data flags
+are omitted, and uses each record's receipt time as the replay clock.
+With the data flags, dry polls IEX. Shadow polls IEX and emits decisions
+without issuing intents or children. US decisions use
+`limit_price_usd_cents`. Confirmed mock additionally requires `-confirm`,
+the remote plans URL, loopback E1 children URL, E1 token and shared journal,
+plus the strategy registry flags and
+`-strategy-id level_plan.<rule_version>.e1_alpaca`. Only plans for that
+rule version can run. The registry must list the running code SHA at
+`mock_running` for both entry and reduce. The AT issue route selects
+`alpaca_paper`; it and the child route use their existing integer
+`limit_price_krw` field to carry USD cents for this account. Child requests
+use only the issued key and quantity and retain the durable journal marker
+after an uncertain result. AT owns venue submission, reconciliation and
+board evidence.
+
+For the first confirmed session, the design lane verifies the legacy US
+runner's actual symbol scope and sets `-us-symbols` to a disjoint list for
+stratrun. For example, if the legacy runner is in `--entry-ab` mode on SPY
+and QQQ, the stratrun allowlist must exclude both. Keep the legacy US runner
+on its disjoint scope until a stratrun child is matched to the AT ledger,
+reconcile and board. Then retire the legacy US executor and reconcile its
+working orders before expanding the stratrun scope. The strategy ID
+separates registry and ledger attribution. The symbol partition prevents
+both executors from trading the same plan.
+
 ### Reduce rows
 
 A reduce row has two legs. The `stop` leg fires when the best bid is at or below
@@ -237,8 +282,7 @@ AT proves both from the mock account. The issued child is submitted like an
 entry: at the triggered price, with the issued quantity and `lps:<intent_id>`
 key, with the attempt recorded before the POST and no resend after an uncertain
 response or restart. Each leg is sent at most once per plan version and session
-day. Reduce legs are not held back by the strategy registry, which gates new
-entries. Live runs still report `sellable_unproven` for reduce triggers and send
+day. For KRX, the strategy registry gates new entries. For US, it also gates reduce legs. Live runs still report `sellable_unproven` for reduce triggers and send
 nothing (see [KR live entries](#kr-live-entries)). Shadow shows them.
 
 The decision log of a confirmed mock run separates three cases:

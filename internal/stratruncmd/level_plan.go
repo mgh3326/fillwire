@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/exec"
 	upbitexec "github.com/mgh3326/fillwire/internal/exec/upbit"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/quote"
 )
 
 type v3LevelPlan struct {
@@ -60,9 +62,14 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 		Instrument: Instrument{market, row.Venue, row.Symbol},
 		Session:    row.Session, Version: row.PlanVersion,
 	}}
-	if row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
-		row.Horizon != "short" || row.QuoteCurrency != "KRW" || row.Venue != venue ||
-		row.Session != session || !p.Instrument.valid() ||
+	currency := "KRW"
+	sessionOK := row.Session == session
+	if market == usMarket {
+		currency, sessionOK = "USD", usPlanSession(row.Session)
+	}
+	if (market == usMarket && row.RuleVersion == "") || row.State != "active" || row.V2Source != "stored" || row.AccountType != account || row.MockOnly == live ||
+		row.Horizon != "short" || row.QuoteCurrency != currency || row.Venue != venue ||
+		!sessionOK || !p.Instrument.valid() ||
 		row.Expiry == nil || row.Expiry.IsZero() || row.Trigger == nil || row.OrderPrice == nil {
 		return p, false
 	}
@@ -79,14 +86,18 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 	} else {
 		p.Quantity, quantityOK = wholeWon(row.Quantity)
 	}
-	p.Buy, lowerOK = wholeWon(&row.OrderPrice.LowerBound)
-	p.BuyMax, upperOK = wholeWon(&row.OrderPrice.UpperBound)
+	price := wholeWon
+	if market == usMarket {
+		price = usdCents
+	}
+	p.Buy, lowerOK = price(&row.OrderPrice.LowerBound)
+	p.BuyMax, upperOK = price(&row.OrderPrice.UpperBound)
 	if !quantityOK || !lowerOK || !upperOK || p.Buy > p.BuyMax {
 		return p, false
 	}
 	number := func(key string) int64 {
 		value := params[key]
-		n, _ := wholeWon(&value)
+		n, _ := price(&value)
 		return n
 	}
 	switch row.Side {
@@ -101,7 +112,8 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 			depth := params["min_bid_depth"]
 			p.minBidSize, depthOK = upbitSize(&depth)
 		} else {
-			p.minBidDepth = number("min_bid_depth")
+			depth := params["min_bid_depth"]
+			p.minBidDepth, _ = wholeWon(&depth)
 			depthOK = p.minBidDepth > 0
 		}
 		return p, row.Trigger.Kind == "bid_target_or_stop" && row.OrderPrice.Method == "limit_at_bid" &&
@@ -151,10 +163,14 @@ func (p v3LevelPlan) touch(event feedEvent) bookTouch {
 	}
 	t := bookTouch{bidSized: event.bookBidDepth > 0, askSized: event.bookAskDepth > 0,
 		deepBid: event.bookBidDepth >= p.minBidDepth}
-	if bid, ok := wholeWon(&event.book.Bid); ok {
+	price := wholeWon
+	if p.Market == usMarket {
+		price = usdCents
+	}
+	if bid, ok := price(&event.book.Bid); ok {
 		t.bid = bid
 	}
-	if ask, ok := wholeWon(&event.book.Ask); ok {
+	if ask, ok := price(&event.book.Ask); ok {
 		t.ask = ask
 	}
 	return t
@@ -203,6 +219,10 @@ func (p v3LevelPlan) childLimit(in levelIssuedIntent, leg string, price int64, f
 	priceDiffers := fresh && reduce && in.OrderPrice != nil && *in.OrderPrice != price
 	// Only a buy is tick checked here: AT binds the reduce prices, and a stop goes
 	// at the book's own bid.
+	if p.Market == usMarket {
+		return price, !in.Expires.After(p.Expires) && in.Expires.In(quote.Eastern).Format(time.DateOnly) == day &&
+			in.Quantity <= p.Quantity && in.Limit == p.intentLimit(leg, price) && !priceDiffers
+	}
 	return price, !in.Expires.After(p.Expires) && in.Expires.In(krxZone).Format(time.DateOnly) == day &&
 		in.Quantity <= p.Quantity && in.Limit == p.intentLimit(leg, price) && !priceDiffers &&
 		(reduce || exec.FloorTick(price) == price)
@@ -318,13 +338,21 @@ type levelPlanRecord struct {
 	Symbol   string `json:"symbol"`
 	Version  int64  `json:"plan_version"`
 	Leg      string `json:"leg"`
-	Price    int64  `json:"limit_price_krw"`
+	Price    *int64 `json:"limit_price_krw,omitempty"`
+	USDCents *int64 `json:"limit_price_usd_cents,omitempty"`
 	Outcome  string `json:"outcome"`
 	Reason   string `json:"reason,omitempty"`
 }
 
 func (r *levelPlanRunner) record(p v3LevelPlan, leg string, price int64, outcome, reason string) error {
-	return r.log.Encode(levelPlanRecord{"level_plan", p.Symbol, p.Version, leg, price, outcome, reason})
+	record := levelPlanRecord{
+		Strategy: "level_plan", Symbol: p.Symbol, Version: p.Version, Leg: leg,
+		Price: &price, Outcome: outcome, Reason: reason,
+	}
+	if p.Market == usMarket {
+		record.Strategy, record.Price, record.USDCents = usPlanStrategy(p.row), nil, &price
+	}
+	return r.log.Encode(record)
 }
 
 // registryRefusal records a registry no-send once per reason and holds the leg
@@ -359,7 +387,7 @@ func (r *levelPlanRunner) issuesReduce(p v3LevelPlan) bool {
 // issued and again before it is sent. KRX reduce legs only lower exposure and
 // go ungated; AT authorizes every upbit_live intent by the registry.
 func (r *levelPlanRunner) gates(p v3LevelPlan) bool {
-	return r.gate != nil && (p.row.Side == "buy" || p.upbit())
+	return r.gate != nil && (p.row.Side == "buy" || p.upbit() || p.Market == usMarket)
 }
 
 // quoteGap records that a reduce row cannot be judged, once until a usable quote
@@ -399,7 +427,7 @@ func (r *levelPlanRunner) watchQuote(p v3LevelPlan, event feedEvent, now time.Ti
 // longer than a quote may age. The clock starts at the first look in a session.
 func (r *levelPlanRunner) watchSilence(p v3LevelPlan) error {
 	now := r.now()
-	r.startDay(now)
+	r.startDay(planDay(p, now))
 	if !r.watching(p, now) {
 		return nil
 	}
@@ -415,9 +443,8 @@ func (r *levelPlanRunner) watchSilence(p v3LevelPlan) error {
 	return r.quoteGap(p, "missing")
 }
 
-// startDay clears the per-session state on a new KST day and returns that day.
-func (r *levelPlanRunner) startDay(now time.Time) string {
-	day := now.In(krxZone).Format(time.DateOnly)
+// startDay clears per-session state on a new trading date.
+func (r *levelPlanRunner) startDay(day string) {
 	if day != r.day {
 		r.day = day
 		r.handled = make(map[v3PlanLeg]bool)
@@ -428,12 +455,20 @@ func (r *levelPlanRunner) startDay(now time.Time) string {
 		r.quoteSeen = make(map[v3PlanLeg]time.Time)
 		r.quoteGone = make(map[v3PlanLeg]bool)
 	}
-	return day
+}
+
+func planDay(p v3LevelPlan, now time.Time) string {
+	zone := krxZone
+	if p.Market == usMarket {
+		zone = quote.Eastern
+	}
+	return now.In(zone).Format(time.DateOnly)
 }
 
 func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedEvent) error {
 	now := r.now()
-	day := r.startDay(now)
+	day := planDay(p, now)
+	r.startDay(day)
 	key := v3PlanLeg{p.Symbol, p.Version, ""}
 	if p.Version <= r.superseded[p.Symbol] {
 		return nil
@@ -628,6 +663,23 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		opts.registry != "" || opts.fixture != "" || opts.mandate != "" || (opts.allowLive && opts.mode != "live") || opts.accountLimit != 0 {
 		return errors.New("level_plan requires one level plan source and a positive refresh interval")
 	}
+	us := opts.planMarket() == usMarket
+	if us && (opts.redisURL != "" || opts.mode == "live") {
+		return errors.New("-market us supports dry, shadow and mock with Alpaca IEX")
+	}
+	if us && opts.mode == "mock" && (opts.gate == nil ||
+		!strings.HasPrefix(opts.strategyID, "level_plan.") || !strings.HasSuffix(opts.strategyID, usStrategySuffix)) {
+		return errors.New("-market us mock requires the strategy registry and -strategy-id level_plan.<rule_version>.e1_alpaca")
+	}
+	usSymbols := map[string]bool{}
+	if opts.usSymbols != "" {
+		for _, symbol := range strings.Split(opts.usSymbols, ",") {
+			if !us || !symbolPattern.MatchString(symbol) || usSymbols[symbol] {
+				return errors.New("-us-symbols requires a comma-separated list of distinct US symbols")
+			}
+			usSymbols[symbol] = true
+		}
+	}
 	r := levelPlanRunner{now: time.Now, maxAge: opts.maxAge, journal: opts.journal,
 		log: json.NewEncoder(output), warn: stderr, superseded: make(map[string]int64), gate: opts.gate}
 	if opts.clock != nil {
@@ -643,9 +695,9 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			return errors.New("level_plan -confirm requires -mode mock")
 		}
 	case "mock", "live":
-		if !opts.confirm || (opts.redisURL == "" && !upbit) || opts.plansURL == "" || opts.journal == "" {
+		if !opts.confirm || (opts.redisURL == "" && !upbit && !us) || opts.plansURL == "" || opts.journal == "" {
 			feed := "Redis, "
-			if upbit {
+			if upbit || us {
 				feed = ""
 			}
 			return errors.New("level_plan " + opts.mode + " requires -confirm, " + feed + "level plans URL and a shared journal directory")
@@ -694,10 +746,18 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			p, ok := compileV3LevelPlanFor(row, opts.mode == "live")
 			if upbit {
 				p, ok = compileUpbitLevelPlan(row)
+			} else if us {
+				if (len(usSymbols) > 0 && !usSymbols[row.Symbol]) ||
+					(opts.strategyID != "" && opts.strategyID != usPlanStrategy(row)) {
+					continue
+				}
+				p, ok = compileV3Row(row, usMarket, usVenue, "", false)
 			}
 			if ok {
 				plans[p.Instrument] = p
-				streams = append(streams, "book:kis:"+p.Symbol)
+				if !us {
+					streams = append(streams, "book:kis:"+p.Symbol)
+				}
 			}
 		}
 		slices.Sort(streams)
@@ -743,6 +803,31 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			}
 			return watchSilence()
 		}, time.Second)
+	}
+	if us && (opts.mode != "dry" || opts.alpacaKeyEnv != "" || opts.alpacaSecretEnv != "") {
+		feed, err := newAlpacaQuoteFeed(opts)
+		if err != nil {
+			return err
+		}
+		defer feed.http.CloseIdleConnections()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			if !time.Now().Before(next) {
+				refreshFeed()
+			}
+			if err := feed.poll(ctx, plans, r.now(), handle, stderr); err != nil {
+				return err
+			}
+			if err := watchSilence(); err != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+			case <-ticker.C:
+			}
+		}
+		return ctx.Err()
 	}
 	if opts.redisURL == "" {
 		if err := refresh(); err != nil {

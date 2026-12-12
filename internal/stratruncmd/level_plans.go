@@ -37,10 +37,10 @@ const (
 	upbitSession          = "crypto_24h"
 )
 
-// planMarket is the level plans market of the run: kr unless -market upbit.
+// planMarket defaults to KR for callers constructing options directly.
 func (o options) planMarket() string {
-	if o.market == upbitMarket {
-		return upbitMarket
+	if o.market == upbitMarket || o.market == usMarket {
+		return o.market
 	}
 	return levelPlansMarket
 }
@@ -326,7 +326,7 @@ func inSession(session string, t time.Time) bool {
 		return true // Upbit trades around the clock
 	}
 	if session != krxSession {
-		return false
+		return inUSPlanSession(session, t)
 	}
 	kst := t.In(krxZone)
 	if kst.Weekday() == time.Saturday || kst.Weekday() == time.Sunday {

@@ -663,7 +663,7 @@ func TestUpbitStaysDryWithoutAllowLive(t *testing.T) {
 		{"mock", "no mock account", append(slices.Clone(gateway), "-mode", "mock", "-confirm")},
 		{"redis", "without -redis", append(slices.Clone(base), "-redis", "redis://127.0.0.1:1")},
 		{"level_plan stays KRX", "-market takes", []string{"-strategy", "level_plan", "-market", "upbit"}},
-		{"unknown market", "-market takes", []string{"-strategy", "level", "-market", "us"}},
+		{"unknown market", "-market takes", []string{"-strategy", "level", "-market", "unknown"}},
 	} {
 		before := f.reads
 		if code, out, warn := run(c.args, line(time.Now())); code != 1 || !strings.Contains(warn, c.want) || out != "" || f.reads != before {

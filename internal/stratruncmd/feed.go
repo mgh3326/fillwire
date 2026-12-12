@@ -28,6 +28,8 @@ func (i Instrument) valid() bool {
 	case "us_day":
 		return i.Venue == "BAQ" || i.Venue == "BAY" || i.Venue == "BAA" ||
 			i.Venue == "NASD" || i.Venue == "NYSE" || i.Venue == "AMEX"
+	case usMarket:
+		return i.Venue == usVenue
 	case "upbit":
 		return i.Venue == "UPBIT" && upbit.ValidateMarkets([]string{i.Symbol}) == nil
 	case "binance":
@@ -73,6 +75,7 @@ type trade struct {
 func decodeLine(data []byte) (feedEvent, error) {
 	var shape struct {
 		TimeUTC string         `json:"time_utc"`
+		Stream  string         `json:"stream"`
 		Kind    string         `json:"kind"`
 		Market  string         `json:"market"`
 		Values  map[string]any `json:"values"`
@@ -91,6 +94,8 @@ func decodeLine(data []byte) (feedEvent, error) {
 		return decodeKISBook(shape.Values)
 	case shape.Market != "":
 		return decodeUpbit(data)
+	case shape.Stream == "market_data":
+		return decodeAlpacaRecord(data)
 	case shape.Kind != "":
 		return decodeBinance(data)
 	default:

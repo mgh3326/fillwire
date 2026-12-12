@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -23,6 +24,8 @@ type options struct {
 	strategyRegistry, strategyRegistryTokenEnv, strategyID      string
 	gate                                                        *registryGate
 	maxAge, plansRefresh                                        time.Duration
+	alpacaKeyEnv, alpacaSecretEnv, usSymbols                    string
+	alpacaHTTP                                                  *http.Client
 	accountLimit                                                int64
 	allowLive, confirm                                          bool
 	clock                                                       func() time.Time // level_plan Redis clock; nil is wall time
@@ -33,7 +36,10 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout, level or level_plan")
-	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, or upbit with -strategy level (v3 plans through AT E1; dry without -allow-live)")
+	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, upbit with -strategy level, or us with -strategy level_plan")
+	fs.StringVar(&opts.alpacaKeyEnv, "alpaca-data-key-env", "", "Alpaca paper data key environment variable for IEX quotes")
+	fs.StringVar(&opts.alpacaSecretEnv, "alpaca-data-secret-env", "", "Alpaca paper data secret environment variable for IEX quotes")
+	fs.StringVar(&opts.usSymbols, "us-symbols", "", "comma-separated US level plan symbols for an isolated mock canary")
 	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=<-market> is added)")
 	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")
 	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
@@ -68,8 +74,9 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		fmt.Fprintln(stderr, "stratrun: unexpected arguments or nonpositive maximum age")
 		return 2
 	}
-	if opts.market != levelPlansMarket && (opts.market != upbitMarket || opts.strategy != "level") {
-		return fail(errors.New("-market takes kr, or upbit with -strategy level"))
+	if opts.market != levelPlansMarket && (opts.market != upbitMarket || opts.strategy != "level") &&
+		(opts.market != usMarket || opts.strategy != "level_plan") {
+		return fail(errors.New("-market takes kr, upbit with -strategy level, or us with -strategy level_plan"))
 	}
 	usesRegistry := opts.strategyRegistry != "" || opts.strategyID != "" || opts.strategyRegistryTokenEnv != ""
 	bindRegistry := func() error {
