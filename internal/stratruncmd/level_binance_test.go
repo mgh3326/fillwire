@@ -247,11 +247,11 @@ func (h *binanceHarness) records() []string {
 		if line == "" {
 			continue
 		}
-		var rec levelPlanRecordUSDT
+		var rec levelPlanRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			h.t.Fatal(err)
 		}
-		out = append(out, strings.Join([]string{rec.Leg, rec.Outcome, rec.Reason, rec.Price}, ":"))
+		out = append(out, strings.Join([]string{rec.Leg, rec.Outcome, rec.Reason, rec.USDT}, ":"))
 	}
 	return out
 }

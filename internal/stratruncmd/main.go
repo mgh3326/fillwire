@@ -36,7 +36,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs := flag.NewFlagSet("stratrun", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.strategy, "strategy", strategyName, "trend-breakout, level or level_plan")
-	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, upbit with -strategy level, or us with -strategy level_plan")
+	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, upbit with -strategy level, us with -strategy level_plan, or binance with -strategy level or level_plan (mock needs -confirm)")
 	fs.StringVar(&opts.alpacaKeyEnv, "alpaca-data-key-env", "", "Alpaca paper data key environment variable for IEX quotes")
 	fs.StringVar(&opts.alpacaSecretEnv, "alpaca-data-secret-env", "", "Alpaca paper data secret environment variable for IEX quotes")
 	fs.BoolVar(&opts.confirmAlpacaPaperE1, "confirm-alpaca-paper-e1", false, "confirm the loopback AT gateway has hk 8795 Alpaca paper issue and child routing deployed")
@@ -77,8 +77,9 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		return 2
 	}
 	if opts.market != levelPlansMarket && (opts.market != upbitMarket || opts.strategy != "level") &&
-		(opts.market != usMarket || opts.strategy != "level_plan") {
-		return fail(errors.New("-market takes kr, upbit with -strategy level, or us with -strategy level_plan"))
+		(opts.market != usMarket || opts.strategy != "level_plan") &&
+		(opts.market != binanceMarket || (opts.strategy != "level" && opts.strategy != "level_plan")) {
+		return fail(errors.New("-market takes kr, upbit with -strategy level, us with -strategy level_plan, or binance with -strategy level or level_plan"))
 	}
 	usesRegistry := opts.strategyRegistry != "" || opts.strategyID != "" || opts.strategyRegistryTokenEnv != ""
 	bindRegistry := func() error {
@@ -128,7 +129,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		// Upbit level plans are AT v3 plans: their intents come from the AT issue
 		// route, so they run on the v3 runner, without a mandate bundle.
 		run := runLevel
-		if opts.market == upbitMarket {
+		if opts.market == upbitMarket || opts.market == binanceMarket {
 			run = runLevelPlan
 		} else if opts.gate != nil {
 			opts.accountLimit = opts.gate.accountLimit(ctx, opts.accountLimit)
