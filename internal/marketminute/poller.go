@@ -82,8 +82,8 @@ type FetchResult struct {
 // together with the instant observed BEFORE the request went out. It is
 // called from the worker that made the read, as soon as the read returns
 // (concurrently across targets), so it must be safe for concurrent use. A database
-// writer needs both: re-read bars are what ON CONFLICT DO NOTHING and the KRX
-// auction revision rule are about. An error is recorded for that target only
+// writer needs both: re-read bars are what the first-receipt conflict rule and
+// the KRX auction revision rule are about. An error is recorded for that target only
 // (class from an error that has a Class() string method, else write_failed),
 // the way one symbol x venue failure never stops auto_trader's run.
 type ReadSink interface {

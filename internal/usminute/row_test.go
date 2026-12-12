@@ -141,7 +141,7 @@ func TestNewBatchIDFitsTheIngestPattern(t *testing.T) {
 }
 
 // decide_bar's _check_ohlcv and value rule for KIS_DAY: a bad first row
-// would be kept for good by DO NOTHING.
+// would be kept for good: a first receipt is never replaced.
 func TestKISDayBarFailsTheIngestOHLCVChecks(t *testing.T) {
 	received := start.Add(closeGrace)
 	mutate := map[string]func(*marketminute.Bar){

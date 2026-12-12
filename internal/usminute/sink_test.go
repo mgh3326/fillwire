@@ -85,7 +85,7 @@ func TestWriteModeInsertsOneGroupPerSymbolVenueAndCountsPresentRows(t *testing.T
 	if len(store.calls) != 2 || len(store.calls[0]) != 2 || store.calls[0][0].Symbol != "NVDA" || store.calls[1][0].Symbol != "IBM" {
 		t.Fatalf("groups = %+v", store.calls)
 	}
-	// The same rows again: DO NOTHING.
+	// The same rows again: already present.
 	writeBars(t, sink, spec{"NVDA", "NASD", 1})
 	if err := sink.Flush(); err != nil {
 		t.Fatal(err)

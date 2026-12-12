@@ -1,7 +1,8 @@
 # KIS KR 분봉 DB 기록기 (hk 7492)
 
 결정 hk:doc `decision/2026-11-30/at-market-data-to-fillwire` §1·§3·§4·§9·§10 에 따라 KIS 국내 분봉을
-fillwire 가 `research.kr_candles_1m` 에 직접 씁니다. 저장 규칙(마감 봉, `ON CONFLICT DO NOTHING`, 최초 수신,
+fillwire 가 운영 분봉 저장소 `public.kr_candles_1m` 에 직접 씁니다(hk 8719, 저장소 전환은 auto_trader hk 8715).
+저장 규칙(마감 봉, 최초 수신,
 세션 라벨, 출처)은 기존 auto_trader Python 수집기(`app/services/research_candles/session_minutes_collector.py`,
 auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Python 과 같을 필요는 없습니다(§9: 웹소켓으로
 더 빠른 확정, 누락 복구). 품질을 확인한 뒤 Python 수집기를 정리합니다(§10). 모든 기록 경로는 **기본 꺼짐**입니다.
@@ -15,8 +16,11 @@ auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Pytho
 
 ## 저장 규칙 (Python 과 동일)
 
-- `INSERT … ON CONFLICT (time_utc, symbol, venue) DO NOTHING`. 먼저 쓴 쪽의 행과 `retrieved_at`(최초 수신
-  시각)이 남고, 다시 읽어도 기존 행은 바뀌지 않습니다. 종목×venue 읽기 하나가 트랜잭션 하나입니다.
+- `INSERT … ON CONFLICT (time, symbol, venue) DO UPDATE` (hk 8715 브리지와 같은 절). 저장 행에 진짜 수신
+  근거가 없을 때만(`batch_id` 가 NULL·backfill·promote) 이번 수신을 근거 컬럼(`session_date_kst`,
+  `session_segment`, `source`, `retrieved_at`, `batch_id`, `receipt_ohlcv`)에 한 번 붙이고, 차트 값은 AT guard
+  트리거가 정합니다. 최초 수신이 있는 행은 다시 읽어도 바뀌지 않습니다. 근거를 붙인 행은 `inserted` 로
+  셉니다. 종목×venue 읽기 하나가 트랜잭션 하나입니다.
 - 마감 봉만 씁니다. REST 는 `봉 시작 + 1분 + 10초 <= 요청 직전 시각` 인 봉만(`internal/marketminute`).
 - `value` 는 누적 거래대금(`acml_tr_pbmn`)에서 증명될 때만 기록하고, 아니면 `NULL` 입니다.
 - `session_segment` 는 `session_segment_of` 와 같은 규칙(`internal/marketminute` 골든 테스트로 고정)이고,
@@ -114,7 +118,7 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
   아니거나, 오르는 폭이 체결과 다르면 `NULL` 입니다(OHLCV 는 기록).
 - 웹소켓 수신 경로는 막히지 않습니다. 완성된 봉은 크기 4096 의 큐로 가고 가득 차면 버리고 셉니다. 쓰기는
   봉 시작 + 1분 + 10초 이후에 따로 돕니다.
-- 같은 분을 REST 와 웹소켓이 모두 쓰면 먼저 쓴 쪽이 남습니다(`ON CONFLICT DO NOTHING`).
+- 같은 분을 REST 와 웹소켓이 모두 쓰면 먼저 쓴 쪽이 남습니다(최초 수신은 바뀌지 않음).
 - `minute_bars_*` 키는 기록기 키와 따로 해석하므로, 타입이 틀린 값(예: `minute_bars = true`)도 분봉만 끕니다.
 - 분봉 설정이 잘못되었거나 분봉을 시작하지 못하면(키 누락, 역할 불일치, 달력 읽기 실패, DB 접속 실패) 오류
   로그를 남기고 분봉만 끈 채 기록기와 공유 구독 예산은 그대로 돕니다. 모듈이 다시 시작될 때 다시 시도합니다.
@@ -161,9 +165,11 @@ kr-minute-compare -from 2026-12-01 -calendar /etc/fillwire/market-tap-calendar.j
    커버리지·마감 후 지연·REST 확정값 대비 정확성·누락 복구를 봅니다. shadow 를 DSN 없이 돌렸고 대상 응답에
    `nxt_eligible` 이 없으면 `-venues KRX` 를 붙입니다. 전환 기준은 Python 과 같은지가 아니라 이 품질
    수치입니다(결정 §9). 정확성 차이는 원인을 기록합니다.
-3. **write.** hk 7488 역할이 생긴 뒤 `-kr-writer write -kr-writer-dsn-env …` 로 켭니다. Python 과 같은
+3. **write.** hk 7488 역할과 auto_trader hk 8857 의 컬럼 UPDATE 권한 마이그레이션이 적용된 뒤
+   `-kr-writer write -kr-writer-dsn-env …` 로 켭니다(권한이 없으면 충돌 여부와 관계없이 모든 insert 가
+   실패합니다). Python 과 같은
    표에 함께 쓰는 동안은 먼저 쓴 쪽이 남습니다. 첫 거래일에 `market-tap kr writer` 로그의 `inserted`
-   가 0보다 큰지, `research.kr_candles_1m` 에 `batch_id LIKE 'fillwire-minutes-kr-%'` 행이 있는지 확인합니다.
+   가 0보다 큰지, `public.kr_candles_1m` 에 `batch_id LIKE 'fillwire-minutes-kr-%'` 행이 있는지 확인합니다.
 4. **Python 정리.** 품질이 확인되면 auto_trader 저장소에서 KR Python 수집기·Dagu 잡·코드를 정리합니다(결정
    §10). 테이블·읽기 경로·계약은 AT 에 남습니다.
 5. **되돌리기.** `-kr-writer off`(또는 플래그 제거)와 `minute_bars = "off"` 로 끄고 Python 수집기를 다시
