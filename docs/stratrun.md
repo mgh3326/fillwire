@@ -23,11 +23,13 @@ reader when it moves to the next file.
 | KR | `market-tap -out` KRX and NTX bars, or KIS `book:kis:<symbol>` Redis exports with a `values` object |
 | US day | `market-tap -us-day-market -out` bars tagged `US_DAY` |
 | Upbit | Fillwire Upbit recorder trade and orderbook lines |
-| Binance | Fillwire Spot Demo recorder `aggTrade` and `bookTicker` lines |
+| Binance | Fillwire Spot Demo recorder `aggTrade` and `bookTicker` lines; for [Binance level plans](#binance-spot-demo-level-plans) also `book:binance_spot_demo:<symbol>` Redis entries |
 
 With `-redis URL`, the runner subscribes to the KIS watchlist's
 `minute:kis:<venue>:<symbol>` and KRX `book:kis:<symbol>` streams using XREAD
 from their startup tails. Upbit and Binance recorder inputs use stdin.
+[Binance level plans](#binance-spot-demo-level-plans) read the Spot Demo books
+from `-redis`, or the recorder's `bookTicker` lines from stdin in dry and shadow.
 [Upbit level plans](#upbit-level-plans) read the best bid and ask, and their
 sizes, from the recorder's orderbook lines.
 
@@ -472,3 +474,102 @@ result with `jq -c 'select(.strategy == "level_plan_status")' shadow.jsonl`. The
 image's `stratrun` carries no code SHA (the image build has neither `.git` nor
 `-X ...strategyCodeSHA`), so a run with the registry flags reports `policy_blocked`
 with `registry_sha_mismatch` until the build sets one.
+
+## Binance spot demo level plans
+
+`stratrun -strategy level_plan -market binance` (or `-strategy level`) runs AT's
+Binance level plans on the v3 runner above, through AT E1 to the Binance Spot
+Demo account. It is mock trading by the same path as live: AT level plans, the
+runner, the AT issue route and child, the venue, the ledger. It reads
+`GET /trading/api/level-plans/v2?market=binance` through `-level-plans-url` and
+runs stored, active, short-horizon rows for venue `BINANCE`, session
+`crypto_24h`, `account_type=demo`, `mock_only=true`, quoted in `USDT`. A row of
+any other account type or quote currency never runs. There is no live account:
+`-mode live` and `-allow-live` are refused.
+
+Prices are USDT decimals of at most eight places and sizes are decimals of the
+base asset; the runner compares them as exact scaled integers and never uses a
+float. A price in exponent form, or with more than eight places, is not read and
+fires nothing. Plan rows carry `price`, `lower_bound`, `upper_bound`,
+`target_price`, `stop_price` and `min_bid_depth` as decimal strings.
+
+| Mode | Needs | Does |
+|---|---|---|
+| `dry` | a plan source (`-level-plans-url`, or `-level-plans-fixture`); the Binance recorder's `bookTicker` lines on stdin | one decision per plan version, leg and KST day; no request to AT. Quote age is judged on the line's `received_at`. |
+| `shadow` (default of `level_plan`) | a plan source and `-redis`, or stdin as in dry; optional registry | the same decisions; on Redis quote age is judged on the wall clock, on stdin as in dry; no issue and no child. |
+| `mock` | `-mode mock -confirm`, `-redis`, `-level-plans-url` with `-registry-token-env`, the strategy registry (`-strategy-registry-url`, `-strategy-registry-token-env`, `-strategy-id`), a loopback `-gateway-url` ending in `/execution-intents/children` with `-gateway-token-env`, and an existing `-journal-dir` shared by all runners on that gateway | asks AT to issue, then sends one child, as below. |
+
+A run missing any of these refuses to start and makes no request.
+`-mandate`, `-account-limit-krw` and `-allow-live` are not accepted.
+
+```sh
+go run ./cmd/stratrun -strategy level_plan -market binance -mode mock -confirm \
+  -redis "$BINANCE_BOOK_REDIS" \
+  -level-plans-url "$AT/trading/api/level-plans/v2" -registry-token-env LEVEL_PLANS_TOKEN \
+  -strategy-registry-url "$AT/trading/api/strategy-registry/config" \
+  -strategy-registry-token-env STRATEGY_REGISTRY_TOKEN -strategy-id "$STRATEGY_ID" \
+  -gateway-url "$E1/execution-intents/children" -gateway-token-env E1_TOKEN \
+  -journal-dir "$JOURNAL"
+```
+
+- **Feed.** The collector `scripts/binance_spot_demo_streams.py` (auto_trader,
+  hk 6067) writes `book:binance_spot_demo:<SYMBOL>` entries with
+  `ts_received_ms`, `kind` and `json`. The runner reads the `bookticker` kind: the
+  best bid and ask with their sizes (`bid_qty`, `ask_qty`). `depth` and `trade`
+  entries are skipped. The book's time is `ts_received_ms`, the collector's
+  receive clock, and the runner's clock judges its age, so run both on the same
+  host or keep their clocks in step: a book dated after the runner's clock is
+  unusable. A malformed entry is reported on stderr and skipped in order. The
+  runner starts at each stream's tail, like the KIS books.
+- **Triggers.** As for [Upbit](#upbit-level-plans), with USDT prices: a buy fires
+  when the best ask has size and is at or below the trigger price; the stop fires
+  when the best bid has size and is at or below the stop price; the target also
+  needs the bid size to cover `min_bid_depth`. The quote must be younger than
+  `-max-age` (default 3 seconds; the plan's `max_quote_age_seconds` can tighten
+  it). The runner reads the Spot Demo book as venue `BINANCE`, the venue the plan's
+  trigger names, in the reduce issue request.
+- **Registry.** Mock sends only while `config?market=binance` lists
+  `-strategy-id` for market `binance` at stage `mock_running` with this binary's
+  code SHA. A buy checks before AT is asked and again before the child POST; a
+  refusal is written under its reason (`registry_stage_changed`,
+  `registry_sha_mismatch`, `registry_unreadable`) and retried after ten seconds.
+  Reduce legs only lower exposure and are not held back by the registry.
+- **Issue and child contract** (AT E1, hk 8793). The issue route and confirm
+  header are the KRX ones (`lp:<plan_id>:<version>`); AT picks the
+  `binance_spot_demo` account from the stored row, so the runner never names one.
+  A reduce request carries `delivery: "trigger"`, the leg and the firing quote
+  `{session, venue, observed_at, best_bid, bid_depth}`, with `best_bid` and
+  `bid_depth` as decimal strings. An answered intent carries `limit_price_usdt`
+  (decimal string), `order_price_usdt` (decimal string or null), `max_quantity` and
+  `max_quantity_decimal` (the same decimal string), `journal_key` `lps:<uuid>` and
+  `expires_at`; it must not carry `limit_price_krw`. The runner checks the intent
+  against the plan (quantity at most the plan's, expiry no later than the plan's
+  and within a day, a buy at or below the plan's buy limit, a target at the plan's
+  target, a stop between the plan's lower bound and its stop price, and the stop at
+  the quote's price on a first issue) and sends one child
+  `{action: "submit", intent_id, idempotency_key: "lps:<uuid>", quantity_decimal,
+  limit_price_usdt}` with the same key as confirm header. AT checks the symbol's
+  own price tick, lot size and minimum notional; the runner does not. An intent
+  outside the plan stops the runner. The runner sends no cancel of its own.
+- **No resend, refusals, KST day.** As for [Upbit](#upbit-level-plans): the journal
+  marker is written before the POST and stays after a refused, uncertain or lost
+  answer, so a child is never sent twice, including after a restart. A refused buy
+  ends the leg for the KST day; a refused reduce leg asks again on a later firing
+  quote; `plan_version_stale` ends the version; a closed issue or children route
+  (HTTP 403) is written as `e1_refused` with `http_403`. Decision rows carry
+  `limit_price_usdt` where the KRW runners carry `limit_price_krw`. The
+  stop-before-target hold and the per-symbol reduce lock work as in
+  [Reduce rows](#reduce-rows).
+- **Not here.** The shadow [status records](#shadow-status) are written for Upbit
+  only.
+
+### Switching from the Python mock executor
+
+`scripts/level_plan_mock_executor.py` (the `at-lpm-binance` container) and this
+runner must never trade the same plan. Use a registry entry of its own
+(`-strategy-id`, a different id from the executor's) at stage `mock_running`, and
+switch in this order: start the runner in `shadow` against the live feed and check
+its decisions against the executor's orders; stop the executor and wait for its
+working orders to settle; start `-mode mock -confirm` with the same plans. To go
+back, stop the runner first. AT answers the same intent for a plan version and KST
+day, so a runner restarted on the same `-journal-dir` sends nothing twice.
