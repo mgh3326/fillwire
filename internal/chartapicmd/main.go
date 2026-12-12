@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/chartapi/binancesrc"
 	"github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"
 	"github.com/mgh3326/fillwire/internal/chartstore"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
@@ -84,6 +85,10 @@ type serveOptions struct {
 	upbitBaseURL string
 	upbitRate    float64
 	upbitBurst   int
+
+	binanceBaseURL string
+	binanceRate    float64
+	binanceBurst   int
 }
 
 func parseServe(args []string, stderr io.Writer) (*serveOptions, error) {
@@ -104,6 +109,9 @@ func parseServe(args []string, stderr io.Writer) (*serveOptions, error) {
 	fs.StringVar(&o.upbitBaseURL, "upbit-base-url", upbitsrc.DefaultBaseURL, "Upbit REST base URL (https, or loopback http)")
 	fs.Float64Var(&o.upbitRate, "upbit-rate", 4, "Upbit candle requests per second this process may spend (the per-IP group limit is 10/s)")
 	fs.IntVar(&o.upbitBurst, "upbit-burst", 4, "Upbit bucket capacity")
+	fs.StringVar(&o.binanceBaseURL, "binance-base-url", binancesrc.DefaultBaseURL, "Binance spot REST base URL (https, or loopback http)")
+	fs.Float64Var(&o.binanceRate, "binance-rate", 2, "Binance klines requests per second this process may spend (a 1000-bar request weighs 5 of the 6000/min per-IP limit)")
+	fs.IntVar(&o.binanceBurst, "binance-burst", 2, "Binance bucket capacity")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -198,6 +206,9 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 	if err := upbitsrc.ValidateBaseURL(o.upbitBaseURL); err != nil {
 		return nil, nil, configf("%v", err)
 	}
+	if err := binancesrc.ValidateBaseURL(o.binanceBaseURL); err != nil {
+		return nil, nil, configf("%v", err)
+	}
 	if mode == chartapi.WriteShadow && o.shadowOut == "" {
 		return nil, nil, configf("-write-mode shadow needs -shadow-out")
 	}
@@ -218,13 +229,18 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 		// This process holds its own fixed share through -upbit-rate; the
 		// research-share scaling is for KIS, so it is not applied twice.
 		ResearchShare: 1,
-		Providers:     []ratebudget.Provider{upbitsrc.ProviderConfig(o.upbitRate, o.upbitBurst)},
+		Providers: []ratebudget.Provider{
+			upbitsrc.ProviderConfig(o.upbitRate, o.upbitBurst),
+			binancesrc.ProviderConfig(o.binanceRate, o.binanceBurst),
+		},
 	})
 	if err != nil {
 		return nil, nil, configf("%v", err)
 	}
 	upbit := &upbitsrc.Client{BaseURL: o.upbitBaseURL, HTTP: upbitsrc.NewHTTPClient(), Budget: &chartapi.Budget{Limiter: limiter}}
-	registry, err := chartapi.NewRegistry(upbit.Adapters()...)
+	budget := &chartapi.Budget{Limiter: limiter}
+	binance := &binancesrc.Client{BaseURL: o.binanceBaseURL, HTTP: binancesrc.NewHTTPClient(), Budget: budget}
+	registry, err := chartapi.NewRegistry(append(upbit.Adapters(), binance.Adapters()...)...)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -14,6 +14,10 @@ import (
 var ReferenceSources = map[string][]string{
 	"crypto|upbit|1m": {"upbit_rest_1m"},
 	"crypto|upbit|1d": {"upbit"},
+	// Binance: the WebSocket collector's closed klines (its writer contract
+	// tag) are the reference for the REST fills; no daily collector tag
+	// exists yet, so 1d has no reference rows.
+	"crypto|binance|1m": {"binance_sdk_ws"},
 }
 
 // listCap bounds each list in a report; the counts stay exact.

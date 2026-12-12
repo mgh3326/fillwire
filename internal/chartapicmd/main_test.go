@@ -54,6 +54,8 @@ func TestServeRefusesUnsafeConfiguration(t *testing.T) {
 		"minutes outside write": {[]string{"-enabled", "-no-db", "-write-mode", "shadow", "-shadow-out", shadow, "-write-minutes"}, good},
 		"no dsn":                {[]string{"-enabled"}, good},
 		"plaintext upbit":       {[]string{"-enabled", "-no-db", "-upbit-base-url", "http://api.upbit.com"}, good},
+		"plaintext binance":     {[]string{"-enabled", "-no-db", "-binance-base-url", "http://api.binance.com"}, good},
+		"zero binance rate":     {[]string{"-enabled", "-no-db", "-binance-rate", "0"}, good},
 		"wait over fill":        {[]string{"-enabled", "-no-db", "-max-wait", "30s", "-fill-timeout", "10s"}, good},
 		"non-positive rate":     {[]string{"-enabled", "-no-db", "-upbit-rate", "0"}, good},
 		"listen without a port": {[]string{"-enabled", "-no-db", "-listen", "127.0.0.1"}, good},
@@ -133,6 +135,55 @@ func TestServeSmokeWithoutDatabase(t *testing.T) {
 	}
 }
 
+// The built service serves Binance spot next to Upbit, and an unknown Binance
+// venue or interval is the existing 404.
+func TestServeSmokeBinanceSpot(t *testing.T) {
+	var gotQuery string
+	binance := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Path + "?" + r.URL.RawQuery
+		_, _ = w.Write([]byte(`[[1796688000000,"47427.88000000","48168.00000000","46191.05000000","47328.08000000","25943.58618000",1796774399999,"1225439298.49591270",4378037,"12658.83701000","598152560.91629380","0"]]`))
+	}))
+	defer binance.Close()
+	o, err := parseServe([]string{"-enabled", "-no-db", "-binance-base-url", binance.URL}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, cleanup, err := build(context.Background(), o, env(map[string]string{defaultTokenEnv: token}), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	api := httptest.NewServer(srv.Handler)
+	defer api.Close()
+	get := func(query string) (int, string) {
+		req, _ := http.NewRequest(http.MethodGet, api.URL+"/v1/bars?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+	code, body := get("market=crypto&venue=binance&symbol=btcusdt&interval=1d&from=2026-12-08T00:00:00Z&to=2026-12-09T00:00:00Z")
+	if code != http.StatusOK || !strings.Contains(body, `"symbol":"BTCUSDT"`) || !strings.Contains(body, `"status":"confirmed"`) ||
+		!strings.Contains(body, `"source":"binance_rest_1d"`) || !strings.Contains(body, `"close":"47328.08000000"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	if !strings.HasPrefix(gotQuery, "/api/v3/klines?") || !strings.Contains(gotQuery, "symbol=BTCUSDT") || !strings.Contains(gotQuery, "interval=1d") {
+		t.Fatalf("upstream request = %s", gotQuery)
+	}
+	for _, q := range []string{
+		"market=crypto&venue=binance_usdm&symbol=BTCUSDT&interval=1d&from=2026-12-08T00:00:00Z",
+		"market=crypto&venue=binance&symbol=BTCUSDT&interval=5m&from=2026-12-08T00:00:00Z",
+	} {
+		if code, body := get(q); code != http.StatusNotFound || !strings.Contains(body, "unsupported_series") {
+			t.Fatalf("%s: %d %s", q, code, body)
+		}
+	}
+}
+
 type mapStore map[chartapi.Series][]chartapi.Bar
 
 func (m mapStore) Read(_ context.Context, s chartapi.Series, r chartapi.Range) (chartapi.StoredRead, error) {
@@ -182,5 +233,10 @@ func TestWriteModeKeepsUpbitMinutesDryByDefault(t *testing.T) {
 	}
 	if writes := dbWrites(true); !writes(minute) || !writes(day) {
 		t.Fatal("-write-minutes writes both")
+	}
+	// Binance has no Python 1m checkpoint to protect: both intervals write.
+	binanceMinute := chartapi.Series{Market: "crypto", Venue: "binance", Symbol: "BTCUSDT", Interval: chartapi.Interval1m}
+	if !dbWrites(false)(binanceMinute) {
+		t.Fatal("Binance 1m writes in write mode without -write-minutes")
 	}
 }

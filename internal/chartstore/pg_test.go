@@ -182,8 +182,8 @@ func TestReadMinuteBarsAndCoverage(t *testing.T) {
 	db := &fakeDB{t: t}
 	received := t0.Add(63 * time.Second)
 	db.on("FROM public.crypto_candles_1m", func(args []any, _ int) ([][]any, error) {
-		if args[0] != "KRW-BTC" {
-			t.Errorf("symbol arg = %v", args[0])
+		if args[0] != "KRW-BTC" || args[3] != "upbit" {
+			t.Errorf("symbol, venue args = %v, %v", args[0], args[3])
 		}
 		return [][]any{
 			{t0, "1", "2", "0.5", "1.5", "10", "15", "upbit_rest_1m", received, true},
@@ -207,7 +207,7 @@ func TestReadMinuteBarsAndCoverage(t *testing.T) {
 	if len(got.NoTrade) != 1 || !got.NoTrade[0].From.Equal(t0.Add(2*time.Minute)) {
 		t.Fatalf("no-trade = %+v", got.NoTrade)
 	}
-	if sql := db.calls[0].sql; !strings.Contains(sql, "c.source_event_at") || !strings.Contains(sql, "i.venue = 'upbit' AND i.product = 'spot'") {
+	if sql := db.calls[0].sql; !strings.Contains(sql, "c.source_event_at") || !strings.Contains(sql, "i.venue = $4 AND i.product = 'spot'") {
 		t.Fatalf("1m read reads source_event_at as first receipt, one venue: %s", sql)
 	}
 }
@@ -399,5 +399,129 @@ func TestInsertStatementsMirrorThePythonWriters(t *testing.T) {
 				t.Fatalf("the writer role holds INSERT only: %s", s)
 			}
 		}
+	}
+}
+
+var (
+	binanceMinute = chartapi.Series{Market: "crypto", Venue: "binance", Symbol: "BTCUSDT", Interval: chartapi.Interval1m}
+	binanceDay    = chartapi.Series{Market: "crypto", Venue: "binance", Symbol: "ETHUSDT", Interval: chartapi.Interval1d}
+)
+
+// A Binance spot series reads the same crypto candle tables through the
+// binance instrument, with the same first-receipt columns as Upbit, and no
+// Upbit coverage query.
+func TestReadBinanceUsesTheBinanceInstrument(t *testing.T) {
+	for _, tc := range []struct {
+		series  chartapi.Series
+		table   string
+		receipt string
+	}{
+		{binanceMinute, "public.crypto_candles_1m", "c.source_event_at"},
+		{binanceDay, "public.crypto_candles_1d", "c.first_received_at"},
+	} {
+		db := &fakeDB{t: t}
+		var args []any
+		db.on("FROM "+tc.table, func(a []any, _ int) ([][]any, error) {
+			args = a
+			return [][]any{{t0, "1", "2", "0.5", "1.5", "10", "15", "binance_rest_1m", t0.Add(time.Minute), true}}, nil
+		})
+		got, err := NewPG(db, nil).Read(context.Background(), tc.series, chartapi.Range{From: t0, Until: t0.Add(time.Hour)})
+		if err != nil || len(got.Bars) != 1 || got.NoTrade != nil {
+			t.Fatalf("%s: %+v, %v", tc.series.Key(), got, err)
+		}
+		if len(db.calls) != 1 || len(db.txs) != 0 || !strings.Contains(db.calls[0].sql, tc.receipt) {
+			t.Fatalf("%s: calls = %+v; one plain read of %s, no coverage query", tc.series.Key(), db.calls, tc.receipt)
+		}
+		if args[0] != tc.series.Symbol || args[3] != "binance" {
+			t.Fatalf("%s: args = %v, want the symbol and venue binance", tc.series.Key(), args)
+		}
+	}
+}
+
+func TestWriteBinanceInsertsThroughTheBinanceInstrument(t *testing.T) {
+	db := &fakeDB{t: t}
+	db.on("SELECT id FROM public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
+		if args[0] != "binance" || args[1] != "BTCUSDT" {
+			t.Errorf("instrument args = %v", args)
+		}
+		return [][]any{{int64(9)}}, nil
+	})
+	db.on("INSERT INTO public.crypto_candles_1m", func([]any, int) ([][]any, error) { return [][]any{{t0}}, nil })
+	b := closedBar(t0, "1")
+	b.Source = "binance_rest_1m"
+	n, err := DBWriter{PG: NewPG(db, nil)}.Write(context.Background(), binanceMinute, []chartapi.Bar{b})
+	if err != nil || n != 1 {
+		t.Fatalf("inserted %d, %v", n, err)
+	}
+	if ins := db.calls[len(db.calls)-1]; ins.args[0] != int64(9) || ins.args[8] != "binance_rest_1m" {
+		t.Fatalf("insert args = %v", ins.args)
+	}
+}
+
+// Binance spot is lookup-only: a missing instrument is reported and nothing
+// is seeded or written.
+func TestWriteBinanceNeverSeedsAMissingInstrument(t *testing.T) {
+	for _, s := range []chartapi.Series{binanceMinute, binanceDay} {
+		db := &fakeDB{t: t}
+		db.on("SELECT id FROM public.crypto_instruments", func([]any, int) ([][]any, error) { return nil, nil })
+		b := closedBar(t0, "1")
+		b.Source = "binance_rest_1m"
+		n, err := DBWriter{PG: NewPG(db, nil)}.Write(context.Background(), s, []chartapi.Bar{b})
+		if !errors.Is(err, ErrInstrumentUnresolved) || n != 0 {
+			t.Fatalf("%s: inserted %d, %v; want ErrInstrumentUnresolved", s.Key(), n, err)
+		}
+		if db.count("INSERT") != 0 {
+			t.Fatalf("%s: a Binance instrument is never seeded or written", s.Key())
+		}
+	}
+}
+
+// The instrument cache is per venue: the same symbol text on another venue is
+// another instrument.
+func TestInstrumentCacheIsPerVenue(t *testing.T) {
+	db := &fakeDB{t: t}
+	db.on("SELECT id FROM public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
+		if args[0] == "binance" {
+			return [][]any{{int64(2)}}, nil
+		}
+		return [][]any{{int64(1)}}, nil
+	})
+	pg := NewPG(db, nil)
+	up, err1 := pg.instrumentID(context.Background(), "upbit", "USDT-BTC")
+	bn, err2 := pg.instrumentID(context.Background(), "binance", "USDT-BTC")
+	if err1 != nil || err2 != nil || up != 1 || bn != 2 {
+		t.Fatalf("ids %d %d, %v %v", up, bn, err1, err2)
+	}
+}
+
+// A KRW market no collector has stored yet gets its instrument row seeded with
+// its own base asset, the same as the Python writers do.
+func TestWriteSeedsAnyNewKRWMarketWithItsBaseAsset(t *testing.T) {
+	db := &fakeDB{t: t}
+	selects := 0
+	db.on("SELECT id FROM public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
+		if args[0] != "upbit" || args[1] != "KRW-NEWCOIN" {
+			t.Errorf("select args = %v", args)
+		}
+		selects++
+		if selects == 1 {
+			return nil, nil
+		}
+		return [][]any{{int64(77)}}, nil
+	})
+	var seeded []any
+	db.on("INSERT INTO public.crypto_instruments", func(args []any, _ int) ([][]any, error) {
+		seeded = args
+		return nil, nil
+	})
+	db.on("INSERT INTO public.crypto_candles_1d", func([]any, int) ([][]any, error) { return [][]any{{t0}}, nil })
+	s := chartapi.Series{Market: "crypto", Venue: "upbit", Symbol: "KRW-NEWCOIN", Interval: chartapi.Interval1d}
+	b := closedBar(t0, "1")
+	b.Source = "upbit"
+	if n, err := (DBWriter{PG: NewPG(db, nil)}).Write(context.Background(), s, []chartapi.Bar{b}); err != nil || n != 1 {
+		t.Fatalf("inserted %d, %v", n, err)
+	}
+	if len(seeded) != 2 || seeded[0] != "KRW-NEWCOIN" || seeded[1] != "NEWCOIN" {
+		t.Fatalf("seed args = %v", seeded)
 	}
 }
