@@ -865,3 +865,39 @@ func TestBinancePlanQuoteAgeTightensTheFlag(t *testing.T) {
 	h.buy(time.Second) // a book received at the clock's instant is fresh
 	h.want(1, 1)
 }
+
+func TestBinanceRegistryGatesReduceLegsBeforeIssueAndBeforeTheChild(t *testing.T) {
+	for _, c := range []struct {
+		leg, bid, bidQty, limit, price, id string
+	}{
+		{"stop", "65900", "0.5", "65900", "65900", binStopID},
+		{"target", "68500.1", "0.002", "68500", "68500", binTargetID},
+	} {
+		t.Run(c.leg+" refused before AT is asked", func(t *testing.T) {
+			h := newBinanceHarness(t, "reduce")
+			h.at.entry = func(leg string) string {
+				return binanceEntry(leg, "issued", c.id, "0.002", c.limit, h.now.Add(time.Hour))
+			}
+			h.at.set(func() { h.at.stage = "paused" })
+			if err := h.quote(time.Second, c.bid, c.bidQty, "70000", "1"); err != nil {
+				t.Fatal(err)
+			}
+			h.want(0, 0, c.leg+":"+reasonStageChanged+"::"+c.price)
+		})
+		t.Run(c.leg+" refused at the last look", func(t *testing.T) {
+			h := newBinanceHarness(t, "reduce")
+			// The registry is withdrawn while AT answers the issue request.
+			h.at.entry = func(leg string) string {
+				h.at.stage = "paused"
+				return binanceEntry(leg, "issued", c.id, "0.002", c.limit, h.now.Add(time.Hour))
+			}
+			if err := h.quote(time.Second, c.bid, c.bidQty, "70000", "1"); err != nil {
+				t.Fatal(err)
+			}
+			h.want(1, 0, c.leg+":"+reasonStageChanged+"::"+c.price)
+			if _, err := os.Stat(filepath.Join(h.journal, "lps:"+c.id)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a reservation was kept for an unsent child: %v", err)
+			}
+		})
+	}
+}

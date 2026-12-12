@@ -409,9 +409,10 @@ func (r *levelPlanRunner) issuesReduce(p v3LevelPlan) bool {
 
 // gates reports whether the strategy registry must approve p before it is
 // issued and again before it is sent. KRX reduce legs only lower exposure and
-// go ungated; AT authorizes every upbit_live intent by the registry.
+// go ungated; AT authorizes every upbit_live and binance_spot_demo intent by the
+// registry, so those gate both reduce legs too.
 func (r *levelPlanRunner) gates(p v3LevelPlan) bool {
-	return r.gate != nil && (p.row.Side == "buy" || p.upbit())
+	return r.gate != nil && (p.row.Side == "buy" || p.crypto())
 }
 
 // quoteGap records that a reduce row cannot be judged, once until a usable quote

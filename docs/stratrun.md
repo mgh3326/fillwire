@@ -530,10 +530,12 @@ go run ./cmd/stratrun -strategy level_plan -market binance -mode mock -confirm \
   trigger names, in the reduce issue request.
 - **Registry.** Mock sends only while `config?market=binance` lists
   `-strategy-id` for market `binance` at stage `mock_running` with this binary's
-  code SHA. A buy checks before AT is asked and again before the child POST; a
-  refusal is written under its reason (`registry_stage_changed`,
+  code SHA. A buy and both reduce legs check before AT is asked and again before
+  the child POST, as AT authorizes every `binance_spot_demo` intent by the
+  registry; a refusal is written under its reason (`registry_stage_changed`,
   `registry_sha_mismatch`, `registry_unreadable`) and retried after ten seconds.
-  Reduce legs only lower exposure and are not held back by the registry.
+  A registry that no longer lists the strategy therefore also holds a stop and a
+  target.
 - **Issue and child contract** (AT E1, hk 8793). The issue route and confirm
   header are the KRX ones (`lp:<plan_id>:<version>`); AT picks the
   `binance_spot_demo` account from the stored row, so the runner never names one.
