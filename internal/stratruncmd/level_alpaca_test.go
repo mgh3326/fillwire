@@ -71,18 +71,37 @@ func TestAlpacaRecordedQuoteDryCLI(t *testing.T) {
 	if err := os.WriteFile(plans, usPlansJSON(usTestPlan(t, "buy", "us_regular")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var output, warnings bytes.Buffer
 	args := []string{"-strategy", "level_plan", "-market", "us", "-mode", "dry", "-level-plans-fixture", plans}
-	input := record(at, at.Add(time.Millisecond)) + record(at.Add(3*time.Second), at) +
-		record(at, at.Add(-time.Millisecond)) + record(at, at)
-	if code := Run(context.Background(), args, strings.NewReader(input), &output, &warnings); code != 0 {
-		t.Fatalf("exit %d: %s", code, &warnings)
-	}
-	if got := output.String(); strings.Count(got, "\n") != 1 ||
-		!strings.Contains(got, `"strategy":"level_plan.v1.e1_alpaca"`) ||
-		!strings.Contains(got, `"limit_price_usd_cents":10062`) ||
-		!strings.Contains(got, `"outcome":"shadow"`) {
-		t.Fatalf("unexpected decisions: %s", got)
+	for _, tc := range []struct {
+		name             string
+		received, quoted time.Time
+		want             bool
+	}{
+		{"future", at, at.Add(time.Millisecond), false},
+		{"stale by plan", at.Add(2500 * time.Millisecond), at, false},
+		{"other session", at, at.Add(-time.Millisecond), false},
+		{"fresh", at.Add(2 * time.Second), at, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output, warnings bytes.Buffer
+			input := record(tc.received, tc.quoted)
+			if code := Run(context.Background(), args, strings.NewReader(input), &output, &warnings); code != 0 {
+				t.Fatalf("exit %d: %s", code, &warnings)
+			}
+			got := output.String()
+			if !tc.want {
+				if got != "" {
+					t.Fatalf("unexpected decision: %s", got)
+				}
+				return
+			}
+			if strings.Count(got, "\n") != 1 ||
+				!strings.Contains(got, `"strategy":"level_plan.v1.e1_alpaca"`) ||
+				!strings.Contains(got, `"limit_price_usd_cents":10062`) ||
+				!strings.Contains(got, `"outcome":"shadow"`) {
+				t.Fatalf("unexpected decisions: %s", got)
+			}
+		})
 	}
 }
 
