@@ -235,22 +235,34 @@ unexpired plans in their current session. Set `-alpaca-data-key-env` and
 There is no Redis or trading-stream dependency.
 
 Both the current clock and the exchange quote timestamp must be in the plan's
-session on a New York weekday. The IEX quote window covers **08:00–09:30 ET**
+session. Supply `-us-calendar` in all modes using the same exchange calendar
+JSON format as market-tap, with the current `us_closed` and `us_early_close`
+dates from AT. On an early-close day the regular session ends at the listed
+time and there is no Alpaca post-market session. On a normal trading day the
+IEX quote window covers **08:00–09:30 ET**
 for `us_pre`, **09:30–16:00 ET** for `us_regular` and **16:00–17:00 ET**
 for `us_post`, with end times excluded. AT E1 applies the exchange calendar.
-A quote must be two-sided and its age must be between zero and the smaller of
-the plan's `max_quote_age_seconds` and `-max-age`. Size is in shares, and the
-price on the triggering side must be expressible in whole cents.
+Its age must be between zero and the smaller of the plan's
+`max_quote_age_seconds` and `-max-age`. Entries require a priced, sized ask.
+Reductions require a priced, sized bid. Crossed quotes are rejected. Prices
+are compared at quote precision and the resulting order price must be in
+whole cents.
 
 Dry reads recorder `market_data` quote JSONL from stdin when the data flags
 are omitted, and uses each record's receipt time as the replay clock.
-With the data flags, dry polls IEX. Shadow polls IEX and emits decisions
+Replay accepts share-size recordings dated November 3, 2025 or later and
+explicitly rejects earlier round-lot recordings. With the data flags, dry
+polls IEX. Shadow polls IEX and emits decisions
 without issuing intents or children. US decisions use
 `limit_price_usd_cents`. Confirmed mock additionally requires `-confirm`,
-the remote plans URL, loopback E1 children URL, E1 token and shared journal,
+`-confirm-alpaca-paper-e1`, the remote plans URL, loopback E1 children URL,
+E1 token and shared journal,
 plus the strategy registry flags and
 `-strategy-id level_plan.<rule_version>.e1_alpaca`. Only plans for that
-rule version can run. The registry must list the running code SHA at
+rule version can run. Set `-confirm-alpaca-paper-e1` only after confirming that
+the loopback AT gateway is running hk 8795 with US mock issue and child
+routing for `alpaca_paper`. Pre-hk 8795 gateways route the same issue request
+to KIS. The registry must list the running code SHA at
 `mock_running` for both entry and reduce. The AT issue route selects
 `alpaca_paper`; it and the child route use their existing integer
 `limit_price_krw` field to carry USD cents for this account. Child requests

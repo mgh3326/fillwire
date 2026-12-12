@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/alpaca"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/quote"
 )
 
@@ -34,20 +35,57 @@ func usPlanSession(session string) bool {
 	return session == quote.SessionUSPre || session == quote.SessionUSRegular || session == usPost
 }
 
-func inUSPlanSession(session string, t time.Time) bool {
-	if !usPlanSession(session) {
+func inUSPlanSession(calendar *marketminute.Calendar, session string, t time.Time) bool {
+	if calendar == nil {
 		return false
 	}
-	// IEX's quote window is 08:00–17:00 Eastern. AT checks the exchange calendar.
-	hour := t.In(quote.Eastern).Hour()
-	if hour < 8 || hour >= 17 {
+	local := t.In(quote.Eastern)
+	// IEX quotes are available from 08:00 to 17:00 Eastern.
+	if local.Hour() < 8 || local.Hour() >= 17 {
 		return false
 	}
-	label, ok := quote.SessionLabel(usMarket, t)
-	if label == quote.SessionUSAfter {
-		label = usPost
+	closeAt, openDay := calendar.USRegularClose(local.Format(time.DateOnly))
+	if !openDay {
+		return false
 	}
-	return ok && label == session
+	openAt := time.Date(local.Year(), local.Month(), local.Day(), 9, 30, 0, 0, quote.Eastern)
+	switch session {
+	case quote.SessionUSPre:
+		return local.Before(openAt)
+	case quote.SessionUSRegular:
+		return !local.Before(openAt) && local.Before(closeAt)
+	case usPost:
+		// An early-close day has no Alpaca after-hours session.
+		return closeAt.Hour() == 16 && !local.Before(closeAt)
+	default:
+		return false
+	}
+}
+
+func (p v3LevelPlan) usTrigger(event feedEvent) (string, int64) {
+	if p.row.Side == "buy" {
+		ask := positive(event.book.Ask)
+		if event.bookAskDepth > 0 && ask != nil && ask.Cmp(big.NewRat(p.TriggerPrice, 100)) <= 0 {
+			return "entry", p.Buy
+		}
+		return "", 0
+	}
+	bid := positive(event.book.Bid)
+	if event.bookBidDepth == 0 || bid == nil {
+		return "", 0
+	}
+	if bid.Cmp(big.NewRat(p.Stop, 100)) <= 0 {
+		if bid.Cmp(big.NewRat(p.Buy, 100)) <= 0 {
+			return "stop", p.Buy
+		}
+		if cents, ok := usdCents(&event.book.Bid); ok {
+			return "stop", cents
+		}
+	}
+	if bid.Cmp(big.NewRat(p.Target, 100)) >= 0 && event.bookBidDepth >= p.minBidDepth {
+		return "target", p.Target
+	}
+	return "", 0
 }
 
 func usdCents(text *string) (int64, bool) {
@@ -74,10 +112,30 @@ type alpacaQuote struct {
 }
 
 func (q alpacaQuote) event(symbol string) (feedEvent, error) {
-	event, err := checkedBook(Instrument{usMarket, usVenue, symbol}, q.At, q.Bid.String(), q.Ask.String())
-	event.bookBidDepth, event.bookAskDepth = int64(q.BidSize), int64(q.AskSize)
-	return event, err
+	instrument := Instrument{usMarket, usVenue, symbol}
+	bid, ask := positive(q.Bid.String()), positive(q.Ask.String())
+	if !instrument.valid() || q.At.IsZero() || (bid != nil && ask != nil && bid.Cmp(ask) > 0) {
+		return feedEvent{}, errors.New("invalid Alpaca quote identity or crossed touch")
+	}
+	bidPrice, askPrice := "", ""
+	var bidDepth, askDepth int64
+	if bid != nil && q.BidSize > 0 {
+		bidPrice, bidDepth = q.Bid.String(), int64(q.BidSize)
+	}
+	if ask != nil && q.AskSize > 0 {
+		askPrice, askDepth = q.Ask.String(), int64(q.AskSize)
+	}
+	if bidDepth == 0 && askDepth == 0 {
+		return feedEvent{}, errors.New("Alpaca quote has no sized side")
+	}
+	return feedEvent{
+		book:         &Book{instrument, q.At.UTC(), bidPrice, askPrice},
+		bookBidDepth: bidDepth,
+		bookAskDepth: askDepth,
+	}, nil
 }
+
+var alpacaShareSizeSince = time.Date(2025, 11, 3, 0, 0, 0, 0, quote.Eastern)
 
 func decodeAlpacaRecord(data []byte) (feedEvent, error) {
 	var rec alpaca.Record
@@ -95,9 +153,12 @@ func decodeAlpacaRecord(data []byte) (feedEvent, error) {
 	if json.Unmarshal(rec.Data, &frame) != nil || frame.Type != "q" || rec.ReceivedAt.IsZero() {
 		return feedEvent{}, errors.New("invalid Alpaca quote record")
 	}
+	if !frame.At.IsZero() && frame.At.Before(alpacaShareSizeSince) {
+		return feedEvent{}, errors.New("Alpaca quote recordings before 2025-11-03 report round lots and are unsupported")
+	}
 	event, err := frame.event(frame.Symbol)
 	event.bookReceived = rec.ReceivedAt
-	// The recorder can retain one-sided quotes. They cannot trigger an order.
+	// Keep replaying after an unusable quote.
 	if err != nil {
 		return feedEvent{}, nil
 	}
@@ -157,7 +218,7 @@ func (f *alpacaQuoteFeed) latest(ctx context.Context, symbols []string) (map[str
 func (f *alpacaQuoteFeed) poll(ctx context.Context, plans map[Instrument]v3LevelPlan, now time.Time, handle func(feedEvent) error, stderr io.Writer) error {
 	var symbols []string
 	for _, plan := range plans {
-		if now.Before(plan.Expires) && inUSPlanSession(plan.Session, now) {
+		if now.Before(plan.Expires) && plan.inSession(now) {
 			symbols = append(symbols, plan.Symbol)
 		}
 	}

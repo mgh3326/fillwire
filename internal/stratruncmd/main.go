@@ -24,10 +24,10 @@ type options struct {
 	strategyRegistry, strategyRegistryTokenEnv, strategyID      string
 	gate                                                        *registryGate
 	maxAge, plansRefresh                                        time.Duration
-	alpacaKeyEnv, alpacaSecretEnv, usSymbols                    string
+	alpacaKeyEnv, alpacaSecretEnv, usSymbols, usCalendar        string
 	alpacaHTTP                                                  *http.Client
 	accountLimit                                                int64
-	allowLive, confirm                                          bool
+	allowLive, confirm, confirmAlpacaPaperE1                    bool
 	clock                                                       func() time.Time // level_plan Redis clock; nil is wall time
 }
 
@@ -39,6 +39,8 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs.StringVar(&opts.market, "market", levelPlansMarket, "level plans market: kr, upbit with -strategy level, or us with -strategy level_plan")
 	fs.StringVar(&opts.alpacaKeyEnv, "alpaca-data-key-env", "", "Alpaca paper data key environment variable for IEX quotes")
 	fs.StringVar(&opts.alpacaSecretEnv, "alpaca-data-secret-env", "", "Alpaca paper data secret environment variable for IEX quotes")
+	fs.BoolVar(&opts.confirmAlpacaPaperE1, "confirm-alpaca-paper-e1", false, "confirm the loopback AT gateway has hk 8795 Alpaca paper issue and child routing deployed")
+	fs.StringVar(&opts.usCalendar, "us-calendar", "", "exchange calendar JSON for US closed days and early closes")
 	fs.StringVar(&opts.usSymbols, "us-symbols", "", "comma-separated US level plan symbols for an isolated mock canary")
 	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=<-market> is added)")
 	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")

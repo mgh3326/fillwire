@@ -326,7 +326,7 @@ func inSession(session string, t time.Time) bool {
 		return true // Upbit trades around the clock
 	}
 	if session != krxSession {
-		return inUSPlanSession(session, t)
+		return false
 	}
 	kst := t.In(krxZone)
 	if kst.Weekday() == time.Saturday || kst.Weekday() == time.Sunday {
@@ -345,7 +345,11 @@ var krxZone = time.FixedZone("KST", 9*3600)
 // the NXT H0NXASP0 book under venue NXT. The instrument check rejects an NXT
 // book for a KRX plan.
 func quoteUsable(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duration) bool {
-	if book == nil || book.Instrument != p.Instrument || !inSession(p.Session, book.At) {
+	return book != nil && inSession(p.Session, book.At) && quoteFresh(p, book, ref, flagMaxAge)
+}
+
+func quoteFresh(p levelPlan, book *Book, ref time.Time, flagMaxAge time.Duration) bool {
+	if book == nil || book.Instrument != p.Instrument {
 		return false
 	}
 	age := ref.Sub(book.At)

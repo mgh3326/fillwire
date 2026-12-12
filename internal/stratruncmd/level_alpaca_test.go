@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/exec/e1"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type alpacaTestTransport func(*http.Request) (*http.Response, error)
@@ -61,6 +62,33 @@ func usPlansJSON(rows ...planRowV2) []byte {
 	return raw
 }
 
+const usTestCalendar = `{"us_closed":["2026-12-25"],"us_early_close":{"2026-12-24":"13:00"}}`
+
+func usCalendarFixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(path, []byte(usTestCalendar), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestAlpacaE1RequiresCompanionConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	opts := options{
+		market: usMarket, mode: "mock", confirm: true, maxAge: time.Second, plansRefresh: time.Minute,
+		plansURL: "http://127.0.0.1:1" + levelPlansPath, journal: t.TempDir(),
+		gateway: "http://127.0.0.1:1" + levelChildrenPath, gatewayTokenEnv: "TEST_US_E1_TOKEN",
+		strategyID: "level_plan.v1.e1_alpaca", gate: &registryGate{},
+	}
+	t.Setenv("TEST_US_E1_TOKEN", "gateway")
+	err := runLevelPlan(ctx, opts, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "requires -confirm-alpaca-paper-e1") {
+		t.Fatalf("expected companion deployment gate, got %v", err)
+	}
+}
+
 func TestAlpacaRecordedQuoteDryCLI(t *testing.T) {
 	at := time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)
 	record := func(received time.Time, quoteAt time.Time) string {
@@ -71,7 +99,7 @@ func TestAlpacaRecordedQuoteDryCLI(t *testing.T) {
 	if err := os.WriteFile(plans, usPlansJSON(usTestPlan(t, "buy", "us_regular")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"-strategy", "level_plan", "-market", "us", "-mode", "dry", "-level-plans-fixture", plans}
+	args := []string{"-strategy", "level_plan", "-market", "us", "-mode", "dry", "-level-plans-fixture", plans, "-us-calendar", usCalendarFixture(t)}
 	for _, tc := range []struct {
 		name             string
 		received, quoted time.Time
@@ -106,6 +134,10 @@ func TestAlpacaRecordedQuoteDryCLI(t *testing.T) {
 }
 
 func TestAlpacaSessions(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(usTestCalendar))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		at, session string
 		want        bool
@@ -119,12 +151,16 @@ func TestAlpacaSessions(t *testing.T) {
 		{"2026-12-11T22:00:00Z", "us_post", false},
 		{"2026-12-12T15:00:00Z", "us_regular", false},
 		{"2026-07-10T20:00:00Z", "us_post", true},
+		{"2026-12-24T17:59:59Z", "us_regular", true},
+		{"2026-12-24T18:00:01Z", "us_regular", false},
+		{"2026-12-24T21:00:00Z", "us_post", false},
+		{"2026-12-25T15:00:00Z", "us_regular", false},
 	} {
 		at, err := time.Parse(time.RFC3339, tc.at)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := inUSPlanSession(tc.session, at); got != tc.want {
+		if got := inUSPlanSession(calendar, tc.session, at); got != tc.want {
 			t.Errorf("%s at %s: got %t, want %t", tc.session, tc.at, got, tc.want)
 		}
 	}
@@ -229,8 +265,9 @@ func TestAlpacaQuotesThroughLevelPlanE1(t *testing.T) {
 			var out, warn bytes.Buffer
 			opts := options{market: "us", mode: tc.mode, maxAge: 3 * time.Second, plansRefresh: time.Hour,
 				plansURL: server.URL + levelPlansPath, registryTokenEnv: "TEST_US_PLANS_TOKEN", clock: func() time.Time { return at },
-				usSymbols: "AAPL", alpacaKeyEnv: "TEST_ALPACA_KEY", alpacaSecretEnv: "TEST_ALPACA_SECRET", alpacaHTTP: &http.Client{Transport: transport}}
+				usSymbols: "AAPL", usCalendar: usCalendarFixture(t), alpacaKeyEnv: "TEST_ALPACA_KEY", alpacaSecretEnv: "TEST_ALPACA_SECRET", alpacaHTTP: &http.Client{Transport: transport}}
 			if tc.mode == "mock" {
+				opts.confirmAlpacaPaperE1 = true
 				opts.confirm, opts.gateway, opts.gatewayTokenEnv, opts.journal = true, server.URL+levelChildrenPath, "TEST_US_E1_TOKEN", t.TempDir()
 				opts.strategyID = "level_plan.v1.e1_alpaca"
 				opts.gate = &registryGate{market: usMarket, id: opts.strategyID, sha: "test", stages: []string{stageMockRunning},
@@ -252,5 +289,93 @@ func TestAlpacaQuotesThroughLevelPlanE1(t *testing.T) {
 				t.Fatalf("issues=%d children=%d decisions=%s warnings=%s", issues, children, &out, &warn)
 			}
 		})
+	}
+}
+
+func TestAlpacaQuoteSides(t *testing.T) {
+	at := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		bid, ask         json.Number
+		bidSize, askSize uint32
+		wantBid, wantAsk string
+	}{
+		{"99.94", "0", 100, 0, "99.94", ""},
+		{"0", "100.61", 0, 2, "", "100.61"},
+		{"102", "101", 100, 100, "", ""},
+	} {
+		event, err := (alpacaQuote{At: at, Bid: tc.bid, Ask: tc.ask, BidSize: tc.bidSize, AskSize: tc.askSize}).event("AAPL")
+		if tc.wantBid == "" && tc.wantAsk == "" {
+			if err == nil {
+				t.Error("accepted crossed quote")
+			}
+			continue
+		}
+		if err != nil || event.book.Bid != tc.wantBid || event.book.Ask != tc.wantAsk {
+			t.Errorf("bid=%s ask=%s: event=%+v err=%v", tc.bid, tc.ask, event, err)
+		}
+	}
+}
+
+func TestAlpacaDryReplayCalendarAndPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, side, bid, ask, at string
+		delay                    time.Duration
+		want                     string
+	}{
+		{"early close stale session", "buy", "99.94", "100.61", "2026-12-24T17:59:59Z", 2 * time.Second, ""},
+		{"subcent entry", "buy", "100.50", "100.6199", "2026-12-11T15:00:00Z", 0, `"leg":"entry","limit_price_usd_cents":10062`},
+		{"subcent stop clamped", "reduce", "99.0499", "99.06", "2026-12-11T15:00:00Z", 0, `"leg":"stop","limit_price_usd_cents":9905`},
+		{"subcent stop above floor", "reduce", "99.9499", "99.96", "2026-12-11T15:00:00Z", 0, ""},
+		{"subcent target", "reduce", "100.4001", "100.41", "2026-12-11T15:00:00Z", 0, `"leg":"target","limit_price_usd_cents":10040`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at, err := time.Parse(time.RFC3339, tc.at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := usTestPlan(t, tc.side, "us_regular")
+			expiry := at.Add(time.Hour)
+			row.Expiry = &expiry
+			plans := filepath.Join(t.TempDir(), "plans.json")
+			if err := os.WriteFile(plans, usPlansJSON(row), 0600); err != nil {
+				t.Fatal(err)
+			}
+			input := fmt.Sprintf(`{"kind":"quote","stream":"market_data","received_at":%q,"data":{"T":"q","S":"AAPL","t":%q,"bp":%s,"ap":%s,"bs":2,"as":3}}`,
+				at.Add(tc.delay).Format(time.RFC3339), tc.at, tc.bid, tc.ask)
+			var output, warn bytes.Buffer
+			args := []string{"-strategy", "level_plan", "-market", "us", "-mode", "dry", "-level-plans-fixture", plans, "-us-calendar", usCalendarFixture(t)}
+			if code := Run(context.Background(), args, strings.NewReader(input), &output, &warn); code != 0 {
+				t.Fatalf("exit %d: %s", code, &warn)
+			}
+			if (tc.want == "" && output.Len() != 0) || !strings.Contains(output.String(), tc.want) {
+				t.Errorf("got %q, want %q", output.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestAlpacaReduceReplaySizeUnits(t *testing.T) {
+	const input = `{"kind":"quote","stream":"market_data","received_at":"2025-10-31T15:00:00Z","data":{"T":"q","S":"AAPL","t":"2025-10-31T15:00:00Z","bp":100.4,"ap":100.6,"bs":2,"as":3}}`
+	row := usTestPlan(t, "reduce", "us_regular")
+	row.Trigger.Params["min_bid_depth"] = "50"
+	plans := filepath.Join(t.TempDir(), "plans.json")
+	if err := os.WriteFile(plans, usPlansJSON(row), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-strategy", "level_plan", "-market", "us", "-mode", "dry", "-level-plans-fixture", plans, "-us-calendar", usCalendarFixture(t)}
+	var output, warn bytes.Buffer
+	if code := Run(context.Background(), args, strings.NewReader(input), &output, &warn); code == 0 ||
+		output.Len() != 0 || !strings.Contains(warn.String(), "report round lots and are unsupported") {
+		t.Fatalf("old recording: got exit %d, output %q, warning %q", code, &output, &warn)
+	}
+	modern := strings.ReplaceAll(input, "2025-10-31", "2026-12-11")
+	warn.Reset()
+	if code := Run(context.Background(), args, strings.NewReader(modern), &output, &warn); code != 0 || output.Len() != 0 {
+		t.Fatalf("two shares: got exit %d, output %q, warning %q", code, &output, &warn)
+	}
+	deep := strings.Replace(modern, `"bs":2`, `"bs":50`, 1)
+	if code := Run(context.Background(), args, strings.NewReader(deep), &output, &warn); code != 0 ||
+		!strings.Contains(output.String(), `"leg":"target"`) {
+		t.Fatalf("fifty shares: got exit %d, output %q, warning %q", code, &output, &warn)
 	}
 }

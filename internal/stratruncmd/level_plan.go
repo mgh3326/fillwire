@@ -18,6 +18,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/exec"
 	upbitexec "github.com/mgh3326/fillwire/internal/exec/upbit"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/quote"
 )
@@ -26,6 +27,7 @@ type v3LevelPlan struct {
 	row planRowV2
 	levelPlan
 	minBidDepth int64
+	usCalendar  *marketminute.Calendar
 	// An Upbit plan sizes in decimals of the base asset: size and minBidSize
 	// take the place of Quantity and minBidDepth.
 	size, minBidSize upbitexec.Qty
@@ -122,10 +124,23 @@ func compileV3Row(row planRowV2, market, venue, session string, live bool) (v3Le
 	return p, false
 }
 
+func (p v3LevelPlan) inSession(at time.Time) bool {
+	if p.Market == usMarket {
+		return inUSPlanSession(p.usCalendar, p.Session, at)
+	}
+	return inSession(p.Session, at)
+}
+
+func (p v3LevelPlan) quoteUsable(book *Book, now time.Time, maxAge time.Duration) bool {
+	return book != nil && p.inSession(book.At) && quoteFresh(p.levelPlan, book, now, maxAge)
+}
+
 func (p v3LevelPlan) trigger(event feedEvent, now time.Time, maxAge time.Duration) (string, int64) {
-	if !now.Before(p.Expires) || !inSession(p.Session, now) ||
-		!quoteUsable(p.levelPlan, event.book, now, maxAge) {
+	if !now.Before(p.Expires) || !p.inSession(now) || !p.quoteUsable(event.book, now, maxAge) {
 		return "", 0
+	}
+	if p.Market == usMarket {
+		return p.usTrigger(event)
 	}
 	t := p.touch(event)
 	if p.row.Side == "buy" {
@@ -163,14 +178,10 @@ func (p v3LevelPlan) touch(event feedEvent) bookTouch {
 	}
 	t := bookTouch{bidSized: event.bookBidDepth > 0, askSized: event.bookAskDepth > 0,
 		deepBid: event.bookBidDepth >= p.minBidDepth}
-	price := wholeWon
-	if p.Market == usMarket {
-		price = usdCents
-	}
-	if bid, ok := price(&event.book.Bid); ok {
+	if bid, ok := wholeWon(&event.book.Bid); ok {
 		t.bid = bid
 	}
-	if ask, ok := price(&event.book.Ask); ok {
+	if ask, ok := wholeWon(&event.book.Ask); ok {
 		t.ask = ask
 	}
 	return t
@@ -404,17 +415,25 @@ func (r *levelPlanRunner) quoteGap(p v3LevelPlan, reason string) error {
 // watching reports whether a reduce row needs a quote now.
 func (r *levelPlanRunner) watching(p v3LevelPlan, now time.Time) bool {
 	return r.issuesReduce(p) && p.Version > r.superseded[p.Symbol] &&
-		now.Before(p.Expires) && inSession(p.Session, now)
+		now.Before(p.Expires) && p.inSession(now)
+}
+
+func (p v3LevelPlan) hasBid(event feedEvent) bool {
+	if p.Market == usMarket {
+		return event.bookBidDepth > 0 && positive(event.book.Bid) != nil
+	}
+	touch := p.touch(event)
+	return touch.bid > 0 && touch.bidSized
 }
 
 func (r *levelPlanRunner) watchQuote(p v3LevelPlan, event feedEvent, now time.Time) error {
 	if !r.watching(p, now) {
 		return nil
 	}
-	if !quoteUsable(p.levelPlan, event.book, now, r.maxAge) {
+	if !p.quoteUsable(event.book, now, r.maxAge) {
 		return r.quoteGap(p, "stale")
 	}
-	if t := p.touch(event); t.bid == 0 || !t.bidSized {
+	if !p.hasBid(event) {
 		return r.quoteGap(p, "missing")
 	}
 	key := v3PlanLeg{p.Symbol, p.Version, ""}
@@ -667,6 +686,20 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 	if us && (opts.redisURL != "" || opts.mode == "live") {
 		return errors.New("-market us supports dry, shadow and mock with Alpaca IEX")
 	}
+	if us && opts.mode == "mock" && !opts.confirmAlpacaPaperE1 {
+		return errors.New("US mock requires -confirm-alpaca-paper-e1 after deploying AT hk 8795")
+	}
+	var usCalendar *marketminute.Calendar
+	if us {
+		raw, err := os.ReadFile(opts.usCalendar)
+		if err != nil {
+			return errors.New("US level plans require a readable -us-calendar")
+		}
+		usCalendar, err = marketminute.LoadCalendar(raw)
+		if err != nil {
+			return err
+		}
+	}
 	if us && opts.mode == "mock" && (opts.gate == nil ||
 		!strings.HasPrefix(opts.strategyID, "level_plan.") || !strings.HasSuffix(opts.strategyID, usStrategySuffix)) {
 		return errors.New("-market us mock requires the strategy registry and -strategy-id level_plan.<rule_version>.e1_alpaca")
@@ -752,6 +785,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 					continue
 				}
 				p, ok = compileV3Row(row, usMarket, usVenue, "", false)
+				p.usCalendar = usCalendar
 			}
 			if ok {
 				plans[p.Instrument] = p
