@@ -357,6 +357,8 @@ func TestBinanceCompilesOnlyDemoUSDTRows(t *testing.T) {
 		"trigger off limit": func(r *planRowV2) { r.Trigger.Params["price"] = "67000.6" },
 		"bounds inverted":   func(r *planRowV2) { r.OrderPrice.UpperBound = "67000" },
 		"no quote age":      func(r *planRowV2) { delete(r.Trigger.Params, "max_quote_age_seconds") },
+		"trigger venue":     func(r *planRowV2) { r.Trigger.Params["venue"] = "UPBIT" },
+		"trigger session":   func(r *planRowV2) { r.Trigger.Params["session"] = "us_regular" },
 	} {
 		row := binanceRow(t, "buy", expiry)
 		edit(&row)
@@ -843,4 +845,23 @@ func TestBinanceStartRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBinancePlanQuoteAgeTightensTheFlag(t *testing.T) {
+	h := newBinanceHarness(t, "buy")
+	h.at.entry = func(string) string {
+		return binanceEntry("null", "issued", binBuyID, "0.002", "67000.5", h.now.Add(time.Hour))
+	}
+	h.plan.MaxQuoteAge = time.Second // the plan's own limit, under -max-age 3s
+	h.now = h.now.Add(time.Second)
+	event, err := decodeRedis(binanceBookKey+"BTCUSDT", binanceFields(h.now.Add(-2*time.Second), "67000", "0.5", "67000.5", "0.3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.runner.handle(context.Background(), h.plan, event); err != nil {
+		t.Fatal(err)
+	}
+	h.want(0, 0)
+	h.buy(time.Second) // a book received at the clock's instant is fresh
+	h.want(1, 1)
 }
