@@ -13,8 +13,8 @@
 //	    [-dsn-env NAME]
 //
 // The fillwire side is normally the market-tap -kr-writer shadow file: while
-// both writers run against one table, ON CONFLICT DO NOTHING keeps only one
-// row per minute, so the table alone cannot hold both versions of a minute.
+// both writers run against one table, only one first receipt per minute is
+// kept, so the table alone cannot hold both versions of a minute.
 // The Python side is normally the table, rows whose batch_id starts with
 // session-minutes-kr-. Database reads run in one READ ONLY transaction.
 //
