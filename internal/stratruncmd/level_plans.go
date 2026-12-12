@@ -35,11 +35,17 @@ const (
 	krxSession            = "krx_regular"
 	upbitVenue            = "UPBIT"
 	upbitSession          = "crypto_24h"
+	binanceMarket         = "binance"
+	binanceVenue          = "BINANCE"
+	// binanceFeedVenue is the venue of the Spot Demo books the runner reads: the
+	// plan's own venue BINANCE names the market data its trigger was written for.
+	binanceFeedVenue = "BINANCE_SPOT_DEMO"
+	binanceBookKey   = "book:binance_spot_demo:"
 )
 
 // planMarket defaults to KR for callers constructing options directly.
 func (o options) planMarket() string {
-	if o.market == upbitMarket || o.market == usMarket {
+	if o.market == upbitMarket || o.market == usMarket || o.market == binanceMarket {
 		return o.market
 	}
 	return levelPlansMarket
