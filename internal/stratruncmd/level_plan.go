@@ -600,7 +600,6 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 		if currentLeg, _ := p.trigger(event, r.now(), r.maxAge); currentLeg != leg {
 			return nil
 		}
-		r.retryAt[key] = now.Add(time.Second)
 		var err error
 		firstAsk := false
 		if leg == "stop" {
@@ -608,6 +607,19 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 				return fmt.Errorf("level_plan stop journal: %w", err)
 			}
 		}
+		// The reservation syncs the marker and the directory, which can use up the
+		// quote's last moments. Look again right before the request; nothing was
+		// asked, so only a marker this call made is removed and the leg may ask at
+		// the next quote.
+		if currentLeg, _ := p.trigger(event, r.now(), r.maxAge); currentLeg != leg {
+			if firstAsk {
+				if err := dropLevelPlanMarker(r.journal, askedStop); err != nil {
+					return fmt.Errorf("level_plan stop journal: %w", err)
+				}
+			}
+			return nil
+		}
+		r.retryAt[key] = now.Add(time.Second)
 		intent, err = r.at.issue(ctx, p.row, p.issueBody(leg, event))
 		var httpErr *e1HTTPError
 		// A refusal or a 4xx answer stored nothing. Only the request that made the

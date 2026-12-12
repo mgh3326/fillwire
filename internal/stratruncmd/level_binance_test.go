@@ -93,6 +93,7 @@ type fakeBinanceAT struct {
 	issues, children     []string
 	childKeys            []string
 	onRegistry           func() // runs while a registry read is served
+	onIssue              func() // runs when an issue request arrives
 }
 
 func newFakeBinanceAT(t *testing.T, side string, expiry time.Time) *fakeBinanceAT {
@@ -138,6 +139,9 @@ func (f *fakeBinanceAT) serve(w http.ResponseWriter, req *http.Request) {
 			f.t.Errorf("wrong issue headers: %v", req.Header)
 		}
 		f.issues = append(f.issues, string(body))
+		if f.onIssue != nil {
+			f.onIssue()
+		}
 		if f.issueHTTP != 0 {
 			w.WriteHeader(f.issueHTTP)
 			return
@@ -948,4 +952,98 @@ func TestBinanceQuoteThatTurnsStaleDuringTheRegistryReadAsksAtNothing(t *testing
 			h.want(1, 1)
 		})
 	}
+}
+
+// TestBinanceQuoteThatTurnsStaleAfterTheReservationAsksAtNothing expires the
+// quote on the last clock reading before the issue request, which comes after
+// the stop-asked reservation has synced the journal.
+func TestBinanceQuoteThatTurnsStaleAfterTheReservationAsksAtNothing(t *testing.T) {
+	type scenario struct {
+		leg, side, bid, bidQty, ask string
+		earlierMarker               bool
+	}
+	for name, c := range map[string]scenario{
+		"buy":                   {"entry", "buy", "67000", "0.5", "67000.5", false},
+		"target":                {"target", "reduce", "68500.1", "0.002", "70000", false},
+		"stop":                  {"stop", "reduce", "65900", "0.5", "70000", false},
+		"stop with earlier ask": {"stop", "reduce", "65900", "0.5", "70000", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var reads, trip, last, afterMarker, markerAtIssue atomic.Int64 // trip: the reading from which the clock is past the quote's age
+			run := func(h *binanceHarness) {
+				h.at.entry = func(leg string) string {
+					id, limit := binBuyID, "67000.5"
+					switch leg {
+					case "stop":
+						id, limit = binStopID, "65900"
+					case "target":
+						id, limit = binTargetID, "68500"
+					}
+					return binanceEntry(leg, "issued", id, "0.002", limit, h.now.Add(time.Hour))
+				}
+				base := h.runner.now
+				asked, _ := stopMarkers(h.plan, "2026-12-12")
+				h.runner.now = func() time.Time {
+					n := reads.Add(1)
+					if _, err := os.Stat(filepath.Join(h.journal, asked)); err == nil {
+						afterMarker.Store(n) // the latest reading made while the marker exists
+					}
+					if trip.Load() != 0 && n >= trip.Load() {
+						return base().Add(4 * time.Second)
+					}
+					return base()
+				}
+				if c.earlierMarker {
+					asked, _ := stopMarkers(h.plan, "2026-12-12")
+					if _, err := reserveLevelPlanChild(h.journal, asked); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// A first run finds which clock reading precedes the issue request.
+			calibrate := newBinanceHarness(t, c.side)
+			run(calibrate)
+			calibrate.at.set(func() {
+				calibrate.at.onIssue = func() { last.Store(reads.Load()); markerAtIssue.Store(afterMarker.Load()) }
+			})
+			if err := calibrate.quote(time.Second, c.bid, c.bidQty, c.ask, "0.3"); err != nil {
+				t.Fatal(err)
+			}
+			calibrate.want(1, 1)
+			if last.Load() == 0 {
+				t.Fatal("no issue request in the calibration run")
+			}
+			// The clock is read once more after the marker is written and before AT is
+			// asked: that reading is the one the tripped clock expires.
+			if c.leg == "stop" && !c.earlierMarker && markerAtIssue.Load() != last.Load() {
+				t.Fatalf("no clock reading between the stop-asked marker and the issue request (%d, %d)", markerAtIssue.Load(), last.Load())
+			}
+			trip.Store(last.Load())
+			reads.Store(0)
+			h := newBinanceHarness(t, c.side)
+			run(h)
+			if err := h.quote(time.Second, c.bid, c.bidQty, c.ask, "0.3"); err != nil {
+				t.Fatal(err)
+			}
+			h.want(0, 0)
+			markers, err := filepath.Glob(filepath.Join(h.journal, "lp-stop-asked:*"))
+			if err != nil || len(markers) != btoi(c.earlierMarker) {
+				t.Fatalf("stop-asked markers %v: %v", markers, err)
+			}
+			// The retry window is not used up: the very next quote asks, and a marker
+			// of an earlier request is still there.
+			h.runner.now = func() time.Time { return h.now }
+			if err := h.quote(100*time.Millisecond, c.bid, c.bidQty, c.ask, "0.3"); err != nil {
+				t.Fatal(err)
+			}
+			h.want(1, 1)
+		})
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
