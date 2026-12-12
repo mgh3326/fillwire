@@ -1,26 +1,27 @@
 {
-  "_source": "auto_trader origin/main e6f8cd27b: alembic 20261124_hk6145_session_minutes (table), 20261125_hk6322_us_toss_venue (venue TOSS_INTEGRATED, value DROP NOT NULL), 20261127_hk7037_us_kis_day (venue KIS_DAY); session_minutes_collector._US_INSERT. Hand-copied until hk 7488 publishes the writer schema snapshot; replace with that file when it lands.",
-  "table": "research.us_candles_1m",
+  "_source": "auto_trader 407635618: contracts/market-data/v1/tables.json (public.us_candles_1m columns and unique key) and alembic 20261211_hk8715_public_minutes (checks, bridge SET list). update_columns is the at_marketdata_writer column grant of hk 8857, the same columns at_app holds on the table.",
+  "table": "public.us_candles_1m",
   "columns": [
-    {"name": "time_utc", "type": "timestamptz", "nullable": false},
-    {"name": "session_date", "type": "date", "nullable": false},
+    {"name": "time", "type": "timestamptz", "nullable": false},
     {"name": "symbol", "type": "text", "nullable": false},
-    {"name": "venue", "type": "text", "nullable": false},
-    {"name": "session_segment", "type": "text", "nullable": false},
-    {"name": "source", "type": "text", "nullable": false},
+    {"name": "exchange", "type": "text", "nullable": false},
     {"name": "open", "type": "numeric", "nullable": false},
     {"name": "high", "type": "numeric", "nullable": false},
     {"name": "low", "type": "numeric", "nullable": false},
     {"name": "close", "type": "numeric", "nullable": false},
     {"name": "volume", "type": "numeric", "nullable": false},
     {"name": "value", "type": "numeric", "nullable": true},
-    {"name": "retrieved_at", "type": "timestamptz", "nullable": false},
-    {"name": "batch_id", "type": "text", "nullable": false}
+    {"name": "session_date", "type": "date", "nullable": true},
+    {"name": "session_segment", "type": "text", "nullable": true},
+    {"name": "source", "type": "text", "nullable": true},
+    {"name": "retrieved_at", "type": "timestamptz", "nullable": true},
+    {"name": "batch_id", "type": "text", "nullable": true},
+    {"name": "receipt_ohlcv", "type": "jsonb", "nullable": true}
   ],
-  "primary_key": ["time_utc", "symbol", "venue"],
-  "on_conflict": "DO NOTHING",
+  "unique_key": ["time", "symbol", "exchange"],
+  "update_columns": ["session_date", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"],
   "checks": {
-    "venue": ["NASD", "NYSE", "AMEX", "TOSS_INTEGRATED", "KIS_DAY"],
+    "exchange": ["NASD", "NYSE", "AMEX", "TOSS_INTEGRATED", "KIS_DAY"],
     "session_segment": ["US_PRE", "US_REGULAR", "US_POST", "US_DAY", "UNKNOWN"],
     "source": ["KIS", "TOSS", "YAHOO", "UNKNOWN"]
   }

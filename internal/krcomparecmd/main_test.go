@@ -108,3 +108,22 @@ func TestVenuesKRXForAKRXOnlyRun(t *testing.T) {
 		}
 	}
 }
+
+// The DB sides read the public minute store with its column names.
+func TestSelectReadsThePublicStore(t *testing.T) {
+	got := strings.Join(strings.Fields(selectSQL), " ")
+	for _, want := range []string{
+		"SELECT time, session_date_kst::text, symbol, venue,",
+		"FROM public.kr_candles_1m WHERE session_date_kst BETWEEN $1::date AND $2::date",
+		"AND retrieved_at IS NOT NULL",
+		"AND starts_with(batch_id, $3::text)",
+		"ORDER BY symbol, venue, time",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("select SQL lacks %q: %s", want, selectSQL)
+		}
+	}
+	if strings.Contains(got, "research.") || strings.Contains(got, "time_utc") {
+		t.Fatalf("select SQL still reads research: %s", selectSQL)
+	}
+}

@@ -1,5 +1,7 @@
 // Package usminute writes KIS US closed minute bars to auto_trader's
-// research.us_candles_1m (hk 7493, decision/2026-11-30/at-market-data-to-fillwire).
+// public.us_candles_1m (hk 7493, decision/2026-11-30/at-market-data-to-fillwire),
+// the operational minute store since hk 8715 (hk 8719 moved the writer from
+// research). Its key columns are time and exchange; exchange holds the venue.
 //
 // Until auto_trader hk 7488 publishes the writer contract and schema snapshot,
 // every rule here mirrors the Python writer at auto_trader origin/main
@@ -8,8 +10,11 @@
 // 20261124_hk6145_session_minutes, 20261125_hk6322_us_toss_venue and
 // 20261127_hk7037_us_kis_day):
 //
-//   - the same fourteen columns, INSERT ... ON CONFLICT (time_utc, symbol,
-//     venue) DO NOTHING, so retrieved_at stays the first receipt;
+//   - the same fourteen columns under their public names, INSERT ... ON
+//     CONFLICT (time, symbol, exchange) DO UPDATE of the receipt columns only
+//     while the stored row has no genuine receipt (legacy NULL batch, backfill
+//     or promotion), so retrieved_at stays the first receipt. The writer role
+//     needs column UPDATE for this (auto_trader hk 8857);
 //   - only closed bars (start + 1 min + 10 s <= the instant read before the
 //     request) — marketminute.BarsFromFrame already applies it, and Row
 //     checks it again against the receipt;
@@ -30,16 +35,16 @@ package usminute
 import "time"
 
 // Table is the only table this package writes.
-const Table = "research.us_candles_1m"
+const Table = "public.us_candles_1m"
 
 // Columns is the insert column list, in order.
 var Columns = []string{
-	"time_utc", "session_date", "symbol", "venue", "session_segment", "source",
+	"time", "session_date", "symbol", "exchange", "session_segment", "source",
 	"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id",
 }
 
-// ConflictKey is the primary key the insert does nothing on.
-var ConflictKey = []string{"time_utc", "symbol", "venue"}
+// ConflictKey is the unique key of the insert's conflict clause.
+var ConflictKey = []string{"time", "symbol", "exchange"}
 
 // Venue, segment and source vocabularies of the table's CHECK constraints.
 const (

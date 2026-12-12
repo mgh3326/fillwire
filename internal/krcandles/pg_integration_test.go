@@ -28,11 +28,11 @@ func TestPostgresStatements(t *testing.T) {
 	}
 	defer pool.Close()
 	var exists bool
-	if err := pool.QueryRow(ctx, "SELECT to_regclass('research.kr_candles_1m') IS NOT NULL").Scan(&exists); err != nil {
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.kr_candles_1m') IS NOT NULL").Scan(&exists); err != nil {
 		t.Fatal(err)
 	}
 	if exists {
-		t.Skip("research.kr_candles_1m already exists: refusing to touch a non-scratch database")
+		t.Skip("public.kr_candles_1m already exists: refusing to touch a non-scratch database")
 	}
 	schema, err := os.ReadFile("testdata/schema.sql")
 	if err != nil {
@@ -41,7 +41,7 @@ func TestPostgresStatements(t *testing.T) {
 	if _, err := pool.Exec(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Exec(context.WithoutCancel(ctx), "DROP TABLE research.kr_auction_minute_revisions, research.kr_candles_1m")
+	defer pool.Exec(context.WithoutCancel(ctx), "DROP TABLE research.kr_auction_minute_revisions, public.kr_candles_1m")
 
 	observed := kstAt(t, "2026-11-30 15:40:00")
 	w, _ := NewPGWriter(&Pool{pool: pool}, calendar(t), clockAt(observed.Add(-10*time.Minute)))
@@ -60,7 +60,7 @@ func TestPostgresStatements(t *testing.T) {
 		t.Fatalf("revision %+v %v", got, err)
 	}
 	var close, volume, batch string
-	if err := pool.QueryRow(ctx, "SELECT close::text, volume::text, batch_id FROM research.kr_candles_1m WHERE symbol='005930' AND time_utc=$1", auction.TimeUTC).Scan(&close, &volume, &batch); err != nil {
+	if err := pool.QueryRow(ctx, "SELECT close::text, volume::text, batch_id FROM public.kr_candles_1m WHERE symbol='005930' AND time=$1", auction.TimeUTC).Scan(&close, &volume, &batch); err != nil {
 		t.Fatal(err)
 	}
 	if close != "100.5" || volume != "5" || batch != "fillwire-minutes-kr-it" {
@@ -70,7 +70,7 @@ func TestPostgresStatements(t *testing.T) {
 		t.Fatalf("revision row %q %v", volume, err)
 	}
 	var nulls int
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM research.kr_candles_1m WHERE value IS NULL").Scan(&nulls); err != nil || nulls != 1 {
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM public.kr_candles_1m WHERE value IS NULL").Scan(&nulls); err != nil || nulls != 1 {
 		t.Fatalf("null value rows %d %v", nulls, err)
 	}
 	after := auction

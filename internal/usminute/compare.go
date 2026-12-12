@@ -482,13 +482,18 @@ func ReadRows(reader io.Reader) ([]Row, error) {
 	return rows, scanner.Err()
 }
 
-// selectSQL reads stored rows of some symbols in a time_utc window. NUMERIC
-// and DATE are read as text so no value goes through a float.
-const selectSQL = `SELECT time_utc, session_date::text, symbol, venue, session_segment, source,
+// selectSQL reads stored rows of some symbols in a time window. NUMERIC
+// and DATE are read as text so no value goes through a float. It reads the
+// public base table, not its _evidence view (the writer role can SELECT only
+// the former), and skips cache and legacy rows: they carry no receipt and
+// their metadata is NULL.
+const selectSQL = `SELECT time, session_date::text, symbol, exchange, session_segment, source,
        open::text, high::text, low::text, close::text, volume::text, value::text,
        retrieved_at, batch_id
 FROM ` + Table + `
-WHERE symbol = ANY($1::text[]) AND time_utc >= $2 AND time_utc < $3`
+WHERE symbol = ANY($1::text[]) AND time >= $2 AND time < $3
+  AND retrieved_at IS NOT NULL AND batch_id IS NOT NULL AND session_date IS NOT NULL
+  AND session_segment IS NOT NULL AND source IS NOT NULL`
 
 // LoadStoredRows reads the table's rows for symbols in [from, to) and splits
 // them by writer: fillwire's batch prefix, auto_trader's prefixes, and the

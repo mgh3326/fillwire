@@ -14,26 +14,42 @@ import (
 
 // insertSQL is auto_trader _KR_INSERT with positional parameters. Explicit
 // casts pin the parameter types the server would otherwise infer from the
-// target columns; they change nothing else.
-const insertSQL = `INSERT INTO research.kr_candles_1m
-    (time_utc, session_date_kst, symbol, venue, session_segment, source,
+// target columns. The conflict clause is the SET list and WHERE of auto_trader's
+// hk 8715 bridge (20261211_hk8715_public_minutes): a key holding a legacy,
+// backfill or promotion row takes this receipt once (receipt_ohlcv; the guard
+// trigger decides the chart prices), and a genuine first receipt is never
+// replaced. The writer role needs column UPDATE on the SET list (auto_trader
+// hk 8857); without it PostgreSQL refuses the whole statement, conflict or not.
+const insertSQL = `INSERT INTO public.kr_candles_1m
+    (time, session_date_kst, symbol, venue, session_segment, source,
      open, high, low, close, volume, value, retrieved_at, batch_id)
 VALUES
     ($1::timestamptz, $2::date, $3::text, $4::text, $5::text, $6::text,
      $7::numeric, $8::numeric, $9::numeric, $10::numeric, $11::numeric, $12::numeric,
      $13::timestamptz, $14::text)
-ON CONFLICT (time_utc, symbol, venue) DO NOTHING`
+ON CONFLICT (time, symbol, venue) DO UPDATE SET
+    session_date_kst = EXCLUDED.session_date_kst, session_segment = EXCLUDED.session_segment,
+    source = EXCLUDED.source, retrieved_at = EXCLUDED.retrieved_at,
+    batch_id = EXCLUDED.batch_id,
+    receipt_ohlcv = jsonb_build_array(
+        EXCLUDED.open, EXCLUDED.high, EXCLUDED.low,
+        EXCLUDED.close, EXCLUDED.volume, EXCLUDED.value
+    )
+WHERE kr_candles_1m.batch_id IS NULL
+   OR ((kr_candles_1m.batch_id ILIKE '%backfill%' OR kr_candles_1m.batch_id ILIKE 'promote-%')
+       AND EXCLUDED.batch_id NOT ILIKE '%backfill%'
+       AND EXCLUDED.batch_id NOT ILIKE 'promote-%')`
 
 // revisionSQL is auto_trader _KR_AUCTION_REVISION: a revision is added only
 // while the stored first receipt predates the observation and does not come
 // from a backfill or promotion batch, and only once per key.
 const revisionSQL = `INSERT INTO research.kr_auction_minute_revisions
     (time_utc, symbol, venue, open, high, low, close, volume, value, revised_at)
-SELECT time_utc, symbol, venue,
+SELECT time, symbol, venue,
        $4::numeric, $5::numeric, $6::numeric, $7::numeric, $8::numeric, $9::numeric,
        $10::timestamptz
-FROM research.kr_candles_1m
-WHERE (time_utc, symbol, venue) = ($1::timestamptz, $2::text, $3::text)
+FROM public.kr_candles_1m
+WHERE (time, symbol, venue) = ($1::timestamptz, $2::text, $3::text)
   AND retrieved_at < $11::timestamptz
   AND batch_id NOT ILIKE '%backfill%' AND batch_id NOT ILIKE 'promote-%'
 ON CONFLICT (time_utc, symbol, venue) DO NOTHING`
@@ -174,8 +190,9 @@ func revisionArgs(bar marketminute.Bar, observedBefore, revised time.Time) []any
 }
 
 // DefaultRole is the market-data writer group auto_trader creates (hk 7488,
-// NOLOGIN): SELECT and INSERT on market-data tables, no UPDATE or DELETE. The
-// DSN's login must be a member; every connection runs SET ROLE to it.
+// NOLOGIN): SELECT and INSERT on market-data tables, no DELETE, and UPDATE only
+// on the public minute tables' receipt columns (hk 8857). The DSN's login must
+// be a member; every connection runs SET ROLE to it.
 const DefaultRole = "at_marketdata_writer"
 
 // ErrRole marks a connection that cannot run as the expected writer role

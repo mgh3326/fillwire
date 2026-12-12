@@ -23,27 +23,70 @@ func (r *recordExec) Exec(_ context.Context, sql string, args ...any) (pgconn.Co
 	return r.tag, r.err
 }
 
-// The statement is _US_INSERT's: same table, same fourteen columns, and DO
-// NOTHING on the primary key, so retrieved_at stays the first receipt. No
-// UPDATE or DELETE ever appears.
-func TestInsertStatementMirrorsThePythonInsert(t *testing.T) {
+// bridgeConflict is the US conflict clause of auto_trader's hk 8715 bridge
+// (alembic/versions/20261211_hk8715_public_minutes.py at 407635618), copied
+// with its {name}, {venue} and {day} placeholders filled in.
+const bridgeConflict = `ON CONFLICT (time, symbol, exchange) DO UPDATE SET
+    session_date = EXCLUDED.session_date, session_segment = EXCLUDED.session_segment,
+    source = EXCLUDED.source, retrieved_at = EXCLUDED.retrieved_at,
+    batch_id = EXCLUDED.batch_id,
+    receipt_ohlcv = jsonb_build_array(
+        EXCLUDED.open, EXCLUDED.high, EXCLUDED.low,
+        EXCLUDED.close, EXCLUDED.volume, EXCLUDED.value
+    )
+WHERE us_candles_1m.batch_id IS NULL
+   OR ((us_candles_1m.batch_id ILIKE '%backfill%' OR us_candles_1m.batch_id ILIKE 'promote-%')
+       AND EXCLUDED.batch_id NOT ILIKE '%backfill%'
+       AND EXCLUDED.batch_id NOT ILIKE 'promote-%')`
+
+func squash(sql string) string { return strings.Join(strings.Fields(sql), " ") }
+
+// The statement writes the public store with its column names and ends with the
+// bridge's conflict clause: a genuine first receipt is never replaced, and no
+// chart price or DELETE is ever written.
+func TestInsertStatementTargetsThePublicStore(t *testing.T) {
+	got := squash(insertSQL)
 	for _, want := range []string{
-		"INSERT INTO research.us_candles_1m (time_utc, session_date, symbol, venue, session_segment, source, open, high, low, close, volume, value, retrieved_at, batch_id)",
-		"ON CONFLICT (time_utc, symbol, venue) DO NOTHING",
+		"INSERT INTO public.us_candles_1m (time, session_date, symbol, exchange, session_segment, source, open, high, low, close, volume, value, retrieved_at, batch_id)",
+		"SELECT u.time, u.session_date::date, u.symbol, u.exchange,",
 		"FROM unnest($1::timestamptz[]",
 	} {
-		if !strings.Contains(insertSQL, want) {
+		if !strings.Contains(got, want) {
 			t.Fatalf("insert SQL lacks %q:\n%s", want, insertSQL)
 		}
 	}
-	upper := strings.ToUpper(insertSQL)
-	for _, forbidden := range []string{"UPDATE", "DELETE", "DO UPDATE"} {
-		if strings.Contains(upper, forbidden) {
+	if !strings.HasSuffix(got, squash(bridgeConflict)) {
+		t.Fatalf("conflict clause differs from the hk 8715 bridge:\n%s", insertSQL)
+	}
+	for _, forbidden := range []string{"research.", "DELETE", "time_utc"} {
+		if strings.Contains(got, forbidden) {
 			t.Fatalf("insert SQL contains %s", forbidden)
 		}
 	}
 	if strings.Count(insertSQL, "$") != len(Columns) {
 		t.Fatalf("placeholders %d, columns %d", strings.Count(insertSQL, "$"), len(Columns))
+	}
+}
+
+// One DO UPDATE statement may not propose a key twice (PostgreSQL refuses the
+// whole statement), so the earliest receipt of a repeated key is the one sent.
+func TestInsertSendsEachKeyOnceWithItsFirstReceipt(t *testing.T) {
+	row := func(minute int, received time.Duration, closeAt string) Row {
+		return Row{TimeUTC: start.Add(time.Duration(minute) * time.Minute), SessionDate: "2026-11-24", Symbol: "NVDA", Venue: VenueKISDay,
+			SessionSegment: SegmentDay, Source: SourceKIS, Open: "1", High: "2", Low: "1", Close: closeAt, Volume: "3",
+			RetrievedAt: start.Add(received), BatchID: "b1"}
+	}
+	exec := &recordExec{tag: pgconn.NewCommandTag("INSERT 0 2")}
+	rows := []Row{row(0, 2*time.Hour, "1.9"), row(1, time.Hour, "1.5"), row(0, time.Hour, "1.1"), row(0, 3*time.Hour, "1.3")}
+	if _, err := insertGroup(context.Background(), exec, rows); err != nil {
+		t.Fatal(err)
+	}
+	times, closes, retrieved := exec.args[0].([]time.Time), exec.args[9].([]string), exec.args[12].([]time.Time)
+	if len(times) != 2 || !times[0].Equal(start) || !times[1].Equal(start.Add(time.Minute)) {
+		t.Fatalf("keys sent = %v", times)
+	}
+	if closes[0] != "1.1" || !retrieved[0].Equal(start.Add(time.Hour)) {
+		t.Fatalf("row kept = close %s at %s, want the earliest receipt", closes[0], retrieved[0])
 	}
 }
 
@@ -68,8 +111,8 @@ func TestInsertArgsAreColumnAligned(t *testing.T) {
 	for index, column := range Columns {
 		byColumn[column] = args[index]
 	}
-	if got := byColumn["time_utc"].([]time.Time); !got[1].Equal(start.Add(time.Minute)) {
-		t.Fatalf("time_utc %v", got)
+	if got := byColumn["time"].([]time.Time); !got[1].Equal(start.Add(time.Minute)) {
+		t.Fatalf("time %v", got)
 	}
 	if got := byColumn["open"].([]string); got[0] != "1.10" {
 		t.Fatalf("open %v: the decimal string must pass unchanged", got)

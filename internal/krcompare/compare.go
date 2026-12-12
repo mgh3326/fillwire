@@ -26,7 +26,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
-// Row is one research.kr_candles_1m row, both sides in the same shape. The
+// Row is one public.kr_candles_1m row, both sides in the same shape. The
 // JSON keys are the table's columns (the krcandles shadow line).
 type Row struct {
 	TimeUTC        time.Time `json:"time_utc"`

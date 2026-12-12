@@ -3,8 +3,8 @@
 hk 6344 / 설계 `docs/design/6321-go-quote-collector.md` §3.1·§8. `market-tap` 은 KIS 국내
 (`FHKST03010200`, 시장 `J`=KRX·`NX`=NTX)와 해외(`HHDFS76950200`) **분봉 GET 만** 호출하는
 shadow 폴러입니다. 결과는 JSONL 파일과 Redis Stream 에 쓰고, `-db-writer` 를 켤 때만 US 봉을
-`research.us_candles_1m` 에 씁니다([아래](#research-us_candles_1m-writer-기본-off), 기본 off).
-KR 분봉을 `research.kr_candles_1m` 에 쓰는 기록기(`-kr-writer`, 기본 off)는
+`public.us_candles_1m` 에 씁니다([아래](#publicus_candles_1m-writer-기본-off), 기본 off).
+KR 분봉을 `public.kr_candles_1m` 에 쓰는 기록기(`-kr-writer`, 기본 off)는
 [kr-minute-writer.md](kr-minute-writer.md) 를 보세요. 한 프로세스는 한 시장의 기록기만 돌립니다.
 주문·정정·취소·원장 경로와 KIS 토큰 발급 경로를 링크하지 않습니다.
 
@@ -150,8 +150,8 @@ KIS 공식 샘플 저장소 `koreainvestment/open-trading-api`, 커밋
   Stream(`minute:kis:BAQ:<symbol>`)을 공유하지 않습니다.
 - `time_utc` 는 `kymd`·`khms`(KST)에서, `session_date` 는 기존 20:00 ET 롤오버 규칙으로
   정합니다. 창 안에서 시작한 봉은 `US_DAY`, 밖은 `UNKNOWN` 입니다.
-- JSONL·Redis 출력의 venue 는 위 코드 그대로입니다. `research.us_candles_1m` 에는
-  [US 분봉 writer](#research-us_candles_1m-writer-기본-off) 가 `KIS_DAY` 로 바꿔 씁니다(auto_trader hk 7037).
+- JSONL·Redis 출력의 venue 는 위 코드 그대로입니다. `public.us_candles_1m` 에는
+  [US 분봉 writer](#publicus_candles_1m-writer-기본-off) 가 `KIS_DAY` 로 바꿔 씁니다(auto_trader hk 7037).
 
 ### 한도와 실패
 
@@ -172,10 +172,10 @@ endpoint 버킷과 회로는 따로(`HHDFS76950200.US_DAY|…`)이며 `Isolated`
 끄려면 `-us-day-market` 을 뺍니다. `us_day_market` 키를 모르는 이전 이미지는 그 키가 있는
 달력을 거부하므로(exit 78), 이미지를 되돌릴 때는 달력의 키도 지웁니다.
 
-## research.us_candles_1m writer (기본 off)
+## public.us_candles_1m writer (기본 off)
 
 hk 7493 / 결정 `decision/2026-11-30/at-market-data-to-fillwire`. `-db-writer` 를 켜면 이
-폴러의 **US 봉만** auto_trader 의 `research.us_candles_1m` 형태로 만듭니다. KR 봉은 이
+폴러의 **US 봉만** auto_trader 의 운영 분봉 저장소 `public.us_candles_1m`(hk 8715) 형태로 만듭니다. KR 봉은 이
 writer 로 가지 않습니다(`other_market` 로 셈). 코드는 `internal/usminute` 입니다.
 
 | 모드 | 동작 |
@@ -227,9 +227,13 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
 `session_minutes_collector` US 경로를 그대로 따릅니다
 (`internal/usminute/testdata/at_schema_us_candles_1m.json`).
 
-- 열: `time_utc, session_date, symbol, venue, session_segment, source, open, high, low,
-  close, volume, value, retrieved_at, batch_id`. `INSERT … ON CONFLICT (time_utc, symbol,
-  venue) DO NOTHING` 만 씁니다(UPDATE/DELETE 없음). 그래서 `retrieved_at` 은 최초 수신입니다.
+- 열: `time, session_date, symbol, exchange, session_segment, source, open, high, low,
+  close, volume, value, retrieved_at, batch_id`(`exchange` 는 아래의 venue 값, shadow JSONL 키는
+  `time_utc`·`venue`). `INSERT … ON CONFLICT (time, symbol, exchange) DO UPDATE`(hk 8715 브리지와 같은
+  절)는 저장 행에 진짜 수신 근거가 없을 때만(`batch_id` 가 NULL·backfill·promote) 근거 컬럼과
+  `receipt_ohlcv` 를 한 번 붙입니다(`inserted` 로 셈). 최초 수신이 있는 행은 바뀌지 않고 DELETE 는
+  없습니다. auto_trader hk 8857 의 컬럼 UPDATE 권한이 먼저 적용돼야 하며, 없으면 모든 insert 가
+  실패합니다.
 - `retrieved_at` 은 그 봉을 담은 KIS 응답을 받은 시각, `batch_id` 는 폴마다
   `fillwire-minutes-us-YYYYMMDDTHHMMSSZ-<8hex>` (Python 은 `session-minutes-us-…`).
 - 마감 봉만: `time_utc + 1분 + 10초 <= 요청 직전 시각`(폴러), 그리고 writer 가
@@ -239,7 +243,7 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
   `source=KIS`, `value` 는 KIS `eamt`, 달력 주간거래 창 안이면 `US_DAY` 밖이면 `UNKNOWN`
   (auto_trader hk 7037·`minute_ingest.decide_bar`). `TOSS_INTEGRATED` 는 Python 의 Toss
   피드(`source=TOSS`, `value` NULL) 전용이라 이 writer 는 쓰지 않습니다. 키가 겹치면 한
-  출처의 행이 DO NOTHING 으로 사라지기 때문입니다.
+  출처의 수신이 버려지기 때문입니다.
 - 정규 venue 에 `US_DAY`, `KIS_DAY` 에 정규 라벨, 다른 출처, 값 없는 봉, 날짜 불일치,
   2000-01-01 이전 시작은 거부하고 `refused` 로 셉니다. `KIS_DAY` 봉은 `decide_bar` 처럼 가격이
   양수가 아니거나 OHLC 가 맞지 않거나 거래량·거래대금이 음수이면 거부합니다.

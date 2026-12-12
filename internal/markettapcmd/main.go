@@ -11,7 +11,7 @@
 // -us-day-market adds the KIS US day-market (주간거래) minute source, rows
 // labelled US_DAY (hk 6347; see internal/marketminute/daymarket.go).
 //
-// -db-writer (hk 7493) adds the research.us_candles_1m writer for the US
+// -db-writer (hk 7493) adds the public.us_candles_1m writer for the US
 // bars: dry, shadow (JSONL) or write (direct INSERT through the
 // at_marketdata_writer DSN). -targets-url reads auto_trader's targets API
 // (market=us) every poll instead of a static -targets file. "market-tap
@@ -138,7 +138,7 @@ func parseFlags(args []string) (*options, error) {
 	flags.Float64Var(&opts.endpointRate, "endpoint-rate", 20, "per-endpoint requests per second")
 	flags.IntVar(&opts.endpointBurst, "endpoint-burst", 20, "per-endpoint bucket capacity")
 	flags.Float64Var(&opts.researchShare, "research-share", 0.25, "fixed share of the provider bucket this process may use")
-	flags.StringVar(&opts.dbWriter, "db-writer", "off", "research.us_candles_1m writer: off, dry, shadow or write (default off)")
+	flags.StringVar(&opts.dbWriter, "db-writer", "off", "public.us_candles_1m writer: off, dry, shadow or write (default off)")
 	flags.StringVar(&opts.dbShadowOut, "db-shadow-out", "", "JSONL file of the rows the writer would insert (required for shadow, optional for write)")
 	flags.StringVar(&opts.dbDSNEnv, "db-dsn-env", "FILLWIRE_MARKETDATA_DSN", "environment variable holding the market-data writer DSN")
 	flags.StringVar(&opts.dbRole, "db-role", usminute.DefaultRole, "database role the DSN must connect as")
@@ -146,7 +146,7 @@ func parseFlags(args []string) (*options, error) {
 	flags.StringVar(&opts.targetsToken, "targets-token-env", "", "environment variable holding the research-minutes ingest token for -targets-url")
 	flags.StringVar(&opts.targetsHdr, "targets-token-header", usminute.DefaultTargetsTokenHeader, "header carrying the -targets-url token")
 	flags.StringVar(&opts.usVenues, "us-venues", "", "JSON {symbol: NASD|NYSE|AMEX} exported from us_symbol_universe, for -targets-url")
-	flags.StringVar(&opts.krWriter, "kr-writer", "off", "research.kr_candles_1m writer: off, dry, shadow or write (default off)")
+	flags.StringVar(&opts.krWriter, "kr-writer", "off", "public.kr_candles_1m writer: off, dry, shadow or write (default off)")
 	flags.StringVar(&opts.krWriterOut, "kr-writer-out", "", "-kr-writer shadow: append the rows write mode would insert to this JSONL file")
 	flags.StringVar(&opts.krWriterDSNEnv, "kr-writer-dsn-env", "", "environment variable holding the KR writer DSN (write mode; also the nxt_eligible lookup)")
 	flags.StringVar(&opts.krWriterRole, "kr-writer-role", krcandles.DefaultRole, "database group role every KR writer connection runs as (SET ROLE)")
@@ -206,8 +206,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if krOn {
-		// One market's writer per process: research.kr_candles_1m and
-		// research.us_candles_1m never share a run.
+		// One market's writer per process: public.kr_candles_1m and
+		// public.us_candles_1m never share a run.
 		if writerMode != usminute.ModeOff || opts.targetsURL != "" || opts.usDay {
 			fmt.Fprintln(stderr, "market-tap: the KR writer does not run with -db-writer, -targets-url or -us-day-market")
 			return ExitConfiguration
@@ -254,7 +254,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	if krOn {
 		for _, target := range targets {
-			// research.kr_candles_1m takes KR rows only: a US target in the
+			// public.kr_candles_1m takes KR rows only: a US target in the
 			// same run would never reach it, so the list is refused instead.
 			if target.Market != "kr" {
 				fmt.Fprintln(stderr, "market-tap: the KR writer takes KR targets only")

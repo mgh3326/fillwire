@@ -14,10 +14,10 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
-// Table is the only table rows are inserted into. Revisions go to
-// RevisionTable. public.kr_candles_1m is never written.
+// Table is the only table bars are inserted into, the operational minute store
+// (auto_trader hk 8715). Revisions go to RevisionTable, still in research.
 const (
-	Table         = "research.kr_candles_1m"
+	Table         = "public.kr_candles_1m"
 	RevisionTable = "research.kr_auction_minute_revisions"
 )
 
@@ -54,7 +54,7 @@ func NewBatchID(prefix string, now time.Time) string {
 	return prefix + "-kr-" + now.UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(raw[:])
 }
 
-// Row is one research.kr_candles_1m row: a closed bar plus its first-receipt
+// Row is one public.kr_candles_1m row: a closed bar plus its first-receipt
 // time and batch.
 type Row struct {
 	Bar         marketminute.Bar
@@ -62,8 +62,9 @@ type Row struct {
 	BatchID     string
 }
 
-// rowJSON is the shadow line. Keys are the table's columns in table order, so
-// a shadow file reads as the exact INSERT the write mode would run.
+// rowJSON is the shadow line. Keys follow the INSERT's column order and values,
+// so a shadow file reads as the rows write mode would insert. The bar start key
+// stays time_utc (the table column is time): it is the compare tool's format.
 type rowJSON struct {
 	TimeUTC        string  `json:"time_utc"`
 	SessionDateKST string  `json:"session_date_kst"`

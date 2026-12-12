@@ -160,7 +160,7 @@ buffer = 1024                     # 기록 큐 상한
 
 ## 웹소켓 분봉 (hk 7492, 기본 off)
 
-`minute_bars` 키를 켜면 기록기가 받는 `H0STCNT0` 체결로 KRX 분봉을 만들어 `research.kr_candles_1m` 에
+`minute_bars` 키를 켜면 기록기가 받는 `H0STCNT0` 체결로 KRX 분봉을 만들어 `public.kr_candles_1m` 에
 씁니다(`dry`/`shadow`/`write`). 누적 거래량 사슬로 완성이 증명된 봉만 쓰며, 설정과 규칙은
 [kr-minute-writer.md](kr-minute-writer.md) 를 보세요.
 
