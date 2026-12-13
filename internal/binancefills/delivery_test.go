@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -149,7 +150,7 @@ func hasGap(t *testing.T, dir, reason string, p product) bool {
 	for _, line := range bytes.Split(raw, []byte{'\n'}) {
 		var g gap
 		if json.Unmarshal(line, &g) == nil && g.Reason == reason && g.Product == p &&
-			g.AccountFingerprint != "" && !g.From.IsZero() && !g.To.Before(g.From) {
+			g.AccountFingerprint != "" && !g.From.IsZero() && (g.To == nil || !g.To.Before(g.From)) {
 			return true
 		}
 	}
@@ -267,7 +268,8 @@ func TestRetryableItemResultSurvivesRestart(t *testing.T) {
 			done := make(chan error, 1)
 			go func(active *spool) { done <- d.run(runCtx, active, log, time.Now) }(s)
 			eventually(t, ctx, func() bool {
-				return hasGap(t, s.dir, "ingest_unavailable", "") || hasGap(t, s.dir, "ingest_rejected", spot)
+				_, err := os.Stat(filepath.Join(s.dir, "cursor"))
+				return err == nil
 			})
 			stop()
 			if err := <-done; err != nil {
@@ -279,19 +281,22 @@ func TestRetryableItemResultSurvivesRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.journal.Close()
-			b, end, _, err := s.next()
-			if err != nil || len(b.Fills) != 1 {
-				t.Fatalf("retryable item disappeared across restart: %v, %v", b, err)
+			b, _, _, err := s.next()
+			if err != nil || len(b.Fills) != 0 {
+				t.Fatalf("retryable fill pinned the main cursor: %v, %v", b, err)
+			}
+			retryDir := filepath.Join(s.dir, "retry")
+			files, err := os.ReadDir(retryDir)
+			if err != nil || len(files) != 1 {
+				t.Fatalf("retry queue not durable: %v, %v", files, err)
 			}
 			recovered.Store(true)
-			go func() { done <- d.run(ctx, s, log, time.Now) }()
-			eventually(t, ctx, func() bool {
-				cursor, err := os.ReadFile(filepath.Join(s.dir, "cursor"))
-				return err == nil && string(cursor) == fmt.Sprint(end)
-			})
-			cancel()
-			if err := <-done; err != nil {
+			if err := d.retryPass(ctx, s, log); err != nil {
 				t.Fatal(err)
+			}
+			files, err = os.ReadDir(retryDir)
+			if err != nil || len(files) != 0 {
+				t.Fatalf("acknowledged retry still pending: %v, %v", files, err)
 			}
 		})
 	}
@@ -316,5 +321,86 @@ func TestFeeFreeUSDMReachesAT(t *testing.T) {
 	d := delivery{client: directClient(time.Second), endpoint: at.URL + ingestPath}
 	if _, err := d.send(context.Background(), batch{SourceRunID: "fixture", Fills: []fill{*f}}); err != nil {
 		t.Fatalf("fee-free fill rejected by fake AT: %v", err)
+	}
+}
+
+func TestRetryableRejectionDoesNotBlockFollowingBatch(t *testing.T) {
+	dir, fingerprint := t.TempDir(), sha([]byte("fixture"))
+	s, err := openSpool(dir, fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.journal.Close()
+	f, err := parseFrame(usdm, fixture(t, "usdm-trade"), fingerprint, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.append("blocked", *f); err != nil {
+		t.Fatal(err)
+	}
+	f.Product = spot
+	if err := s.append("later", *f); err != nil {
+		t.Fatal(err)
+	}
+	later := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var b batch
+		if json.NewDecoder(req.Body).Decode(&b) != nil {
+			t.Error("invalid request")
+			return
+		}
+		if b.SourceRunID == "blocked" {
+			fmt.Fprint(w, `{"results":[{"status":"rejected","reason":"attribution_pending"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"results":[{"status":"inserted","reason":null}]}`)
+		select {
+		case later <- struct{}{}:
+		default:
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	done := make(chan error, 1)
+	d := delivery{client: directClient(time.Second), endpoint: server.URL + ingestPath}
+	go func() { done <- d.run(ctx, s, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Now) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-later:
+	case <-ctx.Done():
+		t.Fatal("the later batch never reached AT while attribution was pending")
+	}
+}
+
+func TestFingerprintMismatchStopsAndPreservesSpool(t *testing.T) {
+	dir, fingerprint := t.TempDir(), sha([]byte("wrong alias"))
+	s, err := openSpool(dir, fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.journal.Close()
+	f, err := parseFrame(usdm, fixture(t, "usdm-trade"), fingerprint, time.Now())
+	if err != nil || s.append("fixture", *f) != nil {
+		t.Fatal("failed to prepare spool")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"results":[{"status":"rejected","reason":"account_fingerprint_mismatch"}]}`)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	d := delivery{client: directClient(time.Second), endpoint: server.URL + ingestPath}
+	err = d.run(ctx, s, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Now)
+	if err == nil || !strings.Contains(err.Error(), "account_fingerprint_mismatch") {
+		t.Fatalf("expected a distinct configuration failure, got %v", err)
+	}
+	b, _, _, err := s.next()
+	if err != nil || len(b.Fills) != 1 {
+		t.Fatalf("mismatched fill was lost: %v", err)
 	}
 }

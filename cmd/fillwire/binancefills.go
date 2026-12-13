@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 
@@ -28,5 +29,9 @@ func runBinanceFills(ctx context.Context, contents []byte, log *slog.Logger, obs
 		return err
 	}
 	observe(recorder.Healthy)
-	return recorder.Run(ctx)
+	err = recorder.Run(ctx)
+	if errors.Is(err, binancefills.ErrAccountFingerprint) {
+		return errors.Join(errModuleStopped, err)
+	}
+	return err
 }

@@ -15,6 +15,9 @@ const ingestPath = "/trading/api/binance-live-fills/ingest"
 
 var errDelivery = errors.New("Binance fills ingest failed")
 
+// ErrAccountFingerprint requires a corrected account alias and reconciliation.
+var ErrAccountFingerprint = errors.New("binance-fills: account_fingerprint_mismatch")
+
 type delivery struct {
 	client          *http.Client
 	endpoint, token string
@@ -30,7 +33,7 @@ func (r itemResult) retryable() bool {
 		return false
 	}
 	switch r.Reason {
-	case "attribution_pending", "attribution_unavailable", "storage_error", "account_fingerprint_mismatch":
+	case "attribution_pending", "attribution_unavailable", "storage_error":
 		return true
 	default:
 		return false
@@ -90,13 +93,7 @@ func (d delivery) run(ctx context.Context, s *spool, log *slog.Logger, now func(
 			continue
 		} else {
 			results, err := d.send(ctx, b)
-			// AT inserts idempotently. Replay the batch as a unit so a
-			// retryable rejection cannot advance the durable cursor.
-			retry := err != nil
-			for _, item := range results {
-				retry = retry || item.retryable()
-			}
-			if retry {
+			if err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -117,18 +114,16 @@ func (d delivery) run(ctx context.Context, s *spool, log *slog.Logger, now func(
 				delay = min(delay*2, 30*time.Second)
 				continue
 			}
-			counts := make(map[string]int)
-			for i, item := range results {
-				counts[item.Status]++
-				if item.Status == "rejected" {
-					f := b.Fills[i]
-					if err := s.recordGap(f.Product, f.TradeTime, f.TradeTime, "ingest_rejected"); err != nil {
-						return err
-					}
+			pending, err := finishBatch(s, b, results, log)
+			if err != nil {
+				return err
+			}
+			// Sync the retry copy before acknowledging the main journal.
+			if len(pending.Fills) > 0 {
+				if err := s.enqueueRetry(pending); err != nil {
+					return err
 				}
 			}
-			log.Info("Binance 체결 전송 결과", "inserted", counts["inserted"],
-				"unchanged", counts["unchanged"], "rejected", counts["rejected"])
 			if !failedFrom.IsZero() {
 				if err := s.recordGap("", failedFrom, now(), "ingest_recovered"); err != nil {
 					return err
@@ -142,6 +137,35 @@ func (d delivery) run(ctx context.Context, s *spool, log *slog.Logger, now func(
 		}
 	}
 	return nil
+}
+
+func finishBatch(s *spool, b batch, results []itemResult, log *slog.Logger) (batch, error) {
+	pending := batch{SourceRunID: b.SourceRunID}
+	for i, item := range results {
+		if item.Status == "rejected" && item.Reason == "account_fingerprint_mismatch" {
+			f := b.Fills[i]
+			if err := s.recordGap(f.Product, f.TradeTime, time.Time{}, "account_fingerprint_mismatch"); err != nil {
+				return batch{}, err
+			}
+			return batch{}, ErrAccountFingerprint
+		}
+	}
+	counts := make(map[string]int)
+	for i, item := range results {
+		counts[item.Status]++
+		f := b.Fills[i]
+		switch {
+		case item.retryable():
+			pending.Fills = append(pending.Fills, f)
+		case item.Status == "rejected":
+			if err := s.recordGap(f.Product, f.TradeTime, f.TradeTime, "ingest_rejected"); err != nil {
+				return batch{}, err
+			}
+		}
+	}
+	log.Info("Binance 체결 전송 결과", "inserted", counts["inserted"],
+		"unchanged", counts["unchanged"], "rejected", counts["rejected"], "pending", len(pending.Fills))
+	return pending, nil
 }
 
 func wait(ctx context.Context, delay time.Duration) {

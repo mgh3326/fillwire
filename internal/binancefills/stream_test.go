@@ -1,6 +1,7 @@
 package binancefills
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,12 +30,13 @@ func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { retur
 func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
 	const key = "fixture-listen-key"
 	spotTrade := fixture(t, "spot-trade")
-	usdmTrade := fixture(t, "usdm-trade")
+	usdmTrade := bytes.ReplaceAll(fixture(t, "usdm-trade"), []byte("1568879465649"), []byte("1797220002123"))
+	usdmNext := bytes.ReplaceAll(usdmTrade, []byte("1797220002123"), []byte("1797220004123"))
 	var spotSessions atomic.Int32
 	var usdmSessions atomic.Int32
 	var keepalives atomic.Int32
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
 	binance := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -82,6 +84,8 @@ func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
 			_ = conn.Write(ctx, websocket.MessageText, usdmTrade)
 			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"e":"listenKeyExpired"}`))
 			return
+		} else {
+			_ = conn.Write(ctx, websocket.MessageText, usdmNext)
 		}
 		<-ctx.Done()
 	}))
@@ -161,21 +165,18 @@ func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
 	}
 	accountDir := filepath.Join(dir, recorder.fingerprint)
 	eventually(t, ctx, func() bool {
-		return recorder.Healthy() && spotSessions.Load() >= 2 && usdmSessions.Load() >= 2 &&
-			hasGap(t, accountDir, "stream_disconnected", spot) &&
-			hasGap(t, accountDir, "stream_disconnected", usdm)
+		return recorder.Healthy() && spotSessions.Load() >= 2 && usdmSessions.Load() >= 2
 	})
-	raw, err := os.ReadFile(filepath.Join(accountDir, "usdm.watermark"))
-	if err != nil || string(raw) != "2019-09-19T07:51:05.649Z" {
-		t.Fatalf("USD-M recovery bound = %q, %v", raw, err)
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal("missing first post-reconnect fill")
 	}
-	raw, err = os.ReadFile(filepath.Join(accountDir, "gaps.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"from":"2019-09-19T07:51:05.649Z"`) {
-		t.Fatal("recovery gap omits the durable USD-M exchange timestamp")
-	}
+	eventually(t, ctx, func() bool {
+		raw, _ := os.ReadFile(filepath.Join(accountDir, "gaps.jsonl"))
+		return strings.Contains(string(raw), `"from":"2026-12-14T03:46:42.123Z","to":null,"reason":"stream_gap_open"`) &&
+			strings.Contains(string(raw), `"from":"2026-12-14T03:46:42.123Z","to":"2026-12-14T03:46:44.123Z","reason":"stream_gap_closed"`)
+	})
 }
 
 func TestBinanceFillsLinksOnlyReaderDependencies(t *testing.T) {

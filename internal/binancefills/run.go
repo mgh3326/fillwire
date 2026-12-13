@@ -69,6 +69,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 		group.Go(func() error { return r.capture(ctx, s, runID, p, &r.connected[i]) })
 	}
 	group.Go(func() error { return r.delivery.run(ctx, s, r.logger, r.exchange.now) })
+	group.Go(func() error { return r.delivery.runRetries(ctx, s, r.logger) })
 	return group.Wait()
 }
 
@@ -100,9 +101,12 @@ func (r *Recorder) capture(ctx context.Context, s *spool, runID string, p produc
 		}
 	}
 	delay := time.Second
+	pendingGap := true
+	if err := s.recordGap(p, last, time.Time{}, "stream_gap_open"); err != nil {
+		return err
+	}
 	for ctx.Err() == nil {
 		started := r.exchange.now()
-		var beforeReady time.Time
 		err := r.session(ctx, p, func(raw []byte) error {
 			f, err := parseFrame(p, raw, s.fingerprint, r.exchange.now())
 			if err != nil || f == nil {
@@ -111,34 +115,32 @@ func (r *Recorder) capture(ctx context.Context, s *spool, runID string, p produc
 			if err := s.append(runID, *f); err != nil {
 				return err
 			}
-			if !connected.Load() {
-				beforeReady = f.TradeTime
+			// A replay or a pong cannot close the pending interval.
+			if !f.TradeTime.After(last) {
 				return nil
 			}
-			return persist(f.TradeTime)
-		}, func() error {
-			if err := s.recordGap(p, last, r.exchange.now(), "stream_reconnect"); err != nil {
-				return err
-			}
-			// The inclusive anchor is an exchange timestamp from the
-			// durable spool. A pong or a handshake supplies no such position.
-			if !beforeReady.IsZero() {
-				if err := persist(beforeReady); err != nil {
+			if pendingGap {
+				if err := s.recordGap(p, last, f.TradeTime, "stream_gap_closed"); err != nil {
 					return err
 				}
+				pendingGap = false
 			}
+			return persist(f.TradeTime)
+		}, func() {
 			connected.Store(true)
-			return nil
 		})
 		connected.Store(false)
 		if errors.Is(err, errSpool) {
 			return errSpool
 		}
+		if !pendingGap {
+			if err := s.recordGap(p, last, time.Time{}, "stream_gap_open"); err != nil {
+				return err
+			}
+			pendingGap = true
+		}
 		if ctx.Err() != nil {
 			return nil
-		}
-		if err := s.recordGap(p, last, r.exchange.now(), "stream_disconnected"); err != nil {
-			return err
 		}
 		if r.exchange.now().Sub(started) >= time.Minute {
 			delay = time.Second
@@ -150,7 +152,7 @@ func (r *Recorder) capture(ctx context.Context, s *spool, runID string, p produc
 	return nil
 }
 
-func (r *Recorder) session(ctx context.Context, p product, consume func([]byte) error, ready func() error) error {
+func (r *Recorder) session(ctx context.Context, p product, consume func([]byte) error, ready func()) error {
 	conn, key, err := r.exchange.connect(ctx, p)
 	if err != nil {
 		return err
@@ -161,9 +163,7 @@ func (r *Recorder) session(ctx context.Context, p product, consume func([]byte) 
 			return err
 		}
 	}
-	if err := ready(); err != nil {
-		return err
-	}
+	ready()
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	maintenance := make(chan error, 1)
