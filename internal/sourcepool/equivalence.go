@@ -56,8 +56,8 @@ func (e *Equivalence) Run(ctx context.Context, pool Pool, items []Item) (Report,
 		if err := item.Validate(); err != nil {
 			return Report{}, err
 		}
-		refBars, refFailure, _ := fetchBudgeted(ctx, e.Limiter, e.Reference, item, slow, wait, sleep, nil)
-		candBars, candFailure, _ := fetchBudgeted(ctx, e.Limiter, e.Candidate, item, slow, wait, sleep, nil)
+		refBars, refFailure, _ := fetchBudgeted(ctx, e.Limiter, e.Reference, item, slow, wait, sleep)
+		candBars, candFailure, _ := fetchBudgeted(ctx, e.Limiter, e.Candidate, item, slow, wait, sleep)
 		if err := ctx.Err(); err != nil {
 			return Report{}, err
 		}

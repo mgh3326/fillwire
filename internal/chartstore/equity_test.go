@@ -3,17 +3,12 @@ package chartstore
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
-	"github.com/mgh3326/fillwire/internal/chartapi/krsrc"
 	"github.com/mgh3326/fillwire/internal/marketminute"
-	"github.com/mgh3326/fillwire/internal/minutebackfill"
-	"github.com/mgh3326/fillwire/internal/sourcepool"
 )
 
 var (
@@ -253,72 +248,5 @@ func TestKRDayReadAndInsert(t *testing.T) {
 	bar.Value = ""
 	if _, err := w.Write(context.Background(), krxDay, []chartapi.Bar{bar}); err == nil {
 		t.Fatal("kr_candles_1d.value is NOT NULL: a bar without one must be refused")
-	}
-}
-
-type receiptTransport func(*http.Request) (*http.Response, error)
-
-func (f receiptTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-type datedReceiptReader func(context.Context, sourcepool.Item) sourcepool.Result
-
-func (f datedReceiptReader) ReadMinutes(ctx context.Context, _ sourcepool.Pool, items []sourcepool.Item) (krsrc.MinuteRead, error) {
-	result := f(ctx, items[0])
-	return krsrc.MinuteRead{Bars: result.Bars}, result.Err
-}
-
-func TestKRMinuteWriteUsesDatedPageReceiptAcrossContinuation(t *testing.T) {
-	calendar := krCalendar(t)
-	firstReceipt := kr0900.Add(9*time.Minute - time.Second)
-	finished := firstReceipt.Add(2 * time.Second)
-	clock := firstReceipt.Add(-time.Second)
-	now := func() time.Time { return clock }
-	const row0902 = `{"stck_bsop_date":"20261130","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"}`
-	client := &marketminute.Client{
-		Token:  func(context.Context) (string, error) { return "fixture", nil },
-		AppKey: "fixture", AppSecret: "fixture",
-		HTTP: &http.Client{Transport: receiptTransport(func(r *http.Request) (*http.Response, error) {
-			var rows string
-			switch r.URL.Query().Get("FID_INPUT_HOUR_1") {
-			case "090300":
-				clock = firstReceipt
-				rows = `{"stck_bsop_date":"20261130","stck_cntg_hour":"090300","stck_oprc":"4","stck_hgpr":"4","stck_lwpr":"4","stck_prpr":"4","cntg_vol":"1","acml_tr_pbmn":"13"},` + row0902
-			case "090100":
-				clock = finished
-				rows = row0902 + `,{"stck_bsop_date":"20261130","stck_cntg_hour":"090100","stck_oprc":"2","stck_hgpr":"2","stck_lwpr":"2","stck_prpr":"2","cntg_vol":"1","acml_tr_pbmn":"5"},
-     {"stck_bsop_date":"20261130","stck_cntg_hour":"090000","stck_oprc":"1","stck_hgpr":"1","stck_lwpr":"1","stck_prpr":"1","cntg_vol":"1","acml_tr_pbmn":"1"}`
-			default:
-				t.Fatal("unexpected dated cursor")
-			}
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"rt_cd":"0","output2":[` + rows + `]}`))}, nil
-		})},
-	}
-	source := &krsrc.Client{Calendar: calendar, Now: now, Minutes: datedReceiptReader(func(ctx context.Context, item sourcepool.Item) sourcepool.Result {
-		return minutebackfill.ReadKISWindow(ctx, client, calendar, item, now, func(context.Context, bool) error { return nil })
-	})}
-	fetcher := source.Adapters()[0].Fetcher
-	fetched, err := fetcher.Fetch(t.Context(), krxMinute, chartapi.Range{From: kr0900.Add(2 * time.Minute), Until: kr0900.Add(4 * time.Minute)})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	db := &fakeDB{t: t}
-	insertCapture(t, db, "public.kr_candles_1m", nil)
-	writer := krWriter(t, db, finished)
-	count, err := writer.Write(t.Context(), krxMinute, fetched.Bars)
-	if err != nil || count != 2 {
-		t.Fatalf("write = %d, %v", count, err)
-	}
-	if len(db.calls) != 2 {
-		t.Fatalf("expected separate live and backfill batches; statements = %d, args = %v", len(db.calls), db.calls)
-	}
-	for _, call := range db.calls {
-		at := call.args[0].(time.Time)
-		receipt := call.args[12].(time.Time)
-		batch := call.args[13].(string)
-		wasLive := at.Equal(kr0900.Add(3 * time.Minute))
-		if !receipt.Equal(firstReceipt) || strings.HasPrefix(batch, "fillwire-chart-backfill-kr-") == wasLive {
-			t.Errorf("bar %s stored receipt %s and batch %s; want receipt %s and live=%t", at, receipt, batch, firstReceipt, wasLive)
-		}
 	}
 }

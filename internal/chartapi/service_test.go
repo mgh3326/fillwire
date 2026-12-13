@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -641,30 +640,4 @@ func TestFillRecordsAttemptedSlots(t *testing.T) {
 			t.Fatalf("attempts = %v, want %v", w.attempts, want)
 		}
 	}
-}
-
-func TestDetachedEquityFillsLeaveCapacityForCrypto(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		gate := make(chan struct{})
-		defer close(gate)
-		slow := &fakeFetcher{gate: gate, result: Fetched{AsOf: minute(10)}}
-		crypto := testAdapter(&fakeFetcher{result: Fetched{AsOf: minute(10), Bars: []Bar{bar(minute(0), "1", "up")}}})
-		equity := testAdapter(slow)
-		equity.Market = "us"
-		svc := newService(t, Config{Now: func() time.Time { return minute(10) },
-			MaxConcurrentFills: 2, MaxWait: time.Second, FillTimeout: 20 * time.Second}, equity, crypto)
-		request := func(q Query, want FillState) {
-			t.Helper()
-			resp, err := svc.Bars(t.Context(), q)
-			if err != nil || resp.Fill.State != want {
-				t.Fatalf("%s %s: response=%+v err=%v, want %s", q.Market, q.Symbol, resp, err, want)
-			}
-		}
-		q := query(minute(0), minute(1))
-		q.Market = "us"
-		request(q, FillTimeout)
-		q.Symbol = "Y"
-		request(q, FillBusy)
-		request(query(minute(0), minute(1)), FillPartial)
-	})
 }

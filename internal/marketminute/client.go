@@ -111,8 +111,6 @@ type Client struct {
 	HTTP      *http.Client
 	Host      string
 	Now       func() time.Time
-	// Admit takes a process-wide slot immediately before each quotation request.
-	Admit func(context.Context) error
 	// Reject is called with the token the broker rejected before the one
 	// retry. A gatewayd-fetch source uses it to ask for a reissue; a Redis
 	// source leaves it nil because every Token call reads a fresh value.
@@ -129,7 +127,7 @@ func (c *Client) Fetch(ctx context.Context, target Target) FetchResult {
 	}
 	for attempt := range 2 {
 		query, path, tr := minuteRequest(target, c.now())
-		result, presented := c.fetchOnce(ctx, target, query, path, tr, c.Admit)
+		result, presented := c.fetchOnce(ctx, target, query, path, tr, nil)
 		if attempt == 0 && errors.Is(result.Err, errTokenExpired) {
 			if c.Reject != nil {
 				if err := c.Reject(ctx, presented); err != nil {

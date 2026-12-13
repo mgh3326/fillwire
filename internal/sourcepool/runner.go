@@ -61,10 +61,6 @@ type RunReport struct {
 	Removed map[string]string `json:"removed,omitempty"`
 	// Unserved are item keys no admitted source could serve.
 	Unserved []string `json:"unserved,omitempty"`
-	// UnservedBudget lists still-unserved items that encountered a budget refusal.
-	UnservedBudget []string `json:"unserved_budget,omitempty"`
-	// PartialFrom records validated suffixes of still-unserved items by key.
-	PartialFrom map[string]time.Time `json:"partial_from,omitempty"`
 }
 
 type delivery struct {
@@ -74,12 +70,10 @@ type delivery struct {
 }
 
 type shardResult struct {
-	source      string
-	delivered   []delivery
-	orphans     []int
-	failure     string
-	partial     delivery
-	partialFrom time.Time
+	source    string
+	delivered []delivery
+	orphans   []int
+	failure   string
 }
 
 // Run reads every item of pool once. Each admitted source gets a contiguous
@@ -113,8 +107,6 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 	for index := range pending {
 		pending[index] = index
 	}
-	budgetDenied := make(map[int]bool)
-	partials := make(map[int]shardResult)
 	for wave := 0; len(pending) > 0 && len(healthy) > 0; wave++ {
 		waveItems := make([]Item, len(pending))
 		for position, index := range pending {
@@ -154,12 +146,6 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 				failed[result.source] = true
 				report.Removed[result.source] = result.failure
 				orphans = append(orphans, result.orphans...)
-				if result.failure == FailBudget || result.failure == FailCircuitOpen {
-					budgetDenied[result.orphans[0]] = true
-				}
-				if !result.partialFrom.IsZero() {
-					partials[result.partial.index] = result
-				}
 				r.logger().Warn("source pool removed a source for this pass", "pool", pool, "source", result.source, "class", result.failure, "items_moved", len(result.orphans))
 			}
 		}
@@ -190,23 +176,7 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		pending = orphans
 	}
 	for _, index := range pending {
-		key := items[index].Key()
-		report.Unserved = append(report.Unserved, key)
-		if budgetDenied[index] {
-			report.UnservedBudget = append(report.UnservedBudget, key)
-		}
-		if result, ok := partials[index]; ok {
-			for _, bar := range result.partial.bars {
-				if err := r.Sink.Write(ctx, bar); err != nil {
-					return report, err
-				}
-			}
-			report.Bars[result.source] += len(result.partial.bars)
-			if report.PartialFrom == nil {
-				report.PartialFrom = make(map[string]time.Time)
-			}
-			report.PartialFrom[key] = result.partialFrom
-		}
+		report.Unserved = append(report.Unserved, items[index].Key())
 	}
 	return report, nil
 }
@@ -249,18 +219,22 @@ func (r *Runner) admitted(pool Pool) []Source {
 func (r *Runner) work(ctx context.Context, source Source, items []Item, indexes []int) shardResult {
 	result := shardResult{source: source.Name()}
 	for position, index := range indexes {
-		var partialFrom time.Time
-		bars, failure, _ := fetchBudgeted(ctx, r.Limiter, source, items[index], r.slowAfter(), r.maxWait(), r.sleep(), &partialFrom)
+		bars, failure := r.fetch(ctx, source, items[index])
 		if failure != "" {
 			result.failure = failure
-			result.partial = delivery{index: index, source: source.Name(), bars: bars}
-			result.partialFrom = partialFrom
 			result.orphans = append([]int(nil), indexes[position:]...)
 			return result
 		}
 		result.delivered = append(result.delivered, delivery{index: index, source: source.Name(), bars: bars})
 	}
 	return result
+}
+
+// fetch performs one budgeted, time-bounded read and returns its bars or the
+// failure class. A late result after SlowAfter is discarded.
+func (r *Runner) fetch(ctx context.Context, source Source, item Item) ([]marketminute.Bar, string) {
+	bars, failure, _ := fetchBudgeted(ctx, r.Limiter, source, item, r.slowAfter(), r.maxWait(), r.sleep())
+	return bars, failure
 }
 
 // fetchBudgeted is the one read path every caller shares. It takes the first
@@ -273,7 +247,7 @@ func (r *Runner) work(ctx context.Context, source Source, items []Item, indexes 
 //
 // A caller cancellation is never recorded as a broker failure: the held slot
 // is released instead, so cancelled passes cannot open a healthy circuit.
-func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Source, item Item, slowAfter, maxWait time.Duration, sleep func(context.Context, time.Duration) error, partialFrom *time.Time) ([]marketminute.Bar, string, error) {
+func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Source, item Item, slowAfter, maxWait time.Duration, sleep func(context.Context, time.Duration) error) ([]marketminute.Bar, string, error) {
 	key, err := source.Key(item)
 	if err != nil {
 		return nil, FailError, err
@@ -305,21 +279,15 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 		return nil, FailError, ctx.Err()
 	}
 	handle.finish(response, false)
-	failure := failureOf(response.Err)
-	hasSuffix := partialFrom != nil && response.PartialFrom.After(item.From) && response.PartialFrom.Before(item.To)
-	if hasSuffix && errors.Is(response.Err, context.DeadlineExceeded) {
-		failure = FailSlow
-	}
-	partial := hasSuffix && (failure == FailBudget || failure == FailCircuitOpen || failure == FailSlow)
-	if response.Err != nil && !partial {
-		return nil, failure, response.Err
+	if response.Err != nil {
+		return nil, failureOf(response.Err), response.Err
 	}
 	if response.Incomplete {
 		return nil, FailIncomplete, ErrIncomplete
 	}
 	bars := make([]marketminute.Bar, 0, len(response.Bars))
 	for _, bar := range response.Bars {
-		if bar.Symbol != item.Symbol || bar.Venue != item.Venue || bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) || partial && bar.TimeUTC.Before(response.PartialFrom) {
+		if bar.Symbol != item.Symbol || bar.Venue != item.Venue || bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) {
 			return nil, FailWrongBars, ErrMalformed
 		}
 		if !item.Pool.AcceptsSegment(bar.SessionSegment) {
@@ -329,10 +297,6 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 		}
 		bar.Source = source.Name()
 		bars = append(bars, bar)
-	}
-	if partial {
-		*partialFrom = response.PartialFrom
-		return bars, failure, response.Err
 	}
 	return bars, "", nil
 }

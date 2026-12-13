@@ -60,7 +60,6 @@ type Service struct {
 	maxWait     time.Duration
 	fillTimeout time.Duration
 	fillSlots   chan struct{}
-	equitySlots chan struct{}
 	logger      *slog.Logger
 	group       ratebudget.Group
 	// onFillStart, when set (tests), runs as a request asks for a fill.
@@ -99,9 +98,6 @@ func New(cfg Config) (*Service, error) {
 		n = DefaultMaxConcurrentFills
 	}
 	s.fillSlots = make(chan struct{}, n)
-	// Detached equity budget waits can occupy at most n-1 slots when
-	// the total cap permits a reservation for other markets.
-	s.equitySlots = make(chan struct{}, max(1, n-1))
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
 	}
@@ -337,14 +333,6 @@ func (s *Service) startFill(adapter Adapter, series Series, span Range, missing 
 }
 
 func (s *Service) fill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) (result fillResult) {
-	if series.Market == "kr" || series.Market == "us" {
-		select {
-		case s.equitySlots <- struct{}{}:
-			defer func() { <-s.equitySlots }()
-		default:
-			return fillResult{busy: true}
-		}
-	}
 	select {
 	case s.fillSlots <- struct{}{}:
 		defer func() { <-s.fillSlots }()
@@ -359,8 +347,8 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), s.fillTimeout)
 	defer cancel()
-	// The caller stops waiting at waitBound. Fetchers with their own fill
-	// budget may continue waiting under the detached fill deadline.
+	// The leader's caller stops waiting at waitBound; a rate-limit cooldown
+	// past it is reported, not slept through.
 	ctx = WithWaitBound(ctx, waitBound)
 
 	fetched, err := adapter.Fetcher.Fetch(ctx, series, span)

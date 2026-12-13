@@ -36,7 +36,7 @@ func TestBinaryLinksNoOrderOrCredentialPackage(t *testing.T) {
 		linked[dependency] = true
 	}
 	if !linked["github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"] ||
-		!linked["github.com/mgh3326/fillwire/internal/sourcepool/kissource"] ||
+		!linked["github.com/mgh3326/fillwire/internal/dailycandle"] ||
 		!linked["github.com/mgh3326/fillwire/internal/chartapi/ussrc"] {
 		t.Fatal("the scan lacks the chart packages; the check would pass vacuously")
 	}

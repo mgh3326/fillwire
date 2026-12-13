@@ -155,9 +155,6 @@ func (i Item) Validate() error {
 // window, oldest first, each labelled with the bar START and the source.
 // StatusCode, RetryAfter and RateLimited feed ratebudget.Observe.
 type Result struct {
-	// PartialFrom marks a validated suffix ending at Item.To after a budget
-	// refusal or a page deadline. A successful fallback supersedes it.
-	PartialFrom time.Time
 	Bars        []marketminute.Bar
 	StatusCode  int
 	RetryAfter  time.Duration

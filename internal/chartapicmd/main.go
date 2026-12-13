@@ -247,7 +247,7 @@ func buildWithClock(ctx context.Context, o *serveOptions, getenv func(string) st
 	budget := &chartapi.Budget{Limiter: limiter}
 	binance := &binancesrc.Client{BaseURL: o.binanceBaseURL, HTTP: binancesrc.NewHTTPClient(), Budget: budget}
 	adapters := append(upbit.Adapters(), binance.Adapters()...)
-	equity, calendar, err := o.equityOptions.adapters(getenv, now, o.fillTimeout)
+	equity, err := o.equityOptions.adapters(getenv, now)
 	if err != nil {
 		return nil, nil, configf("%v", err)
 	}
@@ -289,7 +289,7 @@ func buildWithClock(ctx context.Context, o *serveOptions, getenv func(string) st
 		}
 		cfg.Store = pg
 		if mode == chartapi.WriteDB {
-			cfg.Writer = chartstore.DBWriter{PG: pg, Calendar: calendar}
+			cfg.Writer = chartstore.DBWriter{PG: pg}
 			cfg.Writes = dbWrites(o.writeMinutes)
 		}
 	}

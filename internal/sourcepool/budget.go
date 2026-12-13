@@ -41,13 +41,6 @@ type budget struct {
 }
 
 type budgetKey struct{}
-type budgetDeadlineKey struct{}
-
-// WithBudgetDeadline bounds rate-refusal waits, including the first slot of
-// each item. Successful reads keep their own context deadline.
-func WithBudgetDeadline(ctx context.Context, deadline time.Time) context.Context {
-	return context.WithValue(ctx, budgetDeadlineKey{}, deadline)
-}
 
 func withBudget(ctx context.Context, b *budget) context.Context {
 	return context.WithValue(ctx, budgetKey{}, b)
@@ -103,11 +96,7 @@ func ObserveRequest(ctx context.Context, result Result) {
 
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
-	deadline, bounded := ctx.Value(budgetDeadlineKey{}).(time.Time)
 	for {
-		if bounded && !time.Now().Before(deadline) {
-			return ErrBudgetWait
-		}
 		if b.before != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -132,7 +121,7 @@ func (b *budget) take(ctx context.Context) error {
 			wait = 100 * time.Millisecond
 		}
 		b.mu.Lock()
-		over := wait > b.maxWait-b.waited || bounded && !time.Now().Add(wait).Before(deadline)
+		over := wait > b.maxWait-b.waited
 		if !over {
 			b.waited += wait
 		}
@@ -148,19 +137,18 @@ func (b *budget) take(ctx context.Context) error {
 
 // finish settles the handle after Fetch: when the adapter observed nothing,
 // the final result is the outcome of its one request; a slot still held when
-// the caller cancelled or a local guard refused is released without recording
-// a broker outcome.
+// the caller cancelled is released, not blamed on the broker.
 func (b *budget) finish(result Result, cancelled bool) {
 	b.mu.Lock()
 	open, observed, unused := b.open, b.observed, b.prepaid
 	b.open, b.prepaid = false, false
 	b.mu.Unlock()
 	switch {
-	case cancelled || result.Local:
+	case cancelled:
 		if open || unused {
 			b.limiter.Release(b.key)
 		}
-	case observed == 0:
+	case observed == 0 && !result.Local:
 		b.limiter.Observe(b.key, ratebudget.Outcome{StatusCode: result.StatusCode, Err: result.Err, RetryAfter: result.RetryAfter, RateLimited: result.RateLimited})
 	}
 }
