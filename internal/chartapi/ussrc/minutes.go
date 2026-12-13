@@ -75,22 +75,6 @@ func (c *collector) Write(_ context.Context, bar marketminute.Bar) error {
 	return nil
 }
 
-// waitLimit is how long the pool may wait on a rate refusal: its own MaxWait,
-// cut to what is left of the request's wait bound. It is never zero (a zero
-// MaxWait would take the pool's 30 second default); a refusal longer than it is
-// reported at once, not slept through.
-func waitLimit(ctx context.Context, configured time.Duration) time.Duration {
-	if configured <= 0 {
-		configured = sourcepool.DefaultMaxWait
-	}
-	if deadline, ok := chartapi.WaitDeadline(ctx); ok {
-		if left := time.Until(deadline); left < configured {
-			configured = left
-		}
-	}
-	return max(configured, time.Millisecond)
-}
-
 // Fetch implements chartapi.Fetcher.
 func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range) (chartapi.Fetched, error) {
 	pool, ok := PoolOf(s.Venue)
@@ -119,7 +103,9 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 	sink := &collector{}
 	run := m.Runner
 	run.Sink = sink
-	run.MaxWait = waitLimit(ctx, run.MaxWait)
+	if deadline, ok := chartapi.FillBudgetDeadline(ctx); ok {
+		ctx = sourcepool.WithBudgetDeadline(ctx, deadline)
+	}
 	report, err := run.Run(ctx, pool, items)
 	sink.mu.Lock()
 	for _, bar := range sink.bars {

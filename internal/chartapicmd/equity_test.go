@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/chartstore"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
@@ -209,20 +210,26 @@ func TestServeEquityFlagsAndSharedKISBudget(t *testing.T) {
 
 func TestKISDatedContinuation(t *testing.T) {
 	for _, tc := range []struct {
-		name, pilot, wait, state string
-		calls                    int64
+		name, pilot, wait, fillTimeout, state string
+		calls                                 int64
 	}{
-		{"P2_next_page", "$1\r\n1\r\n", "3s", "ok", 2},
-		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "rate_limited", 1},
-		{"baseline_on_previous_page", "$-1\r\n", "3s", "ok", 2},
-		{"reset_before_baseline", "$-1\r\n", "3s", "ok", 2},
+		{"P2_next_page", "$1\r\n1\r\n", "3s", "4s", "ok", 2},
+		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "600ms", "rate_limited", 1},
+		{"baseline_on_previous_page", "$-1\r\n", "3s", "4s", "ok", 2},
+		{"reset_before_baseline", "$-1\r\n", "3s", "4s", "ok", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cal := filepath.Join(t.TempDir(), "sessions.json")
 			if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			o, err := parseServe([]string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal, "-max-wait", tc.wait}, io.Discard)
+			args := []string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal, "-max-wait", tc.wait, "-fill-timeout", tc.fillTimeout}
+			var shadowPath string
+			if tc.state == "rate_limited" {
+				shadowPath = filepath.Join(t.TempDir(), "shadow.jsonl")
+				args = append(args, "-write-mode", "shadow", "-shadow-out", shadowPath)
+			}
+			o, err := parseServe(args, io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -288,7 +295,10 @@ func TestKISDatedContinuation(t *testing.T) {
 			srv.Handler.ServeHTTP(rec, req)
 			var body struct {
 				Fill struct{ State string }
-				Bars []struct{ Status, Value string }
+				Bars []struct {
+					Status, Value   string
+					FirstReceivedAt string `json:"first_received_at"`
+				}
 			}
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 				t.Fatal(err)
@@ -306,8 +316,29 @@ func TestKISDatedContinuation(t *testing.T) {
 			if tc.state == "ok" && tc.name != "reset_before_baseline" && (body.Bars[0].Status != "confirmed" || body.Bars[0].Value != "4") {
 				t.Fatalf("preceding page baseline missing: %s", rec.Body)
 			}
-			if tc.state == "rate_limited" && body.Bars[wantBars-2].Status != "not_collected" {
-				t.Fatalf("unverified baseline should remain fillable: %s", rec.Body)
+			if shadowPath != "" {
+				if body.Bars[wantBars-2].Status != "not_collected" {
+					t.Fatalf("unverified baseline should remain fillable: %s", rec.Body)
+				}
+				f, err := os.Open(shadowPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				rows, err := chartstore.ReadShadow(f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var receipts []string
+				for _, row := range rows {
+					if row.Time != "" {
+						receipts = append(receipts, row.FirstReceivedAt)
+					}
+				}
+				receipt := body.Bars[wantBars-1].FirstReceivedAt
+				if len(receipts) != 1 || receipt == "" || receipts[0] != receipt {
+					t.Fatalf("shadow receipts = %v, want the validated page receipt %q", receipts, receipt)
+				}
 			}
 		})
 	}
@@ -362,7 +393,7 @@ func TestEquityKeepsBudgetStateWhenFallbackFails(t *testing.T) {
 			}
 			entries := []sourcepool.GateEntry{{Source: fallback.name, Pool: tc.pool, State: sourcepool.GatePassed, Report: path}}
 			o := equityOptions{kr: tc.pool.Market() == "kr", us: tc.pool.Market() == "us"}
-			adapters, err := o.equityAdapters(calendar, kis, nil, now, entries, []sourcepool.Source{fallback})
+			adapters, err := o.equityAdapters(calendar, kis, nil, now, entries, []sourcepool.Source{fallback}, chartapi.DefaultFillTimeout)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -400,7 +431,8 @@ func TestKISContinuationReservesTimeForPilotLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(1500 * time.Millisecond)
-		ctx := chartapi.WithWaitBound(t.Context(), deadline)
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		defer cancel()
 		if err := budget.admit(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -411,22 +443,35 @@ func TestKISContinuationReservesTimeForPilotLookup(t *testing.T) {
 	})
 }
 
-func TestKRPoolCooldownPastResponseBound(t *testing.T) {
+func TestEquitySlowPoolSlotTimesOutHTTPAndResumesFill(t *testing.T) {
+	t.Run("KR", func(t *testing.T) {
+		testEquitySlowPoolSlot(t, "-enable-kr", krBars, "005930", "000660")
+	})
+	t.Run("US", func(t *testing.T) {
+		testEquitySlowPoolSlot(t, "-enable-us", usBars, "AAPL", "MSFT")
+	})
+}
+
+func testEquitySlowPoolSlot(t *testing.T, flag, path, first, second string) {
+	t.Helper()
 	cal := filepath.Join(t.TempDir(), "sessions.json")
 	if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	o, err := parseServe([]string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal,
-		"-max-wait", "200ms", "-fill-timeout", "300ms"}, io.Discard)
+	o, err := parseServe([]string{"-enabled", "-no-db", flag, "-equity-calendar", cal,
+		"-max-wait", "200ms", "-fill-timeout", "1800ms"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var calls atomic.Int64
+	resumed := make(chan struct{})
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"10"}},
+		if calls.Add(1) == 2 {
+			close(resumed)
+		}
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"1"}},
 			Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})
 	now := func() time.Time { return time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC) }
@@ -450,8 +495,14 @@ func TestKRPoolCooldownPastResponseBound(t *testing.T) {
 		}
 		return body.Fill.State
 	}
-	request(krBars)
-	if got := request(strings.Replace(krBars, "005930", "000660", 1)); got != "rate_limited" || calls.Load() != 1 {
-		t.Fatalf("second cache miss: state=%s, broker calls=%d; want rate_limited and one total broker call", got, calls.Load())
+	request(path)
+	start := time.Now()
+	if got := request(strings.Replace(path, first, second, 1)); got != "timeout" || calls.Load() != 1 || time.Since(start) > 450*time.Millisecond {
+		t.Fatalf("second cache miss: state=%s, broker calls=%d, elapsed=%s; want timeout at the HTTP bound", got, calls.Load(), time.Since(start))
+	}
+	select {
+	case <-resumed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("background fill did not acquire the slot when it became available")
 	}
 }

@@ -50,7 +50,7 @@ func (p PoolRunner) ReadMinutes(ctx context.Context, pool sourcepool.Pool, items
 	sink := &collector{}
 	run := *p.Runner
 	run.Sink = sink
-	if deadline, ok := chartapi.WaitDeadline(ctx); ok {
+	if deadline, ok := chartapi.FillBudgetDeadline(ctx); ok {
 		ctx = sourcepool.WithBudgetDeadline(ctx, deadline)
 	}
 	report, err := run.Run(ctx, pool, items)

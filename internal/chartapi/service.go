@@ -347,8 +347,8 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), s.fillTimeout)
 	defer cancel()
-	// The leader's caller stops waiting at waitBound; a rate-limit cooldown
-	// past it is reported, not slept through.
+	// The caller stops waiting at waitBound. Fetchers with their own fill
+	// budget may continue waiting under the detached fill deadline.
 	ctx = WithWaitBound(ctx, waitBound)
 
 	fetched, err := adapter.Fetcher.Fetch(ctx, series, span)

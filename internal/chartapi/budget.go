@@ -27,10 +27,15 @@ func WithWaitBound(ctx context.Context, bound time.Time) context.Context {
 	return context.WithValue(ctx, waitBoundKey{}, bound)
 }
 
-// WaitDeadline is the earlier of ctx's deadline and its wait bound. A Fetcher
-// that waits on a budget of its own (the US source pool) takes its wait limit
-// from it.
-func WaitDeadline(ctx context.Context) (time.Time, bool) { return waitDeadline(ctx) }
+// FillBudgetDeadline bounds background equity budget waits independently of
+// the HTTP wait. Leave time for the fill to hand off validated bars to its writer.
+func FillBudgetDeadline(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return time.Time{}, false
+	}
+	return deadline.Add(-25 * time.Millisecond), true
+}
 
 // waitDeadline is the earlier of ctx's deadline and its wait bound.
 func waitDeadline(ctx context.Context) (time.Time, bool) {

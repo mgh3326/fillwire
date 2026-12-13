@@ -29,10 +29,9 @@ import (
 )
 
 const (
-	pilotKey                    = "kis:p2:active"
-	pilotInterval               = 1100 * time.Millisecond
-	pilotLookupTimeout          = 250 * time.Millisecond
-	continuationResponseReserve = 25 * time.Millisecond
+	pilotKey           = "kis:p2:active"
+	pilotInterval      = 1100 * time.Millisecond
+	pilotLookupTimeout = 250 * time.Millisecond
 )
 
 type equityOptions struct {
@@ -54,7 +53,7 @@ func (o *equityOptions) flags(fs *flag.FlagSet) {
 	fs.StringVar(&o.kbClass, "kb-class", "", "KB KRX market class (kospi or kosdaq)")
 }
 
-func (o equityOptions) adapters(getenv func(string) string, now func() time.Time) ([]chartapi.Adapter, *marketminute.Calendar, error) {
+func (o equityOptions) adapters(getenv func(string) string, now func() time.Time, fillTimeout time.Duration) ([]chartapi.Adapter, *marketminute.Calendar, error) {
 	if !o.kr && !o.us {
 		return nil, nil, nil
 	}
@@ -95,7 +94,7 @@ func (o equityOptions) adapters(getenv func(string) string, now func() time.Time
 		Source:  &kissource.Source{Reader: minutes, Calendar: calendar, Clock: now},
 		minutes: minutes, continuation: budget.admitContinuation,
 	}
-	adapters, err := o.equityAdapters(calendar, kis, daily, now, entries, candidates)
+	adapters, err := o.equityAdapters(calendar, kis, daily, now, entries, candidates, fillTimeout)
 	return adapters, calendar, err
 }
 
@@ -122,7 +121,7 @@ type equityDailyReader interface {
 	ussrc.DailyReader
 }
 
-func (o equityOptions) equityAdapters(calendar *marketminute.Calendar, kis sourcepool.Source, daily equityDailyReader, now func() time.Time, entries []sourcepool.GateEntry, candidates []sourcepool.Source) ([]chartapi.Adapter, error) {
+func (o equityOptions) equityAdapters(calendar *marketminute.Calendar, kis sourcepool.Source, daily equityDailyReader, now func() time.Time, entries []sourcepool.GateEntry, candidates []sourcepool.Source, fillTimeout time.Duration) ([]chartapi.Adapter, error) {
 	sources := append([]sourcepool.Source{kis}, candidates...)
 	gate, err := sourcepool.NewGate(entries, sources, nil)
 	if err != nil {
@@ -132,7 +131,7 @@ func (o equityOptions) equityAdapters(calendar *marketminute.Calendar, kis sourc
 	if err != nil {
 		return nil, err
 	}
-	runner := sourcepool.Runner{Sources: sources, Gate: gate, Limiter: limiter}
+	runner := sourcepool.Runner{Sources: sources, Gate: gate, Limiter: limiter, MaxWait: fillTimeout, SlowAfter: fillTimeout}
 	var adapters []chartapi.Adapter
 	if o.kr {
 		kr := &krsrc.Client{Calendar: calendar, Minutes: krsrc.PoolRunner{Runner: &runner, ReportRateLimit: true}, Daily: daily, Now: now}
@@ -285,12 +284,12 @@ func (b *kisBudget) admit(ctx context.Context) error {
 }
 
 // First requests refuse immediately. An in-progress dated walk can wait
-// for its next page within the caller's response bound.
+// for its next page within the background fill deadline.
 func (b *kisBudget) admitContinuation(ctx context.Context) error {
-	bound, bounded := chartapi.WaitDeadline(ctx)
+	bound, bounded := chartapi.FillBudgetDeadline(ctx)
 	if bounded {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, bound.Add(-continuationResponseReserve))
+		ctx, cancel = context.WithDeadline(ctx, bound)
 		defer cancel()
 	}
 	var lastRefusal kisBudgetRefusal
@@ -304,7 +303,7 @@ func (b *kisBudget) admitContinuation(ctx context.Context) error {
 			return err
 		}
 		lastRefusal = refusal
-		if bounded && time.Until(bound) <= refusal.after+pilotLookupTimeout+continuationResponseReserve {
+		if bounded && time.Until(bound) <= refusal.after+pilotLookupTimeout {
 			return err
 		}
 		timer := time.NewTimer(refusal.after)
