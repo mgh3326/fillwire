@@ -214,6 +214,7 @@ func TestKISDatedContinuation(t *testing.T) {
 		calls                                 int64
 	}{
 		{"P2_next_page", "$1\r\n1\r\n", "3s", "4s", "ok", 2},
+		{"slow_page_keeps_validated_suffix", "$1\r\n1\r\n", "1800ms", "1800ms", "partial", 2},
 		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "600ms", "rate_limited", 1},
 		{"baseline_on_previous_page", "$-1\r\n", "3s", "4s", "ok", 2},
 		{"reset_before_baseline", "$-1\r\n", "3s", "4s", "ok", 2},
@@ -225,7 +226,7 @@ func TestKISDatedContinuation(t *testing.T) {
 			}
 			args := []string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal, "-max-wait", tc.wait, "-fill-timeout", tc.fillTimeout}
 			var shadowPath string
-			if tc.state == "rate_limited" {
+			if tc.state == "rate_limited" || tc.state == "partial" {
 				shadowPath = filepath.Join(t.TempDir(), "shadow.jsonl")
 				args = append(args, "-write-mode", "shadow", "-shadow-out", shadowPath)
 			}
@@ -248,6 +249,10 @@ func TestKISDatedContinuation(t *testing.T) {
 					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090300","stck_oprc":"4","stck_hgpr":"4","stck_lwpr":"4","stck_prpr":"4","cntg_vol":"1","acml_tr_pbmn":"13"},
      {"stck_bsop_date":"20261210","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"}`
 				case "090100":
+					if tc.name == "slow_page_keeps_validated_suffix" {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
 					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090100","stck_oprc":"2","stck_hgpr":"2","stck_lwpr":"2","stck_prpr":"2","cntg_vol":"1","acml_tr_pbmn":"5"},
      {"stck_bsop_date":"20261210","stck_cntg_hour":"090000","stck_oprc":"1","stck_hgpr":"1","stck_lwpr":"1","stck_prpr":"1","cntg_vol":"1","acml_tr_pbmn":"1"}`
 				case "090200":
@@ -281,7 +286,7 @@ func TestKISDatedContinuation(t *testing.T) {
 			case "P2_next_page":
 				wantBars = 3
 				path = strings.Replace(path, "00:03:00Z", "00:04:00Z", 1)
-			case "deadline_keeps_validated_suffix":
+			case "deadline_keeps_validated_suffix", "slow_page_keeps_validated_suffix":
 				wantBars = 4
 				path = strings.Replace(path, "00:03:00Z", "00:05:00Z", 1)
 			case "reset_before_baseline":
@@ -336,7 +341,9 @@ func TestKISDatedContinuation(t *testing.T) {
 					}
 				}
 				receipt := body.Bars[wantBars-1].FirstReceivedAt
-				if len(receipts) != 1 || receipt == "" || receipts[0] != receipt {
+				received, parseErr := time.Parse(time.RFC3339Nano, receipt)
+				if len(receipts) != 1 || parseErr != nil || receipts[0] != receipt ||
+					(tc.name == "slow_page_keeps_validated_suffix" && !received.Before(base.Add(pilotInterval))) {
 					t.Fatalf("shadow receipts = %v, want the validated page receipt %q", receipts, receipt)
 				}
 			}
@@ -505,4 +512,49 @@ func testEquitySlowPoolSlot(t *testing.T, flag, path, first, second string) {
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("background fill did not acquire the slot when it became available")
 	}
+}
+
+func TestKISDailyRetryAfterClosesAdmission(t *testing.T) {
+	cal := filepath.Join(t.TempDir(), "sessions.json")
+	if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := parseServe([]string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal,
+		"-kis-rate", "100", "-kis-burst", "20"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"10"}},
+			Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	var offset atomic.Int64
+	base := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	srv, cleanup, err := buildWithClock(t.Context(), o, env(map[string]string{
+		defaultTokenEnv: token, "KIS_APP_KEY": "fixture-key", "KIS_APP_SECRET": "fixture-secret",
+		"BACKFILL_TOKEN_REDIS_URL": equityRedis(t, "$-1\r\n"),
+	}), slog.New(slog.DiscardHandler), func() time.Time { return base.Add(time.Duration(offset.Load())) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	request := func(symbol string, wantCalls int64) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, strings.Replace(krDailyBars, "005930", symbol, 1), nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"state":"rate_limited"`) || calls.Load() != wantCalls {
+			t.Fatalf("symbol=%s calls=%d, want %d, HTTP %d: %s", symbol, calls.Load(), wantCalls, rec.Code, rec.Body)
+		}
+	}
+	request("005930", 1)
+	offset.Store(int64(10*time.Second - time.Millisecond))
+	request("000660", 1)
+	offset.Store(int64(10 * time.Second))
+	request("000660", 2)
 }

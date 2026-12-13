@@ -8,18 +8,20 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 // KIS daily transactions, as auto_trader's constants name them.
 const (
-	KISLiveHost      = "https://openapi.koreainvestment.com:9443"
-	kisDomesticPath  = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
-	kisDomesticTR    = "FHKST03010100"
-	kisOverseasPath  = "/uapi/overseas-price/v1/quotations/dailyprice"
-	kisOverseasTR    = "HHDFS76240000"
-	kisRateLimitCode = "EGW00201"
-	kisPerCallDays   = 150
-	kisUSMaxPages    = 20
+	KISLiveHost          = "https://openapi.koreainvestment.com:9443"
+	KISDomesticDailyPath = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
+	kisDomesticTR        = "FHKST03010100"
+	KISOverseasDailyPath = "/uapi/overseas-price/v1/quotations/dailyprice"
+	kisOverseasTR        = "HHDFS76240000"
+	kisRateLimitCode     = "EGW00201"
+	kisPerCallDays       = 150
+	kisUSMaxPages        = 20
 )
 
 var (
@@ -44,7 +46,9 @@ type KISClient struct {
 	// Limiter is the process-wide KIS request budget, taken per request.
 	Limiter *Limiter
 	// Admit takes a shared slot after credentials are ready, for each page or retry.
-	Admit func(context.Context) error
+	Admit func(context.Context, string) error
+	// Observe reports the outcome of a request admitted for the given path.
+	Observe func(string, ratebudget.Outcome)
 }
 
 func (c *KISClient) host() string {
@@ -77,7 +81,7 @@ func (c *KISClient) KRDaily(ctx context.Context, target Target, n int, runDate t
 		query.Set("FID_ORG_ADJ_PRC", "0")
 		query.Set("FID_INPUT_DATE_1", start.Format("20060102"))
 		query.Set("FID_INPUT_DATE_2", end.Format("20060102"))
-		chunk, err := c.get(ctx, kisDomesticPath, kisDomesticTR, query)
+		chunk, err := c.get(ctx, KISDomesticDailyPath, kisDomesticTR, query)
 		if err != nil {
 			return nil, err
 		}
@@ -142,7 +146,7 @@ func (c *KISClient) USDaily(ctx context.Context, target Target, n int) ([]Bar, e
 		query.Set("GUBN", "0")
 		query.Set("BYMD", bymd)
 		query.Set("MODP", "1")
-		chunk, err := c.get(ctx, kisOverseasPath, kisOverseasTR, query)
+		chunk, err := c.get(ctx, KISOverseasDailyPath, kisOverseasTR, query)
 		if err != nil {
 			return nil, err
 		}
@@ -223,7 +227,7 @@ func (c *KISClient) sleep(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (c *KISClient) getOnce(ctx context.Context, path, tr string, query url.Values) ([]map[string]any, string, error) {
+func (c *KISClient) getOnce(ctx context.Context, path, tr string, query url.Values) (_ []map[string]any, _ string, resultErr error) {
 	if err := c.Limiter.Wait(ctx); err != nil {
 		return nil, "", err
 	}
@@ -245,11 +249,20 @@ func (c *KISClient) getOnce(ctx context.Context, path, tr string, query url.Valu
 	header.Set("tr_id", tr)
 	header.Set("custtype", "P")
 	if c.Admit != nil {
-		if err := c.Admit(ctx); err != nil {
+		if err := c.Admit(ctx, path); err != nil {
 			return nil, token, err
 		}
 	}
-	body, _, err := getJSON(ctx, c.HTTP, c.host()+path+"?"+query.Encode(), header)
+	body, status, retryAfter, err := getJSONRetry(ctx, c.HTTP, c.host()+path+"?"+query.Encode(), header)
+	if c.Observe != nil {
+		defer func() {
+			outcome := ratebudget.Outcome{StatusCode: status, RetryAfter: retryAfter, RateLimited: errors.Is(resultErr, ErrRateLimited)}
+			if status == 0 && ctx.Err() == nil {
+				outcome.Err = err
+			}
+			c.Observe(path, outcome)
+		}()
+	}
 	var envelope struct {
 		RTCD    string `json:"rt_cd"`
 		MsgCD   string `json:"msg_cd"`

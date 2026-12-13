@@ -306,8 +306,11 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 	}
 	handle.finish(response, false)
 	failure := failureOf(response.Err)
-	partial := partialFrom != nil && (failure == FailBudget || failure == FailCircuitOpen) &&
-		response.PartialFrom.After(item.From) && response.PartialFrom.Before(item.To)
+	hasSuffix := partialFrom != nil && response.PartialFrom.After(item.From) && response.PartialFrom.Before(item.To)
+	if hasSuffix && errors.Is(response.Err, context.DeadlineExceeded) {
+		failure = FailSlow
+	}
+	partial := hasSuffix && (failure == FailBudget || failure == FailCircuitOpen || failure == FailSlow)
 	if response.Err != nil && !partial {
 		return nil, failure, response.Err
 	}

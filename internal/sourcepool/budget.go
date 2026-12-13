@@ -105,6 +105,9 @@ func ObserveRequest(ctx context.Context, result Result) {
 func (b *budget) take(ctx context.Context) error {
 	deadline, bounded := ctx.Value(budgetDeadlineKey{}).(time.Time)
 	for {
+		if bounded && !time.Now().Before(deadline) {
+			return ErrBudgetWait
+		}
 		if b.before != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -139,9 +142,6 @@ func (b *budget) take(ctx context.Context) error {
 		}
 		if err := b.sleep(ctx, wait); err != nil {
 			return err
-		}
-		if bounded && !time.Now().Before(deadline) {
-			return ErrBudgetWait
 		}
 	}
 }

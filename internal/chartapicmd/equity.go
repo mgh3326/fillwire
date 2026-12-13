@@ -85,7 +85,8 @@ func (o equityOptions) adapters(getenv func(string) string, now func() time.Time
 		return nil, nil, err
 	}
 	minutes := &marketminute.Client{Token: token.Token, AppKey: appKey, AppSecret: appSecret, Admit: budget.admit, Now: now}
-	daily := &dailycandle.KISClient{Token: token.Token, AppKey: appKey, AppSecret: appSecret, Admit: budget.admit}
+	daily := &dailycandle.KISClient{Token: token.Token, AppKey: appKey, AppSecret: appSecret,
+		Admit: budget.admitDaily, Observe: budget.observeDaily}
 	entries, candidates, err := o.candidates(calendar, redis, now, getenv)
 	if err != nil {
 		return nil, nil, err
@@ -106,6 +107,11 @@ type equityKIS struct {
 
 func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
 	if item.Pool.Market() == "kr" {
+		if deadline, ok := chartapi.FillBudgetDeadline(ctx); ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock, func(ctx context.Context, continuation bool) error {
 			if continuation {
 				return s.continuation(ctx)
@@ -242,7 +248,11 @@ func newKISBudget(redis kismockread.RedisGetter, now func() time.Time, rate floa
 		Clock: budgetClock(now), ResearchShare: 1,
 		Providers: []ratebudget.Provider{{
 			Name: kisRequestKey.Provider, AccountRef: kisRequestKey.AccountRef, Limit: limit,
-			Endpoints: []ratebudget.Endpoint{{Name: kisRequestKey.Endpoint, Limit: limit}},
+			Endpoints: []ratebudget.Endpoint{
+				{Name: kisRequestKey.Endpoint, Limit: limit},
+				{Name: kisDailyKey(dailycandle.KISDomesticDailyPath).Endpoint, Limit: limit},
+				{Name: kisDailyKey(dailycandle.KISOverseasDailyPath).Endpoint, Limit: limit},
+			},
 		}},
 	})
 	if err != nil {
@@ -259,7 +269,25 @@ func (kisBudgetRefusal) Error() string     { return sourcepool.ErrBudgetWait.Err
 func (kisBudgetRefusal) Unwrap() error     { return sourcepool.ErrBudgetWait }
 func (kisBudgetRefusal) RateLimited() bool { return true }
 
+func kisDailyKey(path string) ratebudget.Key {
+	key := kisRequestKey
+	key.Endpoint = "KIS|" + path
+	return key
+}
+
+func (b *kisBudget) observeDaily(path string, outcome ratebudget.Outcome) {
+	b.limiter.Observe(kisDailyKey(path), outcome)
+}
+
+func (b *kisBudget) admitDaily(ctx context.Context, path string) error {
+	return b.admitRequest(ctx, kisDailyKey(path))
+}
+
 func (b *kisBudget) admit(ctx context.Context) error {
+	return b.admitRequest(ctx, kisRequestKey)
+}
+
+func (b *kisBudget) admitRequest(ctx context.Context, key ratebudget.Key) error {
 	lookupCtx, cancel := context.WithTimeout(ctx, pilotLookupTimeout)
 	_, active, err := b.redis.Get(lookupCtx, pilotKey)
 	cancel()
@@ -272,7 +300,7 @@ func (b *kisBudget) admit(ctx context.Context) error {
 	if (active || err != nil) && !b.last.IsZero() && now.Sub(b.last) < pilotInterval {
 		return kisBudgetRefusal{after: pilotInterval - now.Sub(b.last)}
 	}
-	if err := b.limiter.Acquire(kisRequestKey); err != nil {
+	if err := b.limiter.Acquire(key); err != nil {
 		var refusal *ratebudget.Refusal
 		if errors.As(err, &refusal) {
 			return kisBudgetRefusal{after: refusal.RetryAfter}
@@ -286,23 +314,13 @@ func (b *kisBudget) admit(ctx context.Context) error {
 // First requests refuse immediately. An in-progress dated walk can wait
 // for its next page within the background fill deadline.
 func (b *kisBudget) admitContinuation(ctx context.Context) error {
-	bound, bounded := chartapi.FillBudgetDeadline(ctx)
-	if bounded {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, bound)
-		defer cancel()
-	}
-	var lastRefusal kisBudgetRefusal
+	bound, bounded := ctx.Deadline()
 	for {
 		err := b.admit(ctx)
-		if bounded && errors.Is(err, context.DeadlineExceeded) {
-			return lastRefusal
-		}
 		var refusal kisBudgetRefusal
 		if !errors.As(err, &refusal) || refusal.after <= 0 {
 			return err
 		}
-		lastRefusal = refusal
 		if bounded && time.Until(bound) <= refusal.after+pilotLookupTimeout {
 			return err
 		}

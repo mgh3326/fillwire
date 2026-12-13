@@ -58,7 +58,7 @@ func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calen
 	}
 	var partialFrom time.Time
 	history := walkKIS(ctx, client, cal, item, observed, cursor, item.From, admit, now)
-	if isBudgetRefusal(history.Err) && history.provenFrom.After(item.From) && history.provenFrom.Before(item.To) {
+	if history.provenFrom.After(item.From) && history.provenFrom.Before(item.To) {
 		partialFrom = history.provenFrom
 	}
 	if history.Err != nil && partialFrom.IsZero() {
@@ -106,6 +106,9 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 			receivedAt = receiptClock().UTC()
 		}
 		if refusal != nil {
+			if admit != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				refusal = sourcepool.ErrBudgetWait
+			}
 			h.Err, h.End = refusal, "request_blocked"
 			if admit == nil || h.Pages == 0 || !isBudgetRefusal(refusal) {
 				return h
@@ -119,6 +122,10 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 				Local: class == "token_unavailable" || class == "credential_host" || ctx.Err() != nil})
 		}
 		if response.Err != nil {
+			if admit != nil && h.Pages > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				h.End, h.Err = "request_timeout", context.DeadlineExceeded
+				break
+			}
 			h.End, h.Err = "request_failed", errors.New(class)
 			return h
 		}
@@ -197,7 +204,7 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 		return h
 	}
 	rows := frameRows(frames)
-	if isBudgetRefusal(h.Err) {
+	if isBudgetRefusal(h.Err) || h.End == "request_timeout" {
 		h.provenFrom = marketminute.KRValueProvenFrom(rows, item.Venue)
 	}
 	result := marketminute.BarsFromFrame(rows, "kr", item.Symbol, item.Venue, observed, cal)

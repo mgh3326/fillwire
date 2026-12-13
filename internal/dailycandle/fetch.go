@@ -125,13 +125,17 @@ func getJSONRetry(ctx context.Context, client *http.Client, target string, heade
 		return nil, 0, 0, ErrRefused
 	}
 	defer response.Body.Close()
+	var retryAfter time.Duration
+	if response.StatusCode == http.StatusTooManyRequests {
+		retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
+	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
-		return nil, response.StatusCode, 0, ErrMalformed
+		return nil, response.StatusCode, retryAfter, ErrMalformed
 	}
 	switch {
 	case response.StatusCode == http.StatusTooManyRequests:
-		return body, response.StatusCode, parseRetryAfter(response.Header.Get("Retry-After"), time.Now()), ErrRateLimited
+		return body, response.StatusCode, retryAfter, ErrRateLimited
 	case response.StatusCode < 200 || response.StatusCode > 299:
 		return body, response.StatusCode, 0, ErrRefused
 	}
