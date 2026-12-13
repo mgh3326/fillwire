@@ -1225,6 +1225,31 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 
 KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_time_dailychartprice/inquire_time_dailychartprice.py)을 따릅니다.
 
+### Upbit 원화 마켓 분봉 (`--market crypto`)
+
+Upbit 공개 REST `GET /v1/candles/minutes/1` 만 사용합니다. 자격증명·토큰·`--calendar` 가 필요 없으므로 연구 DB 가 있는 데스크톱에서 바로 실행합니다. 대상 테이블 `crypto_minute_bars` 는 barlab 의 `db/migrations` 로 만들고, `run` 에는 `RESEARCH_PG_DSN` 만 설정합니다(`probe` 는 DB 도 필요 없습니다).
+
+```sh
+go build -o /tmp/minute-backfill ./cmd/minute-backfill
+# 깊이 확인: 가장 오래 적재하려는 날짜를 --days 에 넣습니다.
+/tmp/minute-backfill probe --market crypto --symbols KRW-BTC --days 2018-01-02,2021-01-02
+# 종목을 지정해 적재
+/tmp/minute-backfill run --market crypto --symbols KRW-BTC,KRW-ETH \
+  --from 2021-01-02 --to 2026-12-12 --verified UPBIT:UPBIT:2021-01-02=<근거-ID>
+# 지금의 24시간 거래대금 상위 N 개 원화 마켓을 적재
+/tmp/minute-backfill run --market crypto --top 50 \
+  --from 2025-12-01 --to 2026-12-12 --verified UPBIT:UPBIT:2021-01-02=<근거-ID>
+```
+
+- 작업 단위는 종목 × **UTC 날짜**입니다. `to` 커서를 뒤로 옮기며 한 번에 200개씩 읽고, 날짜 시작에 닿으면 멈춥니다. 마감된 날짜만 저장하므로 `--to` 는 어제(UTC)까지 지정하세요. 끝나지 않은 날짜는 `day_not_closed` 오류로 남고 다음 실행에서 다시 시도합니다.
+- 거래가 없던 분은 Upbit 가 봉을 보내지 않으며, 만들어 넣지 않습니다. 저장 값은 `venue=UPBIT`, `market=KRW`, `source=UPBIT_REST`, `trade_count` NULL 이고 가격·거래량은 응답의 십진수 문자열 그대로입니다. 키가 겹치는 행은 `ON CONFLICT DO NOTHING` 으로 보존합니다.
+- `backfill_manifest` 는 KR 과 같은 형식이며 `source=UPBIT`, `tr_id=candles/minutes/1` 입니다. 같은 명령을 다시 실행하면 `ok`·`empty` 작업을 건너뛰고 `error` 작업을 다시 시도합니다. 네트워크가 끊기면 그 뒤 작업이 연달아 `error` 가 될 수 있으니 복구한 뒤 다시 실행하세요.
+- probe 의 `rows` 는 요청일 안의 봉 수, `oldest_date_returned` 는 응답에서 본 가장 오래된 날짜입니다. `status=empty` 에 날짜가 비어 있으면 그날 이전의 봉이 없다는 뜻입니다. 확인한 가장 오래된 **요청일**을 `--verified UPBIT:UPBIT:<날짜>=<근거-ID>` 에 넣으세요. 그보다 앞선 날짜는 `no_admitted_source` 로 남습니다.
+- `--top` 은 실행 시점의 원화 마켓 목록과 24시간 거래대금으로 고릅니다(상장폐지 종목은 없습니다). 고른 목록을 stderr 에 출력하므로, 같은 종목으로 이어 받으려면 그 목록을 `--symbols` 에 넣으세요. N 이 마켓 수보다 크면 전체입니다.
+- 요청은 기본 8회/s, `--upbit-rate` 상한은 10회/s 입니다. 429 는 `Retry-After` 와 `Remaining-Req` 를 따라 물러나며 다시 시도하고(한 페이지 6회), 418(일시 차단)은 1분 이상 쉽니다.
+- Upbit 한도는 IP 단위이므로 **IP 마다 한 프로세스만** 실행하세요. 같은 IP 의 다른 캔들 조회(`fillwire upbit-minute`, chart API, auto_trader 수집기)도 같은 10회/s 를 나눠 씁니다. 함께 돌면 `--upbit-rate` 를 낮추세요.
+- 거래가 촘촘한 종목은 하루에 8회를 요청합니다. 8회/s 기준으로 1종목 × 1년(2,920회)은 약 6분, 100종목 × 1년은 약 10시간입니다. 워커는 하나라 응답이 125ms 보다 느리면 그만큼 더 걸립니다.
+
 ### 연구 DB 적재 토큰
 
 키움·NH·KB 는 소스마다 다음 순서로 토큰 하나를 고릅니다.
