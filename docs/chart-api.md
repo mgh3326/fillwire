@@ -6,8 +6,8 @@ REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응
 않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
 
 어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·일봉(hk 8838)
-입니다. KIS KR(hk 7492)·KIS US(hk 7493)·일봉 writer(hk 7495)는 같은 `chartapi.Adapter`
-(Schedule + Fetcher)로 붙습니다.
+입니다. KR 주식 1분봉·일봉(hk 8840, `internal/chartapi/krsrc`)도 같은 `chartapi.Adapter`
+(Schedule + Fetcher)입니다. KIS US(hk 7493)는 같은 방식으로 붙습니다.
 
 ## 실행
 
@@ -130,6 +130,41 @@ hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader
   알립니다. 봉 자체는 그대로 응답합니다. auto_trader 가 종목 행을 만들면 다음 요청부터 저장됩니다.
 - Upbit 1m 의 Python 체크포인트 문제는 Binance 에 없어 write 모드에서 바로 씁니다(`-write-minutes` 불필요).
 
+### KR 주식 (hk 8840)
+
+`market=kr&venue=KRX|NTX&symbol=005930`, 1m 은 KRX·NTX(NXT 의 DB 표기), 1d 는 KRX. 한 시리즈는 한
+venue 하나이고 `internal/chartapi/krsrc` 어댑터는 다른 venue·시장·간격을 받지 않습니다(NXT 봉이
+KRX 시리즈에, KRX 봉이 NXT 시리즈에 섞이지 않음). 코드는 6자리 영숫자 대문자.
+
+- **1m 출처**: `internal/sourcepool` 의 풀(KRX 정규 `krx_regular`, NXT `nxt`) 하나만 읽습니다. KIS 가
+  기준이고, 다른 출처(Kiwoom·NH·KB·Toss)는 equivalence 게이트가 그 풀에 `passed` 로 승인한 것만 씁니다.
+  요청 한도는 fillwire 만 정합니다: 출처 예산이 모자라면 기다리거나(`MaxWait`) 그 출처의 남은 몫을 다른
+  승인 출처로 옮기고, 아무 출처도 못 읽은 날은 `not_collected` 로 남깁니다(같은 요청 안에서 다시 돌지
+  않음). 시간대별 감속과 auto_trader P2 pacing 플래그는 없습니다. 1d 는 기존 일봉 출처(KIS
+  FHKST03010100, `dailycandle`)입니다.
+- **기대 봉(세션)**: 세션 달력에 든 분만 슬롯입니다. KRX 는 정규장(달력의 정규 시작·끝: 새해 첫 거래일
+  10:00 시작, `kr_sessions` 덮어쓰기 반영), NXT 는 08:00–08:50·09:00–15:20·15:40–20:00(`NXT_PRE`·
+  `NXT_OVERLAP`·`NXT_POST`). 세션 밖 분(08:50–09:00, 15:20–15:40, 장 마감 뒤, 휴장일, 주말)
+  은 응답에 나오지 않으므로 `not_collected` 가 아닙니다. KRX 시간외(`KRX_AFTER`)는 풀이 없어 기대하지
+  않습니다. 1d 는 거래일마다 한 봉이고 KST 날짜가 지나야 확정입니다.
+- **무체결 분**: KIS 등 출처가 무체결 분을 생략한다는 문서 규칙이 없으므로, 확정 시각이 지났는데 어느
+  출처도 주지 않은 분은 `not_collected` 입니다(`no_trade` 로 답하거나 봉을 만들어 내지 않음).
+- **저장(쓰기 계약, auto_trader hk 8715)**: 확정(시작 + 70초)된 봉만 `public.kr_candles_1m`(1d 는
+  `public.kr_candles_1d`)에 `INSERT ... ON CONFLICT (time, symbol, venue) DO NOTHING` 으로 씁니다.
+  진행 중 봉은 응답만 하고 쓰지 않습니다. `source` 는 봉을 읽은 출처 이름(테이블 CHECK 어휘: `KIWOOM`·
+  `KIS`·`TOSS`·`UNKNOWN`)이고, 어휘 밖(NH·KB) 봉은 응답하되 저장하지 않고 `fill.write_error` 로
+  알립니다. `retrieved_at` 은 페이지 수신 시각(봉 시작 + 70초 이후, 쓰기 시계보다 5초를 넘어 앞서지
+  않음), `session_segment`·`session_date_kst` 는 세션 달력에서 나옵니다. `batch_id`: 봉 끝 뒤
+  5분(`LiveReceiptWindow`) 안에 받은 첫 수신은 `fillwire-chart-kr-<UTC>-<8hex>`(`backfill`·`promote-`
+  를 포함하지 않음), 그보다 늦은 과거 채움은 `fillwire-chart-backfill-kr-...` 라서 나중에 수집기의 진짜
+  수신이 `DO UPDATE` 로 대체할 수 있고 영수증 인식 독자가 첫 수신으로 믿지 않습니다.
+- **읽기**: 저장된 봉은 기본 열 값을 읽고, `backfill`·`promote-` 배치나 배치 없는 행의 `retrieved_at` 은
+  첫 수신으로 내놓지 않습니다.
+- **현재 범위**: `chart-api serve` 는 아직 KR 어댑터를 등록하지 않습니다. 실제 브로커 출처(KIS 토큰,
+  Kiwoom·NH·KB·Toss 자격증명)를 만드는 배선이 이 바이너리에 없기 때문입니다. `krsrc.Client` 에
+  `PoolRunner` 와 `dailycandle.KISClient` 를 꽂고 `chartstore.DBWriter{Calendar: ...}` 를 쓰는 배선은
+  후속 작업입니다.
+
 ### Upbit 1분봉 쓰기는 전환 뒤에만
 
 Python Upbit 1m 수집기는 자기 출처 `upbit_rest_1m` 의 `MAX(time)` 에서 이어 읽고 같은 키
@@ -164,5 +199,5 @@ go test ./internal/chartapi/... ./internal/chartstore ./internal/chartapicmd ./c
 두 페이지, 무체결 분이 많은 KRW-MOC, 일봉, 404). `internal/chartapi/binancesrc/testdata` 는
 2026-12-13 에 기록한 Binance 공개 klines 응답입니다(1m 두 페이지, 1d, 400, 빈 구간). DB 경로는 가짜 querier 로 SQL 문장과
 인자를 Python 문장과 대조합니다. 실제 DB 대조는 hk 7488 역할이 생긴 뒤 shadow → compare 로
-합니다. `cmd/chart-api/noorder_test.go` 는 주문·자격증명·토큰 발급 패키지가 링크되지 않음을
+합니다. `internal/chartapi/krsrc/testdata` 는 KIS 분봉 페이지 모양의 합성 고정 자료입니다(실서버 기록 아님, `PROVENANCE.md`). `cmd/chart-api/noorder_test.go` 는 주문·자격증명·토큰 발급 패키지가 링크되지 않음을
 확인합니다.
