@@ -1297,7 +1297,7 @@ scp "$CALENDAR" "$BACKFILL_HOST":minute-backfill/calendar.json
 ```sh
 printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/db.env'
 infisical run --silent --env="$INFISICAL_ENV" --path="$KB_SECRET_PATH" -- \
-  sh -c 'printf "KB_APP_KEY=%s\nKB_APP_SECRET=%s\n" "$KB_APP_KEY" "$KB_APP_SECRET"' \
+  sh -c 'printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET"' \
   | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/kb.env'
 ssh "$BACKFILL_HOST" 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
 ```
@@ -1321,12 +1321,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCount
 ssh -t "$BACKFILL_HOST" "redis-cli -h 127.0.0.1 -p 6379 -n 0 --scan --pattern 'kiwoom:live-ro:oauth:*:access_token'"
 ```
 
-- 키 이름이 하나 나오면: 그 이름을 `KIWOOM_CACHE_KEY` 에 넣고 다음 명령으로 `KIWOOM_TOKEN_CACHE_KEY` 를 지정합니다.
-
-```sh
-ssh "$BACKFILL_HOST" "echo 'KIWOOM_TOKEN_CACHE_KEY=$KIWOOM_CACHE_KEY' >> ~/minute-backfill/run.env"
-```
-
+- 키 이름이 하나 나오면: `ssh -t "$BACKFILL_HOST" nano minute-backfill/run.env` 로 `run.env` 를 열고 `KIWOOM_TOKEN_CACHE_KEY` 항목을 한 줄 추가한 뒤, 값으로 그 키 이름을 적습니다.
 - 키를 하나로 정하지 못했고(없음, 둘 이상, 명령 실패), 같은 키움 앱 키를 쓰는 다른 프로세스가 없다고 확인할 수 없으면: 5·6 단계의 `--sources` 에서 `KIWOOM` 을, 6 단계에서 `--verified KIWOOM:...` 을 뺍니다. 빈 결과는 사용자가 없다는 증거가 아닙니다(토큰이 만료되면 키도 사라집니다).
 - NH·KB 도 같은 원칙입니다. 토큰을 관리하는 곳이 있으면 `NH_TOKEN_CACHE_KEY`·`KB_TOKEN_CACHE_KEY` 로 그 토큰을 씁니다.
 
