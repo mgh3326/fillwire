@@ -1271,63 +1271,70 @@ minute-backfill probe --calendar "$CALENDAR" --sources NH --venues KRX,NXT --nh-
 --verified NH:KRX:2026-01-02=<근거-ID> --verified NH:NXT:2026-01-02=<근거-ID>
 ```
 
-### pi 에서 실행해 데스크톱 연구 DB 에 적재
+### 자격증명 호스트에서 실행해 데스크톱 연구 DB 에 적재
 
-KIS·키움·NH 자격증명은 pi 에, 연구 DB 는 데스크톱 `127.0.0.1:35432` 에 있습니다. 데스크톱에서 그 포트를 pi 의 loopback 으로 전달하면 `RESEARCH_PG_DSN` 을 그대로 쓸 수 있습니다. 아래 명령은 비밀 값을 화면에 출력하지 않습니다. env 파일을 `cat` 하지 말고, 컨테이너를 `docker inspect` 하지 마세요(환경 변수가 보입니다).
+KIS·키움·NH 자격증명이 있는 호스트와 연구 DB 가 있는 데스크톱(`127.0.0.1:35432`)이 다를 때의 절차입니다. 데스크톱에서 그 포트를 자격증명 호스트의 loopback 으로 전달하면 `RESEARCH_PG_DSN` 을 그대로 쓸 수 있습니다. 아래 명령은 비밀 값을 화면에 출력하지 않습니다. env 파일을 `cat` 하지 말고, 컨테이너를 `docker inspect` 하지 마세요(환경 변수가 보입니다).
 
-1. 빌드 호스트(저장소 체크아웃): 바이너리와 달력을 pi 에 복사합니다. `uname -m` 이 `aarch64` 가 아니면 `GOARCH` 를 바꾸세요.
+명령을 실행하는 셸에 다음 값을 둡니다. 운영 값은 저장소에 적지 않습니다.
+
+- `BACKFILL_HOST`: 자격증명 호스트의 ssh 이름
+- `BROKER_ENV_FILE`: 그 호스트에서 KIS·키움·NH 앱 키가 있는 env 파일의 절대 경로
+- `INFISICAL_ENV`, `KB_SECRET_PATH`: KB 앱 키가 있는 Infisical 환경과 경로
+
+1. 빌드 호스트(저장소 체크아웃): 바이너리와 달력을 자격증명 호스트에 복사합니다. `uname -m` 이 `aarch64` 가 아니면 `GOARCH` 를 바꾸세요.
 
 ```sh
-ssh pi uname -m
+ssh "$BACKFILL_HOST" uname -m
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/minute-backfill-linux ./cmd/minute-backfill
-ssh pi 'mkdir -p -m 700 ~/minute-backfill'
-scp /tmp/minute-backfill-linux pi:minute-backfill/minute-backfill
-scp "$CALENDAR" pi:minute-backfill/calendar.json
+ssh "$BACKFILL_HOST" 'mkdir -p -m 700 ~/minute-backfill'
+ssh "$BACKFILL_HOST" "ln -sfn '$BROKER_ENV_FILE' ~/minute-backfill/broker.env"
+scp /tmp/minute-backfill-linux "$BACKFILL_HOST":minute-backfill/minute-backfill
+scp "$CALENDAR" "$BACKFILL_HOST":minute-backfill/calendar.json
 ```
 
-2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 pi 의 0600 파일로 넘깁니다. `INFISICAL_ENV` 는 `/auto_trader` 시크릿이 있는 환경 이름이며 `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh pi 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
+2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 자격증명 호스트의 0600 파일로 넘깁니다. `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh "$BACKFILL_HOST" 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
 
 ```sh
-printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh pi 'umask 077; cat > ~/minute-backfill/db.env'
-infisical run --silent --env="$INFISICAL_ENV" --path=/auto_trader -- \
+printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/db.env'
+infisical run --silent --env="$INFISICAL_ENV" --path="$KB_SECRET_PATH" -- \
   sh -c 'printf "KB_APP_KEY=%s\nKB_APP_SECRET=%s\n" "$KB_APP_KEY" "$KB_APP_SECRET"' \
-  | ssh pi 'umask 077; cat > ~/minute-backfill/kb.env'
-ssh pi 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
+  | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/kb.env'
+ssh "$BACKFILL_HOST" 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
 ```
 
-pi 의 Redis 포트나 암호가 다르면 `ssh -t pi nano minute-backfill/run.env` 로 고칩니다. `docker --env-file` 은 따옴표를 값에 포함합니다. 다음 명령은 따옴표로 시작하는 앱 키의 **개수**만 출력하며 `0` 이어야 합니다.
+그 호스트의 Redis 포트나 암호가 다르면 `ssh -t "$BACKFILL_HOST" nano minute-backfill/run.env` 로 고칩니다. `docker --env-file` 은 따옴표를 값에 포함합니다. 다음 명령은 따옴표로 시작하는 앱 키의 **개수**만 출력하며 `0` 이어야 합니다.
 
 ```sh
-ssh -t pi "sudo grep -cE '^(KIS|KIWOOM|NHPLUG)_APP_(KEY|SECRET)=[\"'\'']' /srv/at/secrets/.env.api"
+ssh -t "$BACKFILL_HOST" "sudo grep -cE '^(KIS|KIWOOM|NHPLUG)_APP_(KEY|SECRET)=[\"'\'']' minute-backfill/broker.env"
 ```
 
 3. 데스크톱: 터널을 열고 적재가 끝날 때까지 유지합니다(tmux 등).
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-  -R 127.0.0.1:35432:127.0.0.1:35432 pi
+  -R 127.0.0.1:35432:127.0.0.1:35432 "$BACKFILL_HOST"
 ```
 
-4. pi: probe 는 DB 없이 실행됩니다. KIS 를 함께 조회하므로 XKRX 거래일 08:00–20:00 KST 밖에서 실행하세요. `--network host` 가 있어야 컨테이너의 `127.0.0.1` 이 pi 의 Redis 와 터널을 가리킵니다. 뒤의 `--env-file` 이 앞의 같은 이름을 덮어씁니다.
+4. 자격증명 호스트: probe 는 DB 없이 실행됩니다. KIS 를 함께 조회하므로 XKRX 거래일 08:00–20:00 KST 밖에서 실행하세요. `--network host` 가 있어야 컨테이너의 `127.0.0.1` 이 그 호스트의 Redis 와 터널을 가리킵니다. 뒤의 `--env-file` 이 앞의 같은 이름을 덮어씁니다.
 
 ```sh
-ssh -t pi 'cd ~/minute-backfill && sudo docker run --rm --network host --user "$(id -u):$(id -g)" \
-  --env-file /srv/at/secrets/.env.api --env-file run.env --env-file db.env --env-file kb.env \
+ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run --rm --network host --user "$(id -u):$(id -g)" \
+  --env-file broker.env --env-file run.env --env-file db.env --env-file kb.env \
   --volume "$PWD:/work:ro" gcr.io/distroless/static-debian12:nonroot \
   /work/minute-backfill probe --calendar /work/calendar.json --market kr --venues KRX --sources KIS,KIWOOM,KB --days 2026-01-02'
 ```
 
-5. pi: 적재합니다. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
+5. 자격증명 호스트: 적재합니다. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
 
 ```sh
-ssh -t pi 'cd ~/minute-backfill && sudo docker run -d --name minute-backfill --network host --user "$(id -u):$(id -g)" \
-  --env-file /srv/at/secrets/.env.api --env-file run.env --env-file db.env --env-file kb.env \
+ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run -d --name minute-backfill --network host --user "$(id -u):$(id -g)" \
+  --env-file broker.env --env-file run.env --env-file db.env --env-file kb.env \
   --volume "$PWD:/work:ro" gcr.io/distroless/static-debian12:nonroot \
   /work/minute-backfill run --calendar /work/calendar.json --market kr --venues KRX,NXT \
   --symbols 005930,000660 --from 2026-01-02 --to 2026-11-30 --nh-minute-time-field NH_TIME_FIELD \
   --verified KIWOOM:KRX:2026-01-02=EVIDENCE_ID --verified KB:KRX:2026-01-02=EVIDENCE_ID \
   --verified NH:KRX:2026-01-02=EVIDENCE_ID --verified NH:NXT:2026-01-02=EVIDENCE_ID'
-ssh -t pi 'sudo docker logs -f minute-backfill'
+ssh -t "$BACKFILL_HOST" 'sudo docker logs -f minute-backfill'
 ```
 
 터널이 끊기면 저장에 실패하고 실행이 끝납니다. 터널을 다시 열고 컨테이너를 지운 뒤 같은 명령을 실행하면 `ok`·`empty` 작업은 건너뜁니다.
@@ -1335,5 +1342,5 @@ ssh -t pi 'sudo docker logs -f minute-backfill'
 6. 끝나면 컨테이너와 비밀 파일을 지웁니다.
 
 ```sh
-ssh -t pi 'sudo docker rm minute-backfill; rm -f ~/minute-backfill/db.env ~/minute-backfill/kb.env ~/minute-backfill/run.env'
+ssh -t "$BACKFILL_HOST" 'sudo docker rm minute-backfill; rm -f ~/minute-backfill/db.env ~/minute-backfill/kb.env ~/minute-backfill/run.env ~/minute-backfill/broker.env'
 ```
