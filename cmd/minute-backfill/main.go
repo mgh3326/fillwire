@@ -34,7 +34,7 @@ type options struct {
 	from, to, days, sources, batch    string
 	nhTimeField, kbClass              string
 	verified, recheck                 []string
-	crossCheck                        int
+	crossCheck, top                   int
 	allowDaytime                      bool
 	rates                             map[string]*float64
 }

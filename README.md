@@ -1236,6 +1236,30 @@ KR 후보 소스(Kiwoom·NH·KB)는 소스·거래소마다 최대 `--cross-chec
 - 다시 검증: 제외된 소스는 자동으로 복귀하지 않습니다. `--recheck KIWOOM:KRX`(반복 가능, 같은 실행에 해당 `--verified` 필요)를 주면 요청 범위에서 KIS 가 제공하는 날짜를 이미 완료된 작업까지 포함해 다시 비교합니다. 통과하면 그 실행부터 다시 사용하고, 불일치하거나 비교할 날짜가 없으면 제외를 유지합니다. 따라서 `--from`–`--to` 에 KIS 보존 기간 안의 거래일을 포함하세요. 기록이 없는 소스(이전 버전에서 통과한 경우 포함)도 `--recheck` 로, 이미 완료된 날짜를 비교해 첫 통과 기록을 만들 수 있습니다.
 - KIS 보존 기간 밖 날짜: 비교할 수 없으므로, `--verified` 가 그 날짜를 포함하고 같은 소스·거래소가 이번 실행이나 이전 manifest 기록에서 교차 검증을 통과한 경우에만 사용합니다. 아니면 `no_admitted_source` 오류로 남아 다음 실행에서 다시 시도합니다. KR 실행에는 `KIS` 가 필요합니다.
 
+### Upbit 원화 마켓 분봉 (`--market crypto`)
+
+Upbit 공개 REST `GET /v1/candles/minutes/1` 만 사용합니다. 자격증명·토큰·`--calendar` 가 필요 없으므로 연구 DB 가 있는 데스크톱에서 바로 실행합니다. 대상 테이블 `crypto_minute_bars` 는 barlab 의 `db/migrations` 로 만들고, `run` 에는 `RESEARCH_PG_DSN` 만 설정합니다(`probe` 는 DB 도 필요 없습니다).
+
+```sh
+go build -o /tmp/minute-backfill ./cmd/minute-backfill
+# 깊이 확인: 가장 오래 적재하려는 날짜를 --days 에 넣습니다.
+/tmp/minute-backfill probe --market crypto --symbols KRW-BTC --days 2018-01-02,2021-01-02
+# 종목을 지정해 적재
+/tmp/minute-backfill run --market crypto --symbols KRW-BTC,KRW-ETH \
+  --from 2021-01-02 --to 2026-12-12 --verified UPBIT:UPBIT:2021-01-02=<근거-ID>
+# 지금의 24시간 거래대금 상위 N 개 원화 마켓을 적재
+/tmp/minute-backfill run --market crypto --top 50 \
+  --from 2025-12-01 --to 2026-12-12 --verified UPBIT:UPBIT:2021-01-02=<근거-ID>
+```
+
+- 작업 단위는 종목 × **UTC 날짜**입니다. `to` 커서를 뒤로 옮기며 한 번에 200개씩 읽고, 날짜 시작에 닿으면 멈춥니다. 마감된 날짜만 저장하므로 `--to` 는 어제(UTC)까지 지정하세요. 마감 여부는 이 호스트의 시계와 첫 응답의 Upbit `Date` 로 둘 다 확인합니다. 끝나지 않았거나 확인되지 않은 날짜는 `day_not_closed` 오류로 남고 다음 실행에서 다시 시도합니다.
+- 거래가 없던 분은 Upbit 가 봉을 보내지 않으며, 만들어 넣지 않습니다. 저장 값은 `venue=UPBIT`, `market=KRW`, `source=UPBIT_REST`, `trade_count` NULL 이고 가격·거래량은 응답의 십진수 문자열 그대로입니다. 키가 겹치는 행은 `ON CONFLICT DO NOTHING` 으로 보존합니다.
+- `backfill_manifest` 는 KR 과 같은 형식이며 `source=UPBIT`, `tr_id=candles/minutes/1` 입니다. 같은 명령을 다시 실행하면 `ok`·`empty` 작업을 건너뛰고 `error` 작업을 다시 시도합니다. 네트워크가 끊기면 그 뒤 작업이 연달아 `error` 가 될 수 있으니 복구한 뒤 다시 실행하세요.
+- probe 의 `rows` 는 요청일 안의 봉 수, `oldest_date_returned` 는 응답에서 본 가장 오래된 날짜입니다. `status=empty` 에 날짜가 비어 있으면 그날 이전의 봉이 없다는 뜻입니다. 확인한 가장 오래된 **요청일**을 `--verified UPBIT:UPBIT:<날짜>=<근거-ID>` 에 넣으세요. 그보다 앞선 날짜는 `no_admitted_source` 로 남습니다.
+- `--top` 은 실행 시점의 원화 마켓 목록과 24시간 거래대금으로 고릅니다(상장폐지 종목은 없습니다). 고른 목록을 stderr 에 출력하므로, 같은 종목으로 이어 받으려면 그 목록을 `--symbols` 에 넣으세요. N 이 마켓 수보다 크면 전체입니다.
+- 요청은 기본 8회/s, `--upbit-rate` 상한은 10회/s 입니다. 429 는 `Retry-After` 와 `Remaining-Req` 를 따라 물러나며 다시 시도합니다(한 페이지 6회). 418(일시 차단)은 `Retry-After` 가 있으면 그만큼(최소 1분) 쉬고, 없으면 해제 시각을 알 수 없으므로 실행 전체를 멈춥니다. 한동안 기다린 뒤 다시 실행하세요.
+- Upbit 한도는 IP 단위이므로 **IP 마다 한 프로세스만** 실행하세요. 같은 IP 의 다른 캔들 조회(`fillwire upbit-minute`, chart API, auto_trader 수집기)도 같은 10회/s 를 나눠 씁니다. 함께 돌면 `--upbit-rate` 를 낮추세요.
+- 거래가 촘촘한 종목은 하루에 8회를 요청합니다. 8회/s 기준으로 1종목 × 1년(2,920회)은 약 6분, 100종목 × 1년은 약 10시간입니다. 워커는 하나라 응답이 125ms 보다 느리면 그만큼 더 걸립니다.
 ### 연구 DB 적재 토큰
 
 키움·NH·KB 는 소스마다 다음 순서로 토큰 하나를 고릅니다.
