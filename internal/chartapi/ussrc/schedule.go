@@ -148,10 +148,21 @@ func (s DaySchedule) FinalAt(open time.Time) time.Time {
 	return open.Add(24 * time.Hour)
 }
 
-// Next is the 00:00 UTC of the first trading date after the ET date of t.
-func (s DaySchedule) Next(t time.Time) time.Time {
+// dateOf is the trading date t belongs to: a bar open time (00:00 UTC) is its
+// own date, any other instant (the service's "now") is dated by the ET day it
+// falls in.
+func dateOf(t time.Time) time.Time {
+	utc := t.UTC()
+	if utc.Equal(utc.Truncate(24 * time.Hour)) {
+		return utc
+	}
 	eastern := t.In(marketminute.Eastern)
-	day := time.Date(eastern.Year(), eastern.Month(), eastern.Day(), 0, 0, 0, 0, time.UTC)
+	return time.Date(eastern.Year(), eastern.Month(), eastern.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+// Next is the 00:00 UTC of the first trading date after the date of t.
+func (s DaySchedule) Next(t time.Time) time.Time {
+	day := dateOf(t)
 	for i := 1; i <= 16; i++ {
 		candidate := day.AddDate(0, 0, i)
 		if _, ok := s.closeOf(candidate); ok {
