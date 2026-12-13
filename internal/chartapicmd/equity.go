@@ -280,6 +280,8 @@ func (b *kisBudget) admitDaily(ctx context.Context, path string) error {
 }
 
 func (b *kisBudget) admit(ctx context.Context) error {
+	ctx, cancel := sourcepool.RequestContext(ctx)
+	defer cancel()
 	err := b.admitRequest(ctx, kisRequestKey)
 	var refusal *ratebudget.Refusal
 	if errors.As(err, &refusal) {

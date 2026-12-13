@@ -219,6 +219,7 @@ func TestKISDatedContinuation(t *testing.T) {
 		{"bucket_next_page", "$-1\r\n", "3s", "4s", "ok", 2},
 		{"missing_baseline_stops_at_first_page", "$1\r\n1\r\n", "300ms", "300ms", "ok", 1},
 		{"broker_429_keeps_validated_bars", "$-1\r\n", "500ms", "500ms", "rate_limited", 2},
+		{"broker_quota_code_keeps_validated_bars", "$-1\r\n", "500ms", "500ms", "rate_limited", 2},
 		{"slow_page_keeps_validated_suffix", "$1\r\n1\r\n", "1800ms", "1800ms", "partial", 2},
 		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "600ms", "rate_limited", 1},
 		{"baseline_on_previous_page", "$-1\r\n", "3s", "4s", "ok", 2},
@@ -257,8 +258,11 @@ func TestKISDatedContinuation(t *testing.T) {
 					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090300","stck_oprc":"4","stck_hgpr":"4","stck_lwpr":"4","stck_prpr":"4","cntg_vol":"1","acml_tr_pbmn":"13"},
      {"stck_bsop_date":"20261210","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"}`
 				case "090100":
-					if tc.name == "broker_429_keeps_validated_bars" {
-						return &http.Response{StatusCode: 429, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					switch tc.name {
+					case "broker_429_keeps_validated_bars":
+						return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					case "broker_quota_code_keeps_validated_bars":
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"rt_cd":"1","msg_cd":"EGW00201"}`))}, nil
 					}
 					if tc.name == "slow_page_keeps_validated_suffix" {
 						<-r.Context().Done()
@@ -300,7 +304,7 @@ func TestKISDatedContinuation(t *testing.T) {
 			case "P2_next_page", "bucket_next_page":
 				wantBars = 3
 				path = strings.Replace(path, "00:03:00Z", "00:04:00Z", 1)
-			case "deadline_keeps_validated_suffix", "slow_page_keeps_validated_suffix", "broker_429_keeps_validated_bars":
+			case "deadline_keeps_validated_suffix", "slow_page_keeps_validated_suffix", "broker_429_keeps_validated_bars", "broker_quota_code_keeps_validated_bars":
 				wantBars = 4
 				path = strings.Replace(path, "00:03:00Z", "00:05:00Z", 1)
 			case "reset_before_baseline", "missing_baseline_stops_at_first_page":
@@ -549,6 +553,28 @@ func TestKISContinuationReservesTimeForPilotLookup(t *testing.T) {
 		}
 	})
 }
+
+func TestKISAdmitsContinuationWhenPilotLookupFitsRemainingTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget, err := newKISBudget(activePilot{}, time.Now, 2, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), pilotInterval+50*time.Millisecond)
+		defer cancel()
+		if err := budget.admitKR(ctx); err != nil {
+			t.Fatalf("first request: %v", err)
+		}
+		start := time.Now()
+		if err := budget.admitKR(ctx); err != nil || time.Since(start) != pilotInterval {
+			t.Fatalf("continuation completed in %s with %v", time.Since(start), err)
+		}
+	})
+}
+
+type activePilot struct{}
+
+func (activePilot) Get(context.Context, string) (string, bool, error) { return "1", true, nil }
 
 func TestKISAdmissionDeadlineWithoutRefusalIsTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

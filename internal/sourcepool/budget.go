@@ -81,7 +81,9 @@ func AcquireRequest(ctx context.Context) error {
 		return nil
 	}
 	b.mu.Unlock()
-	if err := b.take(ctx); err != nil {
+	requestCtx, cancel := RequestContext(ctx)
+	defer cancel()
+	if err := b.take(requestCtx); err != nil {
 		return err
 	}
 	b.mu.Lock()
@@ -110,7 +112,7 @@ func ObserveRequest(ctx context.Context, result Result) {
 
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
-	deadline, bounded := ctx.Deadline()
+	deadline, bounded := ctx.Value(budgetDeadlineKey{}).(time.Time)
 	refused := false
 	for {
 		if err := ctx.Err(); err != nil {
