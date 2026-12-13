@@ -1315,7 +1315,22 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCount
   -R 127.0.0.1:35432:127.0.0.1:35432 "$BACKFILL_HOST"
 ```
 
-4. 자격증명 호스트: probe 는 DB 없이 실행됩니다. KIS 를 함께 조회하므로 XKRX 거래일 08:00–20:00 KST 밖에서 실행하세요. `--network host` 가 있어야 컨테이너의 `127.0.0.1` 이 그 호스트의 Redis 와 터널을 가리킵니다. 뒤의 `--env-file` 이 앞의 같은 이름을 덮어씁니다.
+4. 자격증명 호스트: probe 를 실행하기 **전에** 키움 토큰을 관리하는 곳이 있는지 확인합니다. 캐시 키가 없으면 probe 가 토큰을 새로 발급하며, 다른 프로세스의 토큰이 무효화될 수 있습니다 [unverified]. 다음 명령은 키 이름만 출력합니다(실행해 보지 않았습니다 [unverified]). 포트·DB 는 `run.env` 와 같게 맞추고, 암호가 있으면 명령줄에 적지 말고 `--askpass` 를 붙이세요.
+
+```sh
+ssh -t "$BACKFILL_HOST" "redis-cli -h 127.0.0.1 -p 6379 -n 0 --scan --pattern 'kiwoom:live-ro:oauth:*:access_token'"
+```
+
+- 키 이름이 하나 나오면: 그 이름을 `KIWOOM_CACHE_KEY` 에 넣고 다음 명령으로 `KIWOOM_TOKEN_CACHE_KEY` 를 지정합니다.
+
+```sh
+ssh "$BACKFILL_HOST" "echo 'KIWOOM_TOKEN_CACHE_KEY=$KIWOOM_CACHE_KEY' >> ~/minute-backfill/run.env"
+```
+
+- 키를 하나로 정하지 못했고(없음, 둘 이상, 명령 실패), 같은 키움 앱 키를 쓰는 다른 프로세스가 없다고 확인할 수 없으면: 5·6 단계의 `--sources` 에서 `KIWOOM` 을, 6 단계에서 `--verified KIWOOM:...` 을 뺍니다. 빈 결과는 사용자가 없다는 증거가 아닙니다(토큰이 만료되면 키도 사라집니다).
+- NH·KB 도 같은 원칙입니다. 토큰을 관리하는 곳이 있으면 `NH_TOKEN_CACHE_KEY`·`KB_TOKEN_CACHE_KEY` 로 그 토큰을 씁니다.
+
+5. 자격증명 호스트: probe 는 DB 없이 실행됩니다. KIS 를 함께 조회하므로 XKRX 거래일 08:00–20:00 KST 밖에서 실행하세요. `--network host` 가 있어야 컨테이너의 `127.0.0.1` 이 그 호스트의 Redis 와 터널을 가리킵니다. 뒤의 `--env-file` 이 앞의 같은 이름을 덮어씁니다.
 
 ```sh
 ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run --rm --network host --user "$(id -u):$(id -g)" \
@@ -1324,7 +1339,7 @@ ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run --rm --network 
   /work/minute-backfill probe --calendar /work/calendar.json --market kr --venues KRX --sources KIS,KIWOOM,KB --days 2026-01-02'
 ```
 
-5. 자격증명 호스트: 적재합니다. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
+6. 자격증명 호스트: 적재합니다. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
 
 ```sh
 ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run -d --name minute-backfill --network host --user "$(id -u):$(id -g)" \
@@ -1339,7 +1354,7 @@ ssh -t "$BACKFILL_HOST" 'sudo docker logs -f minute-backfill'
 
 터널이 끊기면 저장에 실패하고 실행이 끝납니다. 터널을 다시 열고 컨테이너를 지운 뒤 같은 명령을 실행하면 `ok`·`empty` 작업은 건너뜁니다.
 
-6. 끝나면 컨테이너와 비밀 파일을 지웁니다.
+7. 끝나면 컨테이너와 비밀 파일을 지웁니다.
 
 ```sh
 ssh -t "$BACKFILL_HOST" 'sudo docker rm minute-backfill; rm -f ~/minute-backfill/db.env ~/minute-backfill/kb.env ~/minute-backfill/run.env ~/minute-backfill/broker.env'
