@@ -40,7 +40,7 @@ func usBar(at time.Time, source string, receipt time.Time) chartapi.Bar {
 
 func usWriter(t *testing.T, db *fakeDB) DBWriter {
 	t.Helper()
-	return DBWriter{PG: NewPG(db, nil), USCalendar: usCalendar(t), Now: func() time.Time { return usNow }}
+	return DBWriter{PG: NewPG(db, nil), Calendar: usCalendar(t), Now: func() time.Time { return usNow }}
 }
 
 // acceptInserts answers an insert with the minutes it was given.
@@ -247,7 +247,7 @@ func TestWriteUSRefusesAnythingTheContractForbidsAndWritesNothing(t *testing.T) 
 	if _, err := w.Write(context.Background(), chartapi.Series{Market: "us", Venue: "TOSS_INTEGRATED", Symbol: "AAPL", Interval: chartapi.Interval1m}, []chartapi.Bar{good}); err == nil {
 		t.Error("a TOSS_INTEGRATED series was written")
 	}
-	w.USCalendar = nil
+	w.Calendar = nil
 	if _, err := w.Write(context.Background(), nasdMinutes, []chartapi.Bar{good}); err == nil {
 		t.Error("a US minute was written without the calendar")
 	}

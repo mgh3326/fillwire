@@ -50,8 +50,6 @@ const (
 	LegacyBatchPrefix = "backfill-legacy-minute-"
 
 	usCloseMargin = 70 * time.Second
-	// receiptSkew is how far ahead of the writer clock a receipt may be.
-	receiptSkew = 5 * time.Second
 )
 
 var usMinBarStart = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -294,7 +292,7 @@ func (w DBWriter) writeUS(ctx context.Context, s chartapi.Series, bars []chartap
 	if route.daily {
 		return w.writeUSDay(ctx, s, route, bars)
 	}
-	if w.USCalendar == nil {
+	if w.Calendar == nil {
 		return 0, errors.New("chartstore: US minute writes need the calendar")
 	}
 	now := w.clock()
@@ -302,7 +300,7 @@ func (w DBWriter) writeUS(ctx context.Context, s chartapi.Series, bars []chartap
 	legacyBatch := LegacyBatchPrefix + randomHex(16)
 	rows := make([]usMinuteRow, 0, len(bars))
 	for _, b := range bars {
-		row, err := buildUSMinuteRow(s, b, w.USCalendar, now, receiptBatch, legacyBatch)
+		row, err := buildUSMinuteRow(s, b, w.Calendar, now, receiptBatch, legacyBatch)
 		if err != nil {
 			return 0, err
 		}

@@ -144,6 +144,10 @@ WHERE market = $1 AND covered_until > $2 AND covered_from < $3`
 // Read returns the stored bars in r and, for 1m, the certified no-trade
 // ranges, both from one snapshot.
 func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (chartapi.StoredRead, error) {
+	if et, ok := equityLookup(s); ok {
+		bars, err := readEquity(ctx, p.db, et, s.Symbol, r)
+		return chartapi.StoredRead{Bars: bars}, err
+	}
 	if s.Market == "us" {
 		return p.readUS(ctx, s, r)
 	}
@@ -241,10 +245,10 @@ func (p *PG) coverage(ctx context.Context, q queryer, market string, r chartapi.
 // DBWriter inserts filled bars (write mode).
 type DBWriter struct {
 	PG *PG
-	// USCalendar labels US minute bars with their session segment; US minute
-	// writes are refused without it.
-	USCalendar *marketminute.Calendar
-	// Now is the writer clock of US receipts; nil is time.Now.
+	// Calendar labels KR and US minutes with their session segment; their
+	// minute writes are refused without it.
+	Calendar *marketminute.Calendar
+	// Now is the writer clock for receipt checks and batch ids; nil is time.Now.
 	Now func() time.Time
 }
 
@@ -256,6 +260,9 @@ func (w DBWriter) Mode() chartapi.WriteMode { return chartapi.WriteDB }
 func (w DBWriter) Write(ctx context.Context, s chartapi.Series, bars []chartapi.Bar) (int, error) {
 	if len(bars) == 0 {
 		return 0, nil
+	}
+	if et, ok := equityLookup(s); ok {
+		return w.writeEquity(ctx, et, s, bars)
 	}
 	if s.Market == "us" {
 		return w.writeUS(ctx, s, bars)
