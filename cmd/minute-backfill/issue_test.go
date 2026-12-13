@@ -625,6 +625,11 @@ func TestCachedTokenComesBeforeSelfIssue(t *testing.T) {
 		}
 	}
 	selfIssueEnv(t)
+	t.Setenv("BACKFILL_TOKEN_REDIS_URL", "redis://203.0.113.1:6379")
+	if _, err := redisFromEnv(); err == nil {
+		t.Error("accepted a plaintext Redis URL to another host")
+	}
+	selfIssueEnv(t)
 	t.Setenv("KB_APP_SECRET", "")
 	if _, err := open("KB"); err == nil || !strings.Contains(err.Error(), "KB_APP_SECRET") {
 		t.Errorf("missing app secret: %v", err)
