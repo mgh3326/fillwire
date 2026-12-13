@@ -16,7 +16,8 @@ const (
 
 // FetchDomesticDatedPage reads one page. A retry must take a separate rate
 // slot, so this method never retries internally. The cursor is inclusive.
-func (c *Client) FetchDomesticDatedPage(ctx context.Context, target Target, cursor time.Time) FetchResult {
+// admit runs immediately before sending, after credentials are ready.
+func (c *Client) FetchDomesticDatedPage(ctx context.Context, target Target, cursor time.Time, admit func(context.Context) error) FetchResult {
 	market := "J"
 	switch target.Venue {
 	case "KRX":
@@ -45,6 +46,6 @@ func (c *Client) FetchDomesticDatedPage(ctx context.Context, target Target, curs
 		"FID_FAKE_TICK_INCU_YN":  {""},
 		"FID_ETC_CLS_CODE":       {""},
 	}
-	result, _ := c.fetchOnce(ctx, target, query, domesticDatedPath, DomesticDatedTR)
+	result, _ := c.fetchOnce(ctx, target, query, domesticDatedPath, DomesticDatedTR, admit)
 	return result
 }

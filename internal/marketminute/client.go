@@ -127,7 +127,7 @@ func (c *Client) Fetch(ctx context.Context, target Target) FetchResult {
 	}
 	for attempt := range 2 {
 		query, path, tr := minuteRequest(target, c.now())
-		result, presented := c.fetchOnce(ctx, target, query, path, tr)
+		result, presented := c.fetchOnce(ctx, target, query, path, tr, nil)
 		if attempt == 0 && errors.Is(result.Err, errTokenExpired) {
 			if c.Reject != nil {
 				if err := c.Reject(ctx, presented); err != nil {
@@ -150,7 +150,7 @@ func (c *Client) host() string {
 	return c.Host
 }
 
-func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values, path, tr string) (FetchResult, string) {
+func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values, path, tr string, admit func(context.Context) error) (FetchResult, string) {
 	host := c.host()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(host, "/")+path+"?"+query.Encode(), nil)
 	if err != nil {
@@ -179,6 +179,11 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if client.Timeout <= 0 {
 		client.Timeout = 10 * time.Second
+	}
+	if admit != nil {
+		if err := admit(ctx); err != nil {
+			return FetchResult{Err: err}, token
+		}
 	}
 	response, err := client.Do(request)
 	if err != nil {

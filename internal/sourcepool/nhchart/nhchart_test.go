@@ -89,7 +89,7 @@ func TestMinuteReadsAreRefusedUntilTheTimeFieldIsNamed(t *testing.T) {
 func TestFetchPinsTheMockPeriodRoute(t *testing.T) {
 	// The time field name is the test's own, not a claim about NH's shape:
 	// the source reads whatever field the operator names.
-	answer := []byte(`{"Output_1": [
+	answer := []byte(`{"rsp_cd":"00000","Output_1": [
 		{"bsop_date": "20261130", "test_time_field": "090100", "stck_oprc": "78900", "stck_hgpr": "79000", "stck_lwpr": "78800", "stck_prpr": "78850", "vol": "3105"},
 		{"bsop_date": "20261130", "test_time_field": "090000", "stck_oprc": "79000", "stck_hgpr": "79100", "stck_lwpr": "78900", "stck_prpr": "78900", "vol": "45210"}
 	]}`)

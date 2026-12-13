@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"time"
 
@@ -93,11 +94,6 @@ type Source struct {
 	read     func(context.Context, Job) History
 }
 
-func (s Source) supports(job Job) bool {
-	evidence, ok := s.Evidence[job.Scope]
-	return ok && (s.Name == sourcepool.SourceKIS || evidence.Evidence != "" && job.Day >= evidence.OldestDay)
-}
-
 func (s Source) canProbe(scope Scope) bool {
 	_, ok := s.Evidence[scope]
 	return ok
@@ -154,21 +150,38 @@ func (e Environment) CheckDaytime() error {
 
 type reader struct {
 	Source
-	env     Environment
-	limiter *ratebudget.Limiter
-	key     ratebudget.Key
+	env         Environment
+	limiter     *ratebudget.Limiter
+	key         ratebudget.Key
+	requestWait time.Duration
 }
 
 func (e Environment) reader(source Source) (reader, error) {
 	if e.Calendar == nil || source.read == nil || source.Name == "" {
 		return reader{}, errors.New("history source and calendar are required")
 	}
+	interval := float64(time.Second) / source.Rate
+	if source.Rate <= 0 || math.IsNaN(interval) || math.IsInf(source.Rate, 0) || interval >= float64(math.MaxInt64-time.Second) {
+		return reader{}, errors.New("history rate must have a representable request interval")
+	}
+	requestWait := max(time.Minute, time.Duration(math.Ceil(interval))+time.Second)
 	key := ratebudget.Key{Provider: source.Name, AccountRef: "backfill", Endpoint: source.TR + "|/minute-backfill"}
 	limit := ratebudget.Limit{Rate: source.Rate, Burst: 1}
 	limiter, err := ratebudget.New(ratebudget.Config{Clock: e.clock(), ResearchShare: 1, Providers: []ratebudget.Provider{
 		{Name: key.Provider, AccountRef: key.AccountRef, Limit: limit, Endpoints: []ratebudget.Endpoint{{Name: key.Endpoint, Limit: limit}}},
 	}})
-	return reader{Source: source, env: e, limiter: limiter, key: key}, err
+	return reader{Source: source, env: e, limiter: limiter, key: key, requestWait: requestWait}, err
+}
+
+func (r reader) supports(job Job) bool {
+	evidence, ok := r.Evidence[job.Scope]
+	if !ok {
+		return false
+	}
+	if r.Name == sourcepool.SourceKIS {
+		return kisRetainsDate(job.Day, r.env.clock().Now())
+	}
+	return evidence.Evidence != "" && job.Day >= evidence.OldestDay
 }
 
 func (r reader) fetch(ctx context.Context, job Job) (History, int) {
@@ -207,7 +220,7 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 		}
 	}
 	var history History
-	stats := sourcepool.WithRequestBudget(ctx, r.limiter, r.key, time.Minute, sleep, before, func(ctx context.Context) {
+	stats := sourcepool.WithRequestBudget(ctx, r.limiter, r.key, r.requestWait, sleep, before, func(ctx context.Context) {
 		history = r.read(ctx, job)
 	})
 	if r.Name != sourcepool.SourceKIS {
@@ -226,8 +239,26 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 			history.End, history.Err = "invalid_rows", fmt.Errorf("invalid history bar at index %d", i)
 			break
 		}
+		if err := validateNumerics(*bar); err != nil {
+			history.Invalid++
+			history.End, history.Err = "invalid_rows", err
+			break
+		}
 		previous = bar.TimeUTC
 		bar.Venue = job.Venue
 	}
 	return history, stats.Calls
+}
+
+func validateNumerics(bar marketminute.Bar) error {
+	for _, raw := range []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume} {
+		if _, err := toFloat(raw); err != nil {
+			return err
+		}
+	}
+	if bar.Value != nil {
+		_, err := toFloat(*bar.Value)
+		return err
+	}
+	return nil
 }

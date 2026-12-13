@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -121,5 +122,66 @@ func TestDaytimeGate(t *testing.T) {
 	e.AllowDaytime = true
 	if err := e.CheckDaytime(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestKISSendBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start time.Time
+		delay time.Duration
+		rate  float64
+		pages int
+		block bool
+	}{
+		{"daytime", time.Date(2026, 12, 14, 7, 59, 59, 900000000, kst.Zone), 100 * time.Millisecond, 4, 2, true},
+		{"spacing", time.Date(2026, 12, 14, 21, 0, 0, 0, kst.Zone), 200 * time.Millisecond, 4, 2, false},
+		{"slow pacing", time.Date(2026, 12, 14, 21, 0, 0, 0, kst.Zone), 0, 0.1, 8, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{at: tc.start}
+			cal := testCalendar(t)
+			tokens := 0
+			var sent []time.Time
+			client := &marketminute.Client{
+				AppKey: "fixture", AppSecret: "fixture",
+				Token: func(ctx context.Context) (string, error) {
+					if tokens == 0 {
+						clock.Sleep(ctx, tc.delay)
+					}
+					tokens++
+					return "fixture", nil
+				},
+				HTTP: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+					sent = append(sent, clock.Now())
+					body := `{"rt_cd":"0","output2":[]}`
+					if len(sent) < tc.pages {
+						body = fmt.Sprintf(`{"rt_cd":"0","output2":[{"stck_bsop_date":"20261130","stck_cntg_hour":"10%02d00","stck_oprc":"10","stck_hgpr":"10","stck_lwpr":"10","stck_prpr":"10","cntg_vol":"1"}]}`, 60-len(sent))
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})},
+			}
+			e := Environment{Calendar: cal, Clock: clock, Sleep: clock.Sleep}
+			r, err := e.reader(KIS(client, cal, tc.rate, clock.Now))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, calls := r.fetch(t.Context(), Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"})
+			if tc.block {
+				if !errors.Is(h.Err, ErrDaytime) || len(sent) != 0 || calls != 0 {
+					t.Fatalf("token read crossed 08:00: sent=%d calls=%d error=%v", len(sent), calls, h.Err)
+				}
+				return
+			}
+			if h.Err != nil || len(sent) != tc.pages || calls != tc.pages {
+				t.Fatalf("paced page count: sent=%d calls=%d error=%v", len(sent), calls, h.Err)
+			}
+			gap := time.Duration(float64(time.Second) / tc.rate)
+			for i := 1; i < len(sent); i++ {
+				if actual := sent[i].Sub(sent[i-1]); actual < gap {
+					t.Fatalf("GETs spaced %s, want at least %s", actual, gap)
+				}
+			}
+		})
 	}
 }

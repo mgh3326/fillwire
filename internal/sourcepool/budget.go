@@ -56,6 +56,10 @@ func AcquireRequest(ctx context.Context) error {
 		return nil
 	}
 	b.mu.Lock()
+	if b.history != nil {
+		// A historical read may pace many pages of the same job.
+		b.waited = 0
+	}
 	b.requests++
 	if b.prepaid {
 		b.prepaid = false
@@ -117,7 +121,7 @@ func (b *budget) take(ctx context.Context) error {
 			wait = 100 * time.Millisecond
 		}
 		b.mu.Lock()
-		over := b.waited+wait > b.maxWait
+		over := wait > b.maxWait-b.waited
 		if !over {
 			b.waited += wait
 		}

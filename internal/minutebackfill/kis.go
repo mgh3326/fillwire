@@ -12,7 +12,7 @@ import (
 )
 
 type kisPages interface {
-	FetchDomesticDatedPage(context.Context, marketminute.Target, time.Time) marketminute.FetchResult
+	FetchDomesticDatedPage(context.Context, marketminute.Target, time.Time, func(context.Context) error) marketminute.FetchResult
 }
 
 func KIS(client kisPages, calendar *marketminute.Calendar, rate float64, now func() time.Time) Source {
@@ -33,9 +33,7 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 		return History{Err: err}
 	}
 	observed := now()
-	local := observed.In(kst.Zone)
-	earliest := time.Date(local.Year()-1, local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
-	if item.From.Before(earliest) {
+	if !kisRetainsDate(job.Day, observed) {
 		return History{End: "outside_retention", Err: errors.New("outside KIS dated retention")}
 	}
 	target := marketminute.Target{Market: "kr", Symbol: item.Symbol, Venue: item.Venue}
@@ -47,15 +45,23 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 	// Do not infer exhaustion from a short page. Stop at an explicit empty
 	// response, a preceding date, or the lower bound of the requested session.
 	for range 30 {
-		if err := sourcepool.AcquireRequest(ctx); err != nil {
-			h.Err, h.End = err, "request_blocked"
+		var admitted bool
+		var refusal error
+		response := client.FetchDomesticDatedPage(ctx, target, cursor, func(ctx context.Context) error {
+			refusal = sourcepool.AcquireRequest(ctx)
+			admitted = refusal == nil
+			return refusal
+		})
+		if refusal != nil {
+			h.Err, h.End = refusal, "request_blocked"
 			return h
 		}
-		response := client.FetchDomesticDatedPage(ctx, target, cursor)
 		class := marketminute.ErrorClass(response.Err)
-		sourcepool.ObserveRequest(ctx, sourcepool.Result{Err: response.Err, StatusCode: response.StatusCode,
-			RetryAfter: response.RetryAfter, RateLimited: response.RateLimited,
-			Local: class == "token_unavailable" || class == "credential_host" || ctx.Err() != nil})
+		if admitted {
+			sourcepool.ObserveRequest(ctx, sourcepool.Result{Err: response.Err, StatusCode: response.StatusCode,
+				RetryAfter: response.RetryAfter, RateLimited: response.RateLimited,
+				Local: class == "token_unavailable" || class == "credential_host" || ctx.Err() != nil})
+		}
 		if response.Err != nil {
 			h.End, h.Err = "request_failed", errors.New(class)
 			return h
@@ -140,4 +146,10 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 		}
 	}
 	return h
+}
+
+func kisRetainsDate(day string, now time.Time) bool {
+	local := now.In(kst.Zone)
+	earliest := time.Date(local.Year()-1, local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
+	return day >= earliest.Format(DateLayout)
 }

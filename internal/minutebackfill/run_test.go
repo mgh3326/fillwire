@@ -14,6 +14,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/tosschart"
 )
 
@@ -248,5 +249,87 @@ func TestTossProbeReportsRawDepthAndUSSegments(t *testing.T) {
 		sent != "2026-12-01T01:00:00Z" ||
 		!maps.Equal(m.Coverage(), map[string]int{"US_PRE": 1, "US_REGULAR": 1, "US_POST": 1}) {
 		t.Fatalf("probe coverage: %+v, segments=%v, cursor=%q", m, m.Coverage(), sent)
+	}
+}
+
+func TestRoutingSamplesOverlappingRetention(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	kis, nh := testSource("KIS", 4, krx), testSource("NH", 1, krx)
+	old, recent := Job{krx, "005930", "2025-11-30"}, Job{krx, "005930", "2026-11-30"}
+	nh.Evidence[krx] = Verification{"older fixture", "2025-01-01"}
+	kis.read = func(_ context.Context, job Job) History {
+		if job == old {
+			return History{End: "outside_retention", Err: errors.New("outside KIS dated retention")}
+		}
+		return History{Bars: []marketminute.Bar{fixtureBar(job, "KIS")}}
+	}
+	nh.read = func(_ context.Context, job Job) History {
+		return History{Bars: []marketminute.Bar{fixtureBar(job, "NH")}}
+	}
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	store := &memoryStore{}
+	out, err := e.Run(t.Context(), store, RunOptions{Jobs: []Job{old, recent}, Sources: []Source{kis, nh}, Batch: "fixture-backfill", CrossCheck: 1})
+	if err != nil || out.Completed != 2 || len(out.Excluded) != 0 {
+		t.Fatalf("overlapping dates: %+v / %v", out, err)
+	}
+	for _, m := range store.attempts {
+		if m.Job == old && m.Source != "NH" {
+			t.Fatalf("older day dispatched to %s", m.Source)
+		}
+	}
+}
+
+func TestInvalidNumericsLeaveRetryableManifest(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	kis := testSource("KIS", 4, krx)
+	bad, good := Job{krx, "005930", "2026-11-30"}, Job{krx, "005930", "2026-12-01"}
+	kis.read = func(_ context.Context, job Job) History {
+		bar := fixtureBar(job, "KIS")
+		if job == bad {
+			bar.Open = "-100"
+		}
+		return History{Bars: []marketminute.Bar{bar}}
+	}
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	store := &memoryStore{}
+	out, err := e.Run(t.Context(), store, RunOptions{Jobs: []Job{bad, good}, Sources: []Source{kis}, Batch: "fixture-backfill", CrossCheck: 1})
+	if err != nil || out.Completed != 1 || out.Failed != 1 || store.attempts[0].Status != "error" || store.attempts[1].Status != "ok" {
+		t.Fatalf("invalid numeric was not isolated: %+v / %v", out, err)
+	}
+}
+
+type nhFixtureToken struct{}
+
+func (nhFixtureToken) Token(context.Context) (string, error) { return "fixture", nil }
+func (nhFixtureToken) Invalidate(string)                     {}
+
+func TestNHBusinessErrorRemainsRetryable(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}
+	cal := testCalendar(t)
+	for _, tc := range []struct{ body, status string }{
+		{`{"rsp_cd":"99999","rsp_msg":"no data"}`, "error"},
+		{`{"rsp_cd":"00000","rsp_msg":"invalid input"}`, "error"},
+		{`{"rsp_cd":"00000","rsp_msg":"ok"}`, "error"},
+		{`{"rsp_cd":"00000","rsp_msg":"no data"}`, "empty"},
+		{`{"rsp_cd":"00000","Output_1":[]}`, "empty"},
+	} {
+		nh := &nhchart.Source{Enabled: true, Tokens: nhFixtureToken{}, Calendar: cal, Clock: clock.Now, MinuteTimeField: "time",
+			HTTP: &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}}
+		e := Environment{Calendar: cal, Clock: clock, Sleep: clock.Sleep}
+		r, err := e.reader(Adapter(nh, 1, "NH_PERIOD_1M", "AS_RETURNED", "", map[Scope]Verification{krx: {}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := Job{krx, "005930", "2026-11-30"}
+		m := r.manifest(t.Context(), job, "fixture-backfill")
+		store := &memoryStore{}
+		_ = store.Save(t.Context(), m)
+		done, _ := store.Done(t.Context(), job)
+		if m.Status != tc.status || done != (tc.status == "empty") {
+			t.Errorf("%s produced status=%s done=%v; want status=%s", tc.body, m.Status, done, tc.status)
+		}
 	}
 }
