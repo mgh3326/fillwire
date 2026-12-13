@@ -42,6 +42,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 // Querier is the subset of pgxpool.Pool the store uses.
@@ -143,6 +144,9 @@ WHERE market = $1 AND covered_until > $2 AND covered_from < $3`
 // Read returns the stored bars in r and, for 1m, the certified no-trade
 // ranges, both from one snapshot.
 func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (chartapi.StoredRead, error) {
+	if s.Market == "us" {
+		return p.readUS(ctx, s, r)
+	}
 	t, err := lookup(s)
 	if err != nil {
 		return chartapi.StoredRead{}, err
@@ -235,7 +239,14 @@ func (p *PG) coverage(ctx context.Context, q queryer, market string, r chartapi.
 }
 
 // DBWriter inserts filled bars (write mode).
-type DBWriter struct{ PG *PG }
+type DBWriter struct {
+	PG *PG
+	// USCalendar labels US minute bars with their session segment; US minute
+	// writes are refused without it.
+	USCalendar *marketminute.Calendar
+	// Now is the writer clock of US receipts; nil is time.Now.
+	Now func() time.Time
+}
 
 // Mode is write.
 func (w DBWriter) Mode() chartapi.WriteMode { return chartapi.WriteDB }
@@ -245,6 +256,9 @@ func (w DBWriter) Mode() chartapi.WriteMode { return chartapi.WriteDB }
 func (w DBWriter) Write(ctx context.Context, s chartapi.Series, bars []chartapi.Bar) (int, error) {
 	if len(bars) == 0 {
 		return 0, nil
+	}
+	if s.Market == "us" {
+		return w.writeUS(ctx, s, bars)
 	}
 	t, err := lookup(s)
 	if err != nil {
