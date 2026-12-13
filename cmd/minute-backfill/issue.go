@@ -28,6 +28,7 @@ import (
 
 const (
 	tokenPath = "/oauth2/token"
+	jsonType  = "application/json"
 	// tokenLeeway reissues a token shortly before its stated expiry.
 	tokenLeeway = time.Minute
 	// issueInterval is the least time between an issuance and the next one
@@ -60,11 +61,11 @@ func selfIssued(name string, now func() time.Time) (brokerToken, error) {
 	var err error
 	switch name {
 	case "KIWOOM":
-		source, err = newIssued(kiwoomTokenTarget, map[string]string{
+		source, err = newIssued(kiwoomTokenTarget, jsonType+";charset=UTF-8", map[string]string{
 			"grant_type": "client_credentials", "appkey": key, "secretkey": secret,
 		}, parseKiwoomToken, now)
 	case "KB":
-		source, err = newIssued(kbTokenTarget, map[string]string{
+		source, err = newIssued(kbTokenTarget, jsonType, map[string]string{
 			"grantType": "client_credentials", "appKey": key, "appSecret": secret,
 		}, parseKBToken, now)
 	case "NH":
@@ -80,25 +81,26 @@ func selfIssued(name string, now func() time.Time) (brokerToken, error) {
 
 // issued is one broker's in-memory token.
 type issued struct {
-	target guard.Target
-	body   []byte
-	parse  func([]byte, time.Time) (string, time.Time, bool)
-	client *http.Client
-	now    func() time.Time
+	target      guard.Target
+	contentType string
+	body        []byte
+	parse       func([]byte, time.Time) (string, time.Time, bool)
+	client      *http.Client
+	now         func() time.Time
 
 	mu      sync.Mutex
 	token   string
 	expires time.Time
 }
 
-func newIssued(target guard.Target, body map[string]string,
+func newIssued(target guard.Target, contentType string, body map[string]string,
 	parse func([]byte, time.Time) (string, time.Time, bool), now func() time.Time,
 ) (*issued, error) {
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return nil, marketminute.ErrTokenUnavailable
 	}
-	return &issued{target: target, body: encoded, parse: parse, now: now}, nil
+	return &issued{target: target, contentType: contentType, body: encoded, parse: parse, now: now}, nil
 }
 
 func (s *issued) Token(ctx context.Context) (string, error) {
@@ -111,7 +113,7 @@ func (s *issued) Token(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", marketminute.ErrTokenUnavailable
 	}
-	request.Header.Set("Content-Type", "application/json;charset=UTF-8")
+	request.Header.Set("Content-Type", s.contentType)
 	response, err := guard.Do(s.client, request, s.target)
 	if err != nil {
 		return "", marketminute.ErrTokenUnavailable

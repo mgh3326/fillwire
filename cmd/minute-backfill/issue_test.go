@@ -41,10 +41,10 @@ const (
 	kbTokenURL     = "POST https://developer.kbsec.com:32484/oauth2/token"
 	kbChartURL     = "POST https://developer.kbsec.com:32484/api/v1/ivs11560"
 	nhTokenURL     = "POST https://api.nhplug.com:8443/oauth2/token"
-	nhChartURL     = "POST https://moapi.nhplug.com:8443/krstock/quote/v1/period"
+	nhChartURL     = "POST " + nhchart.MockURL + nhchart.PeriodPath
 )
 
-type sent struct{ target, auth, body string }
+type sent struct{ target, auth, contentType, body string }
 
 type reply struct {
 	status int
@@ -75,7 +75,8 @@ func fakeBrokers(t *testing.T, answer func(target string, n int, body string) re
 		raw, _ := io.ReadAll(r.Body)
 		target := r.Method + " " + r.URL.String()
 		b.mu.Lock()
-		b.sent = append(b.sent, sent{target: target, auth: r.Header.Get("Authorization"), body: string(raw)})
+		b.sent = append(b.sent, sent{target: target, auth: r.Header.Get("Authorization"),
+			contentType: r.Header.Get("Content-Type"), body: string(raw)})
 		b.issued[target]++
 		n := b.issued[target]
 		b.mu.Unlock()
@@ -220,7 +221,15 @@ func TestProbeSelfIssuesOneTokenPerBrokerAndReusesIt(t *testing.T) {
 		nhTokenURL: url.Values{"appkey": {sentinelKey}, "appsecretkey": {sentinelSecret},
 			"grant_type": {"client_credentials"}, "scope": {"oob"}}.Encode(),
 	}
+	wantType := map[string]string{
+		kiwoomTokenURL: "application/json;charset=UTF-8",
+		kbTokenURL:     "application/json",
+		nhTokenURL:     "application/x-www-form-urlencoded",
+	}
 	for _, s := range b.sent {
+		if want, token := wantType[s.target]; token && s.contentType != want {
+			t.Errorf("%s content type = %s", s.target, s.contentType)
+		}
 		if !slices.Contains(allowed, s.target) {
 			t.Errorf("unexpected destination %s", s.target)
 		}
@@ -345,10 +354,10 @@ func TestIssuedTokenIsReusedUntilItsExpiry(t *testing.T) {
 		answer string
 	}{
 		"kiwoom": {kiwoomTokenURL, func() (*issued, error) {
-			return newIssued(kiwoomTokenTarget, nil, parseKiwoomToken, func() time.Time { return now })
+			return newIssued(kiwoomTokenTarget, jsonType, nil, parseKiwoomToken, func() time.Time { return now })
 		}, `{"token":"t%d","expires_dt":"20261213130000","return_code":0}`},
 		"kb": {kbTokenURL, func() (*issued, error) {
-			return newIssued(kbTokenTarget, nil, parseKBToken, func() time.Time { return now })
+			return newIssued(kbTokenTarget, jsonType, nil, parseKBToken, func() time.Time { return now })
 		}, `{"access_token":"t%d","expires_in":3600}`},
 	} {
 		now = time.Date(2026, 12, 13, 12, 0, 0, 0, kst.Zone)
@@ -394,7 +403,7 @@ func TestUnusableTokenAnswersAreRefused(t *testing.T) {
 		"kb server error":    {parseKBToken, reply{status: 500, body: `{"access_token":"t","expires_in":3600}`}},
 	} {
 		fakeBrokers(t, func(string, int, string) reply { return c.answer })
-		source, err := newIssued(kbTokenTarget, nil, c.parse, func() time.Time { return now })
+		source, err := newIssued(kbTokenTarget, jsonType, nil, c.parse, func() time.Time { return now })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +445,7 @@ func TestTokenTargetsRefuseEverythingElse(t *testing.T) {
 	b := fakeBrokers(t, func(string, int, string) reply {
 		return reply{status: http.StatusTemporaryRedirect, header: http.Header{"Location": {"https://api.kiwoom.com/api/dostk/ordr"}}}
 	})
-	source, err := newIssued(kiwoomTokenTarget, nil, parseKiwoomToken, time.Now)
+	source, err := newIssued(kiwoomTokenTarget, jsonType, nil, parseKiwoomToken, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}

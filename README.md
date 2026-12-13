@@ -1241,6 +1241,8 @@ KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com
 | `NH` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` | `api.nhplug.com:8443` `/oauth2/token` (NH 는 발급을 실서버에서만 제공) | `moapi.nhplug.com:8443` (모의) | [unverified] |
 | `KB` | `KB_APP_KEY`, `KB_APP_SECRET` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
 
+`KIWOOM_APP_KEY` 에는 **실계좌** 앱 키가 들어 있어야 합니다. auto_trader 앱 설정은 같은 키를 `KIWOOM_LIVE_APP_KEY` 로 읽으므로, 그 이름만 있는 env 파일이면 `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` 을 따로 넣어야 합니다.
+
 무효화 여부를 확인하지 못했으므로, 같은 앱 키를 쓰는 다른 프로세스가 있으면 그쪽 토큰을 공유하세요. auto_trader 의 키움 실계좌 읽기 전용 클라이언트는 `kiwoom:live-ro:oauth:<앱 키 지문>:access_token` 에 토큰을 캐시합니다. 그 클라이언트를 켠 호스트에서는 `KIWOOM_TOKEN_CACHE_KEY` 에 그 키를 지정하세요(`redis-cli --scan --pattern 'kiwoom:live-ro:oauth:*:access_token'` 은 키 이름만 출력합니다). NH 는 `fillwire serve` 의 모의 체결 웹소켓도 자기 프로세스에서 토큰을 발급합니다. KB 개발 가이드에는 만료 응답 코드가 없어 HTTP 401 만 처리합니다 [unverified].
 
 ### probe 근거 (`--verified`)
@@ -1283,7 +1285,7 @@ scp /tmp/minute-backfill-linux pi:minute-backfill/minute-backfill
 scp "$CALENDAR" pi:minute-backfill/calendar.json
 ```
 
-2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 pi 의 0600 파일로 넘깁니다. `INFISICAL_ENV` 는 `/auto_trader` 시크릿이 있는 환경 이름입니다. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh pi 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
+2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 pi 의 0600 파일로 넘깁니다. `INFISICAL_ENV` 는 `/auto_trader` 시크릿이 있는 환경 이름이며 `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh pi 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
 
 ```sh
 printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh pi 'umask 077; cat > ~/minute-backfill/db.env'
