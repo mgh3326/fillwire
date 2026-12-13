@@ -327,12 +327,12 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 	case errors.Is(response.Err, context.DeadlineExceeded):
 		failure = FailSlow
 	}
-	partial := retainPartial != nil && response.Partial && len(response.Bars) > 0
-	if (response.Err != nil || failure == FailBudget) && !partial {
-		return nil, failure, response.Err
+	if response.Incomplete && response.Err == nil {
+		failure, response.Err = FailIncomplete, ErrIncomplete
 	}
-	if response.Incomplete {
-		return nil, FailIncomplete, ErrIncomplete
+	partial := retainPartial != nil && response.Partial && len(response.Bars) > 0 && response.Err != nil
+	if response.Err != nil && !partial {
+		return nil, failure, response.Err
 	}
 	bars := make([]marketminute.Bar, 0, len(response.Bars))
 	for _, bar := range response.Bars {

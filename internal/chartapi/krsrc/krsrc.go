@@ -71,8 +71,6 @@ type MinuteRead struct {
 	// Unserved are the item keys (sourcepool.Item.Key) no source could serve
 	// in this pass.
 	Unserved []string
-	// PageReceipts indicates the pool only supplies verified page receipts.
-	PageReceipts bool
 	// RateLimit describes an incomplete pass refused by the shared budget.
 	RateLimit error
 }
@@ -178,8 +176,6 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 	if err != nil {
 		return chartapi.Fetched{AsOf: asOf}, err
 	}
-	// Keep the existing fallback for readers that do not supply page receipts.
-	readFinishedAt := f.now()
 	out := chartapi.Fetched{AsOf: asOf, Covered: covered(r, slots, items, read.Unserved)}
 	for _, bar := range read.Bars {
 		if bar.Symbol != s.Symbol || bar.Venue != f.Venue {
@@ -187,10 +183,6 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 		}
 		if !f.Schedule.expected(bar.TimeUTC) || !r.Contains(bar.TimeUTC) {
 			continue
-		}
-		receivedAt := bar.ReceivedAt.UTC()
-		if receivedAt.IsZero() && !read.PageReceipts {
-			receivedAt = readFinishedAt
 		}
 		out.Bars = append(out.Bars, chartapi.Bar{
 			Time:            bar.TimeUTC.UTC(),
@@ -201,7 +193,7 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 			Volume:          bar.Volume,
 			Value:           deref(bar.Value),
 			Source:          bar.Source,
-			FirstReceivedAt: receivedAt,
+			FirstReceivedAt: bar.ReceivedAt.UTC(),
 			Closed:          true,
 		})
 	}

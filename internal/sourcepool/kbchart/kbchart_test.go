@@ -85,7 +85,7 @@ func item() sourcepool.Item {
 
 func TestFetchSendsTheDocumentedIVS11560MinuteRequest(t *testing.T) {
 	var requests []sent
-	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return at(9, 4, 15) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return at(9, 4, 15).Add(time.Duration(len(requests)) * time.Second) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
 		HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, fixture(t, "ivs11560_minute.json")) })}
 	result := source.Fetch(context.Background(), item())
 	if result.Err != nil {
@@ -105,7 +105,7 @@ func TestFetchSendsTheDocumentedIVS11560MinuteRequest(t *testing.T) {
 		t.Fatalf("got %d bars, want the four closed ones: %+v", len(result.Bars), result.Bars)
 	}
 	first := result.Bars[0]
-	if !first.TimeUTC.Equal(at(9, 0, 0)) || first.Open != "79000" || first.Close != "78900" || first.Volume != "45210" || first.Source != sourcepool.SourceKB {
+	if !first.TimeUTC.Equal(at(9, 0, 0)) || first.Open != "79000" || first.Close != "78900" || first.Volume != "45210" || first.Source != sourcepool.SourceKB || !first.ReceivedAt.Equal(at(9, 4, 16)) {
 		t.Fatalf("first bar %+v", first)
 	}
 }

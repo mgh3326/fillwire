@@ -56,7 +56,7 @@ func (p PoolRunner) ReadMinutes(ctx context.Context, pool sourcepool.Pool, items
 	if err != nil {
 		return MinuteRead{}, err
 	}
-	read := MinuteRead{Bars: sink.bars, Unserved: report.Unserved, PageReceipts: p.ReportRateLimit}
+	read := MinuteRead{Bars: sink.bars, Unserved: report.Unserved}
 	if p.ReportRateLimit && len(report.UnservedBudget) > 0 {
 		read.RateLimit = &ratebudget.Refusal{Code: ratebudget.CodeRateLimited}
 	}

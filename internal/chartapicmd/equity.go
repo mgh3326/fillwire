@@ -123,7 +123,9 @@ func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.R
 		defer cancel()
 		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock, s.admit)
 	}
-	return s.Source.Fetch(ctx, item)
+	result := s.Source.Fetch(ctx, item)
+	result.Partial = result.Incomplete && len(result.Bars) > 0
+	return result
 }
 
 type equityDailyReader interface {

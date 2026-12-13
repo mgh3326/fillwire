@@ -97,7 +97,7 @@ func TestFetchPinsTheMockPeriodRoute(t *testing.T) {
 	var inputs []map[string]string
 	toks := &tokens{}
 	calls := 0
-	source := &Source{Enabled: true, Tokens: toks, Calendar: calendar(t), MinuteTimeField: "test_time_field", Clock: func() time.Time { return at(9, 5) },
+	source := &Source{Enabled: true, Tokens: toks, Calendar: calendar(t), MinuteTimeField: "test_time_field", Clock: func() time.Time { return at(9, 5).Add(time.Duration(calls) * time.Second) },
 		HTTP: &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
 			calls++
 			raw, _ := io.ReadAll(request.Body)
@@ -122,7 +122,7 @@ func TestFetchPinsTheMockPeriodRoute(t *testing.T) {
 	if inputs[1]["market_cd"] != "NXT" || inputs[1]["gubun"] != "5" || inputs[1]["edate"] != "20261130" {
 		t.Fatalf("input %v", inputs[1])
 	}
-	if len(result.Bars) != 2 || result.Bars[0].Source != sourcepool.SourceNH || result.Bars[0].Venue != "NTX" || result.Bars[1].Volume != "3105" {
+	if len(result.Bars) != 2 || result.Bars[0].Source != sourcepool.SourceNH || result.Bars[0].Venue != "NTX" || result.Bars[1].Volume != "3105" || !result.Bars[0].ReceivedAt.Equal(at(9, 5).Add(2*time.Second)) {
 		t.Fatalf("bars %+v", result.Bars)
 	}
 }

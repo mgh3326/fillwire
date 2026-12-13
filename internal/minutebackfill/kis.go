@@ -202,8 +202,12 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 	result := marketminute.BarsFromFrame(rows, "kr", item.Symbol, item.Venue, observed, cal)
 	h.Invalid = result.SkippedInvalid
 	if h.Invalid > 0 || result.SkippedForming > 0 {
-		h.End, h.Err = "invalid_rows", errIncomplete
-		return h
+		if h.Err == nil {
+			h.End, h.Err = "invalid_rows", errIncomplete
+		}
+		if admit == nil {
+			return h
+		}
 	}
 	h.Bars = result.Bars
 	for i := range h.Bars {

@@ -106,6 +106,7 @@ func (k *kisReplay) Fetch(_ context.Context, item sourcepool.Item) sourcepool.Re
 	var bars []marketminute.Bar
 	for _, bar := range frame.Bars {
 		if !bar.TimeUTC.Before(item.From) && bar.TimeUTC.Before(item.To) {
+			bar.ReceivedAt = k.clk.Now()
 			bars = append(bars, bar)
 		}
 	}

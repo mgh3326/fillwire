@@ -210,6 +210,158 @@ func TestServeEquityFlagsAndSharedKISBudget(t *testing.T) {
 	}
 }
 
+func TestKRGatedKiwoomWritesFirstPageReceipt(t *testing.T) {
+	dir := t.TempDir()
+	cal, gate, shadow := filepath.Join(dir, "calendar.json"), filepath.Join(dir, "gate.json"), filepath.Join(dir, "shadow.jsonl")
+	if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	kiwoom := &failingEquitySource{name: sourcepool.SourceKiwoom, pool: sourcepool.PoolKRXRegular}
+	entries, err := json.Marshal(gateFallback(t, kiwoom.pool, kiwoom))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gate, entries, 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := parseServe([]string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal, "-equity-gate", gate, "-max-wait", "4s", "-fill-timeout", "5s", "-write-mode", "shadow", "-shadow-out", shadow}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 10, 0, 5, 0, 0, time.UTC)
+	var pages atomic.Int64
+	clock := func() time.Time { return base.Add(time.Duration(pages.Load()) * time.Second) }
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "openapi.koreainvestment.com:9443" {
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		if r.URL.Host != "api.kiwoom.com" {
+			return nil, fmt.Errorf("unexpected fixture host %s", r.URL.Host)
+		}
+		minutes := `{"cur_prc":"3","trde_qty":"1","cntr_tm":"20261210090300","open_pric":"3","high_pric":"3","low_pric":"3"}`
+		headers := http.Header{}
+		if pages.Add(1) == 1 {
+			headers.Set("cont-yn", "Y")
+			headers.Set("next-key", "fixture")
+		} else {
+			minutes += `,{"cur_prc":"1","trde_qty":"1","cntr_tm":"20261210090100","open_pric":"1","high_pric":"1","low_pric":"1"}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: headers,
+			Body: io.NopCloser(strings.NewReader(`{"return_code":0,"stk_min_pole_chart_qry":[` + minutes + `]}`))}, nil
+	})
+	srv, cleanup, err := buildWithClock(t.Context(), o, env(map[string]string{
+		defaultTokenEnv: token, "KIS_APP_KEY": "fixture", "KIS_APP_SECRET": "fixture",
+		"BACKFILL_TOKEN_REDIS_URL": equityRedis(t, "$-1\r\n"), "KIWOOM_ACCESS_TOKEN": "fixture",
+	}), slog.New(slog.DiscardHandler), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	path := strings.Replace(krBars, "00:02:00Z", "00:04:00Z", 1)
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	file, err := os.Open(shadow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	rows, err := chartstore.ReadShadow(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipts []string
+	for _, row := range rows {
+		if row.Source == sourcepool.SourceKiwoom {
+			receipts = append(receipts, row.FirstReceivedAt)
+		}
+	}
+	if rec.Code != 200 || pages.Load() != 2 || len(receipts) != 2 ||
+		receipts[0] != base.Add(2*time.Second).Format(time.RFC3339) || receipts[1] != base.Add(time.Second).Format(time.RFC3339) {
+		t.Fatalf("pages=%d shadow receipts=%v response=%s", pages.Load(), receipts, rec.Body)
+	}
+}
+
+func TestUSKISTrailingPageWritesVerifiedBars(t *testing.T) {
+	dir := t.TempDir()
+	cal, shadow := filepath.Join(dir, "calendar.json"), filepath.Join(dir, "shadow.jsonl")
+	if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := parseServe([]string{"-enabled", "-no-db", "-enable-us", "-equity-calendar", cal, "-write-mode", "shadow", "-shadow-out", shadow}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 11, 17, 1, 0, 0, time.UTC)
+	var calls atomic.Int64
+	clock := func() time.Time { return base.Add(time.Duration(calls.Load()) * time.Second) }
+	start := time.Date(2026, 12, 11, 10, 0, 0, 0, marketminute.Eastern)
+	rows := make([]map[string]string, 120)
+	for i := range rows {
+		at := start.Add(time.Duration(i) * time.Minute)
+		rows[i] = map[string]string{"xymd": "20261211", "xhms": at.Format("150405"), "open": "3", "high": "3", "low": "3", "last": "3", "evol": "1", "eamt": "3"}
+	}
+	body, err := json.Marshal(map[string]any{"rt_cd": "0", "output2": rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	})
+	srv, cleanup, err := buildWithClock(t.Context(), o, env(map[string]string{
+		defaultTokenEnv: token, "KIS_APP_KEY": "fixture", "KIS_APP_SECRET": "fixture",
+		"BACKFILL_TOKEN_REDIS_URL": equityRedis(t, "$-1\r\n"),
+	}), slog.New(slog.DiscardHandler), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	req := httptest.NewRequest(http.MethodGet, strings.Replace(usBars, "14:31:00Z", "17:00:00Z", 1), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	var out struct{ Bars []struct{ Status string } }
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.Bars) != 150 {
+		t.Fatalf("invalid response: HTTP %d, %d bars, %v", rec.Code, len(out.Bars), err)
+	}
+	for i, b := range out.Bars {
+		want := "not_collected"
+		if i >= 30 {
+			want = "confirmed"
+		}
+		if b.Status != want {
+			t.Fatalf("slot %d status %q, want %q", i, b.Status, want)
+		}
+	}
+	file, err := os.Open(shadow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	written, err := chartstore.ReadShadow(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, b := range written {
+		if b.Source == sourcepool.SourceKIS {
+			count++
+			if b.FirstReceivedAt != base.Add(time.Second).Format(time.RFC3339) {
+				t.Fatalf("first receipt %s", b.FirstReceivedAt)
+			}
+		}
+	}
+	if count != 120 || calls.Load() != 1 {
+		t.Fatalf("wrote %d bars from %d pages", count, calls.Load())
+	}
+}
+
 func TestKISDatedContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		name, pilot, wait, fillTimeout, state string
@@ -224,6 +376,7 @@ func TestKISDatedContinuation(t *testing.T) {
 		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "600ms", "rate_limited", 1},
 		{"baseline_on_previous_page", "$1\r\n1\r\n", "1260ms", "1260ms", "ok", 2},
 		{"reset_before_baseline", "$-1\r\n", "3s", "4s", "ok", 2},
+		{"invalid_older_baseline", "$-1\r\n", "500ms", "500ms", "partial", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cal := filepath.Join(t.TempDir(), "sessions.json")
@@ -235,7 +388,7 @@ func TestKISDatedContinuation(t *testing.T) {
 				args = append(args, "-kis-burst", "1")
 			}
 			var shadowPath string
-			if tc.state == "rate_limited" || tc.state == "partial" {
+			if tc.state == "rate_limited" || tc.name == "slow_page_keeps_validated_suffix" {
 				shadowPath = filepath.Join(t.TempDir(), "shadow.jsonl")
 				args = append(args, "-write-mode", "shadow", "-shadow-out", shadowPath)
 			}
@@ -282,6 +435,9 @@ func TestKISDatedContinuation(t *testing.T) {
 				if tc.name == "reset_before_baseline" && r.URL.Query().Get("FID_INPUT_HOUR_1") == "090100" {
 					rows = strings.Replace(rows, `"acml_tr_pbmn":"5"`, `"acml_tr_pbmn":"25"`, 1)
 				}
+				if tc.name == "invalid_older_baseline" && r.URL.Query().Get("FID_INPUT_HOUR_1") == "090100" {
+					rows = strings.Replace(rows, `"stck_oprc":"2",`, "", 1)
+				}
 				if tc.name == "missing_baseline_stops_at_first_page" {
 					rows = strings.Replace(rows, `,"acml_tr_pbmn":"9"`, "", 1)
 				}
@@ -307,6 +463,10 @@ func TestKISDatedContinuation(t *testing.T) {
 			case "deadline_keeps_validated_suffix", "slow_page_keeps_validated_suffix", "broker_429_keeps_validated_bars", "broker_quota_code_keeps_validated_bars":
 				wantBars = 4
 				path = strings.Replace(path, "00:03:00Z", "00:05:00Z", 1)
+			case "invalid_older_baseline":
+				wantBars = 3
+				path = strings.Replace(path, "from=2026-12-10T00:01:00Z", "from=2026-12-10T00:02:00Z", 1)
+				path = strings.Replace(path, "to=2026-12-10T00:03:00Z", "to=2026-12-10T00:05:00Z", 1)
 			case "reset_before_baseline", "missing_baseline_stops_at_first_page":
 				wantBars = 1
 				path = strings.Replace(path, "from=2026-12-10T00:01:00Z", "from=2026-12-10T00:03:00Z", 1)
@@ -338,6 +498,16 @@ func TestKISDatedContinuation(t *testing.T) {
 			}
 			if tc.state == "ok" && wantValue != "" && (body.Bars[0].Status != "confirmed" || body.Bars[0].Value != "4") {
 				t.Fatalf("preceding page baseline missing: %s", rec.Body)
+			}
+			if tc.name == "invalid_older_baseline" {
+				for _, b := range body.Bars {
+					if b.Status != "confirmed" || b.FirstReceivedAt == "" {
+						t.Fatalf("invalid baseline dropped requested price or receipt: %s", rec.Body)
+					}
+				}
+				if body.Bars[0].Value != "" || body.Bars[1].Value != "4" {
+					t.Fatalf("turnover did not restart from the first valid cumulative sample: %s", rec.Body)
+				}
 			}
 			if shadowPath != "" {
 				if body.Bars[0].Status != "not_collected" || body.Bars[1].Status != "confirmed" ||

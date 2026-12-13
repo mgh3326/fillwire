@@ -55,7 +55,7 @@ func TestFetchReadsTheSpecExampleAsEndLabelledBars(t *testing.T) {
 	var queries []url.Values
 	var paths []string
 	source, _ := New(Source{Enabled: true, Calendar: calendar(t), Token: func(context.Context) (string, error) { return "toss-token", nil },
-		Clock: func() time.Time { return time.Date(2026, 3, 25, 1, 0, 0, 0, time.UTC) },
+		Clock: func() time.Time { return time.Date(2026, 3, 25, 1, 0, len(queries), 0, time.UTC) },
 		HTTP: &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
 			queries, paths = append(queries, request.URL.Query()), append(paths, request.URL.Scheme+"://"+request.URL.Host+request.URL.Path)
 			if request.Header.Get("Authorization") != "Bearer toss-token" {
@@ -85,7 +85,7 @@ func TestFetchReadsTheSpecExampleAsEndLabelledBars(t *testing.T) {
 	}
 	// 09:32 KST end = 00:31Z start.
 	last := result.Bars[1]
-	if !last.TimeUTC.Equal(time.Date(2026, 3, 25, 0, 31, 0, 0, time.UTC)) || last.Close != "72050" || last.Volume != "15200" || last.Source != sourcepool.SourceToss {
+	if !last.TimeUTC.Equal(time.Date(2026, 3, 25, 0, 31, 0, 0, time.UTC)) || last.Close != "72050" || last.Volume != "15200" || last.Source != sourcepool.SourceToss || !last.ReceivedAt.Equal(time.Date(2026, 3, 25, 1, 0, 1, 0, time.UTC)) {
 		t.Fatalf("last bar %+v", last)
 	}
 }
