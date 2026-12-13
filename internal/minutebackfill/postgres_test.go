@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type fakeDB struct {
@@ -112,6 +113,62 @@ func TestPostgresManifestAndAtomicWrites(t *testing.T) {
 				t.Fatalf("manifest params: %v, %v", params, err)
 			}
 		})
+	}
+}
+
+type recordRows struct {
+	pgx.Rows
+	records [][4]any
+	next    int
+}
+
+func (r *recordRows) Next() bool { r.next++; return r.next <= len(r.records) }
+func (r *recordRows) Err() error { return nil }
+func (r *recordRows) Close()     {}
+func (r *recordRows) Scan(dest ...any) error {
+	record := r.records[r.next-1]
+	*dest[0].(*string), *dest[1].(*string), *dest[2].(*string), *dest[3].(*bool) =
+		record[0].(string), record[1].(string), record[2].(string), record[3].(bool)
+	return nil
+}
+
+type recordDB struct {
+	postgres
+	records [][4]any
+	query   *string
+}
+
+func (d recordDB) Query(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
+	*d.query = query
+	return &recordRows{records: d.records}, nil
+}
+
+func TestPostgresCrossCheckRecords(t *testing.T) {
+	var query string
+	store := &Postgres{recordDB{query: &query, records: [][4]any{
+		{"KIWOOM", "kr", "KRX", false}, {"NH", "kr", "KRX", true}, {"KIWOOM", "kr", "KRX", true}, {"NH", "kr", "KRX", false},
+	}}}
+	checked, err := store.CrossChecks(t.Context())
+	krx := Scope{"kr", "KRX"}
+	if err != nil || len(checked) != 2 || !checked[SourceVenue{"KIWOOM", krx}] || checked[SourceVenue{"NH", krx}] ||
+		!strings.Contains(query, "ORDER BY id") {
+		t.Fatalf("latest record decides: %v, %v", checked, err)
+	}
+
+	// A pass is recorded even for a completed job, and stores no bars.
+	job := Job{krx, "005930", "2026-11-30"}
+	tx := &fakeTx{done: true}
+	m := Manifest{Job: job, Source: "KIWOOM", Status: "error", Reason: "cross_check_passed", CrossCheckedWith: "KIS",
+		History: History{Bars: []marketminute.Bar{fixtureBar(job, "KIWOOM")}}}
+	if err := (&Postgres{fakeDB{tx: tx}}).Save(t.Context(), m); err != nil || !tx.committed || len(tx.executions) != 2 ||
+		!strings.Contains(tx.executions[1].query, "INSERT INTO backfill_manifest") {
+		t.Fatalf("pass record: %v, %d statements", err, len(tx.executions))
+	}
+	row := toMap(manifestInsert.columns, tx.executions[1].args)
+	var params map[string]string
+	if err := json.Unmarshal(row["params"].([]byte), &params); err != nil || params["cross_checked_with"] != "KIS" ||
+		params["compared_with"] != "" || row["status"] != "error" || row["rows_inserted"] != int64(0) {
+		t.Fatalf("pass record row: %v, %v", row, err)
 	}
 }
 
