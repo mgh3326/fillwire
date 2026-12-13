@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
 )
 
 type fakeClock struct {
@@ -184,4 +186,41 @@ func TestKISSendBoundary(t *testing.T) {
 			}
 		})
 	}
+}
+
+type datedPagesFunc func(context.Context, time.Time, func(context.Context) error) marketminute.FetchResult
+
+func (f datedPagesFunc) FetchDomesticDatedPage(ctx context.Context, _ marketminute.Target, cursor time.Time, admit func(context.Context) error) marketminute.FetchResult {
+	return f(ctx, cursor, admit)
+}
+
+func TestDatedKISAdmissionDeadlineAloneKeepsBarsWithoutBudgetRefusal(t *testing.T) {
+	calendar := testCalendar(t)
+	synctest.Test(t, func(t *testing.T) {
+		from := time.Date(2026, 12, 10, 9, 1, 0, 0, kst.Zone)
+		item := sourcepool.Item{Pool: sourcepool.PoolKRXRegular, From: from, To: from.Add(4 * time.Minute), Symbol: "005930", Venue: "KRX"}
+		now := func() time.Time { return from.Add(time.Hour) }
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		client := datedPagesFunc(func(ctx context.Context, cursor time.Time, admit func(context.Context) error) marketminute.FetchResult {
+			if cursor.Equal(item.To.Add(-time.Minute)) {
+				if err := admit(ctx); err != nil {
+					return marketminute.FetchResult{Err: err}
+				}
+				price := "1"
+				var rows []marketminute.FrameRow
+				for i, value := range []string{"9", "13", "17"} {
+					rows = append(rows, marketminute.FrameRow{DateTime: from.Add(time.Duration(i+1) * time.Minute).Format("2006-01-02 15:04"),
+						Open: &price, High: &price, Low: &price, Close: &price, Volume: &price, Value: &value})
+				}
+				return marketminute.FetchResult{Rows: rows}
+			}
+			<-ctx.Done()
+			return marketminute.FetchResult{Err: admit(ctx)}
+		})
+		result := ReadKISWindow(ctx, client, calendar, item, now, func(ctx context.Context) error { return ctx.Err() })
+		if result.RateLimited || !errors.Is(result.Err, context.DeadlineExceeded) || len(result.Bars) != 3 {
+			t.Fatalf("read returned %+v, want verified bars and a deadline", result)
+		}
+	})
 }
