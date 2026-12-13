@@ -170,6 +170,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	if result.Err != nil {
 		return result
 	}
+	receivedAt := clock()
 	rows := make([]sourcepool.Row, 0, len(out2))
 	for _, raw := range out2 {
 		date, clockText := text(raw["dt"]), text(raw["tm"])
@@ -182,6 +183,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		}
 		rows = append(rows, sourcepool.Row{At: at.UTC(), Open: text(raw["opn_prc_p2"]), High: text(raw["hgh_prc_p2"]), Low: text(raw["lw_prc_p2"]), Close: text(raw["cls_prc_p2"]), Volume: text(raw["vlm"])})
 	}
+	sourcepool.StampPageReceipt(rows, receivedAt)
 	sourcepool.RecordHistoryPage(ctx, rows, sourcepool.LabelStart, item)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].At.Before(rows[j].At) })
 	// A full page whose oldest row starts after From may have been cut short.

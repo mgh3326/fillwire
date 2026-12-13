@@ -52,16 +52,17 @@ type Config struct {
 
 // Service answers chart requests.
 type Service struct {
-	registry    *Registry
-	store       Store
-	writer      Writer
-	writes      func(Series) bool
-	now         func() time.Time
-	maxWait     time.Duration
-	fillTimeout time.Duration
-	fillSlots   chan struct{}
-	logger      *slog.Logger
-	group       ratebudget.Group
+	registry          *Registry
+	store             Store
+	writer            Writer
+	writes            func(Series) bool
+	now               func() time.Time
+	maxWait           time.Duration
+	fillTimeout       time.Duration
+	fillSlots         chan struct{}
+	equityMinuteSlots chan struct{}
+	logger            *slog.Logger
+	group             ratebudget.Group
 	// onFillStart, when set (tests), runs as a request asks for a fill.
 	onFillStart func()
 }
@@ -98,6 +99,7 @@ func New(cfg Config) (*Service, error) {
 		n = DefaultMaxConcurrentFills
 	}
 	s.fillSlots = make(chan struct{}, n)
+	s.equityMinuteSlots = make(chan struct{}, n)
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
 	}
@@ -333,9 +335,13 @@ func (s *Service) startFill(adapter Adapter, series Series, span Range, missing 
 }
 
 func (s *Service) fill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) (result fillResult) {
+	slots := s.fillSlots
+	if series.Interval == Interval1m && (series.Market == "kr" || series.Market == "us") {
+		slots = s.equityMinuteSlots
+	}
 	select {
-	case s.fillSlots <- struct{}{}:
-		defer func() { <-s.fillSlots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	default:
 		return fillResult{busy: true}
 	}

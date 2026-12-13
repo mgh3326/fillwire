@@ -36,11 +36,46 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 	if !kisRetainsDate(job.Day, observed) {
 		return History{End: "outside_retention", Err: errors.New("outside KIS dated retention")}
 	}
+	return walkKIS(ctx, client, cal, item, observed, item.From.Add(20*time.Hour), item.From.Add(8*time.Hour), nil, nil)
+}
+
+// ReadKISWindow reads the closed KR slots of one source-pool item using the
+// same dated pages as minute-backfill. The walk looks behind the request
+// far enough to establish the cumulative-turnover state.
+func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, now func() time.Time, admit func(context.Context) error) sourcepool.Result {
+	observed := now()
+	day := item.From.In(kst.Zone).Format(DateLayout)
+	if !kisRetainsDate(day, observed) {
+		return sourcepool.Result{Incomplete: true, Local: true}
+	}
+	cursor := item.To.Add(-time.Minute)
+	latestClosed := observed.Add(-70 * time.Second).Truncate(time.Minute)
+	if cursor.After(latestClosed) {
+		cursor = latestClosed
+	}
+	if cursor.Before(item.From) {
+		return sourcepool.Result{Local: true}
+	}
+	history := walkKIS(ctx, client, cal, item, observed, cursor, item.From, admit, now)
+	var bars []marketminute.Bar
+	for _, bar := range history.Bars {
+		if !bar.TimeUTC.Before(item.From) && bar.TimeUTC.Before(item.To) {
+			bars = append(bars, bar)
+		}
+	}
+	return sourcepool.Result{Bars: bars, Partial: history.Err != nil, Err: history.Err,
+		RateLimited: history.rateLimited, Local: history.Err != nil}
+}
+
+func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, observed, cursor, floor time.Time, admit func(context.Context) error, receiptClock func() time.Time) History {
 	target := marketminute.Target{Market: "kr", Symbol: item.Symbol, Venue: item.Venue}
-	cursor := item.From.Add(20 * time.Hour)
-	floor := item.From.Add(8 * time.Hour)
+	day := item.From.In(kst.Zone).Format(DateLayout)
 	h := History{End: "page_limit"}
 	frames := make(map[time.Time]marketminute.FrameRow)
+	var receipts map[time.Time]time.Time
+	if receiptClock != nil {
+		receipts = make(map[time.Time]time.Time)
+	}
 
 	// Do not infer exhaustion from a short page. Stop at an explicit empty
 	// response, a preceding date, or the lower bound of the requested session.
@@ -49,12 +84,22 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 		var refusal error
 		response := client.FetchDomesticDatedPage(ctx, target, cursor, func(ctx context.Context) error {
 			refusal = sourcepool.AcquireRequest(ctx)
+			if refusal == nil && admit != nil {
+				refusal = admit(ctx)
+			}
 			admitted = refusal == nil
 			return refusal
 		})
+		var receivedAt time.Time
+		if receiptClock != nil && response.Err == nil {
+			receivedAt = receiptClock().UTC()
+		}
 		if refusal != nil {
 			h.Err, h.End = refusal, "request_blocked"
-			return h
+			if admit == nil {
+				return h
+			}
+			break
 		}
 		class := marketminute.ErrorClass(response.Err)
 		if admitted {
@@ -64,7 +109,14 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 		}
 		if response.Err != nil {
 			h.End, h.Err = "request_failed", errors.New(class)
-			return h
+			h.rateLimited = response.RateLimited
+			if admit == nil {
+				return h
+			}
+			if ctx.Err() != nil {
+				h.Err = ctx.Err()
+			}
+			break
 		}
 		h.Pages++
 		if len(response.Rows) == 0 {
@@ -88,9 +140,9 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 			if at.Before(oldest) {
 				oldest = at
 			}
-			if date != job.Day {
+			if date != day {
 				h.OtherDate++
-				if date < job.Day {
+				if date < day {
 					continue
 				}
 			}
@@ -107,45 +159,75 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 				return h
 			}
 			frames[at] = row
+			if receipts != nil {
+				key := at.UTC()
+				if _, seen := receipts[key]; !seen {
+					receipts[key] = receivedAt
+				}
+			}
 		}
 		next := oldest.Add(-time.Minute)
 		if oldest.After(cursor) {
 			h.End, h.Err = "stalled_cursor", errIncomplete
 			return h
 		}
-		if oldest.Before(item.From) {
+		if oldest.In(kst.Zone).Format(DateLayout) < day {
 			h.End = "previous_date"
 			break
 		}
 		if next.Before(floor) {
-			h.End = "session_start"
-			break
+			if admit == nil {
+				h.End = "session_start"
+				break
+			}
+			proven := marketminute.KRValueProvenFrom(frameRows(frames), item.Venue)
+			if !proven.IsZero() && !proven.After(item.From) {
+				h.End = "baseline_proven"
+				break
+			}
 		}
 		cursor = next
 	}
 	if h.End == "page_limit" {
 		h.Err = errIncomplete
-		return h
+		if admit == nil {
+			return h
+		}
 	}
-	rows := make([]marketminute.FrameRow, 0, len(frames))
-	for _, row := range frames {
-		rows = append(rows, row)
+	rows := frameRows(frames)
+	var provenFrom time.Time
+	if admit != nil {
+		provenFrom = marketminute.KRValueProvenFrom(rows, item.Venue)
 	}
-	result := marketminute.BarsFromFrame(rows, "kr", job.Symbol, item.Venue, observed, cal)
+	result := marketminute.BarsFromFrame(rows, "kr", item.Symbol, item.Venue, observed, cal)
 	h.Invalid = result.SkippedInvalid
 	if h.Invalid > 0 || result.SkippedForming > 0 {
-		h.End, h.Err = "invalid_rows", errIncomplete
-		return h
+		if h.Err == nil {
+			h.End, h.Err = "invalid_rows", errIncomplete
+		}
+		if admit == nil {
+			return h
+		}
 	}
 	h.Bars = result.Bars
 	for i := range h.Bars {
+		h.Bars[i].ReceivedAt = receipts[h.Bars[i].TimeUTC]
 		// A difference across a missing minute could include that minute's
 		// trades. The first-minute proof in BarsFromFrame still applies.
-		if i > 0 && h.Bars[i].TimeUTC.Sub(h.Bars[i-1].TimeUTC) != time.Minute {
+		if (admit != nil && (provenFrom.IsZero() || h.Bars[i].TimeUTC.Before(provenFrom))) ||
+			(i > 0 && h.Bars[i].TimeUTC.Sub(h.Bars[i-1].TimeUTC) != time.Minute) {
 			h.Bars[i].Value = nil
 		}
 	}
 	return h
+}
+
+func frameRows(frames map[time.Time]marketminute.FrameRow) []marketminute.FrameRow {
+	rows := make([]marketminute.FrameRow, 0, len(frames))
+	for _, row := range frames {
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func kisRetainsDate(day string, now time.Time) bool {

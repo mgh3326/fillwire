@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sort"
 	"time"
 
@@ -42,6 +43,9 @@ type Runner struct {
 	// MaxWait bounds how long one item waits out ratebudget refusals before
 	// its source counts as out of budget for the pass.
 	MaxWait time.Duration
+	// ReadDeadline limits all source work, including fallbacks, while the
+	// caller's context is still available for delivering verified bars.
+	ReadDeadline time.Time
 	// Horizon is the refill horizon of Weight. Zero takes DefaultHorizon.
 	Horizon time.Duration
 	Sleep   func(context.Context, time.Duration) error
@@ -61,6 +65,8 @@ type RunReport struct {
 	Removed map[string]string `json:"removed,omitempty"`
 	// Unserved are item keys no admitted source could serve.
 	Unserved []string `json:"unserved,omitempty"`
+	// UnservedBudget lists still-unserved items that encountered a budget refusal.
+	UnservedBudget []string `json:"unserved_budget,omitempty"`
 }
 
 type delivery struct {
@@ -74,6 +80,7 @@ type shardResult struct {
 	delivered []delivery
 	orphans   []int
 	failure   string
+	partial   delivery
 }
 
 // Run reads every item of pool once. Each admitted source gets a contiguous
@@ -107,6 +114,17 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 	for index := range pending {
 		pending[index] = index
 	}
+	workCtx := ctx
+	if !r.ReadDeadline.IsZero() {
+		var cancel context.CancelFunc
+		workCtx, cancel = context.WithDeadline(ctx, r.ReadDeadline)
+		defer cancel()
+		// Give paginated sources time to convert and return a partial response.
+		reserve := min(25*time.Millisecond, max(0, time.Until(r.ReadDeadline)/8))
+		workCtx = context.WithValue(workCtx, budgetDeadlineKey{}, r.ReadDeadline.Add(-reserve))
+	}
+	budgetDenied := make(map[int]bool)
+	partials := make(map[int]shardResult)
 	for wave := 0; len(pending) > 0 && len(healthy) > 0; wave++ {
 		waveItems := make([]Item, len(pending))
 		for position, index := range pending {
@@ -133,7 +151,7 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		results := make(chan shardResult, len(healthy))
 		for _, source := range healthy {
 			go func(source Source, indexes []int) {
-				results <- r.work(ctx, source, items, indexes)
+				results <- r.work(workCtx, source, items, indexes)
 			}(source, indexOf[source.Name()])
 		}
 		var deliveries []delivery
@@ -146,6 +164,14 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 				failed[result.source] = true
 				report.Removed[result.source] = result.failure
 				orphans = append(orphans, result.orphans...)
+				if result.failure == FailBudget || result.failure == FailCircuitOpen {
+					for _, index := range result.orphans {
+						budgetDenied[index] = true
+					}
+				}
+				if len(result.partial.bars) > 0 {
+					partials[result.partial.index] = result
+				}
 				r.logger().Warn("source pool removed a source for this pass", "pool", pool, "source", result.source, "class", result.failure, "items_moved", len(result.orphans))
 			}
 		}
@@ -176,7 +202,19 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		pending = orphans
 	}
 	for _, index := range pending {
-		report.Unserved = append(report.Unserved, items[index].Key())
+		key := items[index].Key()
+		report.Unserved = append(report.Unserved, key)
+		if budgetDenied[index] {
+			report.UnservedBudget = append(report.UnservedBudget, key)
+		}
+		if result, ok := partials[index]; ok {
+			for _, bar := range result.partial.bars {
+				if err := r.Sink.Write(ctx, bar); err != nil {
+					return report, err
+				}
+			}
+			report.Bars[result.source] += len(result.partial.bars)
+		}
 	}
 	return report, nil
 }
@@ -219,22 +257,19 @@ func (r *Runner) admitted(pool Pool) []Source {
 func (r *Runner) work(ctx context.Context, source Source, items []Item, indexes []int) shardResult {
 	result := shardResult{source: source.Name()}
 	for position, index := range indexes {
-		bars, failure := r.fetch(ctx, source, items[index])
+		var retainPartial bool
+		bars, failure, _ := fetchBudgeted(ctx, r.Limiter, source, items[index], r.slowAfter(), r.maxWait(), r.sleep(), &retainPartial)
 		if failure != "" {
 			result.failure = failure
+			if retainPartial {
+				result.partial = delivery{index: index, source: source.Name(), bars: bars}
+			}
 			result.orphans = append([]int(nil), indexes[position:]...)
 			return result
 		}
 		result.delivered = append(result.delivered, delivery{index: index, source: source.Name(), bars: bars})
 	}
 	return result
-}
-
-// fetch performs one budgeted, time-bounded read and returns its bars or the
-// failure class. A late result after SlowAfter is discarded.
-func (r *Runner) fetch(ctx context.Context, source Source, item Item) ([]marketminute.Bar, string) {
-	bars, failure, _ := fetchBudgeted(ctx, r.Limiter, source, item, r.slowAfter(), r.maxWait(), r.sleep())
-	return bars, failure
 }
 
 // fetchBudgeted is the one read path every caller shares. It takes the first
@@ -247,13 +282,16 @@ func (r *Runner) fetch(ctx context.Context, source Source, item Item) ([]marketm
 //
 // A caller cancellation is never recorded as a broker failure: the held slot
 // is released instead, so cancelled passes cannot open a healthy circuit.
-func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Source, item Item, slowAfter, maxWait time.Duration, sleep func(context.Context, time.Duration) error) ([]marketminute.Bar, string, error) {
+func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Source, item Item, slowAfter, maxWait time.Duration, sleep func(context.Context, time.Duration) error, retainPartial *bool) ([]marketminute.Bar, string, error) {
 	key, err := source.Key(item)
 	if err != nil {
 		return nil, FailError, err
 	}
 	handle := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep}
-	if err := handle.take(ctx); err != nil {
+	requestCtx, cancelRequest := RequestContext(ctx)
+	err = handle.take(requestCtx)
+	cancelRequest()
+	if err != nil {
 		return nil, failureOf(err), err
 	}
 	handle.prepaid = true
@@ -269,21 +307,32 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 		// is served once, by whichever source takes it next.
 		if ctx.Err() != nil {
 			handle.finish(Result{}, true)
-			return nil, FailError, ctx.Err()
+			return nil, failureOf(ctx.Err()), ctx.Err()
 		}
 		handle.slow()
 		return nil, FailSlow, context.DeadlineExceeded
 	}
 	if ctx.Err() != nil {
 		handle.finish(response, true)
-		return nil, FailError, ctx.Err()
+		return nil, failureOf(ctx.Err()), ctx.Err()
 	}
 	handle.finish(response, false)
-	if response.Err != nil {
-		return nil, failureOf(response.Err), response.Err
+	failure := failureOf(response.Err)
+	switch {
+	case response.RateLimited || response.StatusCode == http.StatusTooManyRequests:
+		failure = FailBudget
+		if response.Err == nil {
+			response.Err = ErrBudgetWait
+		}
+	case errors.Is(response.Err, context.DeadlineExceeded):
+		failure = FailSlow
 	}
-	if response.Incomplete {
-		return nil, FailIncomplete, ErrIncomplete
+	if response.Incomplete && response.Err == nil {
+		failure, response.Err = FailIncomplete, ErrIncomplete
+	}
+	partial := retainPartial != nil && response.Partial && len(response.Bars) > 0 && response.Err != nil
+	if response.Err != nil && !partial {
+		return nil, failure, response.Err
 	}
 	bars := make([]marketminute.Bar, 0, len(response.Bars))
 	for _, bar := range response.Bars {
@@ -298,6 +347,10 @@ func fetchBudgeted(ctx context.Context, limiter *ratebudget.Limiter, source Sour
 		bar.Source = source.Name()
 		bars = append(bars, bar)
 	}
+	if partial {
+		*retainPartial = true
+		return bars, failure, response.Err
+	}
 	return bars, "", nil
 }
 
@@ -307,6 +360,8 @@ func failureOf(err error) string {
 		return FailCircuitOpen
 	case errors.Is(err, ErrBudgetWait):
 		return FailBudget
+	case errors.Is(err, context.DeadlineExceeded):
+		return FailSlow
 	default:
 		return FailError
 	}

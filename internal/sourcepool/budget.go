@@ -41,6 +41,16 @@ type budget struct {
 }
 
 type budgetKey struct{}
+type budgetDeadlineKey struct{}
+
+// RequestContext bounds slot admission and page reads, leaving time for
+// the source to hand a partial result back to the runner.
+func RequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Value(budgetDeadlineKey{}).(time.Time); ok {
+		return context.WithDeadline(ctx, deadline)
+	}
+	return context.WithCancel(ctx)
+}
 
 func withBudget(ctx context.Context, b *budget) context.Context {
 	return context.WithValue(ctx, budgetKey{}, b)
@@ -55,6 +65,9 @@ func AcquireRequest(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	if b.history != nil {
 		// A historical read may pace many pages of the same job.
@@ -68,7 +81,9 @@ func AcquireRequest(ctx context.Context) error {
 		return nil
 	}
 	b.mu.Unlock()
-	if err := b.take(ctx); err != nil {
+	requestCtx, cancel := RequestContext(ctx)
+	defer cancel()
+	if err := b.take(requestCtx); err != nil {
 		return err
 	}
 	b.mu.Lock()
@@ -89,6 +104,7 @@ func ObserveRequest(ctx context.Context, result Result) {
 	b.observed++
 	b.mu.Unlock()
 	if result.Local {
+		b.limiter.Release(b.key)
 		return
 	}
 	b.limiter.Observe(b.key, ratebudget.Outcome{StatusCode: result.StatusCode, Err: result.Err, RetryAfter: result.RetryAfter, RateLimited: result.RateLimited})
@@ -96,11 +112,16 @@ func ObserveRequest(ctx context.Context, result Result) {
 
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
+	deadline, bounded := ctx.Value(budgetDeadlineKey{}).(time.Time)
+	refused := false
 	for {
-		if b.before != nil {
-			if err := ctx.Err(); err != nil {
-				return err
+		if err := ctx.Err(); err != nil {
+			if refused && errors.Is(err, context.DeadlineExceeded) {
+				return ErrBudgetWait
 			}
+			return err
+		}
+		if b.before != nil {
 			if err := b.before(); err != nil {
 				return err
 			}
@@ -116,12 +137,13 @@ func (b *budget) take(ctx context.Context) error {
 		if refusal.Code == ratebudget.CodeCircuitOpen && refusal.RetryAfter > 0 {
 			return ErrCircuitOpen
 		}
+		refused = true
 		wait := max(refusal.RetryAfter, time.Millisecond)
 		if refusal.RetryAfter == 0 {
 			wait = 100 * time.Millisecond
 		}
 		b.mu.Lock()
-		over := wait > b.maxWait-b.waited
+		over := wait > b.maxWait-b.waited || bounded && !time.Now().Add(wait).Before(deadline)
 		if !over {
 			b.waited += wait
 		}
@@ -130,6 +152,9 @@ func (b *budget) take(ctx context.Context) error {
 			return ErrBudgetWait
 		}
 		if err := b.sleep(ctx, wait); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return ErrBudgetWait
+			}
 			return err
 		}
 	}
@@ -137,18 +162,19 @@ func (b *budget) take(ctx context.Context) error {
 
 // finish settles the handle after Fetch: when the adapter observed nothing,
 // the final result is the outcome of its one request; a slot still held when
-// the caller cancelled is released, not blamed on the broker.
+// the caller cancelled or a local guard refused is released without recording
+// a broker outcome.
 func (b *budget) finish(result Result, cancelled bool) {
 	b.mu.Lock()
 	open, observed, unused := b.open, b.observed, b.prepaid
 	b.open, b.prepaid = false, false
 	b.mu.Unlock()
 	switch {
-	case cancelled:
+	case cancelled || result.Local:
 		if open || unused {
 			b.limiter.Release(b.key)
 		}
-	case observed == 0 && !result.Local:
+	case observed == 0:
 		b.limiter.Observe(b.key, ratebudget.Outcome{StatusCode: result.StatusCode, Err: result.Err, RetryAfter: result.RetryAfter, RateLimited: result.RateLimited})
 	}
 }

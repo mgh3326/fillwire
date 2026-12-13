@@ -155,6 +155,9 @@ func (i Item) Validate() error {
 // window, oldest first, each labelled with the bar START and the source.
 // StatusCode, RetryAfter and RateLimited feed ratebudget.Observe.
 type Result struct {
+	// Partial marks verified bars from an unfinished read. A successful
+	// fallback supersedes them.
+	Partial     bool
 	Bars        []marketminute.Bar
 	StatusCode  int
 	RetryAfter  time.Duration

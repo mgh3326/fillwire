@@ -30,6 +30,15 @@ type Row struct {
 	Low    string
 	Close  string
 	Volume string
+	// ReceivedAt is the receipt time of the page that carried this row.
+	ReceivedAt time.Time
+}
+
+// StampPageReceipt records when the broker page containing rows was received.
+func StampPageReceipt(rows []Row, receivedAt time.Time) {
+	for i := range rows {
+		rows[i].ReceivedAt = receivedAt
+	}
 }
 
 // ErrMalformed reports a broker row this package cannot read. It never
@@ -41,7 +50,7 @@ var ErrMalformed = errors.New("sourcepool: broker response is malformed")
 // only when s + 1 min + 10 s <= observedBefore (read before the request), the
 // session date and segment come from marketminute, and Value is nil because
 // no non-KIS source proves a per-minute traded value. Two rows for one
-// minute with different values are malformed; identical repeats are dropped.
+// minute with different values are malformed; identical repeats keep the first receipt.
 func BuildBars(rows []Row, label Label, item Item, source string, observedBefore time.Time, calendar *marketminute.Calendar) ([]marketminute.Bar, error) {
 	if calendar == nil {
 		return nil, fmt.Errorf("%w: calendar is required", ErrConfig)
@@ -59,6 +68,7 @@ func BuildBars(rows []Row, label Label, item Item, source string, observedBefore
 			Venue:          item.Venue,
 			SessionSegment: calendar.Segment(item.Pool.Market(), item.Venue, start),
 			Source:         source,
+			ReceivedAt:     row.ReceivedAt.UTC(),
 		}
 		fields := []struct {
 			raw string

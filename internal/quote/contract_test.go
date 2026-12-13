@@ -66,11 +66,11 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	if info, err := os.Stat(kiwoomIssuer); err != nil || info.IsDir() {
 		t.Fatalf("Kiwoom mock token issuer file %s not found", kiwoomIssuer)
 	}
-	// minute-backfill issues the read-only chart tokens of Kiwoom and KB in
+	// The shared chart token reader issues the read-only chart tokens of Kiwoom and KB in
 	// one file (hk 8896). Its hosts are the chart adapters' pinned constants.
-	backfillIssuer := filepath.Join(root, "cmd", "minute-backfill", "issue.go")
-	if info, err := os.Stat(backfillIssuer); err != nil || info.IsDir() {
-		t.Fatalf("minute-backfill token issuer file %s not found", backfillIssuer)
+	chartIssuer := filepath.Join(root, "internal", "charttokens", "issue.go")
+	if info, err := os.Stat(chartIssuer); err != nil || info.IsDir() {
+		t.Fatalf("chart token issuer file %s not found", chartIssuer)
 	}
 	// The KIS client's own token and approval-key requests (go-kis, folded
 	// into internal/gokis by hk 7577; linked into the binaries before that
@@ -133,7 +133,7 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 					t.Errorf("%s contains Toss-specific marker %q", path, needle)
 				}
 			}
-		} else if path == backfillIssuer {
+		} else if path == chartIssuer {
 			for _, needle := range []string{"guard.target{host: kiwoomchart.host,", "guard.target{host: kbchart.host,", `"https://"+s.target.host+tokenpath`} {
 				if !strings.Contains(text, needle) {
 					t.Errorf("%s no longer holds %q", path, needle)

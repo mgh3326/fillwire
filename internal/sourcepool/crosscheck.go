@@ -168,8 +168,8 @@ func (c *CrossChecker) Check(ctx context.Context, pool Pool, items []Item) ([]Cr
 			continue // demoted earlier in this round
 		}
 		sample := CrossSample{Item: p.item, Candidate: p.candidate.Name()}
-		refBars, _, refErr := fetchBudgeted(ctx, c.Limiter, reference, p.item, c.slowAfter(), c.maxWait(), c.sleep())
-		candBars, _, candErr := fetchBudgeted(ctx, c.Limiter, p.candidate, p.item, c.slowAfter(), c.maxWait(), c.sleep())
+		refBars, _, refErr := fetchBudgeted(ctx, c.Limiter, reference, p.item, c.slowAfter(), c.maxWait(), c.sleep(), nil)
+		candBars, _, candErr := fetchBudgeted(ctx, c.Limiter, p.candidate, p.item, c.slowAfter(), c.maxWait(), c.sleep(), nil)
 		if refErr != nil || candErr != nil {
 			sample.Result = CrossError
 			c.Metrics.sample(p.candidate.Name(), pool, CrossError)
