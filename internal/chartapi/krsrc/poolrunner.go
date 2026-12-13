@@ -5,7 +5,9 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 )
 
@@ -20,6 +22,8 @@ type PoolRunner struct {
 	// ignored: each call collects into its own sink, so concurrent fills
 	// never share bars.
 	Runner *sourcepool.Runner
+	// ReportRateLimit exposes unserved budget refusals to chart-api serve.
+	ReportRateLimit bool
 }
 
 var _ MinuteReader = PoolRunner{}
@@ -45,9 +49,16 @@ func (p PoolRunner) ReadMinutes(ctx context.Context, pool sourcepool.Pool, items
 	sink := &collector{}
 	run := *p.Runner
 	run.Sink = sink
+	if deadline, ok := chartapi.FillReadDeadline(ctx); ok {
+		run.ReadDeadline = deadline
+	}
 	report, err := run.Run(ctx, pool, items)
 	if err != nil {
 		return MinuteRead{}, err
 	}
-	return MinuteRead{Bars: sink.bars, Unserved: report.Unserved}, nil
+	read := MinuteRead{Bars: sink.bars, Unserved: report.Unserved, PageReceipts: p.ReportRateLimit}
+	if p.ReportRateLimit && len(report.UnservedBudget) > 0 {
+		read.RateLimit = &ratebudget.Refusal{Code: ratebudget.CodeRateLimited}
+	}
+	return read, nil
 }

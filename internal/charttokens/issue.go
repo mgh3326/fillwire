@@ -1,9 +1,9 @@
-package main
+package charttokens
 
 // Self-issued tokens for the read-only chart brokers (hk 8896, operator
 // approval 2026-12-13). A token lives only in this process's memory and no
 // error carries a request, a response body or a credential. This file is the
-// file-scoped issuer exception of internal/quote's contract test: keep the
+// file-scoped issuer exception in internal/quote's contract test: keep the
 // issuance requests here.
 
 import (
@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -50,9 +49,9 @@ type issuer interface {
 	Invalidate(string)
 }
 
-func selfIssued(name string, now func() time.Time) (brokerToken, error) {
+func selfIssued(name string, now func() time.Time, getenv func(string) string) (Source, error) {
 	prefix := appEnvPrefix[name]
-	key, secret := os.Getenv(prefix+"_APP_KEY"), os.Getenv(prefix+"_APP_SECRET")
+	key, secret := getenv(prefix+"_APP_KEY"), getenv(prefix+"_APP_SECRET")
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(secret) == "" {
 		return nil, fmt.Errorf("%s token is not configured: set %s_TOKEN_CACHE_KEY, %s_ACCESS_TOKEN, or %s_APP_KEY and %s_APP_SECRET",
 			name, name, name, prefix, prefix)

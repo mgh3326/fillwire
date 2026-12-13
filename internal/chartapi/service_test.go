@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -640,4 +641,36 @@ func TestFillRecordsAttemptedSlots(t *testing.T) {
 			t.Fatalf("attempts = %v, want %v", w.attempts, want)
 		}
 	}
+}
+
+func TestUSMinuteWaitKeepsNormalFillCapacityAndCachedBars(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		us := &fakeFetcher{started: make(chan struct{}), gate: make(chan struct{})}
+		crypto := &fakeFetcher{result: Fetched{AsOf: minute(10), Covered: []Range{{From: minute(0), Until: minute(2)}}}}
+		equity := testAdapter(us)
+		equity.Market, equity.Venue = "us", "NASD"
+		registry, err := NewRegistry(equity, testAdapter(crypto))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &fakeStore{read: StoredRead{Bars: []Bar{bar(minute(0), "1", "stored")}}}
+		service, err := New(Config{Registry: registry, Store: store, Now: func() time.Time { return minute(10) },
+			MaxConcurrentFills: 1, MaxWait: 20 * time.Millisecond, FillTimeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := Query{Market: "us", Venue: "NASD", Symbol: "AAPL", Interval: Interval1m, From: minute(0), To: minute(2)}
+		start := time.Now()
+		response, err := service.Bars(t.Context(), query)
+		if err != nil || response.Fill.State != FillTimeout || !response.Bars[0].Stored || time.Since(start) != 20*time.Millisecond {
+			t.Fatalf("US response=%+v error=%v elapsed=%s", response, err, time.Since(start))
+		}
+		<-us.started
+		query.Market, query.Venue, query.Symbol = "crypto", "test", "BTC"
+		response, err = service.Bars(t.Context(), query)
+		close(us.gate)
+		if err != nil || response.Fill.State != FillOK || crypto.calls.Load() != 1 {
+			t.Fatalf("normal fill response=%+v error=%v calls=%d", response, err, crypto.calls.Load())
+		}
+	})
 }

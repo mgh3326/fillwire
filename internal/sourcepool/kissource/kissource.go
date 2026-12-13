@@ -184,6 +184,9 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	response := s.Reader.Fetch(ctx, marketminute.Target{Market: item.Pool.Market(), Symbol: item.Symbol, Venue: item.Venue})
 	result := sourcepool.Result{StatusCode: response.StatusCode, RetryAfter: response.RetryAfter, RateLimited: response.RateLimited, Err: response.Err}
 	if response.Err != nil {
+		if errors.Is(response.Err, sourcepool.ErrBudgetWait) {
+			result.Local = true
+		}
 		switch marketminute.ErrorClass(response.Err) {
 		case "token_unavailable", "credential_host":
 			result.Local = true

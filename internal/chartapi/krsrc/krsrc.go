@@ -9,8 +9,8 @@
 //     the sources the equivalence gate admits for the pool. Fillwire alone owns
 //     the rate limits: the pool runner waits for a source's budget, or moves
 //     the rest of its shard to another source, and a fill whose shard no
-//     source can serve leaves those minutes not_collected. There is no
-//     time-of-day slowdown here and no pacing flag from auto_trader.
+//     source can serve leaves those minutes not_collected. A reader can
+//     report a request-budget refusal for the unfinished fill.
 //   - 1d reads go through the existing KIS daily reader (dailycandle).
 //
 // Expected bars follow the venue's session calendar (MinuteSchedule): a minute
@@ -71,6 +71,10 @@ type MinuteRead struct {
 	// Unserved are the item keys (sourcepool.Item.Key) no source could serve
 	// in this pass.
 	Unserved []string
+	// PageReceipts indicates the pool only supplies verified page receipts.
+	PageReceipts bool
+	// RateLimit describes an incomplete pass refused by the shared budget.
+	RateLimit error
 }
 
 // MinuteReader reads minute items of one pool through the source pool.
@@ -174,9 +178,8 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 	if err != nil {
 		return chartapi.Fetched{AsOf: asOf}, err
 	}
-	// The page(s) were received before this instant, so it is a valid (late)
-	// bound for the receipt time of every bar of the read.
-	receivedAt := f.now()
+	// Keep the existing fallback for readers that do not supply page receipts.
+	readFinishedAt := f.now()
 	out := chartapi.Fetched{AsOf: asOf, Covered: covered(r, slots, items, read.Unserved)}
 	for _, bar := range read.Bars {
 		if bar.Symbol != s.Symbol || bar.Venue != f.Venue {
@@ -184,6 +187,10 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 		}
 		if !f.Schedule.expected(bar.TimeUTC) || !r.Contains(bar.TimeUTC) {
 			continue
+		}
+		receivedAt := bar.ReceivedAt.UTC()
+		if receivedAt.IsZero() && !read.PageReceipts {
+			receivedAt = readFinishedAt
 		}
 		out.Bars = append(out.Bars, chartapi.Bar{
 			Time:            bar.TimeUTC.UTC(),
@@ -198,7 +205,7 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 			Closed:          true,
 		})
 	}
-	return out, nil
+	return out, read.RateLimit
 }
 
 func deref(s *string) string {
