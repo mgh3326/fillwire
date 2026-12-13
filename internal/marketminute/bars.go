@@ -250,3 +250,37 @@ func parseBarLabel(raw string, location *time.Location) (time.Time, bool) {
 	}
 	return time.Time{}, false
 }
+
+// KRValueProvenFrom returns the first minute whose turnover is independent of
+// any older, unread page of the same KR trading day. A nondecreasing pair clears the possible reset state
+// regardless of the state entering that pair. A run of decreases can carry
+// uncertainty forward, so simply counting predecessors is insufficient.
+func KRValueProvenFrom(rows []FrameRow, venue string) time.Time {
+	type sample struct {
+		at          time.Time
+		accumulated *decimal
+	}
+	samples := make([]sample, 0, len(rows))
+	for _, row := range rows {
+		if at, ok := parseBarLabel(row.DateTime, kst.Zone); ok {
+			samples = append(samples, sample{at: at, accumulated: optionalDecimal(row.Value)})
+		}
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i].at.Before(samples[j].at) })
+	if len(samples) == 0 {
+		return time.Time{}
+	}
+	first := samples[0].at
+	local := first.In(kst.Zone)
+	if minute, ok := firstMinute(venue); ok && local.Hour()*60+local.Minute() == minute {
+		return first
+	}
+	var previous *decimal
+	for _, current := range samples {
+		if previous != nil && current.accumulated != nil && current.accumulated.cmp(previous) >= 0 {
+			return current.at.Add(time.Minute)
+		}
+		previous = current.accumulated
+	}
+	return time.Time{}
+}

@@ -29,8 +29,10 @@ import (
 )
 
 const (
-	pilotKey      = "kis:p2:active"
-	pilotInterval = 1100 * time.Millisecond
+	pilotKey                    = "kis:p2:active"
+	pilotInterval               = 1100 * time.Millisecond
+	pilotLookupTimeout          = 250 * time.Millisecond
+	continuationResponseReserve = 25 * time.Millisecond
 )
 
 type equityOptions struct {
@@ -259,7 +261,7 @@ func (kisBudgetRefusal) Unwrap() error     { return sourcepool.ErrBudgetWait }
 func (kisBudgetRefusal) RateLimited() bool { return true }
 
 func (b *kisBudget) admit(ctx context.Context) error {
-	lookupCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	lookupCtx, cancel := context.WithTimeout(ctx, pilotLookupTimeout)
 	_, active, err := b.redis.Get(lookupCtx, pilotKey)
 	cancel()
 	b.mu.Lock()
@@ -285,20 +287,33 @@ func (b *kisBudget) admit(ctx context.Context) error {
 // First requests refuse immediately. An in-progress dated walk can wait
 // for its next page within the caller's response bound.
 func (b *kisBudget) admitContinuation(ctx context.Context) error {
+	bound, bounded := chartapi.WaitDeadline(ctx)
+	if bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, bound.Add(-continuationResponseReserve))
+		defer cancel()
+	}
+	var lastRefusal kisBudgetRefusal
 	for {
 		err := b.admit(ctx)
+		if bounded && errors.Is(err, context.DeadlineExceeded) {
+			return lastRefusal
+		}
 		var refusal kisBudgetRefusal
 		if !errors.As(err, &refusal) || refusal.after <= 0 {
 			return err
 		}
-		bound, ok := chartapi.WaitDeadline(ctx)
-		if ok && time.Until(bound) <= refusal.after {
+		lastRefusal = refusal
+		if bounded && time.Until(bound) <= refusal.after+pilotLookupTimeout+continuationResponseReserve {
 			return err
 		}
 		timer := time.NewTimer(refusal.after)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if bounded && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return err
+			}
 			return ctx.Err()
 		case <-timer.C:
 		}

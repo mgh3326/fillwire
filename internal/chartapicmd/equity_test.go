@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
@@ -214,6 +215,7 @@ func TestKISDatedContinuation(t *testing.T) {
 		{"P2_next_page", "$1\r\n1\r\n", "3s", "ok", 2},
 		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "rate_limited", 1},
 		{"baseline_on_previous_page", "$-1\r\n", "3s", "ok", 2},
+		{"reset_before_baseline", "$-1\r\n", "3s", "ok", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cal := filepath.Join(t.TempDir(), "sessions.json")
@@ -231,6 +233,10 @@ func TestKISDatedContinuation(t *testing.T) {
 				calls.Add(1)
 				var rows string
 				switch r.URL.Query().Get("FID_INPUT_HOUR_1") {
+				case "090400":
+					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090400","stck_oprc":"5","stck_hgpr":"5","stck_lwpr":"5","stck_prpr":"5","cntg_vol":"1","acml_tr_pbmn":"17"},
+     {"stck_bsop_date":"20261210","stck_cntg_hour":"090300","stck_oprc":"4","stck_hgpr":"4","stck_lwpr":"4","stck_prpr":"4","cntg_vol":"1","acml_tr_pbmn":"13"},
+     {"stck_bsop_date":"20261210","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"}`
 				case "090300":
 					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090300","stck_oprc":"4","stck_hgpr":"4","stck_lwpr":"4","stck_prpr":"4","cntg_vol":"1","acml_tr_pbmn":"13"},
      {"stck_bsop_date":"20261210","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"}`
@@ -245,6 +251,9 @@ func TestKISDatedContinuation(t *testing.T) {
 				default:
 					t.Error("unexpected dated cursor")
 					return nil, fmt.Errorf("unexpected dated cursor")
+				}
+				if tc.name == "reset_before_baseline" && r.URL.Query().Get("FID_INPUT_HOUR_1") == "090100" {
+					rows = strings.Replace(rows, `"acml_tr_pbmn":"5"`, `"acml_tr_pbmn":"25"`, 1)
 				}
 				payload := `{"rt_cd":"0","output2":[` + rows + `]}`
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
@@ -261,9 +270,17 @@ func TestKISDatedContinuation(t *testing.T) {
 			defer cleanup()
 			path := strings.Replace(krBars, "00:02:00Z", "00:03:00Z", 1)
 			wantBars := 2
-			if tc.name != "baseline_on_previous_page" {
+			switch tc.name {
+			case "P2_next_page":
 				wantBars = 3
 				path = strings.Replace(path, "00:03:00Z", "00:04:00Z", 1)
+			case "deadline_keeps_validated_suffix":
+				wantBars = 4
+				path = strings.Replace(path, "00:03:00Z", "00:05:00Z", 1)
+			case "reset_before_baseline":
+				wantBars = 1
+				path = strings.Replace(path, "from=2026-12-10T00:01:00Z", "from=2026-12-10T00:03:00Z", 1)
+				path = strings.Replace(path, "to=2026-12-10T00:03:00Z", "to=2026-12-10T00:04:00Z", 1)
 			}
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -279,13 +296,17 @@ func TestKISDatedContinuation(t *testing.T) {
 			if rec.Code != 200 || body.Fill.State != tc.state || calls.Load() != tc.calls || len(body.Bars) != wantBars {
 				t.Fatalf("calls=%d status=%d body=%s", calls.Load(), rec.Code, rec.Body)
 			}
-			if last := body.Bars[wantBars-1]; last.Status != "confirmed" || last.Value != "4" {
+			wantValue := "4"
+			if tc.name == "reset_before_baseline" {
+				wantValue = ""
+			}
+			if last := body.Bars[wantBars-1]; last.Status != "confirmed" || last.Value != wantValue {
 				t.Fatalf("validated suffix missing: %s", rec.Body)
 			}
-			if tc.state == "ok" && (body.Bars[0].Status != "confirmed" || body.Bars[0].Value != "4") {
+			if tc.state == "ok" && tc.name != "reset_before_baseline" && (body.Bars[0].Status != "confirmed" || body.Bars[0].Value != "4") {
 				t.Fatalf("preceding page baseline missing: %s", rec.Body)
 			}
-			if tc.state == "rate_limited" && body.Bars[0].Status != "not_collected" {
+			if tc.state == "rate_limited" && body.Bars[wantBars-2].Status != "not_collected" {
 				t.Fatalf("unverified baseline should remain fillable: %s", rec.Body)
 			}
 		})
@@ -363,4 +384,29 @@ func TestEquityKeepsBudgetStateWhenFallbackFails(t *testing.T) {
 			}
 		})
 	}
+}
+
+type slowPilotLookup struct{}
+
+func (slowPilotLookup) Get(ctx context.Context, _ string) (string, bool, error) {
+	<-ctx.Done()
+	return "", false, ctx.Err()
+}
+
+func TestKISContinuationReservesTimeForPilotLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget, err := newKISBudget(slowPilotLookup{}, time.Now, 2, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		ctx := chartapi.WithWaitBound(t.Context(), deadline)
+		if err := budget.admit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		err = budget.admitContinuation(ctx)
+		if !errors.Is(err, sourcepool.ErrBudgetWait) || !time.Now().Before(deadline) {
+			t.Fatalf("continuation completed %s before deadline with %v; want an early budget refusal", time.Until(deadline), err)
+		}
+	})
 }

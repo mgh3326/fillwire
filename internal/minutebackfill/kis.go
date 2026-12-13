@@ -40,8 +40,8 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 }
 
 // ReadKISWindow reads the closed KR slots of one source-pool item using the
-// same dated pages as minute-backfill. A preceding minute on the last page
-// supplies the accumulated-value baseline when available.
+// same dated pages as minute-backfill. The walk looks behind the request
+// far enough to establish the cumulative-turnover state.
 func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, now time.Time, admit func(context.Context, bool) error) sourcepool.Result {
 	day := item.From.In(kst.Zone).Format(DateLayout)
 	if !kisRetainsDate(day, now) {
@@ -55,20 +55,10 @@ func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calen
 	if cursor.Before(item.From) {
 		return sourcepool.Result{Local: true}
 	}
-	floor := item.From.Add(-time.Minute)
-	local := item.From.In(kst.Zone)
-	if (item.Venue == "KRX" && local.Hour() == 9 || item.Venue == "NTX" && local.Hour() == 8) && local.Minute() == 0 {
-		// BarsFromFrame can prove turnover at the first minute without a baseline.
-		floor = item.From
-	}
 	var partialFrom time.Time
-	history := walkKIS(ctx, client, cal, item, now, cursor, floor, admit)
-	if isBudgetRefusal(history.Err) && !history.nextCursor.IsZero() {
-		// The oldest row of the suffix still needs its own baseline.
-		partialFrom = history.nextCursor.Add(2 * time.Minute)
-		if !partialFrom.Before(item.To) {
-			partialFrom = time.Time{}
-		}
+	history := walkKIS(ctx, client, cal, item, now, cursor, item.From, admit)
+	if isBudgetRefusal(history.Err) && history.provenFrom.After(item.From) && history.provenFrom.Before(item.To) {
+		partialFrom = history.provenFrom
 	}
 	if history.Err != nil && partialFrom.IsZero() {
 		// Request outcomes were already recorded by the page reader.
@@ -111,7 +101,6 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 			if admit == nil || h.Pages == 0 || !isBudgetRefusal(refusal) {
 				return h
 			}
-			h.nextCursor = cursor
 			break
 		}
 		class := marketminute.ErrorClass(response.Err)
@@ -176,8 +165,15 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 			break
 		}
 		if next.Before(floor) {
-			h.End = "session_start"
-			break
+			if admit == nil {
+				h.End = "session_start"
+				break
+			}
+			proven := marketminute.KRValueProvenFrom(frameRows(frames), item.Venue)
+			if !proven.IsZero() && !proven.After(item.From) {
+				h.End = "baseline_proven"
+				break
+			}
 		}
 		cursor = next
 	}
@@ -185,9 +181,9 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 		h.Err = errIncomplete
 		return h
 	}
-	rows := make([]marketminute.FrameRow, 0, len(frames))
-	for _, row := range frames {
-		rows = append(rows, row)
+	rows := frameRows(frames)
+	if isBudgetRefusal(h.Err) {
+		h.provenFrom = marketminute.KRValueProvenFrom(rows, item.Venue)
 	}
 	result := marketminute.BarsFromFrame(rows, "kr", item.Symbol, item.Venue, observed, cal)
 	h.Invalid = result.SkippedInvalid
@@ -204,6 +200,14 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 		}
 	}
 	return h
+}
+
+func frameRows(frames map[time.Time]marketminute.FrameRow) []marketminute.FrameRow {
+	rows := make([]marketminute.FrameRow, 0, len(frames))
+	for _, row := range frames {
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func kisRetainsDate(day string, now time.Time) bool {
