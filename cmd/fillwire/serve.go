@@ -192,6 +192,9 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 		},
 	}
 	modules := map[string]Module{
+		"binance_fills": &streamModule{name: "binance-fills", start: func(ctx context.Context, observe func(func() bool)) error {
+			return runBinanceFills(ctx, contents, logger, observe)
+		}},
 		"binance_demo": &streamModule{name: "binance_demo", start: func(ctx context.Context, observe func(func() bool)) error {
 			settings, err := resolveBinanceDemoSettings(contents)
 			if err != nil {

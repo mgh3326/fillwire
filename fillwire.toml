@@ -245,3 +245,7 @@ subscribe_pace = "500ms"
 [upbit_fills]
 enabled = false
 directory = "recordings"
+
+[binance_fills]
+enabled = false
+directory = "/data/binance-fills"

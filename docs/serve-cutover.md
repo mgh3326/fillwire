@@ -325,3 +325,74 @@ Toss 원장 대사는 단일 실행자를 유지합니다. 운영 설정과 Redi
 `kis-mock-edge`와 `edge-canary`는 기존 모의 주문 경로와 인계 기간에 필요하므로
 보존합니다. KIS 이력 후보가 한 건이어도 주문 소유권을 확정할 수 없으므로 UNKNOWN을
 유지합니다. canary의 HTTP 단계 제한은 응답 본문 수신까지 적용됩니다.
+
+## Binance 실계정 체결 수집
+
+`binance-fills`는 기본값이 꺼져 있습니다. pi의 serve 설정에 아래 표를 추가하고,
+서비스에 다음 환경 변수를 주입합니다.
+
+```toml
+[binance_fills]
+enabled = true
+directory = "/data/binance-fills"
+```
+
+| 환경 변수 | 용도 |
+| --- | --- |
+| `BINANCE_FILLS_API_KEY` | 현물과 USD-M에 공통으로 사용하는 읽기 전용 HMAC API 키 |
+| `BINANCE_FILLS_API_SECRET` | HMAC 서명용 비밀 키 |
+| `BINANCE_FILLS_ACCOUNT_ALIAS` | AT P4가 쓰는 USD-M USDT 잔액 행의 `accountAlias` 원문. 두 상품에 같은 SHA-256 지문을 사용합니다. |
+| `BINANCE_FILLS_AT_ORIGIN` | AT ingest의 HTTPS origin. 루프백에서만 HTTP를 허용합니다. |
+| `BINANCE_FILLS_INGEST_TOKEN` | `X-Binance-Fills-Ingest-Token` 헤더에 쓰는 토큰 |
+
+pi에서는 환경과 볼륨을 제공하는 기존 serve 실행 구성에서
+`fillwire serve -config /etc/fillwire/serve.toml`을 실행합니다.
+
+현물은 [서명 구독 `userDataStream.subscribe.signature`](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/ws-api/user-data-stream)를 사용합니다.
+USD-M은 [`POST`/`PUT /fapi/v1/listenKey`](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/user-data-streams)와 [비공개 스트림](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams)을 사용합니다.
+
+계정 지문별 디렉터리의 `fills.jsonl`은 추가 전용입니다. 수집기는 최대 200건씩
+AT에 보내고, 재시작 후에도 `cursor`에서 이어서 전송합니다. 전송 자체가
+실패하면 최대 30초 간격으로 재시도합니다. 개별 항목이 `attribution_pending`,
+`attribution_unavailable`, `storage_error`로 거부되면 `retry/`에 저장한 뒤
+주 journal의 cursor를 전진시킵니다. 이 항목은 별도로 재전송하므로 다른 체결을
+계속 전송할 수 있습니다. AT는 먼저 반영한 체결을 `unchanged`로 응답합니다.
+최종 거부 건은 spool에 남고 `gaps.jsonl`에 해당 체결 시각이 기록됩니다.
+USD-M 무수수료 체결에서 자산이 생략되면 `commission_asset`은 `NONE`입니다.
+
+`gaps.jsonl`의 UTC `from`과 `to`는 보정 대상 범위입니다. 양쪽 경계를 포함합니다.
+재접속 범위는 마지막으로 spool에 기록한 거래소 체결 시각으로 시작합니다.
+`stream_gap_open`의 `to`는 `null`이며 보정 종료 시각을 아직 알 수 없음을
+뜻합니다. 다음 거래소 체결 시각이 시작보다 뒤이면 `stream_gap_closed`가
+범위를 확정합니다. 최초 체결 전에는 최초 접속 시도보다 1분 앞선 시각을
+저장합니다. `product`가 없으면 두 상품을 확인합니다. AT REST collector(hk
+8924)가 누락의 최종 보정 경로입니다. fillwire는 AT REST 실행을 시작하지
+않습니다.
+
+### 계정 지문 불일치 복구
+
+`account_fingerprint_mismatch`가 발생하면 모듈이 실패 상태로 멈추고 기존
+spool이 보존됩니다. AT P4가 검증한 `accountAlias`를 확인해
+`BINANCE_FILLS_ACCOUNT_ALIAS`를 바로잡고 serve를 재시작합니다. 변경 전
+지문 디렉터리의 `fills.jsonl`, `retry/`, `gaps.jsonl`과 watermark를 보존합니다.
+기존 체결의 지문을 수정하거나 새 계정의 spool에 복사하지 않습니다. 기존
+체결 시각과 gap 기록에서 오류 가능성이 있는 가장 이른 시각을 찾아,
+올바른 계정으로 수집을 재개한 이후의 거래소 기준 시각까지 두 상품의 전체
+구간을 검증된 계정의 AT REST collector로 대조합니다.
+
+### Spool 용량과 보관
+
+pi에서는 `/data/binance-fills`에 용량 제한이 있는 전용 영속 볼륨을 마운트한
+뒤 모듈을 켭니다. 거래량에 맞춰 예상 장애 기간의 체결량과 보관 작업에 필요한
+여유를 확보합니다. pi 디스크 모니터에서 이 마운트의 가용 용량이 20%에
+도달할 때 경보를 받도록 설정합니다. `df -Pk /data/binance-fills`로 확인할
+수 있습니다.
+
+경보가 울리면 먼저 AT 전송을 복구해 대기열을 비웁니다. 여유 용량을 확보해야
+하는 경우 serve를 정지하고 계정별 `cursor` 값과 `wc -c < fills.jsonl`이
+같고 `retry/`에 전송 대기 파일이 없는지 확인합니다. 두 조건을 충족하면 spool 전체와 gap 기록을 별도 보관 볼륨에
+복사하고 해시를 검증합니다. 보관본은 최종 거부 건과 gap을 포함합니다. 그 뒤
+운영 디렉터리에서 `cursor`를 먼저 치우고 `fills.jsonl`을 치웁니다. 계정별
+`*.watermark`를 유지한 상태에서 serve를 재시작합니다. 두 단계 사이에 중단되면
+기존 journal은 처음부터 재생될 수 있습니다. journal이나 `retry/`에 대기 항목이
+있으면 파일을 보존하고 전용 볼륨을 확장합니다.
