@@ -114,6 +114,9 @@ func Adapter(adapter sourcepool.Source, rate float64, tr, adjustment, class stri
 			}
 			result := adapter.Fetch(ctx, item)
 			history := History{Bars: result.Bars, Err: result.Err, End: "adapter_complete"}
+			if result.Err != nil {
+				history.End = "adapter_failed"
+			}
 			if result.Incomplete {
 				history.Err = errIncomplete
 				history.End = "adapter_incomplete"
@@ -176,7 +179,7 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 	now := r.env.clock().Now()
 	day := item.From
 	if time.Date(day.Year(), day.Month(), day.Day(), 20, 1, 10, 0, day.Location()).After(now) {
-		return History{Err: errors.New("trading day is still open")}, 0
+		return History{End: "day_not_closed", Err: errors.New("trading day is still open")}, 0
 	}
 	if !r.canProbe(job.Scope) {
 		return History{Err: errors.New("unsupported source venue")}, 0
@@ -220,7 +223,7 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 			bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) ||
 			!bar.TimeUTC.After(previous) || !bar.TimeUTC.Equal(bar.TimeUTC.Truncate(time.Minute)) ||
 			!marketminute.IsClosed(bar.TimeUTC, now) {
-			history.Err = fmt.Errorf("invalid history bar at index %d", i)
+			history.End, history.Err = "invalid_rows", fmt.Errorf("invalid history bar at index %d", i)
 			break
 		}
 		previous = bar.TimeUTC

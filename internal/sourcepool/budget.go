@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
@@ -191,7 +190,7 @@ func RecordHistoryPage(ctx context.Context, rows []Row, label Label, item Item) 
 	if !ok || b.history == nil {
 		return
 	}
-	target := marketminute.SessionDate(item.Pool.Market(), item.From)
+	target := item.From.Format(time.DateOnly)
 	stats := b.history
 	stats.Pages++
 	stats.Raw += len(rows)
@@ -200,13 +199,12 @@ func RecordHistoryPage(ctx context.Context, rows []Row, label Label, item Item) 
 		if label == LabelEnd {
 			at = at.Add(-time.Minute)
 		}
-		date := marketminute.SessionDate(item.Pool.Market(), at)
-		if !date.Equal(target) {
+		date := at.In(item.From.Location()).Format(time.DateOnly)
+		if date != target {
 			stats.OtherDate++
 		}
-		text := date.Format(time.DateOnly)
-		if stats.Oldest == "" || text < stats.Oldest {
-			stats.Oldest = text
+		if stats.Oldest == "" || date < stats.Oldest {
+			stats.Oldest = date
 		}
 	}
 }

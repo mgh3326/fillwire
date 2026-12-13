@@ -176,6 +176,11 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 				if workCtx.Err() != nil {
 					return
 				}
+				daytime := errors.Is(m.Err, ErrDaytime)
+				if daytime && m.Calls == 0 {
+					out.err = ErrDaytime
+					return
+				}
 				if err := store.Save(workCtx, m); err != nil {
 					out.err = err
 					cancel()
@@ -185,6 +190,10 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 					out.failed++
 				} else {
 					out.completed++
+				}
+				if daytime {
+					out.err = ErrDaytime
+					return
 				}
 			}
 		})

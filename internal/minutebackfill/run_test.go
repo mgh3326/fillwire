@@ -3,6 +3,10 @@ package minutebackfill
 import (
 	"context"
 	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +14,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/tosschart"
 )
 
 type memoryStore struct {
@@ -210,5 +215,38 @@ func TestIndependentRateBudgetsAndDaytimeAtRequest(t *testing.T) {
 	h, calls = nr.fetch(t.Context(), job)
 	if h.Err != nil || calls != 2 || len(requests) != 3 || requests[2].Sub(requests[1]) != 500*time.Millisecond {
 		t.Fatalf("NH cap is independent: %v, calls %d, requests %v", h.Err, calls, requests)
+	}
+}
+
+func TestTossProbeReportsRawDepthAndUSSegments(t *testing.T) {
+	calendar := testCalendar(t)
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}
+	var sent string
+	toss := &tosschart.Source{
+		Enabled: true, Calendar: calendar, Clock: clock.Now,
+		Token: func(context.Context) (string, error) { return "fixture", nil },
+		HTTP: &http.Client{Transport: transport(func(request *http.Request) (*http.Response, error) {
+			sent = request.URL.Query().Get("before")
+			response := `{"result":{"candles":[
+				{"timestamp":"2026-11-30T16:01:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"},
+				{"timestamp":"2026-11-30T09:31:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"},
+				{"timestamp":"2026-11-30T04:01:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"},
+				{"timestamp":"2026-11-27T09:31:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"}
+			],"nextBefore":null}}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+		})},
+	}
+	scope := Scope{"us", "COMBINED"}
+	source := Adapter(toss, 2, "TOSS_CANDLES_1M", "UNADJUSTED", "", map[Scope]Verification{scope: {}})
+	e := Environment{Calendar: calendar, Clock: clock, Sleep: clock.Sleep}
+	probe, err := e.Probe(t.Context(), source, []Job{{scope, "AAPL", "2026-11-30"}})
+	if err != nil || len(probe) != 1 {
+		t.Fatalf("probe: %+v / %v", probe, err)
+	}
+	m := probe[0]
+	if m.Status != "ok" || m.Oldest != "2026-11-27" || m.Calls != 1 || m.OtherDate != 1 ||
+		sent != "2026-12-01T01:00:00Z" ||
+		!maps.Equal(m.Coverage(), map[string]int{"US_PRE": 1, "US_REGULAR": 1, "US_POST": 1}) {
+		t.Fatalf("probe coverage: %+v, segments=%v, cursor=%q", m, m.Coverage(), sent)
 	}
 }

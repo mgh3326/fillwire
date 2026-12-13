@@ -43,6 +43,9 @@ func OpenPostgres(ctx context.Context, dsn string) (*Postgres, func(), error) {
 			return nil, nil, errors.New("RESEARCH_PG_DSN has a non-research fallback")
 		}
 	}
+	if conn.ConnectTimeout <= 0 {
+		conn.ConnectTimeout = 10 * time.Second
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, nil, errors.New("cannot open the research database")

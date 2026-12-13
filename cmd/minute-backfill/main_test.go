@@ -1,0 +1,90 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutebackfill"
+)
+
+func TestCommandRefusesDaytimeBeforeCredentialsOrDB(t *testing.T) {
+	calendar := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(calendar, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := func() time.Time { return time.Date(2026, 12, 14, 8, 0, 0, 0, kst.Zone) }
+	for _, command := range [][]string{
+		{"run", "--symbols", "005930", "--from", "2026-11-30", "--to", "2026-11-30"},
+		{"probe", "--days", "2026-11-30"},
+	} {
+		err := run(t.Context(), append(command, "--calendar", calendar), io.Discard, io.Discard, now)
+		if !errors.Is(err, minutebackfill.ErrDaytime) {
+			t.Fatalf("%s: wanted daytime refusal before dependencies, got %v", command[0], err)
+		}
+	}
+}
+
+func TestPlanDefaultsAndVerification(t *testing.T) {
+	opts, err := parse("run", []string{"--calendar", "fixture.json", "--symbols", "005930",
+		"--from", "2026-12-24", "--to", "2026-12-27",
+		"--verified", "NH:NXT:2026-01-02=review-1"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, evidence, err := selected("run", opts)
+	if err != nil || !slices.Equal(names, []string{"KIS", "NH"}) ||
+		evidence[minutebackfill.SourceVenue{Source: "NH", Scope: nxt}].OldestDay != "2026-01-02" ||
+		*opts.rates["KIS"] != 4 {
+		t.Fatalf("run sources: %v, %v, %v", names, evidence, err)
+	}
+	cal, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := jobsFor("run", opts, cal, time.Time{})
+	if err != nil || len(jobs) != 2 || jobs[0].Day != "2026-12-24" || jobs[1].Day != "2026-12-24" {
+		t.Fatalf("job calendar: %+v, %v", jobs, err)
+	}
+	opts.verified = []string{"TOSS:KRX:2026-01-02=review-1"}
+	if _, _, err := selected("run", opts); err == nil {
+		t.Fatal("accepted Toss for venue-pure KR")
+	}
+
+	probe, err := parse("probe", []string{"--calendar", "fixture.json", "--market", "us"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := jobsFor("probe", probe, cal, time.Date(2026, 12, 13, 21, 0, 0, 0, marketminute.Eastern))
+	if err != nil || len(samples) != 4 || samples[0].Symbol != "AAPL" || samples[3].Day != "2026-01-13" {
+		t.Fatalf("US probe samples: %+v / %v", samples, err)
+	}
+}
+
+func TestBinaryLinksNoOrderOrIssuancePackage(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", "{{.ImportPath}}", ".")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := "github.com/mgh3326/fillwire/internal/"
+	deps := strings.Fields(string(output))
+	if !slices.Contains(deps, prefix+"minutebackfill") {
+		t.Fatal("go list did not inspect the backfill dependencies")
+	}
+	for _, part := range []string{"exec", "gokis", "gatewayd", "kislive", "kismockedge", "reader", "tokenfetch", "upbitpriv", "tossapi"} {
+		for _, dep := range deps {
+			if dep == prefix+part || strings.HasPrefix(dep, prefix+part+"/") {
+				t.Errorf("minute-backfill links %s", dep)
+			}
+		}
+	}
+}
