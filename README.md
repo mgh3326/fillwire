@@ -1231,9 +1231,9 @@ KR 후보 소스(Kiwoom·NH·KB)는 소스·거래소마다 최대 `--cross-chec
 
 - 비교 구간: KRX 는 `KRX_REGULAR`, KIS 표본에 장후 분봉이 있으면 `KRX_AFTER` 까지입니다. NXT 는 `NXT_PRE`·`NXT_OVERLAP`·`NXT_POST` 입니다. 구간 안에서 분봉 시각 집합이나 OHLCV 가 다르면 불일치이므로, 정규장만 반환하는 소스는 KIS 에 장후 분봉이 있는 거래일과 일치하지 않습니다. 두 소스 모두 구간 안에 분봉이 없는 표본은 통과 근거가 아닙니다.
 - 구간 밖 분봉은 비교하지 않습니다. 15:30 종가 단일가 봉(`UNKNOWN`)도 비교 대상이 아닙니다.
-- Kiwoom 전용 추가 봉: 000100 2025-12-15 KRX 에서 `ka10080` 은 KIS 에 없는 `cntr_tm` 15:35 KST 봉을 하나 더 돌려줬습니다. 그 실행의 manifest 는 `reason="minute_count_mismatch reference=381 candidate=382"`, `segments={"KRX_REGULAR":380,"UNKNOWN":2}`, `last_bar` 06:35Z(15:35 KST)였습니다. 당시 비교는 개수를 보기 전에 앞의 381개 시각·OHLCV 를 순서대로 확인했으므로 남는 봉은 마지막 15:35 봉입니다. 이 봉에 담긴 거래의 종류는 [unverified] 입니다. 봉은 버리지 않고 `session_segment=UNKNOWN`, `source=KIWOOM` 으로 저장하며 `KRX_REGULAR` 행에는 영향이 없습니다.
+- Kiwoom 전용 추가 봉: 000100 2025-12-15 KRX 에서 Kiwoom `ka10080` 은 KIS 에 없는 봉을 하나 더 돌려줬습니다. 그 실행의 manifest 는 `reason="minute_count_mismatch reference=381 candidate=382"`, `segments={"KRX_REGULAR":380,"UNKNOWN":2}`, `last_bar` 06:35Z(15:35 KST)였습니다. 당시 비교는 개수를 보기 전에 앞의 381개 시각·OHLCV 를 순서대로 확인했으므로, 남는 봉은 `last_bar` 의 15:35 봉입니다(응답의 `cntr_tm` 분 표기에서 만든 값이며 원 응답은 보지 않았습니다). 이 봉에 담긴 거래의 종류는 [unverified] 입니다. 봉은 버리지 않고 `session_segment=UNKNOWN`, `source=KIWOOM` 으로 저장하며 `KRX_REGULAR` 행에는 영향이 없습니다.
 - 기록: 결과는 `backfill_manifest` 에 `status=error`, `rows_inserted=0` 인 감사 행으로 남습니다. 통과는 `reason=cross_check_passed`, `params.cross_checked_with=KIS` 이고 실패가 아닙니다. 불일치는 그 사유와 `params.compared_with=KIS` 입니다. 감사 행은 작업을 완료하거나 봉을 넣지 않습니다. 소스·거래소마다 가장 최근 기록이 적용되며, 불일치면 이후 실행에서 제외합니다.
-- 다시 검증: 제외된 소스는 자동으로 복귀하지 않습니다. `--recheck KIWOOM:KRX`(반복 가능, 같은 실행에 해당 `--verified` 필요)를 주면 요청 범위에서 KIS 가 제공하는 날짜를 이미 완료된 작업까지 포함해 다시 비교합니다. 통과하면 그 실행부터 다시 사용하고, 불일치하거나 비교할 날짜가 없으면 제외를 유지합니다. 따라서 `--from`–`--to` 에 KIS 보존 기간 안의 거래일을 포함하세요.
+- 다시 검증: 제외된 소스는 자동으로 복귀하지 않습니다. `--recheck KIWOOM:KRX`(반복 가능, 같은 실행에 해당 `--verified` 필요)를 주면 요청 범위에서 KIS 가 제공하는 날짜를 이미 완료된 작업까지 포함해 다시 비교합니다. 통과하면 그 실행부터 다시 사용하고, 불일치하거나 비교할 날짜가 없으면 제외를 유지합니다. 따라서 `--from`–`--to` 에 KIS 보존 기간 안의 거래일을 포함하세요. 기록이 없는 소스(이전 버전에서 통과한 경우 포함)도 `--recheck` 로, 이미 완료된 날짜를 비교해 첫 통과 기록을 만들 수 있습니다.
 - KIS 보존 기간 밖 날짜: 비교할 수 없으므로, `--verified` 가 그 날짜를 포함하고 같은 소스·거래소가 이번 실행이나 이전 manifest 기록에서 교차 검증을 통과한 경우에만 사용합니다. 아니면 `no_admitted_source` 오류로 남아 다음 실행에서 다시 시도합니다. KR 실행에는 `KIS` 가 필요합니다.
 
 ### 연구 DB 적재 토큰

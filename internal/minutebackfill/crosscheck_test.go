@@ -284,3 +284,21 @@ func TestExpiredDayNeedsAPassedCrossCheck(t *testing.T) {
 		t.Fatalf("unverified depth: %+v", out)
 	}
 }
+
+func TestSampleWithoutSessionMinutesRecordsNoPass(t *testing.T) {
+	p, store := incidentPair(t), &memoryStore{}
+	outside := func(source string) func(context.Context, Job) History {
+		return func(_ context.Context, job Job) History {
+			return History{Bars: []marketminute.Bar{minuteBar(t, job, source, 15, 30)}}
+		}
+	}
+	p.kis.read, p.kiwoom.read = outside("KIS"), outside("KIWOOM")
+	out := p.run(t, store, RunOptions{Jobs: []Job{retained, expired}})
+	if out.Excluded[kiwoomKRX] != "sample has no comparable bars" ||
+		written(t, store, expired).Reason != "no_admitted_source" {
+		t.Fatalf("run: %+v", out)
+	}
+	if checked, _ := store.CrossChecks(t.Context()); len(checked) != 0 {
+		t.Fatalf("recorded a comparison: %v", checked)
+	}
+}
