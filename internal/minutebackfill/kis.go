@@ -1,0 +1,143 @@
+package minutebackfill
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
+)
+
+type kisPages interface {
+	FetchDomesticDatedPage(context.Context, marketminute.Target, time.Time) marketminute.FetchResult
+}
+
+func KIS(client kisPages, calendar *marketminute.Calendar, rate float64, now func() time.Time) Source {
+	if now == nil {
+		now = time.Now
+	}
+	return Source{Name: sourcepool.SourceKIS, TR: marketminute.DomesticDatedTR, Adjustment: "AS_RETURNED_UNSPECIFIED", Rate: rate,
+		Evidence: map[Scope]string{{"kr", "KRX"}: "", {"kr", "NXT"}: ""},
+		read: func(ctx context.Context, job Job) History {
+			return readKIS(ctx, client, calendar, now, job)
+		},
+	}
+}
+
+func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, now func() time.Time, job Job) History {
+	item, err := job.item("")
+	if err != nil {
+		return History{Err: err}
+	}
+	observed := now()
+	local := observed.In(kst.Zone)
+	earliest := time.Date(local.Year()-1, local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
+	if item.From.Before(earliest) {
+		return History{End: "outside_retention", Err: errors.New("outside KIS dated retention")}
+	}
+	target := marketminute.Target{Market: "kr", Symbol: item.Symbol, Venue: item.Venue}
+	cursor := item.From.Add(20 * time.Hour)
+	floor := item.From.Add(8 * time.Hour)
+	h := History{End: "page_limit"}
+	frames := make(map[time.Time]marketminute.FrameRow)
+
+	// Do not infer exhaustion from a short page. Stop at an explicit empty
+	// response, a preceding date, or the lower bound of the requested session.
+	for range 30 {
+		if err := sourcepool.AcquireRequest(ctx); err != nil {
+			h.Err, h.End = err, "request_blocked"
+			return h
+		}
+		response := client.FetchDomesticDatedPage(ctx, target, cursor)
+		class := marketminute.ErrorClass(response.Err)
+		sourcepool.ObserveRequest(ctx, sourcepool.Result{Err: response.Err, StatusCode: response.StatusCode,
+			RetryAfter: response.RetryAfter, RateLimited: response.RateLimited,
+			Local: class == "token_unavailable" || class == "credential_host" || ctx.Err() != nil})
+		if response.Err != nil {
+			h.End, h.Err = "request_failed", errors.New(class)
+			return h
+		}
+		h.Pages++
+		if len(response.Rows) == 0 {
+			h.End = "empty_page"
+			break
+		}
+		h.Raw += len(response.Rows)
+		oldest := cursor.Add(time.Minute)
+		for _, row := range response.Rows {
+			at, err := time.ParseInLocation("2006-01-02 15:04", row.DateTime, kst.Zone)
+			if err != nil {
+				h.Invalid++
+				h.End, h.Err = "malformed_label", sourcepool.ErrMalformed
+				return h
+			}
+			at = at.Truncate(time.Minute)
+			date := at.Format(DateLayout)
+			if h.Oldest == "" || date < h.Oldest {
+				h.Oldest = date
+			}
+			if at.Before(oldest) {
+				oldest = at
+			}
+			if date != job.Day {
+				h.OtherDate++
+				if date < job.Day {
+					continue
+				}
+			}
+			if at.After(cursor) {
+				// An identical overlap is harmless if this page advances.
+				if previous, ok := frames[at]; ok && reflect.DeepEqual(previous, row) {
+					continue
+				}
+				h.End, h.Err = "invalid_cursor", errIncomplete
+				return h
+			}
+			if previous, ok := frames[at]; ok && !reflect.DeepEqual(previous, row) {
+				h.End, h.Err = "conflicting_minute", sourcepool.ErrMalformed
+				return h
+			}
+			frames[at] = row
+		}
+		next := oldest.Add(-time.Minute)
+		if oldest.After(cursor) {
+			h.End, h.Err = "stalled_cursor", errIncomplete
+			return h
+		}
+		if oldest.Before(item.From) {
+			h.End = "previous_date"
+			break
+		}
+		if next.Before(floor) {
+			h.End = "session_start"
+			break
+		}
+		cursor = next
+	}
+	if h.End == "page_limit" {
+		h.Err = errIncomplete
+		return h
+	}
+	rows := make([]marketminute.FrameRow, 0, len(frames))
+	for _, row := range frames {
+		rows = append(rows, row)
+	}
+	result := marketminute.BarsFromFrame(rows, "kr", job.Symbol, item.Venue, observed, cal)
+	h.Invalid = result.SkippedInvalid
+	if h.Invalid > 0 || result.SkippedForming > 0 {
+		h.End, h.Err = "invalid_rows", errIncomplete
+		return h
+	}
+	h.Bars = result.Bars
+	for i := range h.Bars {
+		// A difference across a missing minute could include that minute's
+		// trades. The first-minute proof in BarsFromFrame still applies.
+		if i > 0 && h.Bars[i].TimeUTC.Sub(h.Bars[i-1].TimeUTC) != time.Minute {
+			h.Bars[i].Value = nil
+		}
+	}
+	return h
+}

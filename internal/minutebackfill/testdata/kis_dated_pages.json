@@ -1,0 +1,112 @@
+{
+  "J 200000": {
+    "rt_cd": "0",
+    "output2": [
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "161000",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "4000"
+      },
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "090200",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "3000"
+      }
+    ]
+  },
+  "J 090100": {
+    "rt_cd": "0",
+    "output2": [
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "090100",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "2000"
+      },
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "090000",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "1000"
+      },
+      {
+        "stck_bsop_date": "20261127",
+        "stck_cntg_hour": "183000",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "7000"
+      }
+    ]
+  },
+  "NX 200000": {
+    "rt_cd": "0",
+    "output2": [
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "154000",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "4300"
+      },
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "090000",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "3000"
+      }
+    ]
+  },
+  "NX 085900": {
+    "rt_cd": "0",
+    "output2": [
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "080100",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "2100"
+      },
+      {
+        "stck_bsop_date": "20261130",
+        "stck_cntg_hour": "080000",
+        "stck_oprc": "100",
+        "stck_hgpr": "103",
+        "stck_lwpr": "99",
+        "stck_prpr": "102",
+        "cntg_vol": "10",
+        "acml_tr_pbmn": "1000"
+      }
+    ]
+  }
+}

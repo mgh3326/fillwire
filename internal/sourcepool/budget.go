@@ -29,6 +29,7 @@ type budget struct {
 	key     ratebudget.Key
 	maxWait time.Duration
 	sleep   func(context.Context, time.Duration) error
+	before  func() error
 
 	mu       sync.Mutex
 	prepaid  bool // the runner's first slot is not yet used
@@ -91,6 +92,14 @@ func ObserveRequest(ctx context.Context, result Result) {
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
 	for {
+		if b.before != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := b.before(); err != nil {
+				return err
+			}
+		}
 		err := b.limiter.Acquire(b.key)
 		if err == nil {
 			return nil
@@ -150,4 +159,17 @@ func (b *budget) slow() {
 	if inFlight {
 		b.limiter.Observe(b.key, ratebudget.Outcome{Err: context.DeadlineExceeded})
 	}
+}
+
+// WithRequestBudget runs a paginated read using one slot per AcquireRequest.
+// The callback must report each request via ObserveRequest. The returned
+// count includes retries and excludes refused slots.
+func WithRequestBudget(ctx context.Context, limiter *ratebudget.Limiter, key ratebudget.Key,
+	maxWait time.Duration, sleep func(context.Context, time.Duration) error, before func() error,
+	read func(context.Context),
+) int {
+	b := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep, before: before}
+	read(withBudget(ctx, b))
+	b.finish(Result{Local: true}, ctx.Err() != nil)
+	return b.observed
 }

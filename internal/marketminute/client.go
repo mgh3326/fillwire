@@ -102,9 +102,8 @@ func ValidateHost(raw string) error {
 	return ErrCredentialHost
 }
 
-// Client is the minute-chart REST reader. It allows exactly two GET paths and
-// two transactions, the quotation checks quoted by Endpoint, and refuses every
-// other request before it reaches the network.
+// Client is the minute-chart REST reader. It uses fixed quotation GET paths and transactions. It refuses an invalid
+// target before it reaches the network.
 type Client struct {
 	Token     TokenSource
 	AppKey    string
@@ -127,7 +126,8 @@ func (c *Client) Fetch(ctx context.Context, target Target) FetchResult {
 		return FetchResult{Err: err}
 	}
 	for attempt := range 2 {
-		result, presented := c.fetchOnce(ctx, target)
+		query, path, tr := minuteRequest(target, c.now())
+		result, presented := c.fetchOnce(ctx, target, query, path, tr)
 		if attempt == 0 && errors.Is(result.Err, errTokenExpired) {
 			if c.Reject != nil {
 				if err := c.Reject(ctx, presented); err != nil {
@@ -150,9 +150,8 @@ func (c *Client) host() string {
 	return c.Host
 }
 
-func (c *Client) fetchOnce(ctx context.Context, target Target) (FetchResult, string) {
+func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values, path, tr string) (FetchResult, string) {
 	host := c.host()
-	query, path, tr := minuteRequest(target, c.now())
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(host, "/")+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return FetchResult{Err: ErrMalformedResponse}, ""
@@ -227,7 +226,14 @@ func (c *Client) fetchOnce(ctx context.Context, target Target) (FetchResult, str
 		return result, token
 	}
 	rows := envelope.Output2
-	if len(rows) == 0 {
+	if tr == DomesticDatedTR {
+		if rows == nil && envelope.Output == nil {
+			return FetchResult{StatusCode: response.StatusCode, Err: ErrMalformedResponse}, token
+		}
+		if rows == nil {
+			rows = envelope.Output
+		}
+	} else if len(rows) == 0 {
 		rows = envelope.Output
 	}
 	wanted := len(rows)
