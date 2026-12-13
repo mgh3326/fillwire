@@ -342,7 +342,7 @@ directory = "/data/binance-fills"
 | `BINANCE_FILLS_API_KEY` | 현물과 USD-M에 공통으로 사용하는 읽기 전용 HMAC API 키 |
 | `BINANCE_FILLS_API_SECRET` | HMAC 서명용 비밀 키 |
 | `BINANCE_FILLS_ACCOUNT_ALIAS` | AT P4가 쓰는 USD-M USDT 잔액 행의 `accountAlias` 원문. 두 상품에 같은 SHA-256 지문을 사용합니다. |
-| `BINANCE_FILLS_AT_ORIGIN` | AT ingest의 HTTP(S) origin |
+| `BINANCE_FILLS_AT_ORIGIN` | AT ingest의 HTTPS origin. 루프백에서만 HTTP를 허용합니다. |
 | `BINANCE_FILLS_INGEST_TOKEN` | `X-Binance-Fills-Ingest-Token` 헤더에 쓰는 토큰 |
 
 pi에서는 환경과 볼륨을 제공하는 기존 serve 실행 구성에서
@@ -352,12 +352,34 @@ pi에서는 환경과 볼륨을 제공하는 기존 serve 실행 구성에서
 USD-M은 [`POST`/`PUT /fapi/v1/listenKey`](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/user-data-streams)와 [비공개 스트림](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams)을 사용합니다.
 
 계정 지문별 디렉터리의 `fills.jsonl`은 추가 전용입니다. 수집기는 최대 200건씩
-AT에 보내고 `inserted`와 `unchanged`를 확인합니다. 전송 오류가 나면 최대 30초
-간격으로 재시도하며, 재시작 후에도 `cursor`에서 이어서 전송합니다. `rejected` 건은
-spool에 남고 `gaps.jsonl`에 해당 체결 시각이 기록됩니다. 디렉터리는 영속 볼륨에
-두고 사용량을 확인합니다.
+AT에 보내고, 재시작 후에도 `cursor`에서 이어서 전송합니다. 전송 오류 또는
+`attribution_pending`, `attribution_unavailable`, `storage_error`,
+`account_fingerprint_mismatch`로 거부된 항목이 있으면 최대 30초 간격으로 같은
+배치를 재전송합니다. AT는 먼저 반영한 체결을 `unchanged`로 응답합니다.
+최종 거부 건은 spool에 남고 `gaps.jsonl`에 해당 체결 시각이 기록됩니다.
+USD-M 무수수료 체결에서 자산이 생략되면 `commission_asset`은 `NONE`입니다.
 
 `gaps.jsonl`의 UTC `from`과 `to`는 재접속, 전송 장애, spool 손상 또는
-거부된 체결을 대조할 때 쓰는 범위입니다. `product`가 없으면 두 상품을 확인합니다.
-AT REST collector(hk 8924)가 누락의 최종 보정 경로입니다. gap 파일은 보정
-범위를 확인하는 기록이며, fillwire가 AT의 REST 실행을 시작하지 않습니다.
+거부된 체결을 대조할 때 쓰는 범위입니다. `from`은 포함 경계입니다. 재접속
+경계는 마지막으로 spool에 기록한 거래소 체결 시각을 사용합니다. 최초 체결
+전에는 최초 접속 시도보다 1분 앞선 시각을 저장합니다. `product`가 없으면 두
+상품을 확인합니다. AT REST collector(hk 8924)가 누락의 최종 보정 경로입니다.
+gap 파일은 보정 범위를 확인하는 기록이며, fillwire가 AT의 REST 실행을 시작하지
+않습니다.
+
+### Spool 용량과 보관
+
+pi에서는 `/data/binance-fills`에 용량 제한이 있는 전용 영속 볼륨을 마운트한
+뒤 모듈을 켭니다. 거래량에 맞춰 예상 장애 기간의 체결량과 보관 작업에 필요한
+여유를 확보합니다. pi 디스크 모니터에서 이 마운트의 가용 용량이 20%에
+도달할 때 경보를 받도록 설정합니다. `df -Pk /data/binance-fills`로 확인할
+수 있습니다.
+
+경보가 울리면 먼저 AT 전송을 복구해 대기열을 비웁니다. 여유 용량을 확보해야
+하는 경우 serve를 정지하고 계정별 `cursor` 값과 `wc -c < fills.jsonl`이
+같은지 확인합니다. 두 값이 같으면 spool 전체와 gap 기록을 별도 보관 볼륨에
+복사하고 해시를 검증합니다. 보관본은 최종 거부 건과 gap을 포함합니다. 그 뒤
+운영 디렉터리에서 `cursor`를 먼저 치우고 `fills.jsonl`을 치웁니다. 계정별
+`*.watermark`를 유지한 상태에서 serve를 재시작합니다. 두 단계 사이에 중단되면
+기존 journal은 처음부터 재생될 수 있습니다. `cursor`가 파일 끝에 도달하지
+않았으면 대기 중인 항목이 있으므로 파일을 보존하고 전용 볼륨을 확장합니다.

@@ -121,6 +121,10 @@ func parseFrame(p product, raw []byte, fingerprint string, received time.Time) (
 		(fields.RealizedPNL != nil && !decimal.MatchString(*fields.RealizedPNL)) {
 		return nil, errFrame
 	}
+	// NONE represents no fee asset and satisfies AT's non-empty asset token.
+	if p == usdm && fields.CommissionAsset == "" && strings.Trim(fields.Commission, "0.-") == "" {
+		fields.CommissionAsset = "NONE"
+	}
 	if fields.ClientOrderID != nil && *fields.ClientOrderID == "" {
 		fields.ClientOrderID = nil
 	}

@@ -143,7 +143,7 @@ func readFrame(ctx context.Context, conn *websocket.Conn) ([]byte, error) {
 }
 
 // maintain runs concurrently with the reader, which processes pong frames.
-func (e exchange) maintain(ctx context.Context, conn *websocket.Conn, key string, checkpoint func() error) error {
+func (e exchange) maintain(ctx context.Context, conn *websocket.Conn, key string) error {
 	pings := time.NewTicker(30 * time.Second)
 	defer pings.Stop()
 	refresh := time.NewTicker(30 * time.Minute)
@@ -158,9 +158,6 @@ func (e exchange) maintain(ctx context.Context, conn *websocket.Conn, key string
 			cancel()
 			if err != nil {
 				return errConnect
-			}
-			if err := checkpoint(); err != nil {
-				return err
 			}
 		case <-refresh.C:
 			if key != "" {

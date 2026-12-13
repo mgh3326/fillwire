@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -164,6 +165,17 @@ func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
 			hasGap(t, accountDir, "stream_disconnected", spot) &&
 			hasGap(t, accountDir, "stream_disconnected", usdm)
 	})
+	raw, err := os.ReadFile(filepath.Join(accountDir, "usdm.watermark"))
+	if err != nil || string(raw) != "2019-09-19T07:51:05.649Z" {
+		t.Fatalf("USD-M recovery bound = %q, %v", raw, err)
+	}
+	raw, err = os.ReadFile(filepath.Join(accountDir, "gaps.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"from":"2019-09-19T07:51:05.649Z"`) {
+		t.Fatal("recovery gap omits the durable USD-M exchange timestamp")
+	}
 }
 
 func TestBinanceFillsLinksOnlyReaderDependencies(t *testing.T) {
@@ -178,12 +190,58 @@ func TestBinanceFillsLinksOnlyReaderDependencies(t *testing.T) {
 		case path == "github.com/mgh3326/fillwire/internal/binancefills":
 			found = true
 		case path == "github.com/coder/websocket", strings.HasPrefix(path, "github.com/coder/websocket/"),
-			path == "golang.org/x/sync/errgroup":
+			path == "golang.org/x/sync/errgroup", path == "github.com/mgh3326/fillwire/internal/netpolicy":
 		default:
 			t.Errorf("unexpected dependency linked by binance-fills: %s", path)
 		}
 	}
 	if !found {
 		t.Fatal("binance-fills missing from its dependency scan")
+	}
+}
+
+func TestATOriginRequiresHTTPSOffHost(t *testing.T) {
+	for _, tc := range []struct {
+		origin string
+		ok     bool
+	}{
+		{"http://at.example.com", false},
+		{"https://at.example.com", true},
+		{"http://127.0.0.1:9999", true},
+		{"http://[::1]:9999", true},
+	} {
+		_, err := New(Config{APIKey: "fixture", SecretKey: "fixture", AccountAlias: "fixture",
+			ATOrigin: tc.origin, IngestToken: "fixture", Directory: t.TempDir()}, nil)
+		if (err == nil) != tc.ok {
+			t.Errorf("New with %s: %v, want accepted=%t", tc.origin, err, tc.ok)
+		}
+	}
+}
+
+func TestFirstRecoveryBoundSurvivesFailedInitialDial(t *testing.T) {
+	dir, fingerprint := t.TempDir(), sha([]byte("fixture account"))
+	s, err := openSpool(dir, fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.journal.Close()
+	first := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for _, instant := range []time.Time{first, first.Add(time.Hour)} {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := directClient(time.Second)
+		client.Transport = roundTripper(func(*http.Request) (*http.Response, error) {
+			cancel()
+			return nil, errors.New("fake Binance unavailable")
+		})
+		r := Recorder{exchange: exchange{client: client, now: func() time.Time { return instant }}}
+		err := r.capture(ctx, s, "fixture", usdm, &r.connected[1])
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(s.dir, "usdm.watermark"))
+		if err != nil || string(raw) != first.Add(-time.Minute).Format(time.RFC3339Nano) {
+			t.Fatalf("initial recovery bound after failed dial: %q, %v", raw, err)
+		}
 	}
 }

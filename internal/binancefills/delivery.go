@@ -20,7 +20,24 @@ type delivery struct {
 	endpoint, token string
 }
 
-func (d delivery) send(ctx context.Context, b batch) ([]string, error) {
+type itemResult struct {
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+func (r itemResult) retryable() bool {
+	if r.Status != "rejected" {
+		return false
+	}
+	switch r.Reason {
+	case "attribution_pending", "attribution_unavailable", "storage_error", "account_fingerprint_mismatch":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d delivery) send(ctx context.Context, b batch) ([]itemResult, error) {
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return nil, errDelivery
@@ -37,25 +54,21 @@ func (d delivery) send(ctx context.Context, b batch) ([]string, error) {
 	}
 	defer res.Body.Close()
 	var body struct {
-		Results []struct {
-			Status string `json:"status"`
-		} `json:"results"`
+		Results []itemResult `json:"results"`
 	}
 	payload, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if res.StatusCode != http.StatusOK || err != nil || len(payload) > 1<<20 ||
 		json.Unmarshal(payload, &body) != nil || len(body.Results) != len(b.Fills) {
 		return nil, errDelivery
 	}
-	statuses := make([]string, len(body.Results))
-	for i, item := range body.Results {
+	for _, item := range body.Results {
 		switch item.Status {
 		case "inserted", "unchanged", "rejected":
-			statuses[i] = item.Status
 		default:
 			return nil, errDelivery
 		}
 	}
-	return statuses, nil
+	return body.Results, nil
 }
 
 func (d delivery) run(ctx context.Context, s *spool, log *slog.Logger, now func() time.Time) error {
@@ -76,8 +89,14 @@ func (d delivery) run(ctx context.Context, s *spool, log *slog.Logger, now func(
 			wait(ctx, poll)
 			continue
 		} else {
-			statuses, err := d.send(ctx, b)
-			if err != nil {
+			results, err := d.send(ctx, b)
+			// AT inserts idempotently. Replay the batch as a unit so a
+			// retryable rejection cannot advance the durable cursor.
+			retry := err != nil
+			for _, item := range results {
+				retry = retry || item.retryable()
+			}
+			if retry {
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -99,9 +118,9 @@ func (d delivery) run(ctx context.Context, s *spool, log *slog.Logger, now func(
 				continue
 			}
 			counts := make(map[string]int)
-			for i, status := range statuses {
-				counts[status]++
-				if status == "rejected" {
+			for i, item := range results {
+				counts[item.Status]++
+				if item.Status == "rejected" {
 					f := b.Fills[i]
 					if err := s.recordGap(f.Product, f.TradeTime, f.TradeTime, "ingest_rejected"); err != nil {
 						return err

@@ -228,3 +228,93 @@ func TestSpoolRecordsPartialTailAndContinuesAfterRestart(t *testing.T) {
 		t.Fatal("expected two batches and a gap for the interrupted append")
 	}
 }
+
+func TestRetryableItemResultSurvivesRestart(t *testing.T) {
+	for _, reason := range []string{"attribution_pending", "attribution_unavailable", "storage_error"} {
+		t.Run(reason, func(t *testing.T) {
+			dir, fingerprint := t.TempDir(), sha([]byte("fixture"))
+			s, err := openSpool(dir, fingerprint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := parseFrame(spot, fixture(t, "spot-trade"), fingerprint, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.append("original-run", *f); err != nil {
+				t.Fatal(err)
+			}
+			var recovered atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var b batch
+				if json.NewDecoder(r.Body).Decode(&b) != nil || b.SourceRunID != "original-run" ||
+					len(b.Fills) != 1 || b.Fills[0].TradeID != f.TradeID {
+					t.Error("wrong fill submitted on replay")
+				}
+				if recovered.Load() {
+					fmt.Fprint(w, `{"results":[{"status":"inserted","reason":null}]}`)
+				} else {
+					fmt.Fprintf(w, `{"results":[{"status":"rejected","reason":%q}]}`, reason)
+				}
+			}))
+			defer server.Close()
+			d := delivery{client: directClient(time.Second), endpoint: server.URL + ingestPath}
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			runCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func(active *spool) { done <- d.run(runCtx, active, log, time.Now) }(s)
+			eventually(t, ctx, func() bool {
+				return hasGap(t, s.dir, "ingest_unavailable", "") || hasGap(t, s.dir, "ingest_rejected", spot)
+			})
+			stop()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			s.journal.Close()
+			s, err = openSpool(dir, fingerprint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.journal.Close()
+			b, end, _, err := s.next()
+			if err != nil || len(b.Fills) != 1 {
+				t.Fatalf("retryable item disappeared across restart: %v, %v", b, err)
+			}
+			recovered.Store(true)
+			go func() { done <- d.run(ctx, s, log, time.Now) }()
+			eventually(t, ctx, func() bool {
+				cursor, err := os.ReadFile(filepath.Join(s.dir, "cursor"))
+				return err == nil && string(cursor) == fmt.Sprint(end)
+			})
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFeeFreeUSDMReachesAT(t *testing.T) {
+	raw := bytes.Replace(fixture(t, "usdm-trade"), []byte(`"N":"USDT","n":"0.00396400",`), nil, 1)
+	f, err := parseFrame(usdm, raw, sha([]byte("fixture")), time.Now())
+	if err != nil || f == nil {
+		t.Fatalf("missing fee-free fill: %v", err)
+	}
+	at := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b batch
+		if json.NewDecoder(r.Body).Decode(&b) != nil || len(b.Fills) != 1 ||
+			b.Fills[0].Commission != "0" || b.Fills[0].CommissionAsset != "NONE" {
+			http.Error(w, "invalid fee-free item", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, `{"results":[{"status":"inserted","reason":null}]}`)
+	}))
+	defer at.Close()
+	d := delivery{client: directClient(time.Second), endpoint: at.URL + ingestPath}
+	if _, err := d.send(context.Background(), batch{SourceRunID: "fixture", Fills: []fill{*f}}); err != nil {
+		t.Fatalf("fee-free fill rejected by fake AT: %v", err)
+	}
+}
