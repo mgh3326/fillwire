@@ -20,3 +20,9 @@ af1f2b4f05bb25db2e160dc1fcb002e3238f4fb3:internal/dailycandle/testdata/gen_golde
 # that the key never reaches errors or logs. It is not a credential. 573c6f2 replaced it with a
 # value gitleaks does not flag; no history rewrite.
 ab106b1caa5a21849c554d9631c498686266c07d:internal/krdisclosure/opendart_test.go:generic-api-key:14
+#
+# hk 8896 (auto_trader-design ESC answer 2026-12-13, option A): the NH PLUG mock chart URL
+# constant in cmd/minute-backfill/issue_test.go at 08106a7 (host moapi.nhplug.com, port 8443), not
+# a credential; same kind as the hk 7499 and hk 7714 entries. A later commit composes the constant
+# from nhchart's values; no history rewrite.
+08106a784a9eb2cd13c248f0c04d93fe2c556daa:cmd/minute-backfill/issue_test.go:generic-api-key:44
