@@ -410,3 +410,48 @@ func TestKISContinuationReservesTimeForPilotLookup(t *testing.T) {
 		}
 	})
 }
+
+func TestKRPoolCooldownPastResponseBound(t *testing.T) {
+	cal := filepath.Join(t.TempDir(), "sessions.json")
+	if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := parseServe([]string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal,
+		"-max-wait", "200ms", "-fill-timeout", "300ms"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"10"}},
+			Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	now := func() time.Time { return time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC) }
+	srv, cleanup, err := buildWithClock(t.Context(), o, env(map[string]string{
+		defaultTokenEnv: token, "KIS_APP_KEY": "fixture-key", "KIS_APP_SECRET": "fixture-secret",
+		"BACKFILL_TOKEN_REDIS_URL": equityRedis(t, "$-1\r\n"),
+	}), slog.New(slog.DiscardHandler), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	request := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		var body struct{ Fill struct{ State string } }
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s (%v)", rec.Code, rec.Body, err)
+		}
+		return body.Fill.State
+	}
+	request(krBars)
+	if got := request(strings.Replace(krBars, "005930", "000660", 1)); got != "rate_limited" || calls.Load() != 1 {
+		t.Fatalf("second cache miss: state=%s, broker calls=%d; want rate_limited and one total broker call", got, calls.Load())
+	}
+}

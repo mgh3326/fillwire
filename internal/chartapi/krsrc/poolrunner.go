@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -49,6 +50,9 @@ func (p PoolRunner) ReadMinutes(ctx context.Context, pool sourcepool.Pool, items
 	sink := &collector{}
 	run := *p.Runner
 	run.Sink = sink
+	if deadline, ok := chartapi.WaitDeadline(ctx); ok {
+		ctx = sourcepool.WithBudgetDeadline(ctx, deadline)
+	}
 	report, err := run.Run(ctx, pool, items)
 	if err != nil {
 		return MinuteRead{}, err

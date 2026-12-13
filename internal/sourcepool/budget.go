@@ -41,6 +41,13 @@ type budget struct {
 }
 
 type budgetKey struct{}
+type budgetDeadlineKey struct{}
+
+// WithBudgetDeadline bounds rate-refusal waits, including the first slot of
+// each item. Successful reads keep their own context deadline.
+func WithBudgetDeadline(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, budgetDeadlineKey{}, deadline)
+}
 
 func withBudget(ctx context.Context, b *budget) context.Context {
 	return context.WithValue(ctx, budgetKey{}, b)
@@ -96,6 +103,7 @@ func ObserveRequest(ctx context.Context, result Result) {
 
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
+	deadline, bounded := ctx.Value(budgetDeadlineKey{}).(time.Time)
 	for {
 		if b.before != nil {
 			if err := ctx.Err(); err != nil {
@@ -121,7 +129,7 @@ func (b *budget) take(ctx context.Context) error {
 			wait = 100 * time.Millisecond
 		}
 		b.mu.Lock()
-		over := wait > b.maxWait-b.waited
+		over := wait > b.maxWait-b.waited || bounded && !time.Now().Add(wait).Before(deadline)
 		if !over {
 			b.waited += wait
 		}
@@ -131,6 +139,9 @@ func (b *budget) take(ctx context.Context) error {
 		}
 		if err := b.sleep(ctx, wait); err != nil {
 			return err
+		}
+		if bounded && !time.Now().Before(deadline) {
+			return ErrBudgetWait
 		}
 	}
 }
