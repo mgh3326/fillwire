@@ -1,0 +1,335 @@
+package minutebackfill
+
+import (
+	"context"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
+	"github.com/mgh3326/fillwire/internal/sourcepool/tosschart"
+)
+
+type memoryStore struct {
+	mu       sync.Mutex
+	attempts []Manifest
+}
+
+func (s *memoryStore) Done(_ context.Context, job Job) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.attempts {
+		if m.Job == job && (m.Status == "ok" || m.Status == "empty") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *memoryStore) Exclusions(context.Context) (map[SourceVenue]bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	excluded := make(map[SourceVenue]bool)
+	for _, m := range s.attempts {
+		if m.ComparedWith != "" {
+			excluded[SourceVenue{m.Source, m.Scope}] = true
+		}
+	}
+	return excluded, nil
+}
+
+func (s *memoryStore) Save(_ context.Context, m Manifest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts = append(s.attempts, m)
+	return nil
+}
+
+func fixtureBar(job Job, source string) marketminute.Bar {
+	item, _ := job.item("")
+	at := item.From.Add(9*time.Hour + time.Minute).UTC()
+	segment := marketminute.SegmentKRXRegular
+	if job.Venue == "NXT" {
+		segment = marketminute.SegmentNXTOverlap
+	}
+	return marketminute.Bar{TimeUTC: at, SessionDate: marketminute.SessionDate(job.Market, at),
+		SessionSegment: segment, Symbol: job.Symbol, Venue: item.Venue, Source: source,
+		Open: "100", High: "103", Low: "99", Close: "102", Volume: "10"}
+}
+
+func testSource(name string, rate float64, scopes ...Scope) Source {
+	evidence := make(map[Scope]Verification)
+	for _, scope := range scopes {
+		evidence[scope] = Verification{"fixture", "2026-01-01"}
+	}
+	return Source{Name: name, Rate: rate, TR: "fixture", Adjustment: "as_returned", Evidence: evidence}
+}
+
+func TestRoutingCrossCheckExclusionAndResume(t *testing.T) {
+	krx, nxt, us := Scope{"kr", "KRX"}, Scope{"kr", "NXT"}, Scope{"us", "COMBINED"}
+	kis := testSource("KIS", 4, krx, nxt)
+	nh := testSource("NH", 1, krx, nxt)
+	unverified := testSource("KB", 1, krx)
+	unverified.Evidence[krx] = Verification{}
+	toss := testSource("TOSS", 2, us)
+	day1, day2 := "2026-11-30", "2026-12-01"
+	var mu sync.Mutex
+	calls := make(map[SourceVenue]int)
+	for _, s := range []*Source{&kis, &nh, &unverified, &toss} {
+		s.read = func(_ context.Context, job Job) History {
+			mu.Lock()
+			calls[SourceVenue{s.Name, job.Scope}]++
+			mu.Unlock()
+			bar := fixtureBar(job, s.Name)
+			if s.Name == "NH" && job.Scope == krx {
+				bar.Close = "101"
+			}
+			if job.Symbol == "000002" {
+				return History{End: "empty_page"}
+			}
+			return History{Bars: []marketminute.Bar{bar}, End: "session_start"}
+		}
+	}
+	store := &memoryStore{}
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}
+	e := Environment{Calendar: testCalendar(t), Clock: clock}
+	jobs := []Job{
+		{krx, "005930", day1}, {krx, "005930", day2}, {krx, "000002", day2},
+		{nxt, "005930", day1}, {nxt, "005930", day2},
+		{us, "AAPL", day1},
+	}
+	opts := RunOptions{Jobs: jobs, Sources: []Source{kis, nh, unverified, toss}, Batch: "test-backfill", CrossCheck: 1}
+	out, err := e.Run(t.Context(), store, opts)
+	if err != nil || out.Completed != len(jobs) || out.Failed != 0 || out.Skipped != 0 || len(out.Excluded) != 1 {
+		t.Fatalf("run: %+v / %v", out, err)
+	}
+	if calls[SourceVenue{"NH", krx}] != 1 || calls[SourceVenue{"NH", nxt}] != 2 ||
+		calls[SourceVenue{"TOSS", us}] != 1 || calls[SourceVenue{"KB", krx}] != 0 {
+		t.Fatalf("routing counts: %v", calls)
+	}
+	mismatch := store.attempts[0]
+	if mismatch.Source != "NH" || mismatch.ComparedWith != "KIS" || mismatch.Venue != "KRX" ||
+		mismatch.Status != "error" || len(store.attempts) != len(jobs)+1 {
+		t.Fatalf("mismatch or manifest count: %+v, %d", mismatch, len(store.attempts))
+	}
+	out, err = e.Run(t.Context(), store, opts)
+	if err != nil || out.Skipped != len(jobs) || out.Completed != 0 || len(store.attempts) != len(jobs)+1 {
+		t.Fatalf("resume: %+v / %v, %d manifests", out, err, len(store.attempts))
+	}
+
+	// An error is retried on the next run, while a recorded mismatch excludes
+	// the failing venue before any further sample.
+	job := Job{krx, "000003", day2}
+	store.attempts = append(store.attempts, Manifest{Job: job, Status: "error"})
+	opts.Jobs = []Job{job}
+	out, err = e.Run(t.Context(), store, opts)
+	if err != nil || out.Completed != 1 || calls[SourceVenue{"NH", krx}] != 1 {
+		t.Fatalf("error retry / restored exclusion: %+v / %v", out, err)
+	}
+}
+
+func TestSourceWorkersOverlap(t *testing.T) {
+	krx, us := Scope{"kr", "KRX"}, Scope{"us", "COMBINED"}
+	kis, toss := testSource("KIS", 4, krx), testSource("TOSS", 2, us)
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	for _, s := range []*Source{&kis, &toss} {
+		s.read = func(ctx context.Context, job Job) History {
+			started <- s.Name
+			select {
+			case <-release:
+				return History{Bars: []marketminute.Bar{fixtureBar(job, s.Name)}}
+			case <-ctx.Done():
+				return History{Err: ctx.Err()}
+			}
+		}
+	}
+	e := Environment{Calendar: testCalendar(t), AllowDaytime: true,
+		Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		out, err := e.Run(ctx, &memoryStore{}, RunOptions{Jobs: []Job{
+			{krx, "005930", "2026-11-30"}, {us, "AAPL", "2026-11-30"},
+		}, Sources: []Source{kis, toss}, Batch: "fixture-backfill", CrossCheck: 1})
+		if err == nil && out.Completed != 2 {
+			err = errors.New("both workers must complete")
+		}
+		done <- err
+	}()
+	names := make(map[string]bool)
+	for range 2 {
+		select {
+		case name := <-started:
+			names[name] = true
+		case <-ctx.Done():
+			<-done
+			t.Fatal("two broker jobs did not run concurrently")
+		}
+	}
+	close(release)
+	if err := <-done; err != nil || !names["KIS"] || !names["TOSS"] {
+		t.Fatalf("worker run: %v, %v", names, err)
+	}
+}
+
+func TestIndependentRateBudgetsAndDaytimeAtRequest(t *testing.T) {
+	scope := Scope{"kr", "KRX"}
+	clock := &fakeClock{at: time.Date(2026, 12, 14, 7, 59, 59, 500000000, kst.Zone)}
+	e := Environment{Calendar: testCalendar(t), Clock: clock, Sleep: clock.Sleep}
+	kis, nh := testSource("KIS", 1, scope), testSource("NH", 2, scope)
+	var requests []time.Time
+	for _, s := range []*Source{&kis, &nh} {
+		s.read = func(ctx context.Context, _ Job) History {
+			for range 2 {
+				if err := sourcepool.AcquireRequest(ctx); err != nil {
+					return History{Err: err}
+				}
+				requests = append(requests, clock.Now())
+				sourcepool.ObserveRequest(ctx, sourcepool.Result{StatusCode: 200})
+			}
+			return History{}
+		}
+	}
+	kr, err := e.reader(kis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nr, err := e.reader(nh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := Job{scope, "005930", "2026-11-30"}
+	h, calls := kr.fetch(t.Context(), job)
+	if !errors.Is(h.Err, ErrDaytime) || calls != 1 {
+		t.Fatalf("08:00 cutover: %v, calls %d", h.Err, calls)
+	}
+	h, calls = nr.fetch(t.Context(), job)
+	if h.Err != nil || calls != 2 || len(requests) != 3 || requests[2].Sub(requests[1]) != 500*time.Millisecond {
+		t.Fatalf("NH cap is independent: %v, calls %d, requests %v", h.Err, calls, requests)
+	}
+}
+
+func TestTossProbeReportsRawDepthAndUSSegments(t *testing.T) {
+	calendar := testCalendar(t)
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}
+	var sent string
+	toss := &tosschart.Source{
+		Enabled: true, Calendar: calendar, Clock: clock.Now,
+		Token: func(context.Context) (string, error) { return "fixture", nil },
+		HTTP: &http.Client{Transport: transport(func(request *http.Request) (*http.Response, error) {
+			sent = request.URL.Query().Get("before")
+			response := `{"result":{"candles":[
+				{"timestamp":"2026-11-30T16:01:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"},
+				{"timestamp":"2026-11-30T09:31:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"},
+				{"timestamp":"2026-11-30T04:01:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"},
+				{"timestamp":"2026-11-27T09:31:00-05:00","openPrice":"100","highPrice":"100","lowPrice":"100","closePrice":"100","volume":"1"}
+			],"nextBefore":null}}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+		})},
+	}
+	scope := Scope{"us", "COMBINED"}
+	source := Adapter(toss, 2, "TOSS_CANDLES_1M", "UNADJUSTED", "", map[Scope]Verification{scope: {}})
+	e := Environment{Calendar: calendar, Clock: clock, Sleep: clock.Sleep}
+	probe, err := e.Probe(t.Context(), source, []Job{{scope, "AAPL", "2026-11-30"}})
+	if err != nil || len(probe) != 1 {
+		t.Fatalf("probe: %+v / %v", probe, err)
+	}
+	m := probe[0]
+	if m.Status != "ok" || m.Oldest != "2026-11-27" || m.Calls != 1 || m.OtherDate != 1 ||
+		sent != "2026-12-01T01:00:00Z" ||
+		!maps.Equal(m.Coverage(), map[string]int{"US_PRE": 1, "US_REGULAR": 1, "US_POST": 1}) {
+		t.Fatalf("probe coverage: %+v, segments=%v, cursor=%q", m, m.Coverage(), sent)
+	}
+}
+
+func TestRoutingSamplesOverlappingRetention(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	kis, nh := testSource("KIS", 4, krx), testSource("NH", 1, krx)
+	old, recent := Job{krx, "005930", "2025-11-30"}, Job{krx, "005930", "2026-11-30"}
+	nh.Evidence[krx] = Verification{"older fixture", "2025-01-01"}
+	kis.read = func(_ context.Context, job Job) History {
+		if job == old {
+			return History{End: "outside_retention", Err: errors.New("outside KIS dated retention")}
+		}
+		return History{Bars: []marketminute.Bar{fixtureBar(job, "KIS")}}
+	}
+	nh.read = func(_ context.Context, job Job) History {
+		return History{Bars: []marketminute.Bar{fixtureBar(job, "NH")}}
+	}
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	store := &memoryStore{}
+	out, err := e.Run(t.Context(), store, RunOptions{Jobs: []Job{old, recent}, Sources: []Source{kis, nh}, Batch: "fixture-backfill", CrossCheck: 1})
+	if err != nil || out.Completed != 2 || len(out.Excluded) != 0 {
+		t.Fatalf("overlapping dates: %+v / %v", out, err)
+	}
+	for _, m := range store.attempts {
+		if m.Job == old && m.Source != "NH" {
+			t.Fatalf("older day dispatched to %s", m.Source)
+		}
+	}
+}
+
+func TestInvalidNumericsLeaveRetryableManifest(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	kis := testSource("KIS", 4, krx)
+	bad, good := Job{krx, "005930", "2026-11-30"}, Job{krx, "005930", "2026-12-01"}
+	kis.read = func(_ context.Context, job Job) History {
+		bar := fixtureBar(job, "KIS")
+		if job == bad {
+			bar.Open = "-100"
+		}
+		return History{Bars: []marketminute.Bar{bar}}
+	}
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	store := &memoryStore{}
+	out, err := e.Run(t.Context(), store, RunOptions{Jobs: []Job{bad, good}, Sources: []Source{kis}, Batch: "fixture-backfill", CrossCheck: 1})
+	if err != nil || out.Completed != 1 || out.Failed != 1 || store.attempts[0].Status != "error" || store.attempts[1].Status != "ok" {
+		t.Fatalf("invalid numeric was not isolated: %+v / %v", out, err)
+	}
+}
+
+type nhFixtureToken struct{}
+
+func (nhFixtureToken) Token(context.Context) (string, error) { return "fixture", nil }
+func (nhFixtureToken) Invalidate(string)                     {}
+
+func TestNHBusinessErrorRemainsRetryable(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}
+	cal := testCalendar(t)
+	for _, tc := range []struct{ body, status string }{
+		{`{"rsp_cd":"99999","rsp_msg":"no data"}`, "error"},
+		{`{"rsp_cd":"00000","rsp_msg":"invalid input"}`, "error"},
+		{`{"rsp_cd":"00000","rsp_msg":"ok"}`, "error"},
+		{`{"rsp_cd":"00000","rsp_msg":"no data"}`, "empty"},
+		{`{"rsp_cd":"00000","Output_1":[]}`, "empty"},
+	} {
+		nh := &nhchart.Source{Enabled: true, Tokens: nhFixtureToken{}, Calendar: cal, Clock: clock.Now, MinuteTimeField: "time",
+			HTTP: &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}}
+		e := Environment{Calendar: cal, Clock: clock, Sleep: clock.Sleep}
+		r, err := e.reader(Adapter(nh, 1, "NH_PERIOD_1M", "AS_RETURNED", "", map[Scope]Verification{krx: {}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := Job{krx, "005930", "2026-11-30"}
+		m := r.manifest(t.Context(), job, "fixture-backfill")
+		store := &memoryStore{}
+		_ = store.Save(t.Context(), m)
+		done, _ := store.Done(t.Context(), job)
+		if m.Status != tc.status || done != (tc.status == "empty") {
+			t.Errorf("%s produced status=%s done=%v; want status=%s", tc.body, m.Status, done, tc.status)
+		}
+	}
+}

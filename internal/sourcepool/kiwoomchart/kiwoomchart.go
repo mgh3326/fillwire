@@ -177,6 +177,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		if err != nil {
 			return sourcepool.Result{StatusCode: result.StatusCode, Err: err}
 		}
+		sourcepool.RecordHistoryPage(ctx, pageRows, sourcepool.LabelStart, item)
 		rows = append(rows, pageRows...)
 		covered = len(pageRows) == 0 || !oldest.After(item.From) || cont != "Y" || next == ""
 		contYN, nextKey = "Y", next

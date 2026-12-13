@@ -1199,3 +1199,28 @@ KIS·키움·KB·NH·Toss를 함께 1분봉 출처로 쓰는 라이브러리 계
 [`stratrun`](docs/stratrun.md) evaluates strategies on KIS market-tap bars and
 recorded market feeds. It defaults to dry mode and can submit a child for an
 approved KIS mock mandate through E1.
+
+## 연구 DB 과거 분봉 적재
+
+`cmd/minute-backfill`은 시장·거래소·종목·거래일 단위로 과거 1분봉을 모읍니다. 소스마다 워커와 요청 예산이 하나씩 있으며, 같은 KIS 예산을 KRX(`J`)와 NXT(`NX`)가 공유합니다. KIS `FHKST03010230`은 거래일과 시각을 지정해 뒤로 이동하며 조회합니다. 거래소 휴일을 포함한 auto_trader 거래 달력 JSON을 `--calendar`로 지정하세요. 달력은 조회일과 실행일을 모두 포함해야 합니다.
+
+먼저 [auto_trader의 research minute store](https://github.com/mgh3326/auto_trader/tree/afe5a091386094f1d08182e2bd4e2cd2b834ea3c/research/minute_store)를 데스크톱 연구 Postgres에 초기화하고, 실행 환경에 `RESEARCH_PG_DSN`을 설정합니다. `run`은 `127.0.0.1:35432`의 `research`에 연결합니다. `probe`는 DB 연결 없이 조회 결과를 JSON Lines로 출력합니다.
+
+```sh
+go build -o /tmp/minute-backfill ./cmd/minute-backfill
+/tmp/minute-backfill probe --calendar "$CALENDAR" --market kr
+/tmp/minute-backfill probe --calendar "$CALENDAR" --market kr --venues KRX --sources KIS,KIWOOM,KB
+/tmp/minute-backfill probe --calendar "$CALENDAR" --market us --sources TOSS --symbols AAPL
+/tmp/minute-backfill run --calendar "$CALENDAR" --market kr --venues KRX,NXT \
+  --symbols 005930,000660 --from 2026-01-02 --to 2026-11-30
+```
+
+- KIS는 `KIS_APP_KEY`, `KIS_APP_SECRET`과 발급된 토큰을 사용합니다. 장시간 실행은 `BACKFILL_TOKEN_REDIS_URL`에 읽기 전용 캐시 연결을 설정하세요. KIS의 기본 키는 `kis:access_token`입니다. 다른 브로커는 `<SOURCE>_TOKEN_CACHE_KEY`를 설정합니다. 짧은 probe에는 `<SOURCE>_ACCESS_TOKEN`으로 기존 토큰을 제공할 수 있습니다. 캐시에서 토큰을 가져오기만 하며 갱신은 토큰 관리자가 맡습니다.
+- 기본 probe는 1·3·6·11개월 전 거래일을 사용하며 `--days`로 날짜를 지정할 수 있습니다. `oldest_date_returned`와 `segments`를 함께 보세요. 예를 들어 KRX 장후는 `KRX_AFTER` 행 수를 확인합니다. 응답에 이전 거래일만 있으면 요청일 내 행 수는 0입니다.
+- KIS 외에는 거래소별 probe 근거를 확인한 뒤 `--verified KIWOOM:KRX:2026-01-02=<근거-ID>` 형식으로 추가합니다. 날짜에는 근거에서 확인한 가장 오래된 **요청일**을 넣으세요. Kiwoom과 KB는 KRX 전용이고, NH는 KRX/NXT를 각각 검증합니다. NH는 기존 모의 호스트와 `--nh-minute-time-field`를 사용합니다. KB는 한 실행에서 `--kb-class kospi|kosdaq` 한 종류를 사용하며 필요한 헤더 값은 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`로 지정합니다.
+- 미국 적재는 검증한 `--verified TOSS:COMBINED:YYYY-MM-DD=<근거-ID>`와 함께 `--market us --venues COMBINED`를 사용합니다. 통합 피드의 미국 장전·정규·장후를 저장합니다. 현재 미국 비교 소스는 하나입니다. Toss는 한국 거래소별 적재 대상에서 제외됩니다.
+- 기본 요청 상한은 KIS 4회/s, Kiwoom·NH·KB 각 1회/s, Toss 2회/s입니다. `--kis-rate`처럼 브로커별 플래그로 조정하며, 토큰 공유 키에는 한 프로세스만 실행하세요. XKRX 거래일 08:00–20:00 KST에는 KIS를 거부합니다. 이 시간대 실행을 명시적으로 선택하려면 `--allow-daytime`을 사용하세요. 계획치인 종목·거래일당 약 12회라면 100종목 × 1년(약 245거래일)은 약 29.4만 회, 4회/s로 약 20시간의 요청 시간이 필요합니다. 거래일 중단과 요청 지연은 경과 시간을 늘리고, 검증된 다른 소스의 병행 처리는 KIS 부하를 줄입니다.
+- 적재 전에 KR 후보 소스별로 거래소당 최대 `--cross-check-days`개(기본 2개)의 종목·거래일을 KIS와 비교합니다. 분봉 시각 집합과 OHLCV가 다르면 불일치 시각 또는 행 수를 `backfill_manifest`에 남기고 해당 소스·거래소를 이후 실행에서도 제외합니다. 정규장만 반환하는 소스는 KIS에서 장후 분봉이 나온 거래일과 일치하지 않습니다. 두 소스가 모두 비어 있으면 비교 근거로 사용하지 않습니다.
+- 종료된 봉만 저장합니다. 분류는 `marketminute` 달력을 따르며, KIS 거래대금은 증명 가능한 차분을 사용하고 나머지는 `value_reason`과 함께 NULL로 저장합니다. 조정 기준을 기록하고, `sha256`과 `bytes`는 시간순 표준 JSON Lines 봉 데이터 기준입니다. 봉 INSERT와 manifest는 한 트랜잭션에서 처리합니다. 같은 날짜 범위를 다시 실행하면 `ok`·`empty` 작업을 건너뛰고 `error` 작업을 다시 시도합니다.
+
+KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_time_dailychartprice/inquire_time_dailychartprice.py)을 따릅니다.

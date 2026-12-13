@@ -29,6 +29,8 @@ type budget struct {
 	key     ratebudget.Key
 	maxWait time.Duration
 	sleep   func(context.Context, time.Duration) error
+	before  func() error
+	history *HistoryStats
 
 	mu       sync.Mutex
 	prepaid  bool // the runner's first slot is not yet used
@@ -54,6 +56,10 @@ func AcquireRequest(ctx context.Context) error {
 		return nil
 	}
 	b.mu.Lock()
+	if b.history != nil {
+		// A historical read may pace many pages of the same job.
+		b.waited = 0
+	}
 	b.requests++
 	if b.prepaid {
 		b.prepaid = false
@@ -91,6 +97,14 @@ func ObserveRequest(ctx context.Context, result Result) {
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
 	for {
+		if b.before != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := b.before(); err != nil {
+				return err
+			}
+		}
 		err := b.limiter.Acquire(b.key)
 		if err == nil {
 			return nil
@@ -107,7 +121,7 @@ func (b *budget) take(ctx context.Context) error {
 			wait = 100 * time.Millisecond
 		}
 		b.mu.Lock()
-		over := b.waited+wait > b.maxWait
+		over := wait > b.maxWait-b.waited
 		if !over {
 			b.waited += wait
 		}
@@ -149,5 +163,52 @@ func (b *budget) slow() {
 	b.mu.Unlock()
 	if inFlight {
 		b.limiter.Observe(b.key, ratebudget.Outcome{Err: context.DeadlineExceeded})
+	}
+}
+
+// WithRequestBudget runs a paginated read using one slot per AcquireRequest.
+// The callback must report each request via ObserveRequest. The returned
+// count includes retries and excludes refused slots.
+func WithRequestBudget(ctx context.Context, limiter *ratebudget.Limiter, key ratebudget.Key,
+	maxWait time.Duration, sleep func(context.Context, time.Duration) error, before func() error,
+	read func(context.Context),
+) HistoryStats {
+	stats := HistoryStats{}
+	b := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep, before: before, history: &stats}
+	read(withBudget(ctx, b))
+	b.finish(Result{Local: true}, ctx.Err() != nil)
+	stats.Calls = b.observed
+	return stats
+}
+
+// HistoryStats describes the raw chart response before BuildBars cuts it to
+// the requested day. Chart serving does not collect these statistics.
+type HistoryStats struct {
+	Calls, Pages, Raw, OtherDate int
+	Oldest                       string
+}
+
+// RecordHistoryPage observes one parsed page, including an empty last page.
+func RecordHistoryPage(ctx context.Context, rows []Row, label Label, item Item) {
+	b, ok := ctx.Value(budgetKey{}).(*budget)
+	if !ok || b.history == nil {
+		return
+	}
+	target := item.From.Format(time.DateOnly)
+	stats := b.history
+	stats.Pages++
+	stats.Raw += len(rows)
+	for _, row := range rows {
+		at := row.At
+		if label == LabelEnd {
+			at = at.Add(-time.Minute)
+		}
+		date := at.In(item.From.Location()).Format(time.DateOnly)
+		if date != target {
+			stats.OtherDate++
+		}
+		if stats.Oldest == "" || date < stats.Oldest {
+			stats.Oldest = date
+		}
 	}
 }

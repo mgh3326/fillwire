@@ -170,6 +170,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		}
 		rows = append(rows, sourcepool.Row{At: at.UTC(), Open: text(raw["stck_oprc"]), High: text(raw["stck_hgpr"]), Low: text(raw["stck_lwpr"]), Close: text(raw["stck_prpr"]), Volume: text(raw["vol"])})
 	}
+	sourcepool.RecordHistoryPage(ctx, rows, sourcepool.LabelStart, item)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].At.Before(rows[j].At) })
 	// A full page whose oldest row starts after From may have been cut short.
 	result.Incomplete = len(rows) >= min(count, 9999) && len(rows) > 0 && rows[0].At.After(item.From)
@@ -247,13 +248,47 @@ func decode(response *http.Response) ([]map[string]any, sourcepool.Result) {
 		return nil, result
 	}
 	var envelope struct {
+		Code    string           `json:"rsp_cd"`
+		Message string           `json:"rsp_msg"`
+		Details any              `json:"message"`
 		Output1 []map[string]any `json:"Output_1"`
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		result.Err = sourcepool.ErrMalformed
 		return nil, result
 	}
+	// Match auto_trader's NH PLUG client success codes and its period
+	// reader's explicit no-data evidence for an omitted response block.
+	switch envelope.Code {
+	case "00000", "00166", "00221", "13578":
+	default:
+		result.Err = ErrRefused
+		return nil, result
+	}
+	if envelope.Output1 == nil {
+		message := strings.ToLower(envelope.Message)
+		details, _ := envelope.Details.(map[string]any)
+		for _, detail := range details {
+			if value, ok := detail.(string); ok {
+				message += " " + strings.ToLower(value)
+			}
+		}
+		if containsMarker(message, "error", "fail", "invalid", "오류", "실패", "입력") {
+			result.Err = ErrRefused
+		} else if !containsMarker(message, "no data", "no result", "0건", "없음", "없습니다") {
+			result.Err = sourcepool.ErrMalformed
+		}
+	}
 	return envelope.Output1, result
+}
+
+func containsMarker(message string, markers ...string) bool {
+	for _, marker := range markers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func text(value any) string {

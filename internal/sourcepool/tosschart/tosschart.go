@@ -164,6 +164,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		if result.Err != nil {
 			return result
 		}
+		sourcepool.RecordHistoryPage(ctx, pageRows, sourcepool.LabelEnd, item)
 		rows = append(rows, pageRows...)
 		// Rows are newest first; the last one ends earliest. A bar ending at
 		// or before From+1m starts at or before From.

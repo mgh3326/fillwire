@@ -1,0 +1,287 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutebackfill"
+)
+
+const usage = `Usage:
+  minute-backfill run --calendar FILE --symbols LIST --from YYYY-MM-DD --to YYYY-MM-DD [options]
+  minute-backfill probe --calendar FILE [--market kr|us] [--sources LIST] [options]
+
+Run store writes against the desktop research schema. Probe reports JSON Lines.
+`
+
+type options struct {
+	calendar, market, venues, symbols string
+	from, to, days, sources, batch    string
+	nhTimeField, kbClass              string
+	verified                          []string
+	crossCheck                        int
+	allowDaytime                      bool
+	rates                             map[string]*float64
+}
+
+func parse(command string, args []string, output io.Writer) (options, error) {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	fs.SetOutput(output)
+	fs.Usage = func() {
+		fmt.Fprint(output, usage)
+		fs.PrintDefaults()
+	}
+	o := options{rates: make(map[string]*float64)}
+	fs.StringVar(&o.calendar, "calendar", "", "exchange calendar JSON")
+	fs.StringVar(&o.market, "market", "kr", "kr or us")
+	fs.StringVar(&o.venues, "venues", "", "comma-separated venues (kr: KRX,NXT; us: COMBINED)")
+	fs.StringVar(&o.symbols, "symbols", "", "comma-separated symbols")
+	fs.BoolVar(&o.allowDaytime, "allow-daytime", false, "allow KIS on XKRX sessions from 08:00 to 20:00 KST")
+	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "NH response field verified to hold the minute")
+	fs.StringVar(&o.kbClass, "kb-class", "kospi", "KB symbols' market class (kospi or kosdaq)")
+	for _, source := range brokerOrder {
+		o.rates[source] = fs.Float64(strings.ToLower(source)+"-rate", brokerCaps[source], source+" request cap per second")
+	}
+	switch command {
+	case "probe":
+		fs.StringVar(&o.sources, "sources", "", "comma-separated brokers to probe (kr default: KIS; us default: TOSS)")
+		fs.StringVar(&o.days, "days", "", "comma-separated sample dates (default: 1, 3, 6, 11 months ago, on open days)")
+	case "run":
+		fs.StringVar(&o.from, "from", "", "first trading date, inclusive")
+		fs.StringVar(&o.to, "to", "", "last trading date, inclusive")
+		fs.StringVar(&o.batch, "batch-id", "", "batch identifier containing backfill")
+		fs.IntVar(&o.crossCheck, "cross-check-days", 2, "number of sample symbol-days per KR broker and venue")
+		fs.Func("verified", "repeatable SOURCE:VENUE:OLDEST_DAY=EVIDENCE from probe", func(value string) error {
+			o.verified = append(o.verified, value)
+			return nil
+		})
+	}
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if fs.NArg() != 0 || o.calendar == "" {
+		return o, errors.New("provide --calendar and use named flags")
+	}
+	if o.market != "kr" && o.market != "us" {
+		return o, errors.New("--market must be kr or us")
+	}
+	defaultVenues, defaultSymbol := "KRX,NXT", "005930"
+	if o.market == "us" {
+		defaultVenues, defaultSymbol = "COMBINED", "AAPL"
+	}
+	if o.venues == "" {
+		o.venues = defaultVenues
+	}
+	if o.symbols == "" && command == "probe" {
+		o.symbols = defaultSymbol
+	}
+	if o.symbols == "" {
+		return o, errors.New("--symbols is required")
+	}
+	if o.batch == "" {
+		o.batch = "minute-backfill-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	}
+	if command == "run" && (!strings.Contains(o.batch, "backfill") || o.crossCheck < 1) {
+		return o, errors.New("--batch-id must include backfill and --cross-check-days must be positive")
+	}
+	return o, nil
+}
+
+func list(raw string) []string {
+	fields := strings.Split(raw, ",")
+	for i := range fields {
+		fields[i] = strings.TrimSpace(fields[i])
+	}
+	slices.Sort(fields)
+	return slices.Compact(fields)
+}
+
+func tradingDay(calendar *marketminute.Calendar, market string, day time.Time) bool {
+	if market == "kr" {
+		return calendar.KRTradingDay(day)
+	}
+	_, open := calendar.USRegularClose(day.Format(time.DateOnly))
+	return open
+}
+
+func jobsFor(command string, o options, calendar *marketminute.Calendar, now time.Time) ([]minutebackfill.Job, error) {
+	zone := kst.Zone
+	if o.market == "us" {
+		zone = marketminute.Eastern
+	}
+	var days []string
+	switch {
+	case command == "run":
+		from, a := time.ParseInLocation(time.DateOnly, o.from, zone)
+		to, b := time.ParseInLocation(time.DateOnly, o.to, zone)
+		if a != nil || b != nil || to.Before(from) {
+			return nil, errors.New("--from and --to must be an ordered date range")
+		}
+		for day := from; !day.After(to); day = day.AddDate(0, 0, 1) {
+			if tradingDay(calendar, o.market, day) {
+				days = append(days, day.Format(time.DateOnly))
+			}
+		}
+	case o.days != "":
+		days = list(o.days)
+	default:
+		local := now.In(zone)
+		for _, months := range []int{1, 3, 6, 11} {
+			day := local.AddDate(0, -months, 0)
+			for !tradingDay(calendar, o.market, day) {
+				day = day.AddDate(0, 0, -1)
+			}
+			days = append(days, day.Format(time.DateOnly))
+		}
+	}
+	var jobs []minutebackfill.Job
+	for _, day := range days {
+		for _, venue := range list(o.venues) {
+			for _, symbol := range list(o.symbols) {
+				job := minutebackfill.Job{Scope: minutebackfill.Scope{Market: o.market, Venue: venue}, Symbol: symbol, Day: day}
+				if _, _, err := job.Bounds(); err != nil {
+					return nil, err
+				}
+				jobs = append(jobs, job)
+			}
+		}
+	}
+	if len(jobs) == 0 {
+		return nil, errors.New("no trading days in the requested window")
+	}
+	return jobs, nil
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) error {
+	if len(args) == 0 || slices.Contains([]string{"-h", "--help", "help"}, args[0]) {
+		fmt.Fprint(stdout, usage)
+		return nil
+	}
+	command := args[0]
+	if command != "run" && command != "probe" {
+		return errors.New("expected subcommand run or probe")
+	}
+	o, err := parse(command, args[1:], stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(o.calendar)
+	if err != nil {
+		return errors.New("cannot read exchange calendar")
+	}
+	calendar, err := marketminute.LoadCalendar(raw)
+	if err != nil {
+		return err
+	}
+	jobs, err := jobsFor(command, o, calendar, now())
+	if err != nil {
+		return err
+	}
+	names, evidence, err := selected(command, o)
+	if err != nil {
+		return err
+	}
+	env := minutebackfill.Environment{Calendar: calendar, Clock: clockFunc(now), AllowDaytime: o.allowDaytime}
+	if slices.Contains(names, "KIS") {
+		if err := env.CheckDaytime(); err != nil {
+			return err
+		}
+	}
+	sources, err := openSources(o, names, evidence, calendar, now)
+	if err != nil {
+		return err
+	}
+	if command == "probe" {
+		return printProbe(ctx, stdout, env, sources, jobs)
+	}
+	store, closeStore, err := minutebackfill.OpenPostgres(ctx, os.Getenv("RESEARCH_PG_DSN"))
+	if err != nil {
+		return err
+	}
+	defer closeStore()
+	summary, err := env.Run(ctx, store, minutebackfill.RunOptions{Jobs: jobs, Sources: sources, Batch: o.batch, CrossCheck: o.crossCheck})
+	lines := make([]string, 0, len(summary.Excluded))
+	for key, why := range summary.Excluded {
+		lines = append(lines, fmt.Sprintf("excluded %s %s/%s (%s)", key.Source, key.Market, key.Venue, why))
+	}
+	slices.Sort(lines)
+	for _, line := range lines {
+		fmt.Fprintln(stdout, line)
+	}
+	fmt.Fprintf(stdout, "batch=%s completed=%d skipped=%d failed=%d\n", o.batch, summary.Completed, summary.Skipped, summary.Failed)
+	if err == nil && summary.Failed > 0 {
+		err = errors.New("some jobs failed; see backfill_manifest")
+	}
+	return err
+}
+
+type clockFunc func() time.Time
+
+func (f clockFunc) Now() time.Time { return f() }
+
+type probeRow struct {
+	Source   string         `json:"source"`
+	Market   string         `json:"market"`
+	Venue    string         `json:"venue"`
+	Symbol   string         `json:"symbol"`
+	Day      string         `json:"day"`
+	Status   string         `json:"status"`
+	Reason   string         `json:"reason,omitempty"`
+	Oldest   string         `json:"oldest_date_returned,omitempty"`
+	Segments map[string]int `json:"segments"`
+	Calls    int            `json:"calls"`
+	Rows     int            `json:"rows"`
+	End      string         `json:"end_reason,omitempty"`
+}
+
+func printProbe(ctx context.Context, out io.Writer, env minutebackfill.Environment, sources []minutebackfill.Source, jobs []minutebackfill.Job) error {
+	enc := json.NewEncoder(out)
+	failed := false
+	for _, source := range sources {
+		var sample []minutebackfill.Job
+		for _, job := range jobs {
+			if _, ok := source.Evidence[job.Scope]; ok {
+				sample = append(sample, job)
+			}
+		}
+		result, err := env.Probe(ctx, source, sample)
+		for _, m := range result {
+			if err := enc.Encode(probeRow{m.Source, m.Market, m.Venue, m.Symbol, m.Day, m.Status, m.Reason,
+				m.Oldest, m.Coverage(), m.Calls, len(m.Bars), m.End}); err != nil {
+				return err
+			}
+			failed = failed || m.Status == "error"
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if failed {
+		return errors.New("some broker probe samples failed")
+	}
+	return nil
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, time.Now); err != nil {
+		fmt.Fprintln(os.Stderr, "minute-backfill:", err)
+		os.Exit(1)
+	}
+}
