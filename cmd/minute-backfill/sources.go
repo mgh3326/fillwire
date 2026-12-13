@@ -102,6 +102,21 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 	return names, evidence, nil
 }
 
+// rechecks reads --recheck. Only a source --verified admits in this run can be
+// compared again, so a typo cannot pass as a recheck.
+func rechecks(o options, evidence map[minutebackfill.SourceVenue]minutebackfill.Verification) ([]minutebackfill.SourceVenue, error) {
+	var out []minutebackfill.SourceVenue
+	for _, raw := range o.recheck {
+		source, venue, _ := strings.Cut(raw, ":")
+		id := minutebackfill.SourceVenue{Source: strings.ToUpper(source), Scope: minutebackfill.Scope{Market: o.market, Venue: venue}}
+		if o.market != "kr" || evidence[id].Evidence == "" {
+			return nil, errors.New("--recheck requires a --verified KR SOURCE:VENUE")
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
 // brokerToken is what every chart adapter needs from a token holder.
 type brokerToken interface {
 	Token(context.Context) (string, error)

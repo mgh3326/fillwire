@@ -34,16 +34,16 @@ func (s *memoryStore) Done(_ context.Context, job Job) (bool, error) {
 	return false, nil
 }
 
-func (s *memoryStore) Exclusions(context.Context) (map[SourceVenue]bool, error) {
+func (s *memoryStore) CrossChecks(context.Context) (map[SourceVenue]bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	excluded := make(map[SourceVenue]bool)
+	checked := make(map[SourceVenue]bool)
 	for _, m := range s.attempts {
-		if m.ComparedWith != "" {
-			excluded[SourceVenue{m.Source, m.Scope}] = true
+		if m.ComparedWith != "" || m.CrossCheckedWith != "" {
+			checked[SourceVenue{m.Source, m.Scope}] = m.CrossCheckedWith != ""
 		}
 	}
-	return excluded, nil
+	return checked, nil
 }
 
 func (s *memoryStore) Save(_ context.Context, m Manifest) error {
@@ -115,13 +115,14 @@ func TestRoutingCrossCheckExclusionAndResume(t *testing.T) {
 		calls[SourceVenue{"TOSS", us}] != 1 || calls[SourceVenue{"KB", krx}] != 0 {
 		t.Fatalf("routing counts: %v", calls)
 	}
+	// One record per comparison: NH failed on KRX and passed on NXT.
 	mismatch := store.attempts[0]
 	if mismatch.Source != "NH" || mismatch.ComparedWith != "KIS" || mismatch.Venue != "KRX" ||
-		mismatch.Status != "error" || len(store.attempts) != len(jobs)+1 {
+		mismatch.Status != "error" || len(store.attempts) != len(jobs)+2 {
 		t.Fatalf("mismatch or manifest count: %+v, %d", mismatch, len(store.attempts))
 	}
 	out, err = e.Run(t.Context(), store, opts)
-	if err != nil || out.Skipped != len(jobs) || out.Completed != 0 || len(store.attempts) != len(jobs)+1 {
+	if err != nil || out.Skipped != len(jobs) || out.Completed != 0 || len(store.attempts) != len(jobs)+2 {
 		t.Fatalf("resume: %+v / %v, %d manifests", out, err, len(store.attempts))
 	}
 
