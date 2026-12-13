@@ -150,3 +150,32 @@ func TestAHistoricalUSWindowAShortTrailingPageCannotProveIsIncomplete(t *testing
 		t.Fatalf("today's window from a short page is complete: %+v", result)
 	}
 }
+
+func TestFetchStampsEveryBarWithThePageReceipt(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := func(v string) *string { return &v }
+	// The first clock read closes bars (before the request); the second is the
+	// page receipt, which the bars carry as their first-receipt evidence.
+	before := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	reads := []time.Time{before, before.Add(2 * time.Second)}
+	next := 0
+	source := &Source{Calendar: calendar,
+		Clock: func() time.Time { at := reads[min(next, len(reads)-1)]; next++; return at },
+		Reader: reader(func(marketminute.Target) marketminute.FetchResult {
+			return marketminute.FetchResult{StatusCode: 200, Rows: []marketminute.FrameRow{
+				{DateTime: "2026-11-30 09:00", Open: s("1"), High: s("1"), Low: s("1"), Close: s("1"), Volume: s("1"), Value: s("10")},
+			}}
+		})}
+	item := sourcepool.Item{Pool: sourcepool.PoolKRXRegular, Symbol: "005930", Venue: "KRX",
+		From: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 11, 30, 0, 30, 0, 0, time.UTC)}
+	result := source.Fetch(context.Background(), item)
+	if result.Err != nil || len(result.Bars) != 1 {
+		t.Fatalf("result %+v", result)
+	}
+	if got := result.Bars[0].ReceivedAt; !got.Equal(before.Add(2 * time.Second)) {
+		t.Fatalf("ReceivedAt = %v, want the clock read after the page came back", got)
+	}
+}
