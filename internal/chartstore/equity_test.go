@@ -140,12 +140,16 @@ func TestKRMinuteWriteRefusesWhatTheContractRefuses(t *testing.T) {
 		"receipt before the bar is final": {krxMinute, krBar(kr0900, "KIS", -30*time.Second)},
 		"receipt ahead of the writer":     {krxMinute, krBar(now, "KIS", 0)},
 		"not closed":                      {krxMinute, func() chartapi.Bar { b := krBar(kr0900, "KIS", 10*time.Second); b.Closed = false; return b }()},
-		"no receipt":                      {krxMinute, func() chartapi.Bar { b := krBar(kr0900, "KIS", 10*time.Second); b.FirstReceivedAt = time.Time{}; return b }()},
-		"not minute aligned":              {krxMinute, krBar(kr0900.Add(time.Second), "KIS", 10*time.Second)},
-		"outside the venue's sessions":    {krxMinute, krBar(kr0900.Add(-30*time.Minute), "KIS", 10*time.Second)},
-		"nxt gap 08:50":                   {ntxMinute, krBar(kr0900.Add(-10*time.Minute), "KIS", 10*time.Second)},
-		"another market":                  {chartapi.Series{Market: "us", Venue: "NASD", Symbol: "AAPL", Interval: chartapi.Interval1m}, krBar(kr0900, "KIS", 10*time.Second)},
-		"another venue":                   {chartapi.Series{Market: "kr", Venue: "NASD", Symbol: "005930", Interval: chartapi.Interval1m}, krBar(kr0900, "KIS", 10*time.Second)},
+		"no receipt": {krxMinute, func() chartapi.Bar {
+			b := krBar(kr0900, "KIS", 10*time.Second)
+			b.FirstReceivedAt = time.Time{}
+			return b
+		}()},
+		"not minute aligned":           {krxMinute, krBar(kr0900.Add(time.Second), "KIS", 10*time.Second)},
+		"outside the venue's sessions": {krxMinute, krBar(kr0900.Add(-30*time.Minute), "KIS", 10*time.Second)},
+		"nxt gap 08:50":                {ntxMinute, krBar(kr0900.Add(-10*time.Minute), "KIS", 10*time.Second)},
+		"another market":               {chartapi.Series{Market: "us", Venue: "NASD", Symbol: "AAPL", Interval: chartapi.Interval1m}, krBar(kr0900, "KIS", 10*time.Second)},
+		"another venue":                {chartapi.Series{Market: "kr", Venue: "NASD", Symbol: "005930", Interval: chartapi.Interval1m}, krBar(kr0900, "KIS", 10*time.Second)},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

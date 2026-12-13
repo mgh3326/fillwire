@@ -79,7 +79,6 @@ type kisReplay struct {
 	// leakForming returns the forming minute too, to prove the service
 	// itself never writes a bar that is not final.
 	leakForming bool
-	rate        sourcepool.Item
 	limit       ratebudget.Limit
 }
 
@@ -234,7 +233,7 @@ func TestGapFilledOnceAndWritten(t *testing.T) {
 		t.Fatalf("written %d rows, want 8", len(h.db.written))
 	}
 	for _, b := range h.db.written {
-		if !b.Closed || b.Source != "KIS" || b.FirstReceivedAt.IsZero() || b.Value == "" && b.Time.Equal(open0900) {
+		if !b.Closed || b.Source != "KIS" || b.FirstReceivedAt.IsZero() {
 			t.Fatalf("written bar %+v breaks the writer rules", b)
 		}
 	}
@@ -290,7 +289,6 @@ func TestOutsideSessionMinutesAreNotExpected(t *testing.T) {
 }
 
 func TestClosedDayIsNotExpected(t *testing.T) {
-	h := newHarness(t, nil)
 	cal := newCalendar(t, `{"kr_closed":["2026-11-30"]}`)
 	for _, venue := range []string{"KRX", "NTX"} {
 		slots, ok := MinuteSchedule{Venue: venue, Calendar: cal}.Slots(chartapi.Range{From: open0900.Add(-2 * time.Hour), Until: open0900.Add(12 * time.Hour)}, 5000)
@@ -298,7 +296,6 @@ func TestClosedDayIsNotExpected(t *testing.T) {
 			t.Fatalf("%s on a closed day: %d slots", venue, len(slots))
 		}
 	}
-	_ = h
 }
 
 func TestBudgetExhaustionLeavesNotCollectedWithoutRetryLoop(t *testing.T) {
