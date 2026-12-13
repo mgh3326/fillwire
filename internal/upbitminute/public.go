@@ -78,14 +78,8 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	if resp.StatusCode != http.StatusOK {
 		return time.Time{}, fmt.Errorf("Upbit %s: HTTP %d", path, resp.StatusCode)
 	}
-	if !closedAt.IsZero() {
-		// Upbit's authenticated HTTPS Date is in whole seconds. Subtract
-		// the measured header round trip to bound the server time at the
-		// start of the request, including when the response was delayed.
-		serverDate, err := http.ParseTime(resp.Header.Get("Date"))
-		if err != nil || serverDate.Add(-roundTrip).Before(closedAt) {
-			return time.Time{}, errors.New("Upbit REST request did not establish a closed candle window")
-		}
+	if !closedAt.IsZero() && !ServerPast(resp.Header, roundTrip, closedAt) {
+		return time.Time{}, errors.New("Upbit REST request did not establish a closed candle window")
 	}
 	const maxBody = 4 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
@@ -100,6 +94,15 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 		return time.Time{}, fmt.Errorf("Upbit %s: decode: %w", path, err)
 	}
 	return receivedAt, nil
+}
+
+// ServerPast reports whether a response proves that Upbit's clock had reached
+// at when the request was sent. Upbit's authenticated HTTPS Date is in whole
+// seconds. Subtracting the measured header round trip bounds the server time
+// at the start of the request, including when the response was delayed.
+func ServerPast(header http.Header, roundTrip time.Duration, at time.Time) bool {
+	serverDate, err := http.ParseTime(header.Get("Date"))
+	return err == nil && !serverDate.Add(-roundTrip).Before(at)
 }
 
 // TopMarkets returns up to n KRW markets from the current public market list,

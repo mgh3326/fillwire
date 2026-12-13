@@ -179,9 +179,15 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 				if workCtx.Err() != nil {
 					return
 				}
-				daytime := errors.Is(m.Err, ErrDaytime)
-				if daytime && m.Calls == 0 {
-					out.err = ErrDaytime
+				// A halt ends this source's run, not only the job.
+				var halt error
+				for _, reason := range []error{ErrDaytime, ErrUpbitBlocked} {
+					if errors.Is(m.Err, reason) {
+						halt = reason
+					}
+				}
+				if halt != nil && m.Calls == 0 {
+					out.err = halt
 					return
 				}
 				if err := store.Save(workCtx, m); err != nil {
@@ -194,8 +200,8 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 				} else {
 					out.completed++
 				}
-				if daytime {
-					out.err = ErrDaytime
+				if halt != nil {
+					out.err = halt
 					return
 				}
 			}

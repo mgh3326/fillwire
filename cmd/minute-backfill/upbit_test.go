@@ -83,7 +83,8 @@ func TestCryptoProbeSelectsTopMarketsWithoutCredentials(t *testing.T) {
 			body = `[{"market":"` + r.URL.Query().Get("market") + `","candle_date_time_utc":"2026-11-27T10:00:00",` +
 				`"opening_price":1,"high_price":1,"low_price":1,"trade_price":1,"candle_acc_trade_volume":1,"candle_acc_trade_price":1,"unit":1}]`
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		header := http.Header{"Date": {time.Date(2026, 12, 13, 0, 0, 1, 0, time.UTC).Format(http.TimeFormat)}}
+		return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	defer func() { upbitTransport = nil }()
 

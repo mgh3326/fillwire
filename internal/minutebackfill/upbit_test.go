@@ -27,8 +27,10 @@ type upbitFake struct {
 	rows  []upbitRow // newest first
 	// answer, when set, may replace the reply to the n-th request (from 0).
 	answer func(n int) (int, http.Header, bool)
-	at     []time.Time
-	to     []string
+	// skew is Upbit's clock minus the host's.
+	skew time.Duration
+	at   []time.Time
+	to   []string
 }
 
 type upbitRow struct {
@@ -46,6 +48,11 @@ func (f *upbitFake) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.at, f.to = append(f.at, f.clock.Now()), append(f.to, q.Get("to"))
 	if f.answer != nil {
 		if status, header, ok := f.answer(n); ok {
+			header = header.Clone()
+			if header == nil {
+				header = http.Header{}
+			}
+			header.Set("Date", f.date())
 			return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		}
 	}
@@ -63,8 +70,10 @@ func (f *upbitFake) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	return &http.Response{StatusCode: 200, Header: http.Header{"Date": {f.date()}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 }
+
+func (f *upbitFake) date() string { return f.clock.Now().Add(f.skew).UTC().Format(http.TimeFormat) }
 
 func syntheticRow(market string, at time.Time) upbitRow {
 	return upbitRow{at, json.RawMessage(fmt.Sprintf(`{"market":%q,"candle_date_time_utc":%q,"opening_price":100.0,`+
@@ -196,6 +205,8 @@ func TestUpbitRecordedPagesKeepGapsAndExactValues(t *testing.T) {
 func TestUpbitExcludesFormingBarsAndOpenDays(t *testing.T) {
 	rows := minutes("KRW-BTC", utc(29, 11, 0, 0), utc(29, 12, 1, 0))
 	fake, env, source := upbitFixture(t, utc(29, 12, 0, 30), rows)
+	// A host running slow: Upbit has closed the day, the host has not reached 12:01.
+	fake.skew = 12 * time.Hour
 	h := source.read(t.Context(), upbitJob("KRW-BTC", "2026-11-29"))
 	if h.Err != nil || len(h.Bars) != 60 || !h.Bars[59].TimeUTC.Equal(utc(29, 11, 59, 0)) {
 		t.Fatalf("the 12:00 bar is still forming: %v, rows %d", h.Err, len(h.Bars))
@@ -266,7 +277,11 @@ func TestUpbitBacksOffWhenRateLimited(t *testing.T) {
 		{"exponential", 429, nil, 3, []time.Duration{800 * time.Millisecond, 1600 * time.Millisecond, 3200 * time.Millisecond}, true},
 		{"remaining-req", 429, exhausted, 1, []time.Duration{time.Second}, true},
 		{"retry-after", 429, http.Header{"Retry-After": {"90"}}, 1, []time.Duration{90 * time.Second}, true},
-		{"blocked", 418, nil, 1, []time.Duration{time.Minute}, true},
+		{"blocked", 418, http.Header{"Retry-After": {"5"}}, 1, []time.Duration{time.Minute}, true},
+		{"blocked for longer", 418, http.Header{"Retry-After": {"600"}}, 1, []time.Duration{10 * time.Minute}, true},
+		// The fake's Date is the fixture clock, so this is ten minutes on.
+		{"blocked until a date", 418, http.Header{"Retry-After": {now.Add(10 * time.Minute).Format(http.TimeFormat)}}, 1,
+			[]time.Duration{9*time.Minute + 59*time.Second}, true},
 		{"gives up", 429, nil, 100, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -314,7 +329,8 @@ func TestUpbitRefusesACursorThatDoesNotMoveBack(t *testing.T) {
 	clock := &fakeClock{at: now}
 	row := syntheticRow("KRW-BTC", utc(30, 0, 0, 0))
 	source := Upbit(Environment{Clock: clock, Sleep: clock.Sleep}, &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("[" + string(row.raw) + "]"))}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Date": {now.Format(http.TimeFormat)}},
+			Body: io.NopCloser(strings.NewReader("[" + string(row.raw) + "]"))}, nil
 	})}, 8)
 	h := source.read(t.Context(), upbitJob("KRW-BTC", "2026-11-29"))
 	if h.Err == nil || h.End != "invalid_cursor" || len(h.Bars) != 0 {
@@ -426,7 +442,7 @@ func TestUpbitCancelledWaitStops(t *testing.T) {
 	fake, env, source := upbitFixture(t, now, nil)
 	env.Sleep = func(context.Context, time.Duration) error { return context.Canceled }
 	source = Upbit(env, &http.Client{Transport: fake}, 8)
-	fake.answer = func(int) (int, http.Header, bool) { return 418, nil, true }
+	fake.answer = func(int) (int, http.Header, bool) { return 418, http.Header{"Retry-After": {"60"}}, true }
 	h := source.read(t.Context(), upbitJob("KRW-BTC", "2026-11-29"))
 	if !errors.Is(h.Err, context.Canceled) || len(fake.at) != 1 {
 		t.Fatalf("history: %+v, requests %d", h, len(fake.at))
@@ -447,5 +463,104 @@ func TestUpbitFailedDayLeavesNoPartialRows(t *testing.T) {
 	if m.Status != "error" || m.End != "request_failed" || m.Calls != 2 || manifest["rows"] != 0 ||
 		manifest["first_bar"] != nil || manifest["last_bar"] != nil || manifest["sha256"] != nil {
 		t.Fatalf("status=%s end=%s manifest=%v", m.Status, m.End, manifest)
+	}
+}
+
+func TestUpbitHostClockAloneDoesNotCloseADay(t *testing.T) {
+	rows := minutes("KRW-BTC", utc(29, 23, 0, 0), utc(30, 0, 0, 0))
+	job := upbitJob("KRW-BTC", "2026-11-29")
+	store := &memoryStore{}
+	// The host says the day is 10 s over; Upbit is still inside 23:59.
+	fake, env, source := upbitFixture(t, utc(30, 0, 0, 10), rows)
+	fake.skew = -11 * time.Second
+	opts := RunOptions{Jobs: []Job{job}, Sources: []Source{source}, Batch: "fixture-backfill", CrossCheck: 2}
+	if _, err := env.Run(t.Context(), store, opts); err != nil {
+		t.Fatal(err)
+	}
+	m := store.attempts[0]
+	if m.Status != "error" || m.End != "day_not_closed" || len(m.Bars) != 0 || len(fake.to) != 1 {
+		t.Fatalf("unproven day: status=%s end=%s rows=%d requests=%d", m.Status, m.End, len(m.Bars), len(fake.to))
+	}
+	if done, err := store.Done(t.Context(), job); err != nil || done {
+		t.Fatalf("an unproven day must stay retryable: %v %v", done, err)
+	}
+	// An empty page proves nothing either.
+	fake, env, source = upbitFixture(t, utc(30, 0, 0, 10), nil)
+	fake.skew = -11 * time.Second
+	if m := probeOne(t, env, source, job); m.Status != "error" {
+		t.Fatalf("unproven empty day: %s", m.Status)
+	}
+
+	// Once Upbit's clock has passed the margin the same day is read.
+	_, env, source = upbitFixture(t, utc(30, 0, 0, 10), rows)
+	opts.Sources = []Source{source}
+	if summary, err := env.Run(t.Context(), store, opts); err != nil || summary.Completed != 1 || store.attempts[1].Status != "ok" {
+		t.Fatalf("retry: %+v %v", summary, err)
+	}
+
+	// A response without a Date proves nothing.
+	clock := &fakeClock{at: utc(30, 1, 0, 0)}
+	bare := Upbit(Environment{Clock: clock, Sleep: clock.Sleep}, &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+	})}, 8)
+	if h := bare.read(t.Context(), job); h.Err == nil || h.End != "day_not_closed" {
+		t.Fatalf("no Date: %+v", h)
+	}
+}
+
+func TestUpbitBlockWithoutExpiryStopsTheRun(t *testing.T) {
+	for _, header := range []http.Header{
+		nil,
+		{"Retry-After": {"soon"}},
+		{"Retry-After": {"0"}},
+		{"Retry-After": {"172800"}},
+		// Would overflow a duration if taken as seconds.
+		{"Retry-After": {"-9999999999"}},
+	} {
+		now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+		fake, env, source := upbitFixture(t, now, nil)
+		fake.answer = func(int) (int, http.Header, bool) { return 418, header, true }
+		store := &memoryStore{}
+		_, err := env.Run(t.Context(), store, RunOptions{
+			Jobs:    []Job{upbitJob("KRW-BTC", "2026-11-28"), upbitJob("KRW-BTC", "2026-11-29")},
+			Sources: []Source{source}, Batch: "fixture-backfill", CrossCheck: 2})
+		if !errors.Is(err, ErrUpbitBlocked) || len(fake.at) != 1 || len(store.attempts) != 1 || store.attempts[0].End != "upbit_blocked" {
+			t.Fatalf("%v: err=%v requests=%d manifests=%d", header, err, len(fake.at), len(store.attempts))
+		}
+		// Probe keeps going through its samples, without another request.
+		if m := probeOne(t, env, source, upbitJob("KRW-BTC", "2026-11-27")); m.End != "upbit_blocked" || len(fake.at) != 1 {
+			t.Fatalf("after the block: end=%s requests=%d", m.End, len(fake.at))
+		}
+	}
+}
+
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (failingBody) Close() error             { return nil }
+
+func TestUpbitBodyReadFailureBacksOffTheNextJob(t *testing.T) {
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)}
+	var at []time.Time
+	env := Environment{Calendar: testCalendar(t), Clock: clock, Sleep: clock.Sleep}
+	source := Upbit(env, &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+		at = append(at, clock.Now())
+		header := http.Header{"Date": {clock.Now().Format(http.TimeFormat)}}
+		if len(at) == 1 {
+			return &http.Response{StatusCode: 200, Header: header, Body: failingBody{}}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+	})}, 8)
+	source.Evidence[upbitScope] = Verification{"fixture", "2017-09-25"}
+	store := &memoryStore{}
+	out, err := env.Run(t.Context(), store, RunOptions{
+		Jobs:    []Job{upbitJob("KRW-BTC", "2026-11-28"), upbitJob("KRW-BTC", "2026-11-29")},
+		Sources: []Source{source}, Batch: "fixture-backfill", CrossCheck: 2})
+	if err != nil || out.Failed != 1 || out.Completed != 1 || len(at) != 2 {
+		t.Fatalf("run: %+v %v, requests %d", out, err, len(at))
+	}
+	// The transport backoff (1 s less jitter), not the 125 ms request spacing.
+	if gap := at[1].Sub(at[0]); gap < 800*time.Millisecond {
+		t.Fatalf("next request after %s", gap)
 	}
 }
