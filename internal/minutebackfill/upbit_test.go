@@ -432,3 +432,20 @@ func TestUpbitCancelledWaitStops(t *testing.T) {
 		t.Fatalf("history: %+v, requests %d", h, len(fake.at))
 	}
 }
+
+func TestUpbitFailedDayLeavesNoPartialRows(t *testing.T) {
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	fake, env, source := upbitFixture(t, now, minutes("KRW-BTC", utc(29, 0, 0, 0), utc(30, 0, 0, 0)))
+	// The first page arrives, the second request fails.
+	fake.answer = func(n int) (int, http.Header, bool) { return 500, nil, n == 1 }
+	m := probeOne(t, env, source, upbitJob("KRW-BTC", "2026-11-29"))
+	row, err := manifestValues(m, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := toMap(manifestInsert.columns, row)
+	if m.Status != "error" || m.End != "request_failed" || m.Calls != 2 || manifest["rows"] != 0 ||
+		manifest["first_bar"] != nil || manifest["last_bar"] != nil || manifest["sha256"] != nil {
+		t.Fatalf("status=%s end=%s manifest=%v", m.Status, m.End, manifest)
+	}
+}

@@ -68,17 +68,20 @@ func Upbit(env Environment, client *http.Client, rate float64) Source {
 		api := &upbitsrc.Client{HTTP: &observed, Now: env.clock().Now}
 
 		h := History{}
+		// A failed day is read again whole, so its manifest keeps no partial rows.
+		fail := func(end string, err error) History {
+			h.Bars, h.End, h.Err = nil, end, err
+			return h
+		}
 		cursor, limited := item.To, 0
 		for {
 			if wait := hold.Sub(env.clock().Now()); wait > 0 {
 				if err := env.sleeper()(ctx, wait); err != nil {
-					h.End, h.Err = "request_blocked", err
-					return h
+					return fail("request_blocked", err)
 				}
 			}
 			if err := sourcepool.AcquireRequest(ctx); err != nil {
-				h.End, h.Err = "request_blocked", err
-				return h
+				return fail("request_blocked", err)
 			}
 			response = upbitResponse{}
 			requested := env.clock().Now()
@@ -110,12 +113,10 @@ func Upbit(env Environment, client *http.Client, rate float64) Source {
 				if limited++; limited < upbitAttempts {
 					continue
 				}
-				h.End, h.Err = "rate_limited", err
-				return h
+				return fail("rate_limited", err)
 			}
 			if err != nil {
-				h.End, h.Err = "request_failed", err
-				return h
+				return fail("request_failed", err)
 			}
 			limited = 0
 
@@ -132,8 +133,7 @@ func Upbit(env Environment, client *http.Client, rate float64) Source {
 			for _, candle := range page {
 				// "to" is exclusive; anything at or after it would loop or repeat.
 				if !candle.Time.Before(cursor) {
-					h.End, h.Err = "invalid_cursor", errIncomplete
-					return h
+					return fail("invalid_cursor", errIncomplete)
 				}
 				if candle.Time.Before(oldest) {
 					oldest = candle.Time
