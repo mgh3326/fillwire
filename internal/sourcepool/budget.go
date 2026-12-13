@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
@@ -30,6 +31,7 @@ type budget struct {
 	maxWait time.Duration
 	sleep   func(context.Context, time.Duration) error
 	before  func() error
+	history *HistoryStats
 
 	mu       sync.Mutex
 	prepaid  bool // the runner's first slot is not yet used
@@ -167,9 +169,44 @@ func (b *budget) slow() {
 func WithRequestBudget(ctx context.Context, limiter *ratebudget.Limiter, key ratebudget.Key,
 	maxWait time.Duration, sleep func(context.Context, time.Duration) error, before func() error,
 	read func(context.Context),
-) int {
-	b := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep, before: before}
+) HistoryStats {
+	stats := HistoryStats{}
+	b := &budget{limiter: limiter, key: key, maxWait: maxWait, sleep: sleep, before: before, history: &stats}
 	read(withBudget(ctx, b))
 	b.finish(Result{Local: true}, ctx.Err() != nil)
-	return b.observed
+	stats.Calls = b.observed
+	return stats
+}
+
+// HistoryStats describes the raw chart response before BuildBars cuts it to
+// the requested day. Chart serving does not collect these statistics.
+type HistoryStats struct {
+	Calls, Pages, Raw, OtherDate int
+	Oldest                       string
+}
+
+// RecordHistoryPage observes one parsed page, including an empty last page.
+func RecordHistoryPage(ctx context.Context, rows []Row, label Label, item Item) {
+	b, ok := ctx.Value(budgetKey{}).(*budget)
+	if !ok || b.history == nil {
+		return
+	}
+	target := marketminute.SessionDate(item.Pool.Market(), item.From)
+	stats := b.history
+	stats.Pages++
+	stats.Raw += len(rows)
+	for _, row := range rows {
+		at := row.At
+		if label == LabelEnd {
+			at = at.Add(-time.Minute)
+		}
+		date := marketminute.SessionDate(item.Pool.Market(), at)
+		if !date.Equal(target) {
+			stats.OtherDate++
+		}
+		text := date.Format(time.DateOnly)
+		if stats.Oldest == "" || text < stats.Oldest {
+			stats.Oldest = text
+		}
+	}
 }

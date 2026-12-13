@@ -170,6 +170,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		}
 		rows = append(rows, sourcepool.Row{At: at.UTC(), Open: text(raw["stck_oprc"]), High: text(raw["stck_hgpr"]), Low: text(raw["stck_lwpr"]), Close: text(raw["stck_prpr"]), Volume: text(raw["vol"])})
 	}
+	sourcepool.RecordHistoryPage(ctx, rows, sourcepool.LabelStart, item)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].At.Before(rows[j].At) })
 	// A full page whose oldest row starts after From may have been cut short.
 	result.Incomplete = len(rows) >= min(count, 9999) && len(rows) > 0 && rows[0].At.After(item.From)

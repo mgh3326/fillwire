@@ -20,7 +20,7 @@ func KIS(client kisPages, calendar *marketminute.Calendar, rate float64, now fun
 		now = time.Now
 	}
 	return Source{Name: sourcepool.SourceKIS, TR: marketminute.DomesticDatedTR, Adjustment: "AS_RETURNED_UNSPECIFIED", Rate: rate,
-		Evidence: map[Scope]string{{"kr", "KRX"}: "", {"kr", "NXT"}: ""},
+		Evidence: map[Scope]Verification{{"kr", "KRX"}: {}, {"kr", "NXT"}: {}},
 		read: func(ctx context.Context, job Job) History {
 			return readKIS(ctx, client, calendar, now, job)
 		},

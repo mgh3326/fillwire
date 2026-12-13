@@ -65,6 +65,10 @@ func (j Job) item(class string) (sourcepool.Item, error) {
 	case "COMBINED":
 		// Use the common US pre/regular/post calendar. The DB row is COMBINED.
 		item.Pool, item.Venue = sourcepool.PoolUSRegular, "NASD"
+		if err == nil {
+			item.From = time.Date(from.Year(), from.Month(), from.Day(), 4, 0, 0, 0, from.Location())
+			item.To = time.Date(from.Year(), from.Month(), from.Day(), 20, 0, 0, 0, from.Location())
+		}
 	}
 	return item, err
 }
@@ -76,17 +80,22 @@ type History struct {
 	Err                            error
 }
 
+type Verification struct {
+	Evidence  string
+	OldestDay string
+}
+
 type Source struct {
 	Name, TR, Adjustment string
 	// Empty evidence is admitted only for the KIS dated KR reader.
-	Evidence map[Scope]string
+	Evidence map[Scope]Verification
 	Rate     float64
 	read     func(context.Context, Job) History
 }
 
-func (s Source) supports(scope Scope) bool {
-	evidence, ok := s.Evidence[scope]
-	return ok && (s.Name == sourcepool.SourceKIS || evidence != "")
+func (s Source) supports(job Job) bool {
+	evidence, ok := s.Evidence[job.Scope]
+	return ok && (s.Name == sourcepool.SourceKIS || evidence.Evidence != "" && job.Day >= evidence.OldestDay)
 }
 
 func (s Source) canProbe(scope Scope) bool {
@@ -96,7 +105,7 @@ func (s Source) canProbe(scope Scope) bool {
 
 // Adapter reuses a sourcepool reader that already accepts a historical Item.
 // Each continuation, including a token retry, uses the same request budget.
-func Adapter(adapter sourcepool.Source, rate float64, tr, adjustment, class string, evidence map[Scope]string) Source {
+func Adapter(adapter sourcepool.Source, rate float64, tr, adjustment, class string, evidence map[Scope]Verification) Source {
 	return Source{Name: adapter.Name(), TR: tr, Adjustment: adjustment, Rate: rate, Evidence: evidence,
 		read: func(ctx context.Context, job Job) History {
 			item, err := job.item(class)
@@ -104,13 +113,10 @@ func Adapter(adapter sourcepool.Source, rate float64, tr, adjustment, class stri
 				return History{Err: errors.New("unsupported chart window")}
 			}
 			result := adapter.Fetch(ctx, item)
-			history := History{Bars: result.Bars, Err: result.Err, End: "adapter_complete", Raw: len(result.Bars)}
+			history := History{Bars: result.Bars, Err: result.Err, End: "adapter_complete"}
 			if result.Incomplete {
 				history.Err = errIncomplete
 				history.End = "adapter_incomplete"
-			}
-			if len(result.Bars) > 0 {
-				history.Oldest = result.Bars[0].SessionDate.Format(DateLayout)
 			}
 			return history
 		},
@@ -163,11 +169,12 @@ func (e Environment) reader(source Source) (reader, error) {
 }
 
 func (r reader) fetch(ctx context.Context, job Job) (History, int) {
-	day, _, err := job.Bounds()
+	item, err := job.item("")
 	if err != nil {
 		return History{Err: err}, 0
 	}
 	now := r.env.clock().Now()
+	day := item.From
 	if time.Date(day.Year(), day.Month(), day.Day(), 20, 1, 10, 0, day.Location()).After(now) {
 		return History{Err: errors.New("trading day is still open")}, 0
 	}
@@ -197,19 +204,20 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 		}
 	}
 	var history History
-	calls := sourcepool.WithRequestBudget(ctx, r.limiter, r.key, time.Minute, sleep, before, func(ctx context.Context) {
+	stats := sourcepool.WithRequestBudget(ctx, r.limiter, r.key, time.Minute, sleep, before, func(ctx context.Context) {
 		history = r.read(ctx, job)
 	})
-	if history.Pages == 0 && history.Err == nil {
-		history.Pages = calls
+	if r.Name != sourcepool.SourceKIS {
+		history.Pages, history.Raw, history.OtherDate, history.Oldest = stats.Pages, stats.Raw, stats.OtherDate, stats.Oldest
 	}
 	if history.Err != nil {
-		return history, calls
+		return history, stats.Calls
 	}
 	previous := time.Time{}
 	for i := range history.Bars {
 		bar := &history.Bars[i]
-		if bar.Symbol != job.Symbol || bar.Source != r.Name || bar.SessionDate.Format(DateLayout) != job.Day ||
+		if bar.Symbol != job.Symbol || bar.Source != r.Name || bar.Venue != item.Venue || bar.SessionDate.Format(DateLayout) != job.Day ||
+			bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) ||
 			!bar.TimeUTC.After(previous) || !bar.TimeUTC.Equal(bar.TimeUTC.Truncate(time.Minute)) ||
 			!marketminute.IsClosed(bar.TimeUTC, now) {
 			history.Err = fmt.Errorf("invalid history bar at index %d", i)
@@ -218,5 +226,5 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 		previous = bar.TimeUTC
 		bar.Venue = job.Venue
 	}
-	return history, calls
+	return history, stats.Calls
 }

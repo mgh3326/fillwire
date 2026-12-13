@@ -1,0 +1,215 @@
+package minutebackfill
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+type fakeDB struct {
+	postgres
+	tx *fakeTx
+}
+
+func (d fakeDB) Begin(context.Context) (pgx.Tx, error) { return d.tx, nil }
+
+type execution struct {
+	query string
+	args  []any
+}
+type fakeTx struct {
+	pgx.Tx
+	executions                                []execution
+	done, committed, rolledBack, failManifest bool
+}
+
+type doneRow bool
+
+func (r doneRow) Scan(dest ...any) error {
+	*dest[0].(*bool) = bool(r)
+	return nil
+}
+
+func (tx *fakeTx) QueryRow(_ context.Context, query string, _ ...any) pgx.Row {
+	if query != doneSQL {
+		panic("unexpected status query")
+	}
+	return doneRow(tx.done)
+}
+func (tx *fakeTx) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	tx.executions = append(tx.executions, execution{query, args})
+	if tx.failManifest && strings.Contains(query, "INSERT INTO backfill_manifest") {
+		return pgconn.CommandTag{}, errors.New("hidden DB error")
+	}
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+func (tx *fakeTx) Commit(context.Context) error   { tx.committed = true; return nil }
+func (tx *fakeTx) Rollback(context.Context) error { tx.rolledBack = !tx.committed; return nil }
+
+func TestPostgresManifestAndAtomicWrites(t *testing.T) {
+	job := Job{Scope{"kr", "NXT"}, "005930", "2026-11-30"}
+	bar := fixtureBar(job, "KIS")
+	bar.Venue = "NXT"
+	m := Manifest{Job: job, Source: "KIS", TR: "FHKST03010230", Adjustment: "AS_RETURNED_UNSPECIFIED",
+		Batch: "fixture-backfill", Status: "ok", Calls: 2, FetchedAt: time.Unix(1800000000, 0),
+		History: History{Pages: 2, Raw: 3, OtherDate: 1, Oldest: "2026-11-27", End: "previous_date"}}
+	m.Bars = append(m.Bars, bar)
+	for _, tc := range []struct {
+		status                  string
+		executed                int
+		done, reject, committed bool
+	}{
+		{"ok", 3, false, false, true}, {"empty", 2, false, false, true},
+		{"error", 2, false, false, true}, {"ok", 1, true, false, false}, {"ok", 3, false, true, false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			m.Status = tc.status
+			m.Bars = nil
+			if tc.status == "ok" {
+				m.Bars = append(m.Bars, bar)
+			}
+			tx := &fakeTx{done: tc.done, failManifest: tc.reject}
+			store := &Postgres{fakeDB{tx: tx}}
+			err := store.Save(t.Context(), m)
+			if (err != nil) != tc.reject || tx.committed != tc.committed || len(tx.executions) != tc.executed ||
+				tx.rolledBack == tc.committed {
+				t.Fatalf("write status=%s error=%v committed=%v rollback=%v statements=%d", m.Status, err, tx.committed, tx.rolledBack, len(tx.executions))
+			}
+			if tc.done {
+				return
+			}
+			last := tx.executions[len(tx.executions)-1]
+			row := toMap(manifestInsert.columns, last.args)
+			inserted := int64(0)
+			if tc.status == "ok" {
+				inserted = 1
+				sql := tx.executions[1]
+				values := toMap(krInsert.columns, sql.args)
+				if !strings.Contains(sql.query, "ON CONFLICT (venue, symbol, time_utc, source) DO NOTHING") ||
+					values["venue"] != "NXT" || values["value"] != nil || values["value_reason"] != "cumulative_chain_unproven" {
+					t.Fatalf("bad KR values: %s %v", sql.query, values)
+				}
+				if row["sha256"] != "f149cc4ad1018b38ee881ee7735f1c3ab9fd54ca1030a3fafbb72f28610687b6" {
+					t.Fatalf("unexpected canonical digest: %v", row["sha256"])
+				}
+			}
+			if row["status"] != tc.status || row["rows_inserted"] != inserted || row["calls"] != 2 ||
+				row["end_reason"] != "previous_date" || (tc.status == "error") != (row["sha256"] == nil) {
+				t.Fatalf("manifest: %v", row)
+			}
+			var params map[string]string
+			if err := json.Unmarshal(row["params"].([]byte), &params); err != nil || params["market"] != "kr" {
+				t.Fatalf("manifest params: %v, %v", params, err)
+			}
+		})
+	}
+}
+
+func toMap(columns []string, args []any) map[string]any {
+	out := make(map[string]any)
+	for i, col := range columns {
+		out[col] = args[i]
+	}
+	return out
+}
+
+func TestResearchSchemaCompatibility(t *testing.T) {
+	// Verbatim AT #3109 schema at afe5a091386094f1d08182e2bd4e2cd2b834ea3c.
+	schema, err := os.ReadFile("testdata/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}
+	m := Manifest{Job: job, Source: "KIS", TR: "fixture", Adjustment: "as_returned", Batch: "fixture-backfill",
+		Status: "ok", FetchedAt: time.Now(), History: History{End: "empty_page"}}
+	m.Bars = append(m.Bars, fixtureBar(job, m.Source))
+	kr, err := barValues(m, m.Bars[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := manifestValues(m, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Job = Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}
+	m.Source = "TOSS"
+	us, err := barValues(m, fixtureBar(m.Job, m.Source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := map[string]uint32{"text": pgtype.TextOID, "date": pgtype.DateOID, "timestamptz": pgtype.TimestamptzOID,
+		"double precision": pgtype.Float8OID, "boolean": pgtype.BoolOID, "integer": pgtype.Int4OID,
+		"bigint": pgtype.Int8OID, "jsonb": pgtype.JSONBOID}
+	codec := pgtype.NewMap()
+	for _, tc := range []struct {
+		spec insert
+		args []any
+	}{{krInsert, kr}, {usInsert, us}, {manifestInsert, manifest}} {
+		spec := tc.spec
+		t.Run(spec.table, func(t *testing.T) {
+			pattern := regexp.MustCompile(`(?s)CREATE TABLE IF NOT EXISTS ` + spec.table + ` \(\n(.*?)\n\);`)
+			match := pattern.FindSubmatch(schema)
+			if len(match) != 2 || len(tc.args) != len(spec.columns) {
+				t.Fatalf("missing schema table or argument count mismatch: columns=%d args=%d", len(spec.columns), len(tc.args))
+			}
+			if spec.conflict != "" {
+				unique := strings.TrimSuffix(strings.TrimSpace(spec.conflict), " DO NOTHING")
+				if !strings.Contains(string(match[1]), "UNIQUE "+unique) {
+					t.Fatalf("conflict target is missing from fixture: %s", spec.conflict)
+				}
+			}
+			declarations := make(map[string]string)
+			for line := range strings.SplitSeq(string(match[1]), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) < 2 || fields[0] == "UNIQUE" {
+					continue
+				}
+				col := fields[0]
+				declarations[col] = strings.TrimSpace(line)
+				if strings.Contains(line, "NOT NULL") && !strings.Contains(line, "DEFAULT") && !slices.Contains(spec.columns, col) {
+					t.Fatalf("required column %s missing from insert", col)
+				}
+			}
+			for i, col := range spec.columns {
+				line := declarations[col]
+				if line == "" {
+					t.Fatalf("insert references unknown column %s", col)
+				}
+				typ := strings.Fields(line)[1]
+				if typ == "double" {
+					typ = "double precision"
+				}
+				oid := types[strings.TrimSuffix(typ, ",")]
+				if oid == 0 {
+					t.Fatalf("unknown test codec for %s", typ)
+				}
+				if _, err := codec.Encode(oid, pgtype.BinaryFormatCode, tc.args[i], nil); err != nil {
+					t.Fatalf("%s argument cannot encode for schema type %s: %v", col, typ, err)
+				}
+			}
+		})
+	}
+}
+
+func TestResearchDSNRefusesOtherDestinations(t *testing.T) {
+	for _, dsn := range []string{
+		"postgres://user:fixture-secret@127.0.0.1:5432/research",
+		"postgres://user:fixture-secret@example.invalid:35432/research",
+		"postgres://user:fixture-secret@127.0.0.1:35432/postgres",
+		"postgres://user:fixture-secret@127.0.0.1,example.invalid:35432/research",
+	} {
+		if _, _, err := OpenPostgres(t.Context(), dsn); err == nil || strings.Contains(err.Error(), "fixture-secret") {
+			t.Fatalf("missing or unsafe refusal: %v", err)
+		}
+	}
+}

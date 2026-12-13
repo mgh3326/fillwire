@@ -1,0 +1,214 @@
+package minutebackfill
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
+)
+
+type memoryStore struct {
+	mu       sync.Mutex
+	attempts []Manifest
+}
+
+func (s *memoryStore) Done(_ context.Context, job Job) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.attempts {
+		if m.Job == job && (m.Status == "ok" || m.Status == "empty") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *memoryStore) Exclusions(context.Context) (map[SourceVenue]bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	excluded := make(map[SourceVenue]bool)
+	for _, m := range s.attempts {
+		if m.ComparedWith != "" {
+			excluded[SourceVenue{m.Source, m.Scope}] = true
+		}
+	}
+	return excluded, nil
+}
+
+func (s *memoryStore) Save(_ context.Context, m Manifest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts = append(s.attempts, m)
+	return nil
+}
+
+func fixtureBar(job Job, source string) marketminute.Bar {
+	item, _ := job.item("")
+	at := item.From.Add(9*time.Hour + time.Minute).UTC()
+	segment := marketminute.SegmentKRXRegular
+	if job.Venue == "NXT" {
+		segment = marketminute.SegmentNXTOverlap
+	}
+	return marketminute.Bar{TimeUTC: at, SessionDate: marketminute.SessionDate(job.Market, at),
+		SessionSegment: segment, Symbol: job.Symbol, Venue: item.Venue, Source: source,
+		Open: "100", High: "103", Low: "99", Close: "102", Volume: "10"}
+}
+
+func testSource(name string, rate float64, scopes ...Scope) Source {
+	evidence := make(map[Scope]Verification)
+	for _, scope := range scopes {
+		evidence[scope] = Verification{"fixture", "2026-01-01"}
+	}
+	return Source{Name: name, Rate: rate, TR: "fixture", Adjustment: "as_returned", Evidence: evidence}
+}
+
+func TestRoutingCrossCheckExclusionAndResume(t *testing.T) {
+	krx, nxt, us := Scope{"kr", "KRX"}, Scope{"kr", "NXT"}, Scope{"us", "COMBINED"}
+	kis := testSource("KIS", 4, krx, nxt)
+	nh := testSource("NH", 1, krx, nxt)
+	unverified := testSource("KB", 1, krx)
+	unverified.Evidence[krx] = Verification{}
+	toss := testSource("TOSS", 2, us)
+	day1, day2 := "2026-11-30", "2026-12-01"
+	var mu sync.Mutex
+	calls := make(map[SourceVenue]int)
+	for _, s := range []*Source{&kis, &nh, &unverified, &toss} {
+		s.read = func(_ context.Context, job Job) History {
+			mu.Lock()
+			calls[SourceVenue{s.Name, job.Scope}]++
+			mu.Unlock()
+			bar := fixtureBar(job, s.Name)
+			if s.Name == "NH" && job.Scope == krx {
+				bar.Close = "101"
+			}
+			if job.Symbol == "000002" {
+				return History{End: "empty_page"}
+			}
+			return History{Bars: []marketminute.Bar{bar}, End: "session_start"}
+		}
+	}
+	store := &memoryStore{}
+	clock := &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}
+	e := Environment{Calendar: testCalendar(t), Clock: clock}
+	jobs := []Job{
+		{krx, "005930", day1}, {krx, "005930", day2}, {krx, "000002", day2},
+		{nxt, "005930", day1}, {nxt, "005930", day2},
+		{us, "AAPL", day1},
+	}
+	opts := RunOptions{Jobs: jobs, Sources: []Source{kis, nh, unverified, toss}, Batch: "test-backfill", CrossCheck: 1}
+	out, err := e.Run(t.Context(), store, opts)
+	if err != nil || out.Completed != len(jobs) || out.Failed != 0 || out.Skipped != 0 || len(out.Excluded) != 1 {
+		t.Fatalf("run: %+v / %v", out, err)
+	}
+	if calls[SourceVenue{"NH", krx}] != 1 || calls[SourceVenue{"NH", nxt}] != 2 ||
+		calls[SourceVenue{"TOSS", us}] != 1 || calls[SourceVenue{"KB", krx}] != 0 {
+		t.Fatalf("routing counts: %v", calls)
+	}
+	mismatch := store.attempts[0]
+	if mismatch.Source != "NH" || mismatch.ComparedWith != "KIS" || mismatch.Venue != "KRX" ||
+		mismatch.Status != "error" || len(store.attempts) != len(jobs)+1 {
+		t.Fatalf("mismatch or manifest count: %+v, %d", mismatch, len(store.attempts))
+	}
+	out, err = e.Run(t.Context(), store, opts)
+	if err != nil || out.Skipped != len(jobs) || out.Completed != 0 || len(store.attempts) != len(jobs)+1 {
+		t.Fatalf("resume: %+v / %v, %d manifests", out, err, len(store.attempts))
+	}
+
+	// An error is retried on the next run, while a recorded mismatch excludes
+	// the failing venue before any further sample.
+	job := Job{krx, "000003", day2}
+	store.attempts = append(store.attempts, Manifest{Job: job, Status: "error"})
+	opts.Jobs = []Job{job}
+	out, err = e.Run(t.Context(), store, opts)
+	if err != nil || out.Completed != 1 || calls[SourceVenue{"NH", krx}] != 1 {
+		t.Fatalf("error retry / restored exclusion: %+v / %v", out, err)
+	}
+}
+
+func TestSourceWorkersOverlap(t *testing.T) {
+	krx, us := Scope{"kr", "KRX"}, Scope{"us", "COMBINED"}
+	kis, toss := testSource("KIS", 4, krx), testSource("TOSS", 2, us)
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	for _, s := range []*Source{&kis, &toss} {
+		s.read = func(ctx context.Context, job Job) History {
+			started <- s.Name
+			select {
+			case <-release:
+				return History{Bars: []marketminute.Bar{fixtureBar(job, s.Name)}}
+			case <-ctx.Done():
+				return History{Err: ctx.Err()}
+			}
+		}
+	}
+	e := Environment{Calendar: testCalendar(t), AllowDaytime: true,
+		Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		out, err := e.Run(ctx, &memoryStore{}, RunOptions{Jobs: []Job{
+			{krx, "005930", "2026-11-30"}, {us, "AAPL", "2026-11-30"},
+		}, Sources: []Source{kis, toss}, Batch: "fixture-backfill", CrossCheck: 1})
+		if err == nil && out.Completed != 2 {
+			err = errors.New("both workers must complete")
+		}
+		done <- err
+	}()
+	names := make(map[string]bool)
+	for range 2 {
+		select {
+		case name := <-started:
+			names[name] = true
+		case <-ctx.Done():
+			<-done
+			t.Fatal("two broker jobs did not run concurrently")
+		}
+	}
+	close(release)
+	if err := <-done; err != nil || !names["KIS"] || !names["TOSS"] {
+		t.Fatalf("worker run: %v, %v", names, err)
+	}
+}
+
+func TestIndependentRateBudgetsAndDaytimeAtRequest(t *testing.T) {
+	scope := Scope{"kr", "KRX"}
+	clock := &fakeClock{at: time.Date(2026, 12, 14, 7, 59, 59, 500000000, kst.Zone)}
+	e := Environment{Calendar: testCalendar(t), Clock: clock, Sleep: clock.Sleep}
+	kis, nh := testSource("KIS", 1, scope), testSource("NH", 2, scope)
+	var requests []time.Time
+	for _, s := range []*Source{&kis, &nh} {
+		s.read = func(ctx context.Context, _ Job) History {
+			for range 2 {
+				if err := sourcepool.AcquireRequest(ctx); err != nil {
+					return History{Err: err}
+				}
+				requests = append(requests, clock.Now())
+				sourcepool.ObserveRequest(ctx, sourcepool.Result{StatusCode: 200})
+			}
+			return History{}
+		}
+	}
+	kr, err := e.reader(kis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nr, err := e.reader(nh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := Job{scope, "005930", "2026-11-30"}
+	h, calls := kr.fetch(t.Context(), job)
+	if !errors.Is(h.Err, ErrDaytime) || calls != 1 {
+		t.Fatalf("08:00 cutover: %v, calls %d", h.Err, calls)
+	}
+	h, calls = nr.fetch(t.Context(), job)
+	if h.Err != nil || calls != 2 || len(requests) != 3 || requests[2].Sub(requests[1]) != 500*time.Millisecond {
+		t.Fatalf("NH cap is independent: %v, calls %d, requests %v", h.Err, calls, requests)
+	}
+}
