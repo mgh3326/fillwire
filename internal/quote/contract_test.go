@@ -66,6 +66,12 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 	if info, err := os.Stat(kiwoomIssuer); err != nil || info.IsDir() {
 		t.Fatalf("Kiwoom mock token issuer file %s not found", kiwoomIssuer)
 	}
+	// minute-backfill issues the read-only chart tokens of Kiwoom and KB in
+	// one file (hk 8896). Its hosts are the chart adapters' pinned constants.
+	backfillIssuer := filepath.Join(root, "cmd", "minute-backfill", "issue.go")
+	if info, err := os.Stat(backfillIssuer); err != nil || info.IsDir() {
+		t.Fatalf("minute-backfill token issuer file %s not found", backfillIssuer)
+	}
 	// The KIS client's own token and approval-key requests (go-kis, folded
 	// into internal/gokis by hk 7577; linked into the binaries before that
 	// too) are KIS OAuth, file-scoped like the issuers above: they must hold
@@ -121,6 +127,20 @@ func TestNoFillwireCodeCanReachTheTossTokenEndpoint(t *testing.T) {
 		} else if path == kiwoomIssuer {
 			if !strings.Contains(text, `mockrestendpoint+"/oauth2/token"`) {
 				t.Errorf("%s no longer pins the Kiwoom mock token path to MockRESTEndpoint", path)
+			}
+			for _, needle := range []string{"openapi.tossinvest.com", "toss_api_client", "tossbaseurl"} {
+				if strings.Contains(text, needle) {
+					t.Errorf("%s contains Toss-specific marker %q", path, needle)
+				}
+			}
+		} else if path == backfillIssuer {
+			for _, needle := range []string{"guard.target{host: kiwoomchart.host,", "guard.target{host: kbchart.host,", `"https://"+s.target.host+tokenpath`} {
+				if !strings.Contains(text, needle) {
+					t.Errorf("%s no longer holds %q", path, needle)
+				}
+			}
+			if strings.Count(text, "://") != 1 {
+				t.Errorf("%s names a URL besides the pinned one", path)
 			}
 			for _, needle := range []string{"openapi.tossinvest.com", "toss_api_client", "tossbaseurl"} {
 				if strings.Contains(text, needle) {

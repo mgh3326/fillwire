@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +64,10 @@ const (
 	// once with a reissued token (auto_trader _AUTH_REJECT_RETURN_CODE).
 	authRejectCode = 8005
 )
+
+// authRejectMessage finds the same code inside return_msg: auto_trader also
+// observed the stale-token answer as return_code 3 (_is_auth_rejection).
+var authRejectMessage = regexp.MustCompile(`(^|\D)8005(\D|$)`)
 
 var allowedAPIIDs = map[string]bool{APIMinute: true, APIDaily: true}
 
@@ -293,7 +298,7 @@ func (s *Source) post(ctx context.Context, apiID string, body map[string]string,
 		if !ok {
 			return nil, "", "", sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
 		}
-		if code == authRejectCode {
+		if code == authRejectCode || (code != 0 && authRejectMessage.MatchString(text(payload["return_msg"]))) {
 			s.Tokens.Reject(ctx, token)
 			if attempt == 0 {
 				continue

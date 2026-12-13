@@ -69,7 +69,7 @@ func TestPlanDefaultsAndVerification(t *testing.T) {
 	}
 }
 
-func TestBinaryLinksNoOrderOrIssuancePackage(t *testing.T) {
+func TestBinaryLinksNoOrderOrSharedIssuerPackage(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", "{{.ImportPath}}", ".")
 	output, err := cmd.Output()
 	if err != nil {

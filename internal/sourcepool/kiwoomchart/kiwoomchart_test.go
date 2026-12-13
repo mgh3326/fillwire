@@ -195,6 +195,34 @@ func TestStaleTokenIsRejectedAndRetriedOnce(t *testing.T) {
 	}
 }
 
+// auto_trader also saw the stale-token answer as return_code 3 with the code
+// in return_msg. Another number that only contains the digits is a refusal.
+func TestStaleTokenAnswerInTheMessageIsReissued(t *testing.T) {
+	for message, reissued := range map[string]bool{
+		"인증에 실패했습니다[8005:Token이 유효하지 않습니다]": true,
+		"error 18005": false,
+	} {
+		calls := 0
+		rec := &recorder{answer: func(*http.Request) *http.Response {
+			calls++
+			if calls == 1 {
+				body, _ := json.Marshal(map[string]any{"return_code": 3, "return_msg": message})
+				return jsonResponse(200, body)
+			}
+			return jsonResponse(200, fixture(t, "ka10080_minute.json"))
+		}}
+		toks := &tokens{}
+		source := &Source{Enabled: true, Tokens: toks, HTTP: rec.client(), Calendar: calendar(t), Clock: func() time.Time { return at(9, 4, 15) }}
+		result := source.Fetch(context.Background(), item())
+		if reissued && (result.Err != nil || len(toks.rejected) != 1 || calls != 2) {
+			t.Errorf("%q: err %v, rejected %v, %d calls", message, result.Err, toks.rejected, calls)
+		}
+		if !reissued && (!errors.Is(result.Err, ErrRefused) || len(toks.rejected) != 0) {
+			t.Errorf("%q: err %v, rejected %v", message, result.Err, toks.rejected)
+		}
+	}
+}
+
 func TestRedirectAndRateLimitAnswers(t *testing.T) {
 	redirect := &recorder{answer: func(*http.Request) *http.Response {
 		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"https://api.kiwoom.com/api/dostk/ordr"}}, Body: io.NopCloser(strings.NewReader(""))}

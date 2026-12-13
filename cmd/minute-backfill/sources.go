@@ -84,6 +84,13 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 	return names, evidence, nil
 }
 
+// brokerToken is what every chart adapter needs from a token holder.
+type brokerToken interface {
+	Token(context.Context) (string, error)
+	Reject(context.Context, string)
+	Invalidate(string)
+}
+
 type cachedToken struct {
 	name  string
 	key   string
@@ -109,19 +116,48 @@ func (t cachedToken) Token(ctx context.Context) (string, error) {
 func (cachedToken) Reject(context.Context, string) {}
 func (cachedToken) Invalidate(string)              {}
 
+// tokenFor prefers a token somebody else manages: the shared cache key, then
+// <SOURCE>_ACCESS_TOKEN. Only Kiwoom, NH and KB with neither issue their own.
+// A configured cache key never falls through to issuance.
+func tokenFor(name string, redis *kismockread.RedisGETClient, now func() time.Time) (brokerToken, error) {
+	cached := cachedToken{name: name, redis: redis, key: os.Getenv(name + "_TOKEN_CACHE_KEY")}
+	if name == "KIS" && cached.key == "" {
+		cached.key = "kis:access_token"
+	}
+	if (cached.redis != nil && cached.key != "") || os.Getenv(name+"_ACCESS_TOKEN") != "" {
+		return cached, nil
+	}
+	if _, ok := appEnvPrefix[name]; !ok {
+		return nil, fmt.Errorf("%s cached access token is not configured", name)
+	}
+	if cached.key != "" {
+		return nil, fmt.Errorf("%s_TOKEN_CACHE_KEY needs BACKFILL_TOKEN_REDIS_URL; a shared token is not reissued here", name)
+	}
+	return selfIssued(name, now)
+}
+
+// redisFromEnv is nil without BACKFILL_TOKEN_REDIS_URL.
+func redisFromEnv() (*kismockread.RedisGETClient, error) {
+	url := os.Getenv("BACKFILL_TOKEN_REDIS_URL")
+	if url == "" {
+		return nil, nil
+	}
+	if err := netpolicy.ValidateRedisURL(url); err != nil {
+		return nil, errors.New("invalid BACKFILL_TOKEN_REDIS_URL")
+	}
+	client, err := kismockread.NewRedisGETClient(url)
+	if err != nil {
+		return nil, errors.New("invalid BACKFILL_TOKEN_REDIS_URL")
+	}
+	return client, nil
+}
+
 func openSources(o options, names []string, evidence map[minutebackfill.SourceVenue]minutebackfill.Verification,
 	calendar *marketminute.Calendar, now func() time.Time,
 ) ([]minutebackfill.Source, error) {
-	var redis *kismockread.RedisGETClient
-	if url := os.Getenv("BACKFILL_TOKEN_REDIS_URL"); url != "" {
-		if err := netpolicy.ValidateRedisURL(url); err != nil {
-			return nil, errors.New("invalid BACKFILL_TOKEN_REDIS_URL")
-		}
-		client, err := kismockread.NewRedisGETClient(url)
-		if err != nil {
-			return nil, errors.New("invalid BACKFILL_TOKEN_REDIS_URL")
-		}
-		redis = client
+	redis, err := redisFromEnv()
+	if err != nil {
+		return nil, err
 	}
 	var sources []minutebackfill.Source
 	for _, name := range names {
@@ -130,12 +166,9 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 		for _, scope := range brokerScopes[name] {
 			scopeEvidence[scope] = evidence[minutebackfill.SourceVenue{Source: name, Scope: scope}]
 		}
-		token := cachedToken{name: name, redis: redis, key: os.Getenv(name + "_TOKEN_CACHE_KEY")}
-		if name == "KIS" && token.key == "" {
-			token.key = "kis:access_token"
-		}
-		if (token.redis == nil || token.key == "") && os.Getenv(name+"_ACCESS_TOKEN") == "" {
-			return nil, fmt.Errorf("%s cached access token is not configured", name)
+		token, err := tokenFor(name, redis, now)
+		if err != nil {
+			return nil, err
 		}
 		var source minutebackfill.Source
 		switch name {
