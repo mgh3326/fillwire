@@ -83,6 +83,7 @@ func (j Job) item(class string) (sourcepool.Item, error) {
 }
 
 type History struct {
+	nextCursor                     time.Time
 	Bars                           []marketminute.Bar
 	Pages, Raw, OtherDate, Invalid int
 	Oldest, End                    string

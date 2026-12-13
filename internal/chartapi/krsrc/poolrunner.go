@@ -3,9 +3,9 @@ package krsrc
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/mgh3326/fillwire/internal/ratebudget"
-	"sync"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
@@ -53,18 +53,9 @@ func (p PoolRunner) ReadMinutes(ctx context.Context, pool sourcepool.Pool, items
 	if err != nil {
 		return MinuteRead{}, err
 	}
-	read := MinuteRead{Bars: sink.bars, Unserved: report.Unserved}
-	if p.ReportRateLimit && len(report.Unserved) > 0 && len(report.Removed) > 0 {
-		limited := true
-		for _, why := range report.Removed {
-			if why != sourcepool.FailBudget && why != sourcepool.FailCircuitOpen {
-				limited = false
-				break
-			}
-		}
-		if limited {
-			read.RateLimit = &ratebudget.Refusal{Code: ratebudget.CodeRateLimited}
-		}
+	read := MinuteRead{Bars: sink.bars, Unserved: report.Unserved, PartialFrom: report.PartialFrom}
+	if p.ReportRateLimit && len(report.UnservedBudget) > 0 {
+		read.RateLimit = &ratebudget.Refusal{Code: ratebudget.CodeRateLimited}
 	}
 	return read, nil
 }

@@ -43,6 +43,8 @@ type FillError struct {
 	// those no admitted source served.
 	Items    int
 	Unserved []string
+	// UnservedBudget lists unfinished items that hit a budget refusal.
+	UnservedBudget []string
 	// Removed names each source taken out of the pass and why.
 	Removed map[string]string
 }
@@ -56,20 +58,9 @@ func (e *FillError) Error() string {
 	return fmt.Sprintf("ussrc: %d of %d %s items not served (%s)", len(e.Unserved), e.Items, e.Pool, strings.Join(reasons, ", "))
 }
 
-// RateLimited is true when every source the pass lost was lost to its rate
-// budget or an open circuit: the fill then reports rate_limited, as for a
-// local budget refusal.
-func (e *FillError) RateLimited() bool {
-	if len(e.Removed) == 0 {
-		return false
-	}
-	for _, why := range e.Removed {
-		if why != sourcepool.FailBudget && why != sourcepool.FailCircuitOpen {
-			return false
-		}
-	}
-	return true
-}
+// RateLimited reports whether an unfinished item encountered a budget
+// refusal, even if a fallback for that same item failed for another reason.
+func (e *FillError) RateLimited() bool { return len(e.UnservedBudget) > 0 }
 
 // collector keeps the bars the runner writes.
 type collector struct {
@@ -152,7 +143,7 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 			fetched.Covered = append(fetched.Covered, chartapi.Range{From: item.From, Until: item.To})
 		}
 	}
-	return fetched, &FillError{Pool: pool, Items: len(items), Unserved: report.Unserved, Removed: report.Removed}
+	return fetched, &FillError{Pool: pool, Items: len(items), Unserved: report.Unserved, UnservedBudget: report.UnservedBudget, Removed: report.Removed}
 }
 
 // convert turns a pool bar into the API's bar. The first receipt is the page

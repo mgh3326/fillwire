@@ -42,7 +42,7 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 // ReadKISWindow reads the closed KR slots of one source-pool item using the
 // same dated pages as minute-backfill. A preceding minute on the last page
 // supplies the accumulated-value baseline when available.
-func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, now time.Time, admit func(context.Context) error) sourcepool.Result {
+func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, now time.Time, admit func(context.Context, bool) error) sourcepool.Result {
 	day := item.From.In(kst.Zone).Format(DateLayout)
 	if !kisRetainsDate(day, now) {
 		return sourcepool.Result{Incomplete: true, Local: true}
@@ -55,24 +55,39 @@ func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calen
 	if cursor.Before(item.From) {
 		return sourcepool.Result{Local: true}
 	}
-	history := walkKIS(ctx, client, cal, item, now, cursor, item.From, admit)
-	if errors.Is(history.Err, sourcepool.ErrBudgetWait) || errors.Is(history.Err, sourcepool.ErrCircuitOpen) {
-		return sourcepool.Result{Err: history.Err, Local: true}
+	floor := item.From.Add(-time.Minute)
+	local := item.From.In(kst.Zone)
+	if (item.Venue == "KRX" && local.Hour() == 9 || item.Venue == "NTX" && local.Hour() == 8) && local.Minute() == 0 {
+		// BarsFromFrame can prove turnover at the first minute without a baseline.
+		floor = item.From
 	}
-	if history.Err != nil {
+	var partialFrom time.Time
+	history := walkKIS(ctx, client, cal, item, now, cursor, floor, admit)
+	if isBudgetRefusal(history.Err) && !history.nextCursor.IsZero() {
+		// The oldest row of the suffix still needs its own baseline.
+		partialFrom = history.nextCursor.Add(2 * time.Minute)
+		if !partialFrom.Before(item.To) {
+			partialFrom = time.Time{}
+		}
+	}
+	if history.Err != nil && partialFrom.IsZero() {
 		// Request outcomes were already recorded by the page reader.
 		return sourcepool.Result{Err: history.Err, Local: true}
 	}
 	var bars []marketminute.Bar
 	for _, bar := range history.Bars {
-		if !bar.TimeUTC.Before(item.From) && bar.TimeUTC.Before(item.To) {
+		if !bar.TimeUTC.Before(item.From) && !bar.TimeUTC.Before(partialFrom) && bar.TimeUTC.Before(item.To) {
 			bars = append(bars, bar)
 		}
 	}
-	return sourcepool.Result{Bars: bars}
+	return sourcepool.Result{Bars: bars, PartialFrom: partialFrom, Err: history.Err, Local: history.Err != nil}
 }
 
-func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, observed, cursor, floor time.Time, admit func(context.Context) error) History {
+func isBudgetRefusal(err error) bool {
+	return errors.Is(err, sourcepool.ErrBudgetWait) || errors.Is(err, sourcepool.ErrCircuitOpen)
+}
+
+func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, observed, cursor, floor time.Time, admit func(context.Context, bool) error) History {
 	target := marketminute.Target{Market: "kr", Symbol: item.Symbol, Venue: item.Venue}
 	day := item.From.In(kst.Zone).Format(DateLayout)
 	h := History{End: "page_limit"}
@@ -86,14 +101,18 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 		response := client.FetchDomesticDatedPage(ctx, target, cursor, func(ctx context.Context) error {
 			refusal = sourcepool.AcquireRequest(ctx)
 			if refusal == nil && admit != nil {
-				refusal = admit(ctx)
+				refusal = admit(ctx, h.Pages > 0)
 			}
 			admitted = refusal == nil
 			return refusal
 		})
 		if refusal != nil {
 			h.Err, h.End = refusal, "request_blocked"
-			return h
+			if admit == nil || h.Pages == 0 || !isBudgetRefusal(refusal) {
+				return h
+			}
+			h.nextCursor = cursor
+			break
 		}
 		class := marketminute.ErrorClass(response.Err)
 		if admitted {

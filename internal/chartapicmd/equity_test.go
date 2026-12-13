@@ -2,7 +2,9 @@ package chartapicmd
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,7 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -196,6 +201,165 @@ func TestServeEquityFlagsAndSharedKISBudget(t *testing.T) {
 				offset.Store(int64(pilotInterval))
 				request(usBars, 200, "ok", "3")
 				request(krDailyBars, 200, "rate_limited", "")
+			}
+		})
+	}
+}
+
+func TestKISDatedContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name, pilot, wait, state string
+		calls                    int64
+	}{
+		{"P2_next_page", "$1\r\n1\r\n", "3s", "ok", 2},
+		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "rate_limited", 1},
+		{"baseline_on_previous_page", "$-1\r\n", "3s", "ok", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cal := filepath.Join(t.TempDir(), "sessions.json")
+			if err := os.WriteFile(cal, []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			o, err := parseServe([]string{"-enabled", "-no-db", "-enable-kr", "-equity-calendar", cal, "-max-wait", tc.wait}, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int64
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				var rows string
+				switch r.URL.Query().Get("FID_INPUT_HOUR_1") {
+				case "090300":
+					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090300","stck_oprc":"4","stck_hgpr":"4","stck_lwpr":"4","stck_prpr":"4","cntg_vol":"1","acml_tr_pbmn":"13"},
+     {"stck_bsop_date":"20261210","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"}`
+				case "090100":
+					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090100","stck_oprc":"2","stck_hgpr":"2","stck_lwpr":"2","stck_prpr":"2","cntg_vol":"1","acml_tr_pbmn":"5"},
+     {"stck_bsop_date":"20261210","stck_cntg_hour":"090000","stck_oprc":"1","stck_hgpr":"1","stck_lwpr":"1","stck_prpr":"1","cntg_vol":"1","acml_tr_pbmn":"1"}`
+				case "090200":
+					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090200","stck_oprc":"3","stck_hgpr":"3","stck_lwpr":"3","stck_prpr":"3","cntg_vol":"1","acml_tr_pbmn":"9"},
+					{"stck_bsop_date":"20261210","stck_cntg_hour":"090100","stck_oprc":"2","stck_hgpr":"2","stck_lwpr":"2","stck_prpr":"2","cntg_vol":"1","acml_tr_pbmn":"5"}`
+				case "090000":
+					rows = `{"stck_bsop_date":"20261210","stck_cntg_hour":"090000","stck_oprc":"1","stck_hgpr":"1","stck_lwpr":"1","stck_prpr":"1","cntg_vol":"1","acml_tr_pbmn":"1"}`
+				default:
+					t.Error("unexpected dated cursor")
+					return nil, fmt.Errorf("unexpected dated cursor")
+				}
+				payload := `{"rt_cd":"0","output2":[` + rows + `]}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
+			})
+			start := time.Now()
+			base := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+			srv, cleanup, err := buildWithClock(t.Context(), o, env(map[string]string{
+				defaultTokenEnv: token, "KIS_APP_KEY": "fixture-key", "KIS_APP_SECRET": "fixture-secret",
+				"BACKFILL_TOKEN_REDIS_URL": equityRedis(t, tc.pilot),
+			}), slog.New(slog.DiscardHandler), func() time.Time { return base.Add(time.Since(start)) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			path := strings.Replace(krBars, "00:02:00Z", "00:03:00Z", 1)
+			wantBars := 2
+			if tc.name != "baseline_on_previous_page" {
+				wantBars = 3
+				path = strings.Replace(path, "00:03:00Z", "00:04:00Z", 1)
+			}
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			srv.Handler.ServeHTTP(rec, req)
+			var body struct {
+				Fill struct{ State string }
+				Bars []struct{ Status, Value string }
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != 200 || body.Fill.State != tc.state || calls.Load() != tc.calls || len(body.Bars) != wantBars {
+				t.Fatalf("calls=%d status=%d body=%s", calls.Load(), rec.Code, rec.Body)
+			}
+			if last := body.Bars[wantBars-1]; last.Status != "confirmed" || last.Value != "4" {
+				t.Fatalf("validated suffix missing: %s", rec.Body)
+			}
+			if tc.state == "ok" && (body.Bars[0].Status != "confirmed" || body.Bars[0].Value != "4") {
+				t.Fatalf("preceding page baseline missing: %s", rec.Body)
+			}
+			if tc.state == "rate_limited" && body.Bars[0].Status != "not_collected" {
+				t.Fatalf("unverified baseline should remain fillable: %s", rec.Body)
+			}
+		})
+	}
+}
+
+type failingEquitySource struct {
+	name  string
+	pool  sourcepool.Pool
+	err   error
+	rate  float64
+	calls atomic.Int64
+}
+
+func (s *failingEquitySource) Name() string             { return s.name }
+func (*failingEquitySource) Host() sourcepool.Host      { return sourcepool.HostLive }
+func (s *failingEquitySource) Pools() []sourcepool.Pool { return []sourcepool.Pool{s.pool} }
+func (s *failingEquitySource) Budget() ratebudget.Provider {
+	limit := ratebudget.Limit{Rate: s.rate, Burst: 1}
+	return ratebudget.Provider{Name: s.name, AccountRef: s.name, Limit: limit, Endpoints: []ratebudget.Endpoint{{Name: "TEST|/bars", Limit: limit}}}
+}
+func (s *failingEquitySource) Key(sourcepool.Item) (ratebudget.Key, error) {
+	return ratebudget.Key{Provider: s.name, AccountRef: s.name, Endpoint: "TEST|/bars"}, nil
+}
+func (s *failingEquitySource) Fetch(context.Context, sourcepool.Item) sourcepool.Result {
+	s.calls.Add(1)
+	return sourcepool.Result{Err: s.err, Local: true}
+}
+
+func TestEquityKeepsBudgetStateWhenFallbackFails(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC) }
+	calendar, err := marketminute.LoadCalendar([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		pool sourcepool.Pool
+		path string
+	}{
+		{sourcepool.PoolKRXRegular, krBars},
+		{sourcepool.PoolUSRegular, usBars},
+	} {
+		t.Run(string(tc.pool), func(t *testing.T) {
+			kis := &failingEquitySource{name: sourcepool.SourceKIS, pool: tc.pool, err: sourcepool.ErrBudgetWait, rate: 20}
+			fallback := &failingEquitySource{name: "fallback", pool: tc.pool, err: errors.New("token unavailable"), rate: 1}
+			path := filepath.Join(t.TempDir(), "gate-report.json")
+			overlap := sourcepool.DefaultMinOverlap
+			if err := sourcepool.WriteReport(path, sourcepool.Report{
+				Version: sourcepool.ReportVersion, Source: fallback.name, Host: fallback.Host(), Pool: tc.pool,
+				Reference: kis.Name(), MinOverlap: overlap, Overlap: overlap, Matched: overlap, Verdict: sourcepool.VerdictPass,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			entries := []sourcepool.GateEntry{{Source: fallback.name, Pool: tc.pool, State: sourcepool.GatePassed, Report: path}}
+			o := equityOptions{kr: tc.pool.Market() == "kr", us: tc.pool.Market() == "us"}
+			adapters, err := o.equityAdapters(calendar, kis, nil, now, entries, []sourcepool.Source{fallback})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, err := chartapi.NewRegistry(adapters...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := chartapi.New(chartapi.Config{Registry: registry, Now: now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			chartapi.Handler(service, token).ServeHTTP(rec, req)
+			if rec.Code != 200 || kis.calls.Load() != 1 || fallback.calls.Load() != 1 ||
+				!strings.Contains(rec.Body.String(), `"state":"rate_limited"`) {
+				t.Fatalf("KIS=%d fallback=%d status=%d body=%s", kis.calls.Load(), fallback.calls.Load(), rec.Code, rec.Body)
 			}
 		})
 	}

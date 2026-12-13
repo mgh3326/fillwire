@@ -91,7 +91,7 @@ func (o equityOptions) adapters(getenv func(string) string, now func() time.Time
 	}
 	kis := equityKIS{
 		Source:  &kissource.Source{Reader: minutes, Calendar: calendar, Clock: now},
-		minutes: minutes,
+		minutes: minutes, continuation: budget.admitContinuation,
 	}
 	adapters, err := o.equityAdapters(calendar, kis, daily, now, entries, candidates)
 	return adapters, calendar, err
@@ -99,12 +99,18 @@ func (o equityOptions) adapters(getenv func(string) string, now func() time.Time
 
 type equityKIS struct {
 	*kissource.Source
-	minutes *marketminute.Client
+	minutes      *marketminute.Client
+	continuation func(context.Context) error
 }
 
 func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
 	if item.Pool.Market() == "kr" {
-		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock(), s.minutes.Admit)
+		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock(), func(ctx context.Context, continuation bool) error {
+			if continuation {
+				return s.continuation(ctx)
+			}
+			return s.minutes.Admit(ctx)
+		})
 	}
 	return s.Source.Fetch(ctx, item)
 }
@@ -246,7 +252,7 @@ func newKISBudget(redis kismockread.RedisGetter, now func() time.Time, rate floa
 
 // kisBudgetRefusal maps the same local refusal into a pool failure for
 // minute reads and a rate-limited fill for daily reads.
-type kisBudgetRefusal struct{}
+type kisBudgetRefusal struct{ after time.Duration }
 
 func (kisBudgetRefusal) Error() string     { return sourcepool.ErrBudgetWait.Error() }
 func (kisBudgetRefusal) Unwrap() error     { return sourcepool.ErrBudgetWait }
@@ -263,11 +269,38 @@ func (b *kisBudget) admit(ctx context.Context) error {
 	}
 	now := b.now()
 	if (active || err != nil) && !b.last.IsZero() && now.Sub(b.last) < pilotInterval {
-		return kisBudgetRefusal{}
+		return kisBudgetRefusal{after: pilotInterval - now.Sub(b.last)}
 	}
 	if err := b.limiter.Acquire(kisRequestKey); err != nil {
-		return kisBudgetRefusal{}
+		var refusal *ratebudget.Refusal
+		if errors.As(err, &refusal) {
+			return kisBudgetRefusal{after: refusal.RetryAfter}
+		}
+		return err
 	}
 	b.last = now
 	return nil
+}
+
+// First requests refuse immediately. An in-progress dated walk can wait
+// for its next page within the caller's response bound.
+func (b *kisBudget) admitContinuation(ctx context.Context) error {
+	for {
+		err := b.admit(ctx)
+		var refusal kisBudgetRefusal
+		if !errors.As(err, &refusal) || refusal.after <= 0 {
+			return err
+		}
+		bound, ok := chartapi.WaitDeadline(ctx)
+		if ok && time.Until(bound) <= refusal.after {
+			return err
+		}
+		timer := time.NewTimer(refusal.after)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

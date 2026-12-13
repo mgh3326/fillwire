@@ -71,6 +71,8 @@ type MinuteRead struct {
 	// Unserved are the item keys (sourcepool.Item.Key) no source could serve
 	// in this pass.
 	Unserved []string
+	// PartialFrom marks a validated suffix of an otherwise unserved item.
+	PartialFrom map[string]time.Time
 	// RateLimit describes an incomplete pass refused by the shared budget.
 	RateLimit error
 }
@@ -180,6 +182,11 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 	// bound for the receipt time of every bar of the read.
 	receivedAt := f.now()
 	out := chartapi.Fetched{AsOf: asOf, Covered: covered(r, slots, items, read.Unserved)}
+	for _, item := range items {
+		if from, ok := read.PartialFrom[item.Key()]; ok {
+			out.Covered = append(out.Covered, chartapi.Range{From: from, Until: item.To})
+		}
+	}
 	for _, bar := range read.Bars {
 		if bar.Symbol != s.Symbol || bar.Venue != f.Venue {
 			return chartapi.Fetched{AsOf: asOf}, fmt.Errorf("%w: the pool answered %s/%s for %s/%s", ErrWrongSeries, bar.Venue, bar.Symbol, f.Venue, s.Symbol)
