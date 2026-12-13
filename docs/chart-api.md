@@ -6,8 +6,7 @@ REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응
 않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
 
 어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·일봉(hk 8838)
-입니다. KR 주식 1분봉·일봉(hk 8840, `internal/chartapi/krsrc`)도 같은 `chartapi.Adapter`
-(Schedule + Fetcher)입니다. KIS US(hk 7493)는 같은 방식으로 붙습니다.
+입니다. KR·US 주식은 시장별 플래그를 켜면 KIS 일봉을 조회합니다.
 
 ## 실행
 
@@ -33,6 +32,9 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-upbit-base-url` | `https://api.upbit.com` | https 또는 loopback http 만 |
 | `-binance-rate` / `-binance-burst` | 2 / 2 | 이 프로세스의 Binance klines 요청 예산. 1000봉 요청의 가중치는 5 이므로 기본값은 분당 최대 600(IP 당 6000/분 한도의 10%) |
 | `-binance-base-url` | `https://api.binance.com` | https 또는 loopback http 만 |
+| `-enable-kr` / `-enable-us` | off / off | 시장별 주식 일봉 활성화 |
+| `-equity-calendar` | — | 주식 일봉 활성화 시 필요한 `marketminute` 세션 달력 JSON 경로 |
+| `-kis-rate` / `-kis-burst` | 2 / 2 | KR·US 일봉이 공유하는 프로세스당 KIS 초당 요청 수 / 버킷 용량 |
 
 종료 코드: `0` 정상, `1` 실행 실패(DB 연결 포함), `2` 명령줄 오류, `78` 설정 거부.
 `GET /healthz` 는 토큰 없이 `{"state":"ok","write_mode":...}` 를 돌려줍니다.
@@ -130,7 +132,7 @@ hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader
   알립니다. 봉 자체는 그대로 응답합니다. auto_trader 가 종목 행을 만들면 다음 요청부터 저장됩니다.
 - Upbit 1m 의 Python 체크포인트 문제는 Binance 에 없어 write 모드에서 바로 씁니다(`-write-minutes` 불필요).
 
-### KR 주식 (hk 8840)
+### KR 주식 어댑터 (hk 8840)
 
 `market=kr&venue=KRX|NTX&symbol=005930`, 1m 은 KRX·NTX(NXT 의 DB 표기), 1d 는 KRX. 한 시리즈는 한
 venue 하나이고 `internal/chartapi/krsrc` 어댑터는 다른 venue·시장·간격을 받지 않습니다(NXT 봉이
@@ -160,10 +162,27 @@ KRX 시리즈에, KRX 봉이 NXT 시리즈에 섞이지 않음). 코드는 6자�
   수신이 `DO UPDATE` 로 대체할 수 있고 영수증 인식 독자가 첫 수신으로 믿지 않습니다.
 - **읽기**: 저장된 봉은 기본 열 값을 읽고, `backfill`·`promote-` 배치나 배치 없는 행의 `retrieved_at` 은
   첫 수신으로 내놓지 않습니다.
-- **현재 범위**: `chart-api serve` 는 아직 KR 어댑터를 등록하지 않습니다. 실제 브로커 출처(KIS 토큰,
-  Kiwoom·NH·KB·Toss 자격증명)를 만드는 배선이 이 바이너리에 없기 때문입니다. `krsrc.Client` 에
-  `PoolRunner` 와 `dailycandle.KISClient` 를 꽂고 `chartstore.DBWriter{Calendar: ...}` 를 쓰는 배선은
-  후속 작업입니다.
+
+### 주식 일봉 등록 및 KIS 예산
+
+`chart-api serve`는 `-enable-kr`로 KRX 일봉, `-enable-us`로 NASD·NYSE·AMEX 일봉을
+등록합니다. 주식 1분봉의 serve 등록은 hk 8961에서 진행합니다.
+
+설정에 쓰는 환경변수는 `KIS_APP_KEY`, `KIS_APP_SECRET`, `BACKFILL_TOKEN_REDIS_URL`,
+`KIS_TOKEN_CACHE_KEY`(선택)입니다. 공유 캐시의 기본 키는 `kis:access_token`이며 갱신은
+캐시 소유자가 담당합니다.
+
+KR·US 일봉은 페이지와 재시도마다 공유 계정 예산을 사용합니다. 요청 전에 Redis의
+`kis:p2:active`를 읽으며, 키가 있거나 읽기에 실패하면 KIS 호출 사이에 최소 1.1초
+간격을 둡니다. HTTP 429의 Retry-After와 차단기는 해당 일봉 경로에 적용됩니다.
+기본 쓰기 모드는 `dry`입니다.
+
+pi에서 서비스 관리자가 환경변수를 주입하고 chart-api를 실행하는 systemd 예시입니다.
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/chart-api serve -enabled -listen 127.0.0.1:8793 -enable-kr -enable-us -equity-calendar /var/lib/fillwire/market-calendar.json -write-mode dry
+```
 
 ### Upbit 1분봉 쓰기는 전환 뒤에만
 

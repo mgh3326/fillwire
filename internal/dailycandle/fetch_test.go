@@ -181,7 +181,7 @@ func TestKISKRDailyMatchesPython(t *testing.T) {
 	assertGolden(t, "kis_kr_kept", kept)
 
 	request := log.requests[0]
-	if request.URL.Path != kisDomesticPath || request.Header.Get("tr_id") != kisDomesticTR {
+	if request.URL.Path != KISDomesticDailyPath || request.Header.Get("tr_id") != kisDomesticTR {
 		t.Fatalf("request %s tr_id %s", request.URL.Path, request.Header.Get("tr_id"))
 	}
 	want := url.Values{
