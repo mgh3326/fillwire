@@ -23,9 +23,12 @@ type Manifest struct {
 	Job
 	Source, TR, Adjustment, Batch string
 	Verification                  Verification
-	Status, Reason, ComparedWith  string
-	FetchedAt                     time.Time
-	Calls                         int
+	Status, Reason                string
+	// ComparedWith marks a failed cross-check and CrossCheckedWith a passed
+	// one. Both are audit records that store no bars and complete no job.
+	ComparedWith, CrossCheckedWith string
+	FetchedAt                      time.Time
+	Calls                          int
 	History
 }
 
@@ -57,7 +60,9 @@ func (m Manifest) checksum() (string, int64, error) {
 
 type Store interface {
 	Done(context.Context, Job) (bool, error)
-	Exclusions(context.Context) (map[SourceVenue]bool, error)
+	// CrossChecks holds the latest recorded comparison of each source and
+	// venue: true passed, false mismatched.
+	CrossChecks(context.Context) (map[SourceVenue]bool, error)
 	Save(context.Context, Manifest) error
 }
 
@@ -66,6 +71,9 @@ type RunOptions struct {
 	Sources    []Source
 	Batch      string
 	CrossCheck int
+	// Recheck ignores the recorded comparisons of a source and venue and
+	// admits it only if this run's cross-check passes.
+	Recheck []SourceVenue
 }
 
 type Summary struct {
@@ -98,7 +106,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 		}
 		readers = append(readers, r)
 	}
-	var pending []Job
+	var pending, requested []Job
 	seen := make(map[Job]bool)
 	for _, job := range opts.Jobs {
 		if _, _, err := job.Bounds(); err != nil {
@@ -108,6 +116,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 			continue
 		}
 		seen[job] = true
+		requested = append(requested, job)
 		done, err := store.Done(ctx, job)
 		if err != nil {
 			return summary, err
@@ -119,14 +128,16 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 		}
 	}
 
-	exclusions, err := store.Exclusions(ctx)
+	checked, err := store.CrossChecks(ctx)
 	if err != nil {
 		return summary, err
 	}
-	for key := range exclusions {
-		summary.Excluded[key] = "recorded OHLCV mismatch"
+	for key, passed := range checked {
+		if !passed && !slices.Contains(opts.Recheck, key) {
+			summary.Excluded[key] = "recorded OHLCV mismatch"
+		}
 	}
-	if err := e.crossCheck(ctx, store, pending, readers, opts, summary.Excluded); err != nil {
+	if err := e.crossCheck(ctx, store, requested, pending, readers, opts, checked, summary.Excluded); err != nil {
 		return summary, err
 	}
 
@@ -232,8 +243,11 @@ func (r reader) manifest(ctx context.Context, job Job, batch string) Manifest {
 
 // crossCheck compares each verified non-reference source with KIS for KR.
 // US currently has one integrated reader, so there is no independent pair.
-func (e Environment) crossCheck(ctx context.Context, store Store, jobs []Job, readers []reader,
-	opts RunOptions, excluded map[SourceVenue]string,
+//
+// A source KIS cannot be compared with in this run (every day it would take is
+// outside KIS retention) is admitted only on an earlier recorded pass.
+func (e Environment) crossCheck(ctx context.Context, store Store, requested, pending []Job, readers []reader,
+	opts RunOptions, checked map[SourceVenue]bool, excluded map[SourceVenue]string,
 ) error {
 	reference := slices.IndexFunc(readers, func(r reader) bool { return r.Name == sourcepool.SourceKIS })
 	if reference < 0 {
@@ -246,17 +260,25 @@ func (e Environment) crossCheck(ctx context.Context, store Store, jobs []Job, re
 		}
 		return nil
 	}
-	cache := make(map[Job]Manifest)
+	cache, open := make(map[Job]Manifest), make(map[Job]bool, len(pending))
+	for _, job := range pending {
+		open[job] = true
+	}
 	for _, r := range readers {
 		if r.Name == sourcepool.SourceKIS {
 			continue
 		}
-		passed, sampled := make(map[Scope]int), make(map[Scope]int)
-		for _, job := range jobs {
+		passed, sampled := make(map[Scope]Manifest), make(map[Scope]int)
+		// A recheck also samples completed days: KIS may already have filled
+		// every day it still serves.
+		for _, job := range requested {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			key := SourceVenue{r.Name, job.Scope}
+			if !open[job] && !slices.Contains(opts.Recheck, key) {
+				continue
+			}
 			if excluded[key] != "" || !r.supports(job) || !readers[reference].supports(job) || sampled[job.Scope] >= opts.CrossCheck {
 				continue
 			}
@@ -275,7 +297,8 @@ func (e Environment) crossCheck(ctx context.Context, store Store, jobs []Job, re
 				excluded[key] = "candidate sample unavailable"
 				continue
 			}
-			if reason := compare(base.Bars, candidate.Bars); reason != "" {
+			reason, compared := compare(job.Venue, base.Bars, candidate.Bars)
+			if reason != "" {
 				excluded[key] = reason
 				candidate.Status, candidate.Reason, candidate.ComparedWith = "error", reason, base.Source
 				if err := store.Save(ctx, candidate); err != nil {
@@ -283,33 +306,80 @@ func (e Environment) crossCheck(ctx context.Context, store Store, jobs []Job, re
 				}
 				continue
 			}
-			if len(base.Bars) > 0 {
-				passed[job.Scope]++
+			if compared > 0 {
+				candidate.Status, candidate.Reason, candidate.CrossCheckedWith = "error", "cross_check_passed", base.Source
+				passed[job.Scope] = candidate
 			}
 		}
 		for scope := range sampled {
 			key := SourceVenue{r.Name, scope}
-			if passed[scope] == 0 && excluded[key] == "" {
+			if excluded[key] != "" {
+				continue
+			}
+			record, ok := passed[scope]
+			if !ok {
 				excluded[key] = "sample has no comparable bars"
+				continue
+			}
+			if err := store.Save(ctx, record); err != nil {
+				return err
+			}
+		}
+		for _, key := range opts.Recheck {
+			if key.Source == r.Name && sampled[key.Scope] == 0 && excluded[key] == "" {
+				excluded[key] = "recheck found no day to compare with KIS"
+			}
+		}
+		for _, job := range pending {
+			key := SourceVenue{r.Name, job.Scope}
+			if job.Market == "kr" && r.supports(job) && sampled[job.Scope] == 0 && excluded[key] == "" && !checked[key] {
+				excluded[key] = "no successful cross-check with KIS"
 			}
 		}
 	}
 	return nil
 }
 
-func compare(want, got []marketminute.Bar) string {
+// sessionMinutes keeps the minutes both sources are expected to return for
+// the venue: the KRX regular session (and the after session when the
+// reference has it), or the three NXT sessions. Other minutes, such as the
+// 15:30 single-price bar and Kiwoom's 15:35 bar, are stored under their own
+// segment (UNKNOWN) but not compared.
+func sessionMinutes(venue string, bars []marketminute.Bar, after bool) []marketminute.Bar {
+	var out []marketminute.Bar
+	for _, bar := range bars {
+		var expected bool
+		switch venue {
+		case "KRX":
+			expected = sourcepool.PoolKRXRegular.AcceptsSegment(bar.SessionSegment) ||
+				after && bar.SessionSegment == marketminute.SegmentKRXAfter
+		case "NXT":
+			expected = sourcepool.PoolNXT.AcceptsSegment(bar.SessionSegment)
+		}
+		if expected {
+			out = append(out, bar)
+		}
+	}
+	return out
+}
+
+// compare returns why got differs from want inside the venue's sessions, or
+// "" and the number of minutes that matched.
+func compare(venue string, want, got []marketminute.Bar) (string, int) {
+	after := slices.ContainsFunc(want, func(bar marketminute.Bar) bool { return bar.SessionSegment == marketminute.SegmentKRXAfter })
+	want, got = sessionMinutes(venue, want, after), sessionMinutes(venue, got, after)
 	for i := 0; i < min(len(want), len(got)); i++ {
 		if !want[i].TimeUTC.Equal(got[i].TimeUTC) {
-			return fmt.Sprintf("minute_set_mismatch at %s versus %s", want[i].TimeUTC.UTC().Format(time.RFC3339), got[i].TimeUTC.UTC().Format(time.RFC3339))
+			return fmt.Sprintf("minute_set_mismatch at %s versus %s", want[i].TimeUTC.UTC().Format(time.RFC3339), got[i].TimeUTC.UTC().Format(time.RFC3339)), 0
 		}
 		if fields := sourcepool.DifferingFields(want[i], got[i]); len(fields) != 0 {
-			return fmt.Sprintf("ohlcv_mismatch at %s fields=%v", want[i].TimeUTC.UTC().Format(time.RFC3339), fields)
+			return fmt.Sprintf("ohlcv_mismatch at %s fields=%v", want[i].TimeUTC.UTC().Format(time.RFC3339), fields), 0
 		}
 	}
 	if len(want) != len(got) {
-		return fmt.Sprintf("minute_count_mismatch reference=%d candidate=%d", len(want), len(got))
+		return fmt.Sprintf("minute_count_mismatch reference=%d candidate=%d", len(want), len(got)), 0
 	}
-	return ""
+	return "", len(want)
 }
 
 // Probe reads a supported sample without requiring verification or a database.

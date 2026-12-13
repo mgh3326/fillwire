@@ -30,7 +30,7 @@ type options struct {
 	calendar, market, venues, symbols string
 	from, to, days, sources, batch    string
 	nhTimeField, kbClass              string
-	verified                          []string
+	verified, recheck                 []string
 	crossCheck                        int
 	allowDaytime                      bool
 	rates                             map[string]*float64
@@ -65,6 +65,10 @@ func parse(command string, args []string, output io.Writer) (options, error) {
 		fs.IntVar(&o.crossCheck, "cross-check-days", 2, "number of sample symbol-days per KR broker and venue")
 		fs.Func("verified", "repeatable SOURCE:VENUE:OLDEST_DAY=EVIDENCE from probe", func(value string) error {
 			o.verified = append(o.verified, value)
+			return nil
+		})
+		fs.Func("recheck", "repeatable SOURCE:VENUE to cross-check again after a recorded mismatch", func(value string) error {
+			o.recheck = append(o.recheck, value)
 			return nil
 		})
 	}
@@ -196,6 +200,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 	if err != nil {
 		return err
 	}
+	recheck, err := rechecks(o, evidence)
+	if err != nil {
+		return err
+	}
 	env := minutebackfill.Environment{Calendar: calendar, Clock: clockFunc(now), AllowDaytime: o.allowDaytime}
 	if slices.Contains(names, "KIS") {
 		if err := env.CheckDaytime(); err != nil {
@@ -214,7 +222,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		return err
 	}
 	defer closeStore()
-	summary, err := env.Run(ctx, store, minutebackfill.RunOptions{Jobs: jobs, Sources: sources, Batch: o.batch, CrossCheck: o.crossCheck})
+	summary, err := env.Run(ctx, store, minutebackfill.RunOptions{Jobs: jobs, Sources: sources, Batch: o.batch, CrossCheck: o.crossCheck, Recheck: recheck})
 	lines := make([]string, 0, len(summary.Excluded))
 	for key, why := range summary.Excluded {
 		lines = append(lines, fmt.Sprintf("excluded %s %s/%s (%s)", key.Source, key.Market, key.Venue, why))

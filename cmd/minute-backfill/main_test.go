@@ -54,6 +54,22 @@ func TestPlanDefaultsAndVerification(t *testing.T) {
 	if err != nil || len(jobs) != 2 || jobs[0].Day != "2026-12-24" || jobs[1].Day != "2026-12-24" {
 		t.Fatalf("job calendar: %+v, %v", jobs, err)
 	}
+	opts.recheck = []string{"nh:NXT"}
+	again, err := rechecks(opts, evidence)
+	if err != nil || !slices.Equal(again, []minutebackfill.SourceVenue{{Source: "NH", Scope: nxt}}) {
+		t.Fatalf("recheck: %v, %v", again, err)
+	}
+	for _, raw := range []string{"NH:KRX", "KIS:NXT", "NH", "KIWOOM:NXT", "NH:NXT:2026-01-02"} {
+		opts.recheck = []string{raw}
+		if _, err := rechecks(opts, evidence); err == nil {
+			t.Fatalf("accepted --recheck %s", raw)
+		}
+	}
+	flagged, err := parse("run", []string{"--calendar", "fixture.json", "--symbols", "005930",
+		"--recheck", "KIWOOM:KRX", "--recheck", "NH:NXT"}, io.Discard)
+	if err != nil || !slices.Equal(flagged.recheck, []string{"KIWOOM:KRX", "NH:NXT"}) {
+		t.Fatalf("recheck flag: %v, %v", flagged.recheck, err)
+	}
 	opts.verified = []string{"TOSS:KRX:2026-01-02=review-1"}
 	if _, _, err := selected("run", opts); err == nil {
 		t.Fatal("accepted Toss for venue-pure KR")

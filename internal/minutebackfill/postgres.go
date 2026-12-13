@@ -82,23 +82,28 @@ func (p *Postgres) Done(ctx context.Context, job Job) (bool, error) {
 	return completed(ctx, p.db, job)
 }
 
-func (p *Postgres) Exclusions(ctx context.Context) (map[SourceVenue]bool, error) {
-	rows, err := p.db.Query(ctx, `SELECT DISTINCT source, params->>'market', venue
-		FROM backfill_manifest WHERE status = 'error' AND params ? 'compared_with'`)
+// CrossChecks replays the comparison records oldest first, so the latest one
+// per source and venue decides.
+func (p *Postgres) CrossChecks(ctx context.Context) (map[SourceVenue]bool, error) {
+	rows, err := p.db.Query(ctx, `SELECT source, params->>'market', venue, params ? 'cross_checked_with'
+		FROM backfill_manifest
+		WHERE params ? 'cross_checked_with' OR (status = 'error' AND params ? 'compared_with')
+		ORDER BY id`)
 	if err != nil {
-		return nil, errors.New("cannot read research cross-check exclusions")
+		return nil, errors.New("cannot read research cross-check records")
 	}
 	defer rows.Close()
 	out := make(map[SourceVenue]bool)
 	for rows.Next() {
 		var key SourceVenue
-		if err := rows.Scan(&key.Source, &key.Market, &key.Venue); err != nil {
-			return nil, errors.New("cannot decode research cross-check exclusions")
+		var passed bool
+		if err := rows.Scan(&key.Source, &key.Market, &key.Venue, &passed); err != nil {
+			return nil, errors.New("cannot decode research cross-check records")
 		}
-		out[key] = true
+		out[key] = passed
 	}
 	if rows.Err() != nil {
-		return nil, errors.New("cannot read research cross-check exclusions")
+		return nil, errors.New("cannot read research cross-check records")
 	}
 	return out, nil
 }
@@ -214,6 +219,9 @@ func manifestValues(m Manifest, inserted int64) ([]any, error) {
 	if m.ComparedWith != "" {
 		params["compared_with"] = m.ComparedWith
 	}
+	if m.CrossCheckedWith != "" {
+		params["cross_checked_with"] = m.CrossCheckedWith
+	}
 	checksum, bytes, err := m.checksum()
 	if err != nil {
 		return nil, err
@@ -249,7 +257,7 @@ func manifestValues(m Manifest, inserted int64) ([]any, error) {
 
 // Save commits the bars and the corresponding manifest entry atomically.
 // A concurrent writer that completes the same job first wins. Error attempts
-// remain resumable. An OHLCV mismatch is an independent audit attempt.
+// remain resumable. A cross-check result is an independent audit record.
 func (p *Postgres) Save(ctx context.Context, m Manifest) error {
 	tx, err := p.db.Begin(ctx)
 	if err != nil {
@@ -260,7 +268,7 @@ func (p *Postgres) Save(ctx context.Context, m Manifest) error {
 		strings.Join([]string{m.Market, m.Venue, m.Symbol, m.Day}, "|")); err != nil {
 		return errors.New("cannot lock research backfill job")
 	}
-	if m.ComparedWith == "" {
+	if m.ComparedWith == "" && m.CrossCheckedWith == "" {
 		done, err := completed(ctx, tx, m.Job)
 		if err != nil || done {
 			return err
