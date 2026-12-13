@@ -55,6 +55,14 @@ func TestOAuthTokenSourceUsesSDKApprovalFormAndCaches(t *testing.T) {
 	if _, err := source.Token(context.Background()); err != nil || requestCount != 2 {
 		t.Fatalf("matched invalidation did not refresh: requests=%d, error=%v", requestCount, err)
 	}
+	now = now.Add(time.Hour - tokenLeeway - time.Second)
+	if _, err := source.Token(context.Background()); err != nil || requestCount != 2 {
+		t.Fatalf("a live token was reissued: requests=%d, error=%v", requestCount, err)
+	}
+	now = now.Add(time.Second)
+	if _, err := source.Token(context.Background()); err != nil || requestCount != 3 {
+		t.Fatalf("an expired token was not reissued: requests=%d, error=%v", requestCount, err)
+	}
 }
 
 func TestOAuthEndpointIsPinnedToNHPLUGAuthHost(t *testing.T) {
