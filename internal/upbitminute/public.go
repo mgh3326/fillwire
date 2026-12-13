@@ -78,14 +78,8 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	if resp.StatusCode != http.StatusOK {
 		return time.Time{}, fmt.Errorf("Upbit %s: HTTP %d", path, resp.StatusCode)
 	}
-	if !closedAt.IsZero() {
-		// Upbit's authenticated HTTPS Date is in whole seconds. Subtract
-		// the measured header round trip to bound the server time at the
-		// start of the request, including when the response was delayed.
-		serverDate, err := http.ParseTime(resp.Header.Get("Date"))
-		if err != nil || serverDate.Add(-roundTrip).Before(closedAt) {
-			return time.Time{}, errors.New("Upbit REST request did not establish a closed candle window")
-		}
+	if !closedAt.IsZero() && !ServerPast(resp.Header, roundTrip, closedAt) {
+		return time.Time{}, errors.New("Upbit REST request did not establish a closed candle window")
 	}
 	const maxBody = 4 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
@@ -102,7 +96,27 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	return receivedAt, nil
 }
 
-func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]string, error) {
+// ServerPast reports whether a response proves that Upbit's clock had reached
+// at when the request was sent. Upbit's authenticated HTTPS Date is in whole
+// seconds. Subtracting the measured header round trip bounds the server time
+// at the start of the request, including when the response was delayed.
+func ServerPast(header http.Header, roundTrip time.Duration, at time.Time) bool {
+	serverDate, err := http.ParseTime(header.Get("Date"))
+	return err == nil && !serverDate.Add(-roundTrip).Before(at)
+}
+
+// TopMarkets returns up to n KRW markets from the current public market list,
+// largest 24h trade value first.
+func TopMarkets(ctx context.Context, client *http.Client, n int) ([]string, error) {
+	p := &publicClient{base: restBase, http: client}
+	markets, err := p.krwMarkets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return p.topMarkets(ctx, markets, n)
+}
+
+func (p *publicClient) krwMarkets(ctx context.Context) ([]string, error) {
 	var pairs []struct {
 		Market string `json:"market"`
 	}
@@ -119,6 +133,18 @@ func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]
 	}
 	if len(markets) == 0 {
 		return nil, errors.New("Upbit market list has no KRW pairs")
+	}
+	return markets, nil
+}
+
+func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]string, error) {
+	markets, err := p.krwMarkets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	available := make(map[string]bool)
+	for _, m := range markets {
+		available[m] = true
 	}
 	selected := map[string]bool{"KRW-BTC": true, "KRW-XRP": true, "KRW-ETH": true}
 	for _, m := range held {

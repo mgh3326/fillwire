@@ -21,6 +21,7 @@ const DateLayout = "2006-01-02"
 var (
 	krSymbol      = regexp.MustCompile(`^[0-9]{6}$`)
 	usSymbol      = regexp.MustCompile(`^[A-Z][A-Z0-9.-]{0,31}$`)
+	upbitSymbol   = regexp.MustCompile(`^KRW-[A-Z0-9]{1,20}$`)
 	ErrDaytime    = errors.New("KIS backfill is blocked on XKRX trading days from 08:00 to 20:00 KST")
 	errIncomplete = errors.New("incomplete history")
 )
@@ -44,6 +45,10 @@ func (j Job) Bounds() (time.Time, time.Time, error) {
 		if usSymbol.MatchString(j.Symbol) {
 			zone = marketminute.Eastern
 		}
+	case Scope{"crypto", "UPBIT"}:
+		if upbitSymbol.MatchString(j.Symbol) {
+			zone = time.UTC
+		}
 	}
 	if zone == nil {
 		return time.Time{}, time.Time{}, errors.New("invalid market, venue or symbol")
@@ -63,6 +68,9 @@ func (j Job) item(class string) (sourcepool.Item, error) {
 		item.Pool, item.Venue = sourcepool.PoolKRXRegular, "KRX"
 	case "NXT":
 		item.Pool, item.Venue = sourcepool.PoolNXT, "NTX"
+	case "UPBIT":
+		// No sourcepool adapter serves crypto; the window is the UTC day.
+		item.Venue = "UPBIT"
 	case "COMBINED":
 		// Use the common US pre/regular/post calendar. The DB row is COMBINED.
 		item.Pool, item.Venue = sourcepool.PoolUSRegular, "NASD"
@@ -140,6 +148,22 @@ func (e Environment) clock() ratebudget.Clock {
 	return e.Clock
 }
 
+func (e Environment) sleeper() func(context.Context, time.Duration) error {
+	if e.Sleep != nil {
+		return e.Sleep
+	}
+	return func(ctx context.Context, wait time.Duration) error {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+}
+
 func (e Environment) CheckDaytime() error {
 	now := e.clock().Now().In(kst.Zone)
 	if !e.AllowDaytime && now.Hour() >= 8 && now.Hour() < 20 && e.Calendar.KRTradingDay(now) {
@@ -191,7 +215,12 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 	}
 	now := r.env.clock().Now()
 	day := item.From
-	if time.Date(day.Year(), day.Month(), day.Day(), 20, 1, 10, 0, day.Location()).After(now) {
+	closed := !time.Date(day.Year(), day.Month(), day.Day(), 20, 1, 10, 0, day.Location()).After(now)
+	if job.Market == "crypto" {
+		// Crypto trades all day: the day is over once its 23:59 bar is.
+		closed = marketminute.IsClosed(item.To.Add(-time.Minute), now)
+	}
+	if !closed {
 		return History{End: "day_not_closed", Err: errors.New("trading day is still open")}, 0
 	}
 	if !r.canProbe(job.Scope) {
@@ -206,21 +235,8 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 	if err := before(); err != nil {
 		return History{Err: err}, 0
 	}
-	sleep := r.env.Sleep
-	if sleep == nil {
-		sleep = func(ctx context.Context, wait time.Duration) error {
-			timer := time.NewTimer(wait)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-				return nil
-			}
-		}
-	}
 	var history History
-	stats := sourcepool.WithRequestBudget(ctx, r.limiter, r.key, r.requestWait, sleep, before, func(ctx context.Context) {
+	stats := sourcepool.WithRequestBudget(ctx, r.limiter, r.key, r.requestWait, r.env.sleeper(), before, func(ctx context.Context) {
 		history = r.read(ctx, job)
 	})
 	if r.Name != sourcepool.SourceKIS {

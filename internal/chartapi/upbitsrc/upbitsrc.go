@@ -199,6 +199,13 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("upbit %s: HTTP %d", e.Path, e.Status)
 }
 
+// MinutePage reads one page of at most PageSize 1m candles strictly before
+// the given time, with the page's receipt time. With a nil Budget the caller
+// paces and observes the request itself.
+func (c *Client) MinutePage(ctx context.Context, market string, before time.Time) ([]chartapi.Bar, time.Time, error) {
+	return (&fetcher{client: c, kind: minuteKind}).page(ctx, market, before)
+}
+
 // Fetch walks pages backward from r.Until until it reaches r.From, a short page
 // ends the history, or the page cap is hit. It returns the bars read so far
 // with any error.
@@ -277,8 +284,15 @@ type candleWire struct {
 
 func (f *fetcher) page(ctx context.Context, market string, before time.Time) ([]chartapi.Bar, time.Time, error) {
 	key := ratebudget.Key{Provider: Provider, AccountRef: AccountRef, Endpoint: f.kind.endpoint}
-	if err := f.client.Budget.Wait(ctx, key); err != nil {
-		return nil, time.Time{}, err
+	if f.client.Budget != nil {
+		if err := f.client.Budget.Wait(ctx, key); err != nil {
+			return nil, time.Time{}, err
+		}
+	}
+	observe := func(outcome ratebudget.Outcome) {
+		if f.client.Budget != nil {
+			f.client.Budget.Observe(key, outcome)
+		}
 	}
 	base := f.client.BaseURL
 	if base == "" {
@@ -301,17 +315,17 @@ func (f *fetcher) page(ctx context.Context, market string, before time.Time) ([]
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		f.client.Budget.Observe(key, ratebudget.Outcome{Err: err})
+		observe(ratebudget.Outcome{Err: err})
 		return nil, time.Time{}, fmt.Errorf("upbit %s: %w", f.kind.path, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	received := f.now()
 	if err != nil {
-		f.client.Budget.Observe(key, ratebudget.Outcome{Err: err})
+		observe(ratebudget.Outcome{Err: err})
 		return nil, time.Time{}, fmt.Errorf("upbit %s: %w", f.kind.path, err)
 	}
-	f.client.Budget.Observe(key, ratebudget.Outcome{
+	observe(ratebudget.Outcome{
 		StatusCode: resp.StatusCode,
 		RetryAfter: retryAfter(resp.Header.Get("Retry-After")),
 		// 418 is Upbit's temporary IP block after repeated 429s.

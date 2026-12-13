@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"
 	"github.com/mgh3326/fillwire/internal/kismockread"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
@@ -20,13 +22,24 @@ import (
 	"github.com/mgh3326/fillwire/internal/sourcepool/tosschart"
 )
 
-var brokerOrder = []string{"KIS", "KIWOOM", "NH", "KB", "TOSS"}
-var brokerCaps = map[string]float64{"KIS": 4, "KIWOOM": 1, "NH": 1, "KB": 1, "TOSS": 2}
+var brokerOrder = []string{"KIS", "KIWOOM", "NH", "KB", "TOSS", "UPBIT"}
+var brokerCaps = map[string]float64{"KIS": 4, "KIWOOM": 1, "NH": 1, "KB": 1, "TOSS": 2, "UPBIT": 8}
 var krx = minutebackfill.Scope{Market: "kr", Venue: "KRX"}
 var nxt = minutebackfill.Scope{Market: "kr", Venue: "NXT"}
 var usCombined = minutebackfill.Scope{Market: "us", Venue: "COMBINED"}
+var upbit = minutebackfill.Scope{Market: "crypto", Venue: "UPBIT"}
 var brokerScopes = map[string][]minutebackfill.Scope{
-	"KIS": {krx, nxt}, "KIWOOM": {krx}, "NH": {krx, nxt}, "KB": {krx}, "TOSS": {usCombined},
+	"KIS": {krx, nxt}, "KIWOOM": {krx}, "NH": {krx, nxt}, "KB": {krx}, "TOSS": {usCombined}, "UPBIT": {upbit},
+}
+
+// upbitTransport is nil outside tests.
+var upbitTransport http.RoundTripper
+
+// upbitHTTP talks to Upbit's public host and never follows a redirect off it.
+func upbitHTTP() *http.Client {
+	client := upbitsrc.NewHTTPClient()
+	client.Transport = upbitTransport
+	return client
 }
 
 func selected(command string, o options) ([]string, map[minutebackfill.SourceVenue]minutebackfill.Verification, error) {
@@ -55,6 +68,8 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 		names = list(strings.ToUpper(o.sources))
 	case command == "probe" && o.market == "us":
 		names = []string{"TOSS"}
+	case command == "probe" && o.market == "crypto":
+		names = []string{"UPBIT"}
 	default:
 		for _, name := range brokerOrder {
 			for _, scope := range brokerScopes[name] {
@@ -79,6 +94,9 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 		rate := *o.rates[name]
 		if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
 			return nil, nil, fmt.Errorf("%s request cap must be finite and positive", name)
+		}
+		if name == minutebackfill.SourceUpbit && rate > minutebackfill.UpbitMaxRate {
+			return nil, nil, fmt.Errorf("%s request cap must not exceed %d per second", name, minutebackfill.UpbitMaxRate)
 		}
 	}
 	return names, evidence, nil
@@ -177,6 +195,15 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 	var sources []minutebackfill.Source
 	for _, name := range names {
 		rate := *o.rates[name]
+		if name == minutebackfill.SourceUpbit {
+			// Public data: no token, app key or account.
+			source := minutebackfill.Upbit(minutebackfill.Environment{Clock: clockFunc(now)}, upbitHTTP(), rate)
+			source.Evidence = map[minutebackfill.Scope]minutebackfill.Verification{
+				upbit: evidence[minutebackfill.SourceVenue{Source: name, Scope: upbit}],
+			}
+			sources = append(sources, source)
+			continue
+		}
 		scopeEvidence := make(map[minutebackfill.Scope]minutebackfill.Verification)
 		for _, scope := range brokerScopes[name] {
 			scopeEvidence[scope] = evidence[minutebackfill.SourceVenue{Source: name, Scope: scope}]
