@@ -102,7 +102,18 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	return receivedAt, nil
 }
 
-func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]string, error) {
+// TopMarkets returns up to n KRW markets from the current public market list,
+// largest 24h trade value first.
+func TopMarkets(ctx context.Context, client *http.Client, n int) ([]string, error) {
+	p := &publicClient{base: restBase, http: client}
+	markets, err := p.krwMarkets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return p.topMarkets(ctx, markets, n)
+}
+
+func (p *publicClient) krwMarkets(ctx context.Context) ([]string, error) {
 	var pairs []struct {
 		Market string `json:"market"`
 	}
@@ -119,6 +130,18 @@ func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]
 	}
 	if len(markets) == 0 {
 		return nil, errors.New("Upbit market list has no KRW pairs")
+	}
+	return markets, nil
+}
+
+func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]string, error) {
+	markets, err := p.krwMarkets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	available := make(map[string]bool)
+	for _, m := range markets {
+		available[m] = true
 	}
 	selected := map[string]bool{"KRW-BTC": true, "KRW-XRP": true, "KRW-ETH": true}
 	for _, m := range held {

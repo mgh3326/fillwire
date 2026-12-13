@@ -17,11 +17,14 @@ import (
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
+	"github.com/mgh3326/fillwire/internal/upbitminute"
 )
 
 const usage = `Usage:
   minute-backfill run --calendar FILE --symbols LIST --from YYYY-MM-DD --to YYYY-MM-DD [options]
   minute-backfill probe --calendar FILE [--market kr|us] [--sources LIST] [options]
+  minute-backfill run --market crypto (--symbols LIST | --top N) --from YYYY-MM-DD --to YYYY-MM-DD [options]
+  minute-backfill probe --market crypto [--symbols LIST | --top N] [--days LIST] [options]
 
 Run store writes against the desktop research schema. Probe reports JSON Lines.
 `
@@ -31,7 +34,7 @@ type options struct {
 	from, to, days, sources, batch    string
 	nhTimeField, kbClass              string
 	verified                          []string
-	crossCheck                        int
+	crossCheck, top                   int
 	allowDaytime                      bool
 	rates                             map[string]*float64
 }
@@ -45,9 +48,10 @@ func parse(command string, args []string, output io.Writer) (options, error) {
 	}
 	o := options{rates: make(map[string]*float64)}
 	fs.StringVar(&o.calendar, "calendar", "", "exchange calendar JSON")
-	fs.StringVar(&o.market, "market", "kr", "kr or us")
-	fs.StringVar(&o.venues, "venues", "", "comma-separated venues (kr: KRX,NXT; us: COMBINED)")
+	fs.StringVar(&o.market, "market", "kr", "kr, us or crypto")
+	fs.StringVar(&o.venues, "venues", "", "comma-separated venues (kr: KRX,NXT; us: COMBINED; crypto: UPBIT)")
 	fs.StringVar(&o.symbols, "symbols", "", "comma-separated symbols")
+	fs.IntVar(&o.top, "top", 0, "crypto: instead of --symbols, the N KRW markets with the largest 24h trade value now")
 	fs.BoolVar(&o.allowDaytime, "allow-daytime", false, "allow KIS on XKRX sessions from 08:00 to 20:00 KST")
 	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "NH response field verified to hold the minute")
 	fs.StringVar(&o.kbClass, "kb-class", "kospi", "KB symbols' market class (kospi or kosdaq)")
@@ -71,23 +75,30 @@ func parse(command string, args []string, output io.Writer) (options, error) {
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
-	if fs.NArg() != 0 || o.calendar == "" {
+	// Crypto trades every day, so it needs no exchange calendar.
+	if fs.NArg() != 0 || o.calendar == "" && o.market != "crypto" {
 		return o, errors.New("provide --calendar and use named flags")
 	}
-	if o.market != "kr" && o.market != "us" {
-		return o, errors.New("--market must be kr or us")
+	if o.market != "kr" && o.market != "us" && o.market != "crypto" {
+		return o, errors.New("--market must be kr, us or crypto")
+	}
+	if o.top < 0 || o.top > 0 && (o.market != "crypto" || o.symbols != "") {
+		return o, errors.New("--top must be positive, with --market crypto and without --symbols")
 	}
 	defaultVenues, defaultSymbol := "KRX,NXT", "005930"
-	if o.market == "us" {
+	switch o.market {
+	case "us":
 		defaultVenues, defaultSymbol = "COMBINED", "AAPL"
+	case "crypto":
+		defaultVenues, defaultSymbol = "UPBIT", "KRW-BTC"
 	}
 	if o.venues == "" {
 		o.venues = defaultVenues
 	}
-	if o.symbols == "" && command == "probe" {
+	if o.symbols == "" && o.top == 0 && command == "probe" {
 		o.symbols = defaultSymbol
 	}
-	if o.symbols == "" {
+	if o.symbols == "" && o.top == 0 {
 		return o, errors.New("--symbols is required")
 	}
 	if o.batch == "" {
@@ -109,7 +120,10 @@ func list(raw string) []string {
 }
 
 func tradingDay(calendar *marketminute.Calendar, market string, day time.Time) bool {
-	if market == "kr" {
+	switch market {
+	case "crypto":
+		return true
+	case "kr":
 		return calendar.KRTradingDay(day)
 	}
 	_, open := calendar.USRegularClose(day.Format(time.DateOnly))
@@ -118,8 +132,11 @@ func tradingDay(calendar *marketminute.Calendar, market string, day time.Time) b
 
 func jobsFor(command string, o options, calendar *marketminute.Calendar, now time.Time) ([]minutebackfill.Job, error) {
 	zone := kst.Zone
-	if o.market == "us" {
+	switch o.market {
+	case "us":
 		zone = marketminute.Eastern
+	case "crypto":
+		zone = time.UTC
 	}
 	var days []string
 	switch {
@@ -180,13 +197,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(o.calendar)
-	if err != nil {
-		return errors.New("cannot read exchange calendar")
+	raw := []byte("{}")
+	if o.calendar != "" {
+		if raw, err = os.ReadFile(o.calendar); err != nil {
+			return errors.New("cannot read exchange calendar")
+		}
 	}
 	calendar, err := marketminute.LoadCalendar(raw)
 	if err != nil {
 		return err
+	}
+	if o.top > 0 {
+		markets, err := upbitminute.TopMarkets(ctx, upbitHTTP(), o.top)
+		if err != nil {
+			return err
+		}
+		o.symbols = strings.Join(markets, ",")
+		fmt.Fprintf(stderr, "top %d KRW markets by 24h trade value: %s\n", len(markets), o.symbols)
 	}
 	jobs, err := jobsFor(command, o, calendar, now())
 	if err != nil {

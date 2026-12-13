@@ -113,6 +113,11 @@ var usInsert = insert{
 	columns:  strings.Fields("venue symbol time_utc session_date open high low close volume session_segment source batch_id fetched_at"),
 	conflict: " (symbol, time_utc, source) DO NOTHING",
 }
+var cryptoInsert = insert{
+	table:    "crypto_minute_bars",
+	columns:  strings.Fields("venue market symbol time_utc open high low close volume quote_volume trade_count source fetched_at"),
+	conflict: " (venue, market, symbol, time_utc) DO NOTHING",
+}
 var manifestInsert = insert{
 	table:   "backfill_manifest",
 	columns: strings.Fields("source tr_id symbol venue day status reason rows rows_inserted calls pages rows_raw rows_other_date oldest_date_any end_reason first_bar last_bar segments null_value skipped_invalid sha256 bytes params adjustment_basis batch_id fetched_at"),
@@ -155,6 +160,24 @@ func toFloat(raw string) (float64, error) {
 		return 0, errors.New("bar value cannot be stored as a research numeric")
 	}
 	return value, nil
+}
+
+// cryptoValues keeps Upbit's decimal text so the numeric columns hold the
+// exchange's values exactly. first_received_at is left to the database default.
+func cryptoValues(m Manifest, bar marketminute.Bar) ([]any, error) {
+	if bar.Value == nil {
+		return nil, errors.New("crypto bar has no quote volume")
+	}
+	market, _, _ := strings.Cut(m.Symbol, "-")
+	values := []any{m.Venue, market, m.Symbol, bar.TimeUTC}
+	for _, raw := range []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume, *bar.Value} {
+		if _, err := toFloat(raw); err != nil {
+			return nil, err
+		}
+		values = append(values, raw)
+	}
+	// Upbit candles carry no trade count. The receipt time is the page's.
+	return append(values, nil, upbitRowSource, bar.ReceivedAt), nil
 }
 
 func barValues(m Manifest, bar marketminute.Bar) ([]any, error) {
@@ -269,14 +292,17 @@ func (p *Postgres) Save(ctx context.Context, m Manifest) error {
 
 	var inserted int64
 	if m.Status == "ok" {
-		spec := krInsert
-		if m.Market == "us" {
+		spec, encode := krInsert, barValues
+		switch m.Market {
+		case "us":
 			spec = usInsert
+		case "crypto":
+			spec, encode = cryptoInsert, cryptoValues
 		}
 		for chunk := range slices.Chunk(m.Bars, 500) {
 			args := make([]any, 0, len(chunk)*len(spec.columns))
 			for _, bar := range chunk {
-				values, err := barValues(m, bar)
+				values, err := encode(m, bar)
 				if err != nil {
 					return err
 				}

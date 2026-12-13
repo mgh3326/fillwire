@@ -32,7 +32,10 @@ type Manifest struct {
 func (m Manifest) Coverage() map[string]int {
 	segments := make(map[string]int)
 	for _, bar := range m.Bars {
-		segments[bar.SessionSegment]++
+		// Crypto has no sessions, so its bars carry no segment.
+		if bar.SessionSegment != "" {
+			segments[bar.SessionSegment]++
+		}
 	}
 	return segments
 }
