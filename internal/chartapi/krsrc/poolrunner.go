@@ -3,6 +3,8 @@ package krsrc
 import (
 	"context"
 	"errors"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"sync"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -20,6 +22,8 @@ type PoolRunner struct {
 	// ignored: each call collects into its own sink, so concurrent fills
 	// never share bars.
 	Runner *sourcepool.Runner
+	// ReportRateLimit exposes unserved budget refusals to chart-api serve.
+	ReportRateLimit bool
 }
 
 var _ MinuteReader = PoolRunner{}
@@ -49,5 +53,18 @@ func (p PoolRunner) ReadMinutes(ctx context.Context, pool sourcepool.Pool, items
 	if err != nil {
 		return MinuteRead{}, err
 	}
-	return MinuteRead{Bars: sink.bars, Unserved: report.Unserved}, nil
+	read := MinuteRead{Bars: sink.bars, Unserved: report.Unserved}
+	if p.ReportRateLimit && len(report.Unserved) > 0 && len(report.Removed) > 0 {
+		limited := true
+		for _, why := range report.Removed {
+			if why != sourcepool.FailBudget && why != sourcepool.FailCircuitOpen {
+				limited = false
+				break
+			}
+		}
+		if limited {
+			read.RateLimit = &ratebudget.Refusal{Code: ratebudget.CodeRateLimited}
+		}
+	}
+	return read, nil
 }

@@ -3,7 +3,7 @@ package charttokens
 // Self-issued tokens for the read-only chart brokers (hk 8896, operator
 // approval 2026-12-13). A token lives only in this process's memory and no
 // error carries a request, a response body or a credential. This file is the
-// file-scoped issuer exception of internal/quote's contract test: keep the
+// file-scoped issuer exception in internal/quote's contract test: keep the
 // issuance requests here.
 
 import (

@@ -43,6 +43,8 @@ type KISClient struct {
 	Sleep     func(context.Context, time.Duration) error
 	// Limiter is the process-wide KIS request budget, taken per request.
 	Limiter *Limiter
+	// Admit takes a shared slot after credentials are ready, for each page or retry.
+	Admit func(context.Context) error
 }
 
 func (c *KISClient) host() string {
@@ -242,6 +244,11 @@ func (c *KISClient) getOnce(ctx context.Context, path, tr string, query url.Valu
 	header.Set("appsecret", c.AppSecret)
 	header.Set("tr_id", tr)
 	header.Set("custtype", "P")
+	if c.Admit != nil {
+		if err := c.Admit(ctx); err != nil {
+			return nil, token, err
+		}
+	}
 	body, _, err := getJSON(ctx, c.HTTP, c.host()+path+"?"+query.Encode(), header)
 	var envelope struct {
 		RTCD    string `json:"rt_cd"`

@@ -8,8 +8,8 @@ import (
 )
 
 // forbiddenImports could carry an order, ledger, broker-credential or token
-// issuance path into the chart API. It reads public quotation REST and the
-// market-data tables only.
+// issuance path into the chart API. KIS quotation readers and read-only
+// cache access are allowed.
 var forbiddenImports = []string{
 	"github.com/mgh3326/fillwire/internal/gokis",
 	"github.com/mgh3326/fillwire/internal/exec",
@@ -19,6 +19,9 @@ var forbiddenImports = []string{
 	"github.com/mgh3326/fillwire/internal/reader",
 	"github.com/mgh3326/fillwire/internal/upbitpriv",
 	"github.com/mgh3326/fillwire/internal/tokenfetch",
+	"github.com/mgh3326/fillwire/internal/kismockws",
+	"github.com/mgh3326/fillwire/internal/kiwoomws",
+	"github.com/mgh3326/fillwire/internal/tossapi",
 }
 
 func TestBinaryLinksNoOrderOrCredentialPackage(t *testing.T) {
@@ -32,7 +35,9 @@ func TestBinaryLinksNoOrderOrCredentialPackage(t *testing.T) {
 	for _, dependency := range strings.Fields(string(output)) {
 		linked[dependency] = true
 	}
-	if !linked["github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"] {
+	if !linked["github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"] ||
+		!linked["github.com/mgh3326/fillwire/internal/sourcepool/kissource"] ||
+		!linked["github.com/mgh3326/fillwire/internal/chartapi/ussrc"] {
 		t.Fatal("the scan lacks the chart packages; the check would pass vacuously")
 	}
 	for _, forbidden := range forbiddenImports {

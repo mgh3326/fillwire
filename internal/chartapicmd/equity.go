@@ -1,0 +1,273 @@
+package chartapicmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/chartapi/krsrc"
+	"github.com/mgh3326/fillwire/internal/chartapi/ussrc"
+	"github.com/mgh3326/fillwire/internal/charttokens"
+	"github.com/mgh3326/fillwire/internal/dailycandle"
+	"github.com/mgh3326/fillwire/internal/kismockread"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutebackfill"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/kbchart"
+	"github.com/mgh3326/fillwire/internal/sourcepool/kissource"
+	"github.com/mgh3326/fillwire/internal/sourcepool/kiwoomchart"
+	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
+	"github.com/mgh3326/fillwire/internal/sourcepool/tosschart"
+)
+
+const (
+	pilotKey      = "kis:p2:active"
+	pilotInterval = 1100 * time.Millisecond
+)
+
+type equityOptions struct {
+	kr, us                         bool
+	calendarPath                   string
+	kisRate                        float64
+	kisBurst                       int
+	gatePath, nhTimeField, kbClass string
+}
+
+func (o *equityOptions) flags(fs *flag.FlagSet) {
+	fs.BoolVar(&o.kr, "enable-kr", false, "enable KR equity charts")
+	fs.BoolVar(&o.us, "enable-us", false, "enable US equity charts")
+	fs.StringVar(&o.calendarPath, "equity-calendar", "", "marketminute session calendar JSON for equity charts")
+	fs.Float64Var(&o.kisRate, "kis-rate", 2, "KIS quotation requests per second shared by KR and US")
+	fs.IntVar(&o.kisBurst, "kis-burst", 2, "shared KIS bucket capacity")
+	fs.StringVar(&o.gatePath, "equity-gate", "", "JSON array of passed sourcepool gate entries")
+	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "observed NH minute response time field")
+	fs.StringVar(&o.kbClass, "kb-class", "", "KB KRX market class (kospi or kosdaq)")
+}
+
+func (o equityOptions) adapters(getenv func(string) string, now func() time.Time) ([]chartapi.Adapter, *marketminute.Calendar, error) {
+	if !o.kr && !o.us {
+		return nil, nil, nil
+	}
+	raw, err := os.ReadFile(o.calendarPath)
+	if err != nil {
+		return nil, nil, errors.New("equity charts need a readable -equity-calendar")
+	}
+	calendar, err := marketminute.LoadCalendar(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	redis, err := charttokens.RedisFromEnv(getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	if redis == nil {
+		return nil, nil, errors.New("equity charts need BACKFILL_TOKEN_REDIS_URL")
+	}
+	token, err := charttokens.Open(sourcepool.SourceKIS, redis, now, getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	appKey, appSecret := getenv("KIS_APP_KEY"), getenv("KIS_APP_SECRET")
+	if appKey == "" || appSecret == "" {
+		return nil, nil, errors.New("KIS_APP_KEY and KIS_APP_SECRET are required")
+	}
+	budget, err := newKISBudget(redis, now, o.kisRate, o.kisBurst)
+	if err != nil {
+		return nil, nil, err
+	}
+	minutes := &marketminute.Client{Token: token.Token, AppKey: appKey, AppSecret: appSecret, Admit: budget.admit, Now: now}
+	daily := &dailycandle.KISClient{Token: token.Token, AppKey: appKey, AppSecret: appSecret, Admit: budget.admit}
+	entries, candidates, err := o.candidates(calendar, redis, now, getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	kis := equityKIS{
+		Source:  &kissource.Source{Reader: minutes, Calendar: calendar, Clock: now},
+		minutes: minutes,
+	}
+	adapters, err := o.equityAdapters(calendar, kis, daily, now, entries, candidates)
+	return adapters, calendar, err
+}
+
+type equityKIS struct {
+	*kissource.Source
+	minutes *marketminute.Client
+}
+
+func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
+	if item.Pool.Market() == "kr" {
+		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock(), s.minutes.Admit)
+	}
+	return s.Source.Fetch(ctx, item)
+}
+
+type equityDailyReader interface {
+	krsrc.DailyReader
+	ussrc.DailyReader
+}
+
+func (o equityOptions) equityAdapters(calendar *marketminute.Calendar, kis sourcepool.Source, daily equityDailyReader, now func() time.Time, entries []sourcepool.GateEntry, candidates []sourcepool.Source) ([]chartapi.Adapter, error) {
+	sources := append([]sourcepool.Source{kis}, candidates...)
+	gate, err := sourcepool.NewGate(entries, sources, nil)
+	if err != nil {
+		return nil, err
+	}
+	limiter, err := sourcepool.NewLimiter(sources, ratebudget.Config{ResearchShare: 1})
+	if err != nil {
+		return nil, err
+	}
+	runner := sourcepool.Runner{Sources: sources, Gate: gate, Limiter: limiter}
+	var adapters []chartapi.Adapter
+	if o.kr {
+		kr := &krsrc.Client{Calendar: calendar, Minutes: krsrc.PoolRunner{Runner: &runner, ReportRateLimit: true}, Daily: daily, Now: now}
+		adapters = append(adapters, kr.Adapters()...)
+	}
+	if o.us {
+		adapters = append(adapters, ussrc.MinuteAdapters(&ussrc.Minutes{Calendar: calendar, Runner: runner, Now: now})...)
+		adapters = append(adapters, ussrc.DailyAdapters(&ussrc.Daily{Calendar: calendar, Reader: daily, Now: now})...)
+	}
+	return adapters, nil
+}
+
+// candidates opens only sources explicitly selected with passed evidence. The
+// gate still verifies each report against the source, host and pool.
+func (o equityOptions) candidates(calendar *marketminute.Calendar, redis *kismockread.RedisGETClient, now func() time.Time, getenv func(string) string) ([]sourcepool.GateEntry, []sourcepool.Source, error) {
+	if o.gatePath == "" {
+		return nil, nil, nil
+	}
+	raw, err := os.ReadFile(o.gatePath)
+	if err != nil {
+		return nil, nil, errors.New("cannot read -equity-gate")
+	}
+	var entries []sourcepool.GateEntry
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return nil, nil, errors.New("-equity-gate needs a JSON array of passed gate entries")
+	}
+	var sources []sourcepool.Source
+	opened := make(map[string]bool)
+	for _, entry := range entries {
+		if entry.State != sourcepool.GatePassed || !(entry.Pool.Market() == "kr" && o.kr || entry.Pool.Market() == "us" && o.us) {
+			return nil, nil, errors.New("-equity-gate needs passed entries for enabled markets")
+		}
+		if opened[entry.Source] {
+			continue
+		}
+		source, err := o.candidate(entry.Source, calendar, redis, now, getenv)
+		if err != nil {
+			return nil, nil, err
+		}
+		sources = append(sources, source)
+		opened[entry.Source] = true
+	}
+	return entries, sources, nil
+}
+
+func (o equityOptions) candidate(name string, calendar *marketminute.Calendar, redis *kismockread.RedisGETClient, now func() time.Time, getenv func(string) string) (sourcepool.Source, error) {
+	switch name {
+	case sourcepool.SourceKiwoom, sourcepool.SourceNH, sourcepool.SourceKB, sourcepool.SourceToss:
+	default:
+		return nil, fmt.Errorf("unsupported -equity-gate source %q", name)
+	}
+	token, err := charttokens.Open(name, redis, now, getenv)
+	if err != nil {
+		return nil, err
+	}
+	switch name {
+	case sourcepool.SourceKiwoom:
+		return &kiwoomchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, MaxPages: 10}, nil
+	case sourcepool.SourceNH:
+		if o.nhTimeField == "" {
+			return nil, errors.New("NH requires -nh-minute-time-field from an observed minute response")
+		}
+		return &nhchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, MinuteTimeField: o.nhTimeField, Count: 1000}, nil
+	case sourcepool.SourceKB:
+		if o.kbClass != "kospi" && o.kbClass != "kosdaq" {
+			return nil, errors.New("KB requires -kb-class kospi or kosdaq")
+		}
+		return kbSource{
+			Source: &kbchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, Count: 1000,
+				IPAddr: getenv("KB_CHART_IP_ADDR"), MACAddr: getenv("KB_CHART_MAC_ADDR")},
+			class: o.kbClass,
+		}, nil
+	default: // Toss
+		return &tosschart.Source{Enabled: true, Token: token.Token, Calendar: calendar, Clock: now, MaxPages: 12}, nil
+	}
+}
+
+type kbSource struct {
+	*kbchart.Source
+	class string
+}
+
+func (s kbSource) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
+	item.Class = s.class
+	return s.Source.Fetch(ctx, item)
+}
+
+var kisRequestKey = ratebudget.Key{Provider: "kis", AccountRef: "live", Endpoint: "KIS|/uapi"}
+
+type budgetClock func() time.Time
+
+func (c budgetClock) Now() time.Time { return c() }
+
+type kisBudget struct {
+	redis   kismockread.RedisGetter
+	now     func() time.Time
+	limiter *ratebudget.Limiter
+	mu      sync.Mutex
+	last    time.Time
+}
+
+func newKISBudget(redis kismockread.RedisGetter, now func() time.Time, rate float64, burst int) (*kisBudget, error) {
+	if math.IsInf(rate, 0) {
+		return nil, errors.New("-kis-rate must be finite")
+	}
+	limit := ratebudget.Limit{Rate: rate, Burst: burst}
+	limiter, err := ratebudget.New(ratebudget.Config{
+		Clock: budgetClock(now), ResearchShare: 1,
+		Providers: []ratebudget.Provider{{
+			Name: kisRequestKey.Provider, AccountRef: kisRequestKey.AccountRef, Limit: limit,
+			Endpoints: []ratebudget.Endpoint{{Name: kisRequestKey.Endpoint, Limit: limit}},
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &kisBudget{redis: redis, now: now, limiter: limiter}, nil
+}
+
+// kisBudgetRefusal maps the same local refusal into a pool failure for
+// minute reads and a rate-limited fill for daily reads.
+type kisBudgetRefusal struct{}
+
+func (kisBudgetRefusal) Error() string     { return sourcepool.ErrBudgetWait.Error() }
+func (kisBudgetRefusal) Unwrap() error     { return sourcepool.ErrBudgetWait }
+func (kisBudgetRefusal) RateLimited() bool { return true }
+
+func (b *kisBudget) admit(ctx context.Context) error {
+	lookupCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	_, active, err := b.redis.Get(lookupCtx, pilotKey)
+	cancel()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	now := b.now()
+	if (active || err != nil) && !b.last.IsZero() && now.Sub(b.last) < pilotInterval {
+		return kisBudgetRefusal{}
+	}
+	if err := b.limiter.Acquire(kisRequestKey); err != nil {
+		return kisBudgetRefusal{}
+	}
+	b.last = now
+	return nil
+}

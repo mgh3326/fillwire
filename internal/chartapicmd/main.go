@@ -89,6 +89,7 @@ type serveOptions struct {
 	binanceBaseURL string
 	binanceRate    float64
 	binanceBurst   int
+	equityOptions
 }
 
 func parseServe(args []string, stderr io.Writer) (*serveOptions, error) {
@@ -112,6 +113,7 @@ func parseServe(args []string, stderr io.Writer) (*serveOptions, error) {
 	fs.StringVar(&o.binanceBaseURL, "binance-base-url", binancesrc.DefaultBaseURL, "Binance spot REST base URL (https, or loopback http)")
 	fs.Float64Var(&o.binanceRate, "binance-rate", 2, "Binance klines requests per second this process may spend (a 1000-bar request weighs 5 of the 6000/min per-IP limit)")
 	fs.IntVar(&o.binanceBurst, "binance-burst", 2, "Binance bucket capacity")
+	o.equityOptions.flags(fs)
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -192,6 +194,10 @@ func serve(args []string, stdout, stderr io.Writer, getenv func(string) string) 
 // build validates the options and wires the service. Every refusal is a
 // configError (exit 78) except a failed database connection.
 func build(ctx context.Context, o *serveOptions, getenv func(string) string, logger *slog.Logger) (*http.Server, func(), error) {
+	return buildWithClock(ctx, o, getenv, logger, time.Now)
+}
+
+func buildWithClock(ctx context.Context, o *serveOptions, getenv func(string) string, logger *slog.Logger, now func() time.Time) (*http.Server, func(), error) {
 	if err := validateListen(o.listen); err != nil {
 		return nil, nil, err
 	}
@@ -240,7 +246,12 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 	upbit := &upbitsrc.Client{BaseURL: o.upbitBaseURL, HTTP: upbitsrc.NewHTTPClient(), Budget: &chartapi.Budget{Limiter: limiter}}
 	budget := &chartapi.Budget{Limiter: limiter}
 	binance := &binancesrc.Client{BaseURL: o.binanceBaseURL, HTTP: binancesrc.NewHTTPClient(), Budget: budget}
-	registry, err := chartapi.NewRegistry(append(upbit.Adapters(), binance.Adapters()...)...)
+	adapters := append(upbit.Adapters(), binance.Adapters()...)
+	equity, calendar, err := o.equityOptions.adapters(getenv, now)
+	if err != nil {
+		return nil, nil, configf("%v", err)
+	}
+	registry, err := chartapi.NewRegistry(append(adapters, equity...)...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -253,6 +264,7 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 	}
 	cfg := chartapi.Config{
 		Registry:           registry,
+		Now:                now,
 		MaxWait:            o.maxWait,
 		FillTimeout:        o.fillTimeout,
 		MaxConcurrentFills: o.maxFills,
@@ -277,7 +289,7 @@ func build(ctx context.Context, o *serveOptions, getenv func(string) string, log
 		}
 		cfg.Store = pg
 		if mode == chartapi.WriteDB {
-			cfg.Writer = chartstore.DBWriter{PG: pg}
+			cfg.Writer = chartstore.DBWriter{PG: pg, Calendar: calendar}
 			cfg.Writes = dbWrites(o.writeMinutes)
 		}
 	}

@@ -137,18 +137,19 @@ func (b *budget) take(ctx context.Context) error {
 
 // finish settles the handle after Fetch: when the adapter observed nothing,
 // the final result is the outcome of its one request; a slot still held when
-// the caller cancelled is released, not blamed on the broker.
+// the caller cancelled or a local guard refused is released without recording
+// a broker outcome.
 func (b *budget) finish(result Result, cancelled bool) {
 	b.mu.Lock()
 	open, observed, unused := b.open, b.observed, b.prepaid
 	b.open, b.prepaid = false, false
 	b.mu.Unlock()
 	switch {
-	case cancelled:
+	case cancelled || result.Local:
 		if open || unused {
 			b.limiter.Release(b.key)
 		}
-	case observed == 0 && !result.Local:
+	case observed == 0:
 		b.limiter.Observe(b.key, ratebudget.Outcome{StatusCode: result.StatusCode, Err: result.Err, RetryAfter: result.RetryAfter, RateLimited: result.RateLimited})
 	}
 }

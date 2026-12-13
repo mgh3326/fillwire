@@ -95,7 +95,11 @@ func (client *RedisGETClient) Get(ctx context.Context, key string) (string, bool
 		return "", false, safeError(CodeTokenCacheUnavailable)
 	}
 	defer connection.Close()
-	_ = connection.SetDeadline(time.Now().Add(redisDialTimeout))
+	deadline := time.Now().Add(redisDialTimeout)
+	if bound, ok := ctx.Deadline(); ok && bound.Before(deadline) {
+		deadline = bound
+	}
+	_ = connection.SetDeadline(deadline)
 
 	reader := bufio.NewReader(connection)
 	writer := bufio.NewWriter(connection)

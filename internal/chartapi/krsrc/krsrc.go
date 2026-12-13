@@ -9,8 +9,8 @@
 //     the sources the equivalence gate admits for the pool. Fillwire alone owns
 //     the rate limits: the pool runner waits for a source's budget, or moves
 //     the rest of its shard to another source, and a fill whose shard no
-//     source can serve leaves those minutes not_collected. There is no
-//     time-of-day slowdown here and no pacing flag from auto_trader.
+//     source can serve leaves those minutes not_collected. A reader can
+//     report a request-budget refusal for the unfinished fill.
 //   - 1d reads go through the existing KIS daily reader (dailycandle).
 //
 // Expected bars follow the venue's session calendar (MinuteSchedule): a minute
@@ -71,6 +71,8 @@ type MinuteRead struct {
 	// Unserved are the item keys (sourcepool.Item.Key) no source could serve
 	// in this pass.
 	Unserved []string
+	// RateLimit describes an incomplete pass refused by the shared budget.
+	RateLimit error
 }
 
 // MinuteReader reads minute items of one pool through the source pool.
@@ -198,7 +200,7 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 			Closed:          true,
 		})
 	}
-	return out, nil
+	return out, read.RateLimit
 }
 
 func deref(s *string) string {

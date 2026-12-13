@@ -6,8 +6,8 @@ REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응
 않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
 
 어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·일봉(hk 8838)
-입니다. KR 주식 1분봉·일봉(hk 8840, `internal/chartapi/krsrc`)도 같은 `chartapi.Adapter`
-(Schedule + Fetcher)입니다. KIS US(hk 7493)는 같은 방식으로 붙습니다.
+입니다. KR 주식(hk 8840)과 US 주식(hk 8841)의 1분봉·일봉도 같은 API에서 각 시장을 켜면
+읽을 수 있습니다.
 
 ## 실행
 
@@ -24,7 +24,7 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | 시세 DB DSN 환경변수(역할 `at_marketdata_writer`, hk 7488) |
 | `-no-db` | off | DB 없이 실행(dry·shadow 만). 모든 봉을 REST 로 읽음. 점검용 |
 | `-write-mode` | `dry` | `dry`(쓰지 않음), `shadow`(`-shadow-out` JSONL 추가), `write`(DB INSERT) |
-| `-write-minutes` | off | write 모드에서 Upbit 1분봉도 INSERT. auto_trader Python Upbit 1m 수집기를 끈 뒤에만 켭니다([아래](#upbit-1분봉-쓰기는-전환-뒤에만)). 끄면 write 모드에서도 1분봉은 dry |
+| `-write-minutes` | off | write 모드에서 Upbit 1분봉도 INSERT. auto_trader Python Upbit 1m 수집기를 끈 뒤에만 켭니다([아래](#upbit-1분봉-쓰기는-전환-뒤에만)). 끄면 write 모드에서도 Upbit 1분봉은 dry |
 | `-shadow-out` | — | shadow 모드 JSONL 경로 |
 | `-max-wait` | 3s | 요청이 채우기를 기다리는 최대 시간. 넘으면 있는 봉 + `not_collected` 로 응답 |
 | `-fill-timeout` | 20s | 채우기 하나의 최대 시간. 요청이 먼저 끝나도 채우기는 계속 돌며 기록함 |
@@ -33,6 +33,12 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-upbit-base-url` | `https://api.upbit.com` | https 또는 loopback http 만 |
 | `-binance-rate` / `-binance-burst` | 2 / 2 | 이 프로세스의 Binance klines 요청 예산. 1000봉 요청의 가중치는 5 이므로 기본값은 분당 최대 600(IP 당 6000/분 한도의 10%) |
 | `-binance-base-url` | `https://api.binance.com` | https 또는 loopback http 만 |
+| `-enable-kr` / `-enable-us` | off / off | KR·US 주식 출처를 개별 활성화 |
+| `-equity-calendar` | — | 주식 출처를 켤 때 필요한 `marketminute` 세션 달력 JSON 경로 |
+| `-kis-rate` / `-kis-burst` | 2 / 2 | KR·US가 공유하는 프로세스당 KIS 초당 요청 수 / 버킷 용량 |
+| `-equity-gate` | — | KIS 외 출처에 대해 승인된 `sourcepool` 게이트 항목의 JSON 배열 경로 |
+| `-nh-minute-time-field` | — | NH 승인 시 관측한 1분봉 응답의 시각 필드 이름 |
+| `-kb-class` | — | KB 승인 시 조회할 종목의 시장 구분(`kospi` 또는 `kosdaq`) |
 
 종료 코드: `0` 정상, `1` 실행 실패(DB 연결 포함), `2` 명령줄 오류, `78` 설정 거부.
 `GET /healthz` 는 토큰 없이 `{"state":"ok","write_mode":...}` 를 돌려줍니다.
@@ -138,10 +144,9 @@ KRX 시리즈에, KRX 봉이 NXT 시리즈에 섞이지 않음). 코드는 6자�
 
 - **1m 출처**: `internal/sourcepool` 의 풀(KRX 정규 `krx_regular`, NXT `nxt`) 하나만 읽습니다. KIS 가
   기준이고, 다른 출처(Kiwoom·NH·KB·Toss)는 equivalence 게이트가 그 풀에 `passed` 로 승인한 것만 씁니다.
-  요청 한도는 fillwire 만 정합니다: 출처 예산이 모자라면 기다리거나(`MaxWait`) 그 출처의 남은 몫을 다른
-  승인 출처로 옮기고, 아무 출처도 못 읽은 날은 `not_collected` 로 남깁니다(같은 요청 안에서 다시 돌지
-  않음). 시간대별 감속과 auto_trader P2 pacing 플래그는 없습니다. 1d 는 기존 일봉 출처(KIS
-  FHKST03010100, `dailycandle`)입니다.
+  KIS는 `minute-backfill`과 같은 날짜 지정 1분봉 조회를 사용합니다. 풀은 예산이 소진된 출처의
+  남은 요청을 다른 승인 출처로 옮깁니다. 어느 출처도 제공하지 못한 분은 `not_collected`로 남깁니다.
+  1d는 기존 일봉 출처(KIS `dailycandle`)에서 읽습니다.
 - **기대 봉(세션)**: 세션 달력에 든 분만 슬롯입니다. KRX 는 정규장(달력의 정규 시작·끝: 새해 첫 거래일
   10:00 시작, `kr_sessions` 덮어쓰기 반영), NXT 는 08:00–08:50·09:00–15:20·15:40–20:00(`NXT_PRE`·
   `NXT_OVERLAP`·`NXT_POST`). 세션 밖 분(08:50–09:00, 15:20–15:40, 장 마감 뒤, 휴장일, 주말)
@@ -160,10 +165,45 @@ KRX 시리즈에, KRX 봉이 NXT 시리즈에 섞이지 않음). 코드는 6자�
   수신이 `DO UPDATE` 로 대체할 수 있고 영수증 인식 독자가 첫 수신으로 믿지 않습니다.
 - **읽기**: 저장된 봉은 기본 열 값을 읽고, `backfill`·`promote-` 배치나 배치 없는 행의 `retrieved_at` 은
   첫 수신으로 내놓지 않습니다.
-- **현재 범위**: `chart-api serve` 는 아직 KR 어댑터를 등록하지 않습니다. 실제 브로커 출처(KIS 토큰,
-  Kiwoom·NH·KB·Toss 자격증명)를 만드는 배선이 이 바이너리에 없기 때문입니다. `krsrc.Client` 에
-  `PoolRunner` 와 `dailycandle.KISClient` 를 꽂고 `chartstore.DBWriter{Calendar: ...}` 를 쓰는 배선은
-  후속 작업입니다.
+### US 주식 (hk 8841)
+
+`market=us`, 정규장 `NASD|NYSE|AMEX` 1m·1d, 주간장 `BAQ|BAY|BAA` 1m.
+정규장과 주간장의 세션은 주식 달력으로 구분합니다. 주간장 사용 시 달력에 `us_day_market`
+구간을 지정합니다. KIS US 1m 조회 범위는 최신 페이지가 닿는 구간입니다. 검증을 통과한
+Toss 출처는 정규장 풀에 등록할 수 있습니다.
+
+### 주식 출처 설정과 KIS 예산
+
+KIS 설정에 쓰는 환경변수는 `KIS_APP_KEY`, `KIS_APP_SECRET`, `BACKFILL_TOKEN_REDIS_URL`,
+`KIS_TOKEN_CACHE_KEY`(선택)입니다. KIS 토큰은 Redis의 공유 캐시에서 읽으며 기본 키는
+`kis:access_token`입니다. 갱신은 캐시 소유자가 담당합니다.
+
+KIS 외 출처는 `-equity-gate` 파일에 출처·풀별 승인 항목을 넣습니다. 예를 들어
+`[{"source":"KIWOOM","pool":"krx_regular","state":"passed","report":"/var/lib/fillwire/sourcepool/kiwoom-krx_regular.json"}]`
+은 KIS와 등가임을 확인한 해당 출처·호스트·풀의 보고서를 요구합니다. 게이트 파일을 생략하면 KIS만 사용합니다.
+
+| 출처 | 토큰 캐시 키 설정 / 이미 발급된 토큰 | 자체 발급 설정 |
+|---|---|---|
+| Kiwoom | `KIWOOM_TOKEN_CACHE_KEY` / `KIWOOM_ACCESS_TOKEN` | `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` |
+| NH | `NH_TOKEN_CACHE_KEY` / `NH_ACCESS_TOKEN` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` |
+| KB | `KB_TOKEN_CACHE_KEY` / `KB_ACCESS_TOKEN` | `KB_APP_KEY`, `KB_APP_SECRET` |
+| Toss | `TOSS_TOKEN_CACHE_KEY` / `TOSS_ACCESS_TOKEN` | — |
+
+공유 캐시 또는 기존 토큰이 설정되어 있으면 우선 사용합니다. KB에 필요한 헤더 설정은
+`KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`입니다.
+
+KIS 1m·1d 조회는 페이지와 재시도까지 한 예산을 공유합니다. 기본값은 초당 2건,
+순간 최대 2건입니다. 요청 직전에 Redis의 `kis:p2:active`를 읽습니다. 키가 있거나
+읽기에 실패하면 KIS 호출 사이에 최소 1.1초 간격을 둡니다. 한도 안에서 채울 수 없는
+구간은 HTTP 200 응답의 `fill.state=rate_limited`로 알려 줍니다.
+KR·US 분봉 저장은 `-write-mode write`에서 기존 최초 수신·충돌 처리 규칙을 따릅니다.
+
+pi에서 서비스 관리자가 환경변수를 주입하고 독립 `chart-api` 바이너리를 실행하는 systemd 예시입니다.
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/chart-api serve -enabled -listen 127.0.0.1:8793 -enable-kr -enable-us -equity-calendar /var/lib/fillwire/market-calendar.json -write-mode dry
+```
 
 ### Upbit 1분봉 쓰기는 전환 뒤에만
 
@@ -171,7 +211,7 @@ Python Upbit 1m 수집기는 자기 출처 `upbit_rest_1m` 의 `MAX(time)` 에�
 `(instrument_id, time)` 에 `ON CONFLICT DO NOTHING` 으로 씁니다. 이 API 가 다른 출처로 먼저 쓴
 분은 그 체크포인트를 밀어 올리지 못하므로, 수집기가 1,600분(8쪽) 뒤처지면 같은 차 있는 창을
 계속 다시 읽고 그 뒤 분을 수집하지 못할 수 있습니다(같은 출처로 쓰면 반대로 체크포인트가 빈
-구간을 건너뜀). 그래서 write 모드도 기본은 일봉만 쓰고 1분봉은 dry 입니다. 결정 §4 순서대로
+구간을 건너뜀). 그래서 write 모드에서도 Upbit 1분봉은 기본적으로 dry 입니다. 결정 §4 순서대로
 병행 비교(shadow)를 마치고 Python 수집기를 끈 뒤 `-write-minutes` 를 켭니다.
 
 ## shadow 비교
