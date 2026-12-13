@@ -148,6 +148,9 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 		bars, err := readEquity(ctx, p.db, et, s.Symbol, r)
 		return chartapi.StoredRead{Bars: bars}, err
 	}
+	if s.Market == "us" {
+		return p.readUS(ctx, s, r)
+	}
 	t, err := lookup(s)
 	if err != nil {
 		return chartapi.StoredRead{}, err
@@ -244,6 +247,7 @@ type DBWriter struct {
 	PG *PG
 	// Calendar labels KR minutes with their session segment; KR minute writes
 	// are refused without it.
+	// US minute writes (us.go) read it the same way.
 	Calendar *marketminute.Calendar
 	// Now is the writer clock for receipt checks and batch ids; nil is time.Now.
 	Now func() time.Time
@@ -260,6 +264,9 @@ func (w DBWriter) Write(ctx context.Context, s chartapi.Series, bars []chartapi.
 	}
 	if et, ok := equityLookup(s); ok {
 		return w.writeEquity(ctx, et, s, bars)
+	}
+	if s.Market == "us" {
+		return w.writeUS(ctx, s, bars)
 	}
 	t, err := lookup(s)
 	if err != nil {

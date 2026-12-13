@@ -208,6 +208,11 @@ func FromBar(bar marketminute.Bar, received time.Time, batchID string) (Row, err
 // minBarStart is minute_ingest.MIN_BAR_START (also in the hk 7488 contract).
 var minBarStart = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
+// DayMarketRefusal is the day-market rule a KIS_DAY row must pass before any
+// insert (see dayMarketOHLCV); "" means the bar passes. The chart API's fill
+// writer applies it too.
+func DayMarketRefusal(bar marketminute.Bar) string { return dayMarketOHLCV(bar) }
+
 // dayMarketOHLCV is decide_bar's _check_ohlcv plus its value rule: positive
 // prices, high at least every other price, low at most open and close, and a
 // non-negative volume and value. It returns the refusal reason or "".

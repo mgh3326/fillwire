@@ -27,6 +27,11 @@ func WithWaitBound(ctx context.Context, bound time.Time) context.Context {
 	return context.WithValue(ctx, waitBoundKey{}, bound)
 }
 
+// WaitDeadline is the earlier of ctx's deadline and its wait bound. A Fetcher
+// that waits on a budget of its own (the US source pool) takes its wait limit
+// from it.
+func WaitDeadline(ctx context.Context) (time.Time, bool) { return waitDeadline(ctx) }
+
 // waitDeadline is the earlier of ctx's deadline and its wait bound.
 func waitDeadline(ctx context.Context) (time.Time, bool) {
 	deadline, ok := ctx.Deadline()

@@ -67,15 +67,25 @@ func (w *ShadowWriter) Write(_ context.Context, s chartapi.Series, bars []charta
 	recorded := w.now().UTC().Format(time.RFC3339Nano)
 	var buf []byte
 	for _, b := range bars {
-		if err := CheckBar(b); err != nil {
+		if s.Market == "us" {
+			if err := checkUSDecimals(s, b, false); err != nil {
+				return 0, err
+			}
+		} else if err := CheckBar(b); err != nil {
 			return 0, err
+		}
+		// A US bar can come without page evidence (see chartstore/us.go); the
+		// shadow then records when it saw the bar, which bounds the receipt.
+		received := b.FirstReceivedAt
+		if received.IsZero() {
+			received = w.now()
 		}
 		row := ShadowRow{
 			Market: s.Market, Venue: s.Venue, Symbol: s.Symbol, Interval: string(s.Interval),
 			Time: b.Time.UTC().Format(time.RFC3339),
 			Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume,
 			Source:          b.Source,
-			FirstReceivedAt: b.FirstReceivedAt.UTC().Format(time.RFC3339Nano),
+			FirstReceivedAt: received.UTC().Format(time.RFC3339Nano),
 			RecordedAt:      recorded,
 		}
 		if b.Value != "" {

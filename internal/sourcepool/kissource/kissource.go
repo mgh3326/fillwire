@@ -190,12 +190,17 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		}
 		return result
 	}
+	// The page is in hand now: its receipt is the first-receipt evidence of
+	// every bar it carried (writer contract: retrieved_at records first
+	// receipt). observedBefore, read before the request, only closes bars.
+	receivedAt := clock()
 	result.Incomplete = incomplete(item, response.Rows, observedBefore)
 	frame := marketminute.BarsFromFrame(response.Rows, item.Pool.Market(), item.Symbol, item.Venue, observedBefore, s.Calendar)
 	for _, bar := range frame.Bars {
 		if bar.TimeUTC.Before(item.From) || !bar.TimeUTC.Before(item.To) {
 			continue
 		}
+		bar.ReceivedAt = receivedAt
 		result.Bars = append(result.Bars, bar)
 	}
 	return result

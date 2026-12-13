@@ -18,6 +18,11 @@ var ReferenceSources = map[string][]string{
 	// tag) are the reference for the REST fills; no daily collector tag
 	// exists yet, so 1d has no reference rows.
 	"crypto|binance|1m": {"binance_sdk_ws"},
+	// US: the Python collectors' KIS rows for the minutes, the daily writer's
+	// "kis" rows for the days.
+	"us|NASD|1m": {"KIS"}, "us|NYSE|1m": {"KIS"}, "us|AMEX|1m": {"KIS"},
+	"us|BAQ|1m": {"KIS"}, "us|BAY|1m": {"KIS"}, "us|BAA|1m": {"KIS"},
+	"us|NASD|1d": {"kis"}, "us|NYSE|1d": {"kis"}, "us|AMEX|1d": {"kis"},
 }
 
 // listCap bounds each list in a report; the counts stay exact.
