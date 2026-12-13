@@ -1215,7 +1215,7 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
   --symbols 005930,000660 --from 2026-01-02 --to 2026-11-30
 ```
 
-- KIS는 `KIS_APP_KEY`, `KIS_APP_SECRET`과 발급된 토큰을 사용합니다. 장시간 실행은 `BACKFILL_TOKEN_REDIS_URL`에 읽기 전용 캐시 연결을 설정하세요. KIS의 기본 키는 `kis:access_token`입니다. 다른 브로커는 `<SOURCE>_TOKEN_CACHE_KEY`를 설정합니다. 짧은 probe에는 `<SOURCE>_ACCESS_TOKEN`으로 기존 토큰을 제공할 수 있습니다. 캐시에서 토큰을 가져오기만 하며 갱신은 토큰 관리자가 맡습니다.
+- KIS는 `KIS_APP_KEY`, `KIS_APP_SECRET`과 발급된 토큰을 사용합니다. 장시간 실행은 `BACKFILL_TOKEN_REDIS_URL`에 읽기 전용 캐시 연결을 설정하세요. KIS의 기본 키는 `kis:access_token`입니다. KIS와 Toss 토큰은 여기서 발급하지 않습니다. 다른 브로커의 토큰 선택은 아래 [토큰](#연구-db-적재-토큰)을 보세요.
 - 기본 probe는 1·3·6·11개월 전 거래일을 사용하며 `--days`로 날짜를 지정할 수 있습니다. `oldest_date_returned`와 `segments`를 함께 보세요. 예를 들어 KRX 장후는 `KRX_AFTER` 행 수를 확인합니다. 응답에 이전 거래일만 있으면 요청일 내 행 수는 0입니다.
 - KIS 외에는 거래소별 probe 근거를 확인한 뒤 `--verified KIWOOM:KRX:2026-01-02=<근거-ID>` 형식으로 추가합니다. 날짜에는 근거에서 확인한 가장 오래된 **요청일**을 넣으세요. Kiwoom과 KB는 KRX 전용이고, NH는 KRX/NXT를 각각 검증합니다. NH는 기존 모의 호스트와 `--nh-minute-time-field`를 사용합니다. KB는 한 실행에서 `--kb-class kospi|kosdaq` 한 종류를 사용하며 필요한 헤더 값은 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`로 지정합니다.
 - 미국 적재는 검증한 `--verified TOSS:COMBINED:YYYY-MM-DD=<근거-ID>`와 함께 `--market us --venues COMBINED`를 사용합니다. 통합 피드의 미국 장전·정규·장후를 저장합니다. 현재 미국 비교 소스는 하나입니다. Toss는 한국 거래소별 적재 대상에서 제외됩니다.
@@ -1224,3 +1224,114 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 - 종료된 봉만 저장합니다. 분류는 `marketminute` 달력을 따르며, KIS 거래대금은 증명 가능한 차분을 사용하고 나머지는 `value_reason`과 함께 NULL로 저장합니다. 조정 기준을 기록하고, `sha256`과 `bytes`는 시간순 표준 JSON Lines 봉 데이터 기준입니다. 봉 INSERT와 manifest는 한 트랜잭션에서 처리합니다. 같은 날짜 범위를 다시 실행하면 `ok`·`empty` 작업을 건너뛰고 `error` 작업을 다시 시도합니다.
 
 KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_time_dailychartprice/inquire_time_dailychartprice.py)을 따릅니다.
+
+### 연구 DB 적재 토큰
+
+키움·NH·KB 는 소스마다 다음 순서로 토큰 하나를 고릅니다.
+
+1. `<SOURCE>_TOKEN_CACHE_KEY` 와 `BACKFILL_TOKEN_REDIS_URL`: 다른 곳이 관리하는 공유 토큰을 읽기만 합니다. 캐시 키를 설정하면 읽기에 실패해도 새로 발급하지 않습니다. Redis URL 없이 캐시 키만 설정하면 시작을 거부합니다(`<SOURCE>_ACCESS_TOKEN` 이 있으면 그 값을 씁니다).
+2. `<SOURCE>_ACCESS_TOKEN`: 이미 발급된 토큰을 씁니다.
+3. 둘 다 없으면 앱 키로 직접 발급합니다. `<SOURCE>` 는 `KIWOOM`, `NH`, `KB` 이고 앱 키 이름은 아래 표를 따릅니다.
+
+직접 발급한 토큰은 프로세스 메모리에만 두며 출력하거나 저장하지 않습니다. 한 번 발급해 다시 쓰고, 만료 1분 전이나 거절 응답(키움 8005, NH·KB HTTP 401) 뒤에 다시 발급합니다. 발급이 실패했거나 토큰이 거절되면 다음 발급은 직전 발급에서 1분이 지날 때까지 기다립니다. 발급 실패는 따로 표시되지 않고 해당 표본이 `status=error`, `end_reason=adapter_failed` 로 나옵니다.
+
+| 소스 | 앱 키 환경 변수 | 발급 | 차트 조회 | 새 발급이 기존 토큰을 무효화하는가 |
+|---|---|---|---|---|
+| `KIWOOM` | `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` (실계좌) | `api.kiwoom.com` `/oauth2/token` (au10001) | `api.kiwoom.com` `ka10080` | [unverified] |
+| `NH` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` | `api.nhplug.com:8443` `/oauth2/token` (NH 는 발급을 실서버에서만 제공) | `moapi.nhplug.com:8443` (모의) | [unverified] |
+| `KB` | `KB_APP_KEY`, `KB_APP_SECRET` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
+
+무효화 여부를 확인하지 못했으므로, 같은 앱 키를 쓰는 다른 프로세스가 있으면 그쪽 토큰을 공유하세요. auto_trader 의 키움 실계좌 읽기 전용 클라이언트는 `kiwoom:live-ro:oauth:<앱 키 지문>:access_token` 에 토큰을 캐시합니다. 그 클라이언트를 켠 호스트에서는 `KIWOOM_TOKEN_CACHE_KEY` 에 그 키를 지정하세요(`redis-cli --scan --pattern 'kiwoom:live-ro:oauth:*:access_token'` 은 키 이름만 출력합니다). NH 는 `fillwire serve` 의 모의 체결 웹소켓도 자기 프로세스에서 토큰을 발급합니다. KB 개발 가이드에는 만료 응답 코드가 없어 HTTP 401 만 처리합니다 [unverified].
+
+### probe 근거 (`--verified`)
+
+소스·거래소마다 probe 를 돌리고 출력 줄을 근거로 남깁니다. 확인하려는 가장 오래된 거래일을 `--days` 에 넣으세요.
+
+```sh
+minute-backfill probe --calendar "$CALENDAR" --sources KIWOOM --venues KRX --days 2026-01-02
+minute-backfill probe --calendar "$CALENDAR" --sources KB --venues KRX --kb-class kospi --days 2026-01-02
+minute-backfill probe --calendar "$CALENDAR" --sources NH --venues KRX,NXT --nh-minute-time-field "$NH_TIME_FIELD" --days 2026-01-02
+```
+
+출력 형식은 다음과 같습니다. **값은 형식을 보이기 위한 합성 예시이며 실제 조회 결과가 아닙니다.**
+
+```json
+{"source":"KIWOOM","market":"kr","venue":"KRX","symbol":"005930","day":"2026-01-02","status":"ok","oldest_date_returned":"2025-12-30","segments":{"KRX_REGULAR":381},"calls":1,"rows":381,"end_reason":"adapter_complete"}
+{"source":"KB","market":"kr","venue":"KRX","symbol":"005930","day":"2026-01-02","status":"ok","oldest_date_returned":"2026-01-02","segments":{"KRX_REGULAR":381},"calls":1,"rows":381,"end_reason":"adapter_complete"}
+{"source":"NH","market":"kr","venue":"KRX","symbol":"005930","day":"2026-01-02","status":"ok","oldest_date_returned":"2026-01-02","segments":{"KRX_REGULAR":381},"calls":1,"rows":381,"end_reason":"adapter_complete"}
+{"source":"NH","market":"kr","venue":"NXT","symbol":"005930","day":"2026-01-02","status":"ok","oldest_date_returned":"2026-01-02","segments":{"NXT_PRE":50,"NXT_OVERLAP":380,"NXT_POST":270},"calls":1,"rows":700,"end_reason":"adapter_complete"}
+```
+
+`status` 가 `ok` 이고 `rows` 와 `segments` 가 해당 거래일의 구간을 덮는지 확인한 뒤, 그 줄을 저장한 위치(hk 문서 키 등)를 근거 ID 로 씁니다.
+
+```sh
+--verified KIWOOM:KRX:2026-01-02=<근거-ID> --verified KB:KRX:2026-01-02=<근거-ID> \
+--verified NH:KRX:2026-01-02=<근거-ID> --verified NH:NXT:2026-01-02=<근거-ID>
+```
+
+### pi 에서 실행해 데스크톱 연구 DB 에 적재
+
+KIS·키움·NH 자격증명은 pi 에, 연구 DB 는 데스크톱 `127.0.0.1:35432` 에 있습니다. 데스크톱에서 그 포트를 pi 의 loopback 으로 전달하면 `RESEARCH_PG_DSN` 을 그대로 쓸 수 있습니다. 아래 명령은 비밀 값을 화면에 출력하지 않습니다. env 파일을 `cat` 하지 말고, 컨테이너를 `docker inspect` 하지 마세요(환경 변수가 보입니다).
+
+1. 빌드 호스트(저장소 체크아웃): 바이너리와 달력을 pi 에 복사합니다. `uname -m` 이 `aarch64` 가 아니면 `GOARCH` 를 바꾸세요.
+
+```sh
+ssh pi uname -m
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/minute-backfill-linux ./cmd/minute-backfill
+ssh pi 'mkdir -p -m 700 ~/minute-backfill'
+scp /tmp/minute-backfill-linux pi:minute-backfill/minute-backfill
+scp "$CALENDAR" pi:minute-backfill/calendar.json
+```
+
+2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 pi 의 0600 파일로 넘깁니다. `INFISICAL_ENV` 는 `/auto_trader` 시크릿이 있는 환경 이름입니다. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh pi 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
+
+```sh
+printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh pi 'umask 077; cat > ~/minute-backfill/db.env'
+infisical run --silent --env="$INFISICAL_ENV" --path=/auto_trader -- \
+  sh -c 'printf "KB_APP_KEY=%s\nKB_APP_SECRET=%s\n" "$KB_APP_KEY" "$KB_APP_SECRET"' \
+  | ssh pi 'umask 077; cat > ~/minute-backfill/kb.env'
+ssh pi 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
+```
+
+pi 의 Redis 포트나 암호가 다르면 `ssh -t pi nano minute-backfill/run.env` 로 고칩니다. `docker --env-file` 은 따옴표를 값에 포함합니다. 다음 명령은 따옴표로 시작하는 앱 키의 **개수**만 출력하며 `0` 이어야 합니다.
+
+```sh
+ssh -t pi "sudo grep -cE '^(KIS|KIWOOM|NHPLUG)_APP_(KEY|SECRET)=[\"'\'']' /srv/at/secrets/.env.api"
+```
+
+3. 데스크톱: 터널을 열고 적재가 끝날 때까지 유지합니다(tmux 등).
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:35432:127.0.0.1:35432 pi
+```
+
+4. pi: probe 는 DB 없이 실행됩니다. KIS 를 함께 조회하므로 XKRX 거래일 08:00–20:00 KST 밖에서 실행하세요. `--network host` 가 있어야 컨테이너의 `127.0.0.1` 이 pi 의 Redis 와 터널을 가리킵니다. 뒤의 `--env-file` 이 앞의 같은 이름을 덮어씁니다.
+
+```sh
+ssh -t pi 'cd ~/minute-backfill && sudo docker run --rm --network host --user "$(id -u):$(id -g)" \
+  --env-file /srv/at/secrets/.env.api --env-file run.env --env-file db.env --env-file kb.env \
+  --volume "$PWD:/work:ro" gcr.io/distroless/static-debian12:nonroot \
+  /work/minute-backfill probe --calendar /work/calendar.json --market kr --venues KRX --sources KIS,KIWOOM,KB --days 2026-01-02'
+```
+
+5. pi: 적재합니다. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
+
+```sh
+ssh -t pi 'cd ~/minute-backfill && sudo docker run -d --name minute-backfill --network host --user "$(id -u):$(id -g)" \
+  --env-file /srv/at/secrets/.env.api --env-file run.env --env-file db.env --env-file kb.env \
+  --volume "$PWD:/work:ro" gcr.io/distroless/static-debian12:nonroot \
+  /work/minute-backfill run --calendar /work/calendar.json --market kr --venues KRX,NXT \
+  --symbols 005930,000660 --from 2026-01-02 --to 2026-11-30 --nh-minute-time-field NH_TIME_FIELD \
+  --verified KIWOOM:KRX:2026-01-02=EVIDENCE_ID --verified KB:KRX:2026-01-02=EVIDENCE_ID \
+  --verified NH:KRX:2026-01-02=EVIDENCE_ID --verified NH:NXT:2026-01-02=EVIDENCE_ID'
+ssh -t pi 'sudo docker logs -f minute-backfill'
+```
+
+터널이 끊기면 저장에 실패하고 실행이 끝납니다. 터널을 다시 열고 컨테이너를 지운 뒤 같은 명령을 실행하면 `ok`·`empty` 작업은 건너뜁니다.
+
+6. 끝나면 컨테이너와 비밀 파일을 지웁니다.
+
+```sh
+ssh -t pi 'sudo docker rm minute-backfill; rm -f ~/minute-backfill/db.env ~/minute-backfill/kb.env ~/minute-backfill/run.env'
+```

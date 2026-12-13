@@ -72,9 +72,11 @@ guard and narrows one:
 
 No adapter issues a token. Each takes a read-only token source from its
 caller, the way `marketminute` takes the KIS token from Redis or gatewayd
-`/fetch`. Issuance stays with gatewayd, the repository's one token issuer:
-`internal/quote`'s contract test forbids OAuth issuance in any other
-production file. Running Kiwoom live or KB therefore needs gatewayd providers
+`/fetch`. Shared issuance stays with gatewayd: `internal/quote`'s contract
+test forbids OAuth issuance outside its file-scoped exceptions. One of them
+is `cmd/minute-backfill`, which issues in-memory Kiwoom and KB tokens for the
+research backfill when no managed token is configured (hk 8896; see the
+README). Running Kiwoom live or KB in a writer still needs gatewayd providers
 for them (follow-up); the KB provider reads `KB_APP_KEY` and
 `KB_APP_SECRET`.
 

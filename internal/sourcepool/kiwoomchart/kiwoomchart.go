@@ -14,8 +14,8 @@
 //     checked again on the built request immediately before it is sent.
 //   - Redirects are never followed: this host also serves orders.
 //   - No token issuance here. The access token comes from the caller's
-//     read-only TokenSource; issuing it belongs to gatewayd, the repository's
-//     one token issuer (internal/quote contract test).
+//     TokenSource; issuing it belongs to gatewayd or, for the research
+//     backfill, cmd/minute-backfill (internal/quote contract test).
 //   - No account number: no field, setting or environment name of this
 //     package carries one. A static test fails the build if one appears.
 //
