@@ -36,19 +36,20 @@ func readKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, n
 	if !kisRetainsDate(job.Day, observed) {
 		return History{End: "outside_retention", Err: errors.New("outside KIS dated retention")}
 	}
-	return walkKIS(ctx, client, cal, item, observed, item.From.Add(20*time.Hour), item.From.Add(8*time.Hour), nil)
+	return walkKIS(ctx, client, cal, item, observed, item.From.Add(20*time.Hour), item.From.Add(8*time.Hour), nil, nil)
 }
 
 // ReadKISWindow reads the closed KR slots of one source-pool item using the
 // same dated pages as minute-backfill. The walk looks behind the request
 // far enough to establish the cumulative-turnover state.
-func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, now time.Time, admit func(context.Context, bool) error) sourcepool.Result {
+func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, now func() time.Time, admit func(context.Context, bool) error) sourcepool.Result {
+	observed := now()
 	day := item.From.In(kst.Zone).Format(DateLayout)
-	if !kisRetainsDate(day, now) {
+	if !kisRetainsDate(day, observed) {
 		return sourcepool.Result{Incomplete: true, Local: true}
 	}
 	cursor := item.To.Add(-time.Minute)
-	latestClosed := now.Add(-70 * time.Second).Truncate(time.Minute)
+	latestClosed := observed.Add(-70 * time.Second).Truncate(time.Minute)
 	if cursor.After(latestClosed) {
 		cursor = latestClosed
 	}
@@ -56,7 +57,7 @@ func ReadKISWindow(ctx context.Context, client kisPages, cal *marketminute.Calen
 		return sourcepool.Result{Local: true}
 	}
 	var partialFrom time.Time
-	history := walkKIS(ctx, client, cal, item, now, cursor, item.From, admit)
+	history := walkKIS(ctx, client, cal, item, observed, cursor, item.From, admit, now)
 	if isBudgetRefusal(history.Err) && history.provenFrom.After(item.From) && history.provenFrom.Before(item.To) {
 		partialFrom = history.provenFrom
 	}
@@ -77,11 +78,15 @@ func isBudgetRefusal(err error) bool {
 	return errors.Is(err, sourcepool.ErrBudgetWait) || errors.Is(err, sourcepool.ErrCircuitOpen)
 }
 
-func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, observed, cursor, floor time.Time, admit func(context.Context, bool) error) History {
+func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, item sourcepool.Item, observed, cursor, floor time.Time, admit func(context.Context, bool) error, receiptClock func() time.Time) History {
 	target := marketminute.Target{Market: "kr", Symbol: item.Symbol, Venue: item.Venue}
 	day := item.From.In(kst.Zone).Format(DateLayout)
 	h := History{End: "page_limit"}
 	frames := make(map[time.Time]marketminute.FrameRow)
+	var receipts map[time.Time]time.Time
+	if receiptClock != nil {
+		receipts = make(map[time.Time]time.Time)
+	}
 
 	// Do not infer exhaustion from a short page. Stop at an explicit empty
 	// response, a preceding date, or the lower bound of the requested session.
@@ -96,6 +101,10 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 			admitted = refusal == nil
 			return refusal
 		})
+		var receivedAt time.Time
+		if receiptClock != nil && response.Err == nil {
+			receivedAt = receiptClock().UTC()
+		}
 		if refusal != nil {
 			h.Err, h.End = refusal, "request_blocked"
 			if admit == nil || h.Pages == 0 || !isBudgetRefusal(refusal) {
@@ -154,6 +163,12 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 				return h
 			}
 			frames[at] = row
+			if receipts != nil {
+				key := at.UTC()
+				if _, seen := receipts[key]; !seen {
+					receipts[key] = receivedAt
+				}
+			}
 		}
 		next := oldest.Add(-time.Minute)
 		if oldest.After(cursor) {
@@ -193,6 +208,7 @@ func walkKIS(ctx context.Context, client kisPages, cal *marketminute.Calendar, i
 	}
 	h.Bars = result.Bars
 	for i := range h.Bars {
+		h.Bars[i].ReceivedAt = receipts[h.Bars[i].TimeUTC]
 		// A difference across a missing minute could include that minute's
 		// trades. The first-minute proof in BarsFromFrame still applies.
 		if i > 0 && h.Bars[i].TimeUTC.Sub(h.Bars[i-1].TimeUTC) != time.Minute {

@@ -178,9 +178,8 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 	if err != nil {
 		return chartapi.Fetched{AsOf: asOf}, err
 	}
-	// The page(s) were received before this instant, so it is a valid (late)
-	// bound for the receipt time of every bar of the read.
-	receivedAt := f.now()
+	// Keep the existing fallback for readers that do not supply page receipts.
+	readFinishedAt := f.now()
 	out := chartapi.Fetched{AsOf: asOf, Covered: covered(r, slots, items, read.Unserved)}
 	for _, item := range items {
 		if from, ok := read.PartialFrom[item.Key()]; ok {
@@ -193,6 +192,10 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 		}
 		if !f.Schedule.expected(bar.TimeUTC) || !r.Contains(bar.TimeUTC) {
 			continue
+		}
+		receivedAt := bar.ReceivedAt.UTC()
+		if receivedAt.IsZero() {
+			receivedAt = readFinishedAt
 		}
 		out.Bars = append(out.Bars, chartapi.Bar{
 			Time:            bar.TimeUTC.UTC(),

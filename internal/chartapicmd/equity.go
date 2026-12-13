@@ -107,7 +107,7 @@ type equityKIS struct {
 
 func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
 	if item.Pool.Market() == "kr" {
-		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock(), func(ctx context.Context, continuation bool) error {
+		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock, func(ctx context.Context, continuation bool) error {
 			if continuation {
 				return s.continuation(ctx)
 			}
