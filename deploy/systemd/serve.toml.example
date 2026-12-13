@@ -65,3 +65,7 @@ directory = "/data/toss-shadow"
 [upbit_fills]
 enabled = false
 directory = "/data/upbit-fills-shadow"
+
+[binance_fills]
+enabled = false
+directory = "/data/binance-fills"

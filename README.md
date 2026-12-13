@@ -57,6 +57,7 @@ pi 배포 사본과 전환 순서는 [serve 전환 런북](docs/serve-cutover.md
 | `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. 부가 기능으로 KRX 분봉(`minute_bars`, [docs/kr-minute-writer.md](docs/kr-minute-writer.md))과 동시호가 예상체결(`auction`, `research.kr_auction_observations`, [docs/kr-auction-writer.md](docs/kr-auction-writer.md))을 기록합니다(기본 꺼짐). |
 | `[upbit]` | Upbit 공개 호가·체결 웹소켓 기록. |
 | `[toss_ws]` | Toss `personal:order` 그림자 기록. |
+| `[binance_fills]` | Binance 실계정 현물·USD-M 체결을 AT에 전송. [pi 실행 및 spool](docs/serve-cutover.md#binance-실계정-체결-수집). |
 | `[upbit_fills]` | Upbit 개인 체결 그림자 기록. |
 | `[alpaca]` | Alpaca paper 체결 및 IEX 시세 기록. |
 | `[binance_demo]` | Binance Spot Demo 시장·사용자 스트림 기록. |

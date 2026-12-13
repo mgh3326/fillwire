@@ -325,3 +325,39 @@ Toss 원장 대사는 단일 실행자를 유지합니다. 운영 설정과 Redi
 `kis-mock-edge`와 `edge-canary`는 기존 모의 주문 경로와 인계 기간에 필요하므로
 보존합니다. KIS 이력 후보가 한 건이어도 주문 소유권을 확정할 수 없으므로 UNKNOWN을
 유지합니다. canary의 HTTP 단계 제한은 응답 본문 수신까지 적용됩니다.
+
+## Binance 실계정 체결 수집
+
+`binance-fills`는 기본값이 꺼져 있습니다. pi의 serve 설정에 아래 표를 추가하고,
+서비스에 다음 환경 변수를 주입합니다.
+
+```toml
+[binance_fills]
+enabled = true
+directory = "/data/binance-fills"
+```
+
+| 환경 변수 | 용도 |
+| --- | --- |
+| `BINANCE_FILLS_API_KEY` | 현물과 USD-M에 공통으로 사용하는 읽기 전용 HMAC API 키 |
+| `BINANCE_FILLS_API_SECRET` | HMAC 서명용 비밀 키 |
+| `BINANCE_FILLS_ACCOUNT_ALIAS` | AT P4가 쓰는 USD-M USDT 잔액 행의 `accountAlias` 원문. 두 상품에 같은 SHA-256 지문을 사용합니다. |
+| `BINANCE_FILLS_AT_ORIGIN` | AT ingest의 HTTP(S) origin |
+| `BINANCE_FILLS_INGEST_TOKEN` | `X-Binance-Fills-Ingest-Token` 헤더에 쓰는 토큰 |
+
+pi에서는 환경과 볼륨을 제공하는 기존 serve 실행 구성에서
+`fillwire serve -config /etc/fillwire/serve.toml`을 실행합니다.
+
+현물은 [서명 구독 `userDataStream.subscribe.signature`](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/ws-api/user-data-stream)를 사용합니다.
+USD-M은 [`POST`/`PUT /fapi/v1/listenKey`](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/user-data-streams)와 [비공개 스트림](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/user-data-streams)을 사용합니다.
+
+계정 지문별 디렉터리의 `fills.jsonl`은 추가 전용입니다. 수집기는 최대 200건씩
+AT에 보내고 `inserted`와 `unchanged`를 확인합니다. 전송 오류가 나면 최대 30초
+간격으로 재시도하며, 재시작 후에도 `cursor`에서 이어서 전송합니다. `rejected` 건은
+spool에 남고 `gaps.jsonl`에 해당 체결 시각이 기록됩니다. 디렉터리는 영속 볼륨에
+두고 사용량을 확인합니다.
+
+`gaps.jsonl`의 UTC `from`과 `to`는 재접속, 전송 장애, spool 손상 또는
+거부된 체결을 대조할 때 쓰는 범위입니다. `product`가 없으면 두 상품을 확인합니다.
+AT REST collector(hk 8924)가 누락의 최종 보정 경로입니다. gap 파일은 보정
+범위를 확인하는 기록이며, fillwire가 AT의 REST 실행을 시작하지 않습니다.
