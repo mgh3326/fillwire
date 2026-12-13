@@ -246,7 +246,8 @@ func (p *PG) coverage(ctx context.Context, q queryer, market string, r chartapi.
 type DBWriter struct {
 	PG *PG
 	// Calendar labels KR minutes with their session segment; KR minute writes
-	// are refused without it. US minute writes (us.go) read it the same way.
+	// are refused without it.
+	// US minute writes (us.go) read it the same way.
 	Calendar *marketminute.Calendar
 	// Now is the writer clock for receipt checks and batch ids; nil is time.Now.
 	Now func() time.Time
