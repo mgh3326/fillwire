@@ -33,28 +33,21 @@ func (e *Equivalence) Run(ctx context.Context, pool Pool, items []Item) (Report,
 	if (e.Reference == nil && len(e.References) == 0) || e.Candidate == nil || e.Limiter == nil {
 		return Report{}, fmt.Errorf("%w: equivalence run needs both sources and a limiter", ErrConfig)
 	}
-	if !Serves(e.Candidate, pool) {
-		return Report{}, fmt.Errorf("%w: both sources must serve pool %s", ErrConfig, pool)
-	}
 	references := e.References
 	if len(references) == 0 {
 		references = []Source{e.Reference}
 	} else if e.Reference != nil {
 		return Report{}, fmt.Errorf("%w: specify either Reference or References", ErrConfig)
 	}
-	names := make(map[string]bool, len(references))
-	for _, ref := range references {
-		if ref == nil || ref.Host() != HostLive || !Serves(ref, pool) {
-			return Report{}, fmt.Errorf("%w: references must be live sources serving pool %s", ErrConfig, pool)
+	if len(references) == 1 {
+		if ref := references[0]; ref == nil || ref.Name() != ReferenceSource || ref.Host() != HostLive {
+			return Report{}, fmt.Errorf("%w: the reference must be %s on its live host", ErrConfig, ReferenceSource)
 		}
-		name := ref.Name()
-		if name == "" || (len(references) > 1 && name == e.Candidate.Name()) || names[name] {
-			return Report{}, fmt.Errorf("%w: duplicate or invalid reference %q", ErrConfig, name)
+		if !Serves(e.Candidate, pool) || !Serves(references[0], pool) {
+			return Report{}, fmt.Errorf("%w: both sources must serve pool %s", ErrConfig, pool)
 		}
-		names[name] = true
-	}
-	if !names[ReferenceSource] {
-		return Report{}, fmt.Errorf("%w: the reference set must include %s on its live host", ErrConfig, ReferenceSource)
+	} else if err := validateReferences(references, e.Candidate, pool); err != nil {
+		return Report{}, err
 	}
 	slow, wait, sleep := e.SlowAfter, e.MaxWait, e.Sleep
 	if slow <= 0 {
@@ -85,6 +78,27 @@ func (e *Equivalence) Run(ctx context.Context, pool Pool, items []Item) (Report,
 	}
 	report.GeneratedAt = now().UTC()
 	return report, nil
+}
+
+func validateReferences(references []Source, candidate Source, pool Pool) error {
+	if !Serves(candidate, pool) {
+		return fmt.Errorf("%w: candidate must serve pool %s", ErrConfig, pool)
+	}
+	names := make(map[string]bool, len(references))
+	for _, ref := range references {
+		if ref == nil || ref.Host() != HostLive || !Serves(ref, pool) {
+			return fmt.Errorf("%w: references must be live sources serving pool %s", ErrConfig, pool)
+		}
+		name := ref.Name()
+		if name == "" || name == candidate.Name() || names[name] {
+			return fmt.Errorf("%w: duplicate or invalid reference %q", ErrConfig, name)
+		}
+		names[name] = true
+	}
+	if !names[ReferenceSource] {
+		return fmt.Errorf("%w: the reference set must include %s on its live host", ErrConfig, ReferenceSource)
+	}
+	return nil
 }
 
 type equivalenceFetch func(Source, Item) ([]marketminute.Bar, string, error)

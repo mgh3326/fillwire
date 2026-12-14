@@ -43,7 +43,9 @@ func TestEquivalenceReferenceMajority(t *testing.T) {
 							result.Bars[i].Close += ".0"
 						}
 					}
-					result.Bars = result.Bars[max(missing, tc.allMissing):]
+					if source != SourceNH {
+						result.Bars = result.Bars[max(missing, tc.allMissing):]
+					}
 					if failed {
 						// Include partial data to ensure it cannot cast a vote.
 						result.Partial = true
