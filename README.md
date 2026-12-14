@@ -54,7 +54,7 @@ pi 배포 사본과 전환 순서는 [serve 전환 런북](docs/serve-cutover.md
 | `[kis_fills]` | KIS 체결 기록과 ingest. `[kis]`, `[redis]`, `[stream]`, `[ingest]`, `[channel]`, `[retry]`를 사용합니다. |
 | `[kis_quotes]` 또는 `[books]` | KIS 승격 종목 체결·호가 또는 고정 종목 호가. `[recording]`을 활성화하면 고정 종목 KIS 호가도 JSONL로 기록합니다. `fillwire bookrec`는 표준 입력 기록과 파일 재생을 제공합니다. |
 | `[kis_futures]` | KIS 지수선물 웹소켓 분봉. live 세션에서만 동작합니다. |
-| `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. 부가 기능으로 KRX 분봉(`minute_bars`, [docs/kr-minute-writer.md](docs/kr-minute-writer.md))과 동시호가 예상체결(`auction`, `research.kr_auction_observations`, [docs/kr-auction-writer.md](docs/kr-auction-writer.md))을 기록합니다(기본 꺼짐). |
+| `[kis_book_tape]` | KIS 국내·해외 호가(`H0STASP0`/`HDFSASP0`)·체결(`H0STCNT0`/`HDFSCNT0`)의 UTC 일별 JSONL 기록. 기존 KIS 웹소켓 세션을 공유하며 `registration_limit`이 세션 공유 구독 예산이 됩니다. `docs/kis-book-tape.md`를 보세요. 부가 기능으로 KRX 분봉(`minute_bars`, [docs/kr-minute-writer.md](docs/kr-minute-writer.md))과 동시호가 예상체결(`auction`, `public.kr_auction_observations`, [docs/kr-auction-writer.md](docs/kr-auction-writer.md))을 기록합니다(기본 꺼짐). |
 | `[upbit]` | Upbit 공개 호가·체결 웹소켓 기록. |
 | `[toss_ws]` | Toss `personal:order` 그림자 기록. |
 | `[binance_fills]` | Binance 실계정 현물·USD-M 체결을 AT에 전송. [pi 실행 및 spool](docs/serve-cutover.md#binance-실계정-체결-수집). |
@@ -896,7 +896,7 @@ max_len = 100000   # XADD MAXLEN ~ N
 ```
 
 `ingest` 는 `false` 만 허용합니다. auto_trader 의 research 분봉 ingest(hk 6343)는 `kr`·`us`
-만 받아 `research.kr_futures_candles_1m` 에 쓸 수 없습니다. 선물 ingest(hk 6430)가 머지된 뒤
+만 받아 `public.kr_futures_candles_1m` 에 쓸 수 없습니다. 선물 ingest(hk 6430)가 머지된 뒤
 후속 PR 에서 POST 를 추가합니다.
 
 Redis Stream 키는 `minute:kis:futures:<symbol>`(예: `minute:kis:futures:F200.2612`)이며 JSONL

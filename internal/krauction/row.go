@@ -42,7 +42,7 @@ const (
 	ReasonInvalidProviderDate  = "invalid_provider_date"
 )
 
-// Columns is research.kr_auction_observations in table order (auto_trader
+// Columns is public.kr_auction_observations in table order (auto_trader
 // alembic 20261130_hk7543_auction_obs). The contract test holds it to the
 // schema snapshot.
 var Columns = []string{

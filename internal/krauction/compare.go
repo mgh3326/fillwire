@@ -92,7 +92,7 @@ func RunCompare(args []string, stdout, stderr io.Writer) int {
 	from := flags.String("from", "", "first session date (YYYY-MM-DD)")
 	to := flags.String("to", "", "last session date (default -from)")
 	shadow := flags.String("shadow", "", "auction shadow JSONL file")
-	useDB := flags.Bool("db", false, "read research.kr_auction_observations")
+	useDB := flags.Bool("db", false, "read public.kr_auction_observations")
 	dsnEnv := flags.String("dsn-env", "", "environment variable holding the DSN (with -db)")
 	role := flags.String("role", krcandles.DefaultRole, "role every connection runs as (with -db)")
 	calendarPath := flags.String("calendar", "", "exchange calendar JSON (market-tap format) for the dated auction windows; without it the fixed 09:00/15:30 bounds are used")
@@ -225,7 +225,7 @@ const selectSQL = `SELECT symbol, session_date::text, phase, venue, source, tr_i
        expected_price::text, expected_qty::text, expected_change_pct::text,
        best_bid_price::text, best_bid_qty::text, best_ask_price::text, best_ask_qty::text,
        batch_id, field_reasons::text
-FROM research.kr_auction_observations
+FROM public.kr_auction_observations
 WHERE session_date BETWEEN $1::date AND $2::date
 ORDER BY first_received_at, symbol, venue, tr_id, frame_sha256`
 

@@ -15,7 +15,7 @@ const (
 )
 
 // Bar is one closed 1-minute bar: the columns of
-// research.kr_futures_candles_1m that a collector owns, the receive clock and
+// public.kr_futures_candles_1m that a collector owns, the receive clock and
 // the continuity flag.
 type Bar struct {
 	TimeUTC        time.Time // bar start

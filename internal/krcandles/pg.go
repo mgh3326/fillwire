@@ -43,7 +43,7 @@ WHERE kr_candles_1m.batch_id IS NULL
 // revisionSQL is auto_trader _KR_AUCTION_REVISION: a revision is added only
 // while the stored first receipt predates the observation and does not come
 // from a backfill or promotion batch, and only once per key.
-const revisionSQL = `INSERT INTO research.kr_auction_minute_revisions
+const revisionSQL = `INSERT INTO public.kr_auction_minute_revisions
     (time_utc, symbol, venue, open, high, low, close, volume, value, revised_at)
 SELECT time, symbol, venue,
        $4::numeric, $5::numeric, $6::numeric, $7::numeric, $8::numeric, $9::numeric,

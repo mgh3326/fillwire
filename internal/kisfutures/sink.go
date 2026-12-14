@@ -52,7 +52,7 @@ type redisSink struct {
 
 // NewRedisSink appends bars to per-symbol streams with MAXLEN ~. A symbol's
 // minute is appended once: the first write wins, as in the insert-only
-// research table. It takes ownership of client and closes it. An unknown
+// public.kr_futures_candles_1m table. It takes ownership of client and closes it. An unknown
 // session_date has no field.
 func NewRedisSink(client redis.UniversalClient, maxLen int64) (Sink, error) {
 	if client == nil || maxLen <= 0 {

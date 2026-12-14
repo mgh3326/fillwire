@@ -14,7 +14,7 @@
 //   - one transaction per symbol x venue read;
 //   - a KRX bar of the opening (08:59-09:00 KST) or closing (15:19-15:30 KST)
 //     auction that was already stored is offered to
-//     research.kr_auction_minute_revisions while the read was observed in
+//     public.kr_auction_minute_revisions while the read was observed in
 //     09:05-09:30 or 15:35-16:00 KST of the same trading day (hk 6757).
 //
 // Bars come from internal/marketminute (closed-bar and accumulated-value

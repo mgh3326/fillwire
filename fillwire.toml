@@ -220,7 +220,7 @@ buffer = 1024
 # minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 # minute_bars_dsn_env = "AT_MARKETDATA_WRITER_DSN"         # write 만
 # minute_bars_role = "at_marketdata_writer"
-# hk 7544: 동시호가 예상체결(H0STANC0/H0NXANC0)을 research.kr_auction_observations 에 기록(기본 off). docs/kr-auction-writer.md
+# hk 7544: 동시호가 예상체결(H0STANC0/H0NXANC0)을 public.kr_auction_observations 에 기록(기본 off). docs/kr-auction-writer.md
 # auction = "off"                            # off/dry/shadow/write
 # auction_calendar = "/etc/fillwire/market-tap-calendar.json"
 # auction_registrations = 10                 # 창 하나가 공유 예산에 요청할 최대 구독 수 (1..40)

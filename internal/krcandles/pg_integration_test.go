@@ -41,7 +41,7 @@ func TestPostgresStatements(t *testing.T) {
 	if _, err := pool.Exec(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Exec(context.WithoutCancel(ctx), "DROP TABLE research.kr_auction_minute_revisions, public.kr_candles_1m")
+	defer pool.Exec(context.WithoutCancel(ctx), "DROP TABLE public.kr_auction_minute_revisions, public.kr_candles_1m")
 
 	observed := kstAt(t, "2026-11-30 15:40:00")
 	w, _ := NewPGWriter(&Pool{pool: pool}, calendar(t), clockAt(observed.Add(-10*time.Minute)))
@@ -66,7 +66,7 @@ func TestPostgresStatements(t *testing.T) {
 	if close != "100.5" || volume != "5" || batch != "fillwire-minutes-kr-it" {
 		t.Fatalf("first receipt changed: %s %s %s", close, volume, batch)
 	}
-	if err := pool.QueryRow(ctx, "SELECT volume::text FROM research.kr_auction_minute_revisions WHERE symbol='005930'").Scan(&volume); err != nil || volume != "9" {
+	if err := pool.QueryRow(ctx, "SELECT volume::text FROM public.kr_auction_minute_revisions WHERE symbol='005930'").Scan(&volume); err != nil || volume != "9" {
 		t.Fatalf("revision row %q %v", volume, err)
 	}
 	var nulls int

@@ -14,7 +14,7 @@ import (
 // 68b7ca593. testdata/python_rules.golden.json holds the cases of its tests.
 
 // Roll states of a contract on a trading date, auto_trader's vocabulary and the
-// CHECK vocabulary of research.kr_futures_candles_1m.
+// CHECK vocabulary of public.kr_futures_candles_1m.
 const (
 	RollFront    = "front"
 	RollNext     = "next"

@@ -1,6 +1,6 @@
 # KIS 실시간 예상체결 기록기 (hk 7544)
 
-KRX 개장·마감 동시호가 동안 KIS 실시간 예상체결을 `research.kr_auction_observations` 에 기록합니다.
+KRX 개장·마감 동시호가 동안 KIS 실시간 예상체결을 `public.kr_auction_observations` 에 기록합니다.
 표·저장 규칙은 auto_trader hk 7543(PR #2826, 72c1072)이 정했습니다:
 `docs/agent-contracts/market-data-and-screener-contracts.md` 의 "KIS 실시간 예상체결 관측 (hk 7543)" 절,
 열·키 정본은 [contracts/market-data/v1/tables.json](../contracts/market-data/v1/tables.json) 입니다.

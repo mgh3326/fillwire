@@ -1,6 +1,6 @@
 // Package krauction records KIS realtime expected executions (국내주식
 // 실시간예상체결) during the KRX auctions into
-// research.kr_auction_observations (hk 7544), the table auto_trader hk 7543
+// public.kr_auction_observations (hk 7544), the table auto_trader hk 7543
 // created and documents in docs/agent-contracts/
 // market-data-and-screener-contracts.md "KIS 실시간 예상체결 관측 (hk 7543)".
 //

@@ -35,9 +35,10 @@ when the file is omitted in dry mode, skip investor collection with a reason.
   provider time and keeps the first receipt time. Amounts remain decimal
   strings in dry output and exact PostgreSQL numerics in the writer.
 
-Write mode requires the hk 7826 `research.toss_*` tables and a DSN in
+Write mode requires the seven `public.toss_*` tables (hk 7826, moved from
+`research` by auto_trader hk 8716) and a DSN in
 `FILLWIRE_MARKETDATA_DSN` by default. The login must belong to
-`at_marketdata_writer`; startup verifies `research` schema USAGE, INSERT-only
+`at_marketdata_writer`; startup verifies `public` schema USAGE, INSERT-only
 access on all seven tables, identity `id` reads, and the latest-ranking column
 reads. `-calendar` is required in write mode, and `-dsn-env` can select a
 different environment variable.
