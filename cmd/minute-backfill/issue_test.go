@@ -198,6 +198,21 @@ func TestProbeRejectsMissingKBHeaderEnvBeforeNetwork(t *testing.T) {
 	}
 }
 
+func TestProbeNamesMissingKBTokenConfigurationBeforeNetwork(t *testing.T) {
+	selfIssueEnv(t)
+	t.Setenv("KB_APP_KEY", "")
+	t.Setenv("KB_APP_SECRET", "")
+	b := fakeBrokers(t, healthy)
+	_, stderr, err := probeAll(t, "2026-11-30")
+	if err == nil || !strings.Contains(err.Error()+stderr, "stage=token_configuration") || !strings.Contains(err.Error()+stderr, "error_class=token_source_unavailable") || !strings.Contains(err.Error()+stderr, "KB_APP_KEY") || !strings.Contains(err.Error()+stderr, "KB_APP_SECRET") {
+		t.Fatalf("missing token configuration error = %v, stderr=%q", err, stderr)
+	}
+	assertNoSecret(t, "missing KB token config", stderr, err.Error())
+	if len(b.sent) != 0 {
+		t.Fatalf("network requests = %d, want none", len(b.sent))
+	}
+}
+
 func probeAll(t *testing.T, days string, extra ...string) (string, string, error) {
 	t.Helper()
 	calendar := filepath.Join(t.TempDir(), "calendar.json")

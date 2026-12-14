@@ -248,6 +248,9 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 	if openToken == nil {
 		redis, err := charttokens.RedisFromEnv(getenv)
 		if err != nil {
+			if o.source == sourcepool.SourceKB {
+				return fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=invalid_token_cache_configuration: %w", err)
+			}
 			return err
 		}
 		openToken = func(name string) (charttokens.Source, error) {
@@ -274,6 +277,9 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 	}
 	candToken, err := openToken(o.source)
 	if err != nil {
+		if o.source == sourcepool.SourceKB {
+			return fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=token_source_unavailable: %w", err)
+		}
 		return err
 	}
 	cand, err := candidate(candToken)

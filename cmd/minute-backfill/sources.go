@@ -126,6 +126,9 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 	}
 	redis, err := charttokens.RedisFromEnv(os.Getenv)
 	if err != nil {
+		if slices.Contains(names, sourcepool.SourceKB) {
+			return nil, fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=invalid_token_cache_configuration: %w", err)
+		}
 		return nil, err
 	}
 	var sources []minutebackfill.Source
@@ -146,6 +149,9 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 		}
 		token, err := charttokens.Open(name, redis, now, os.Getenv)
 		if err != nil {
+			if name == sourcepool.SourceKB {
+				return nil, fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=token_source_unavailable: %w", err)
+			}
 			return nil, err
 		}
 		var source minutebackfill.Source
