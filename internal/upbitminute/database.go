@@ -90,6 +90,14 @@ INSERT INTO public.crypto_candles_1m (
 )
 ON CONFLICT (instrument_id, time) DO NOTHING`
 
+// A row says every minute start in [covered_from, covered_until) was searched
+// and each traded minute in it is stored.
+const insertCoverageSQL = `
+INSERT INTO public.upbit_minute_collection_coverage (
+  market, covered_from, covered_until, completed_at
+) VALUES ($1, $2, $3, clock_timestamp())
+ON CONFLICT (market, covered_from, covered_until) DO NOTHING`
+
 func checkWriterRole(ctx context.Context, db *sql.DB) error {
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
@@ -106,33 +114,80 @@ func checkWriterRole(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func postgresSink(db *sql.DB, logger *slog.Logger) candleSink {
+// postgresSink commits a market's candles and their coverage spans in one
+// transaction.
+func postgresSink(db *sql.DB, logger *slog.Logger) marketSink {
 	ids := make(map[string]int64)
-	return func(ctx context.Context, b Bar) error {
-		ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	return func(ctx context.Context, market string, bars []Bar, covered []minuteWindow) (int, error) {
+		// The deadline covers the whole transaction, including its commit.
+		ctx, stop := context.WithTimeout(ctx, 5*time.Second+time.Duration(len(bars))*20*time.Millisecond)
 		defer stop()
-		id, ok := ids[b.Market]
+		// Look up before the transaction: the pool has a single connection.
+		id, ok := ids[market]
 		if !ok {
-			err := db.QueryRowContext(ctx, instrumentSQL, b.Market).Scan(&id)
+			err := db.QueryRowContext(ctx, instrumentSQL, market).Scan(&id)
 			if errors.Is(err, sql.ErrNoRows) {
-				logger.Warn("skipping Upbit candle with no registered instrument", "market", b.Market, "minute", b.Time)
-				return nil
+				for _, b := range bars {
+					logger.Warn("skipping Upbit candle with no registered instrument", "market", b.Market, "minute", b.Time)
+				}
+				// The candles are not stored, so their spans are dropped too.
+				return len(bars), nil
 			}
 			if err != nil {
-				return dbError("resolve Upbit instrument", err)
+				return 0, dbError("resolve Upbit instrument", err)
 			}
-			ids[b.Market] = id
+			ids[market] = id
 		}
-		if _, err := db.ExecContext(ctx, insertCandleSQL, id, b.Time, b.Open, b.High, b.Low,
-			b.Close, b.BaseVolume, b.QuoteVolume, b.Source, b.ReceivedAt); err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
-				delete(ids, b.Market)
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, dbError("start Upbit candle write", err)
+		}
+		defer tx.Rollback()
+		for _, b := range bars {
+			if _, err := tx.ExecContext(ctx, insertCandleSQL, id, b.Time, b.Open, b.High, b.Low,
+				b.Close, b.BaseVolume, b.QuoteVolume, b.Source, b.ReceivedAt); err != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+					delete(ids, market)
+				}
+				return 0, dbError("insert closed Upbit candle", err)
 			}
-			return dbError("insert closed Upbit candle", err)
 		}
+		if len(covered) > 0 {
+			if err := insertCoverage(ctx, tx, logger, market, covered); err != nil {
+				return 0, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, dbError("commit Upbit candles", err)
+		}
+		return len(bars), nil
+	}
+}
+
+// insertCoverage adds the spans to tx. A missing grant drops them and leaves the
+// transaction's candles committable; any other failure fails the transaction.
+func insertCoverage(ctx context.Context, tx *sql.Tx, logger *slog.Logger, market string, covered []minuteWindow) error {
+	// A failed statement aborts a PostgreSQL transaction up to the savepoint.
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT coverage"); err != nil {
+		return dbError("prepare Upbit coverage write", err)
+	}
+	for _, span := range covered {
+		_, err := tx.ExecContext(ctx, insertCoverageSQL, market, span.from, span.until)
+		if err == nil {
+			continue
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			return dbError("insert Upbit minute coverage", err)
+		}
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT coverage"); err != nil {
+			return dbError("discard refused Upbit coverage", err)
+		}
+		logger.Warn("Upbit minute coverage not recorded: permission denied", "market", market, "from", covered[0].from, "spans", len(covered))
 		return nil
 	}
+	return nil
 }
 
 func dbError(op string, err error) error {
