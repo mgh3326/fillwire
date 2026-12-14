@@ -30,6 +30,8 @@ pools in one item, and every item names its pool and venue.
 | `nxt` | kr | `NTX` |
 | `us_regular` | us | `NASD`, `NYSE`, `AMEX` |
 | `us_day` | us | `BAQ`, `BAY`, `BAA` (KIS day-market codes) |
+| `us_pre` | us | `NASD`, `NYSE`, `AMEX` (premarket minutes, US_PRE; only KIS declares it) |
+| `us_post` | us | `NASD`, `NYSE`, `AMEX` (aftermarket minutes, US_POST; only KIS declares it) |
 
 ## Sources
 
@@ -42,7 +44,7 @@ never reaches the transport.
 
 | Source | Package | Host | Pools | Read | Label | Default budget |
 |---|---|---|---|---|---|---|
-| KIS (reference) | `kissource` | live only (derived from the reader's host) | all four | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
+| KIS (reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular` | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
 | KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560) | taken as start, **unverified** | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (**mock**) | `krx_regular`, `nxt` | `POST /krstock/quote/v1/period`, `gubun=5` | taken as start, **unverified** | 1/s |
@@ -218,7 +220,7 @@ file is the evidence an operator reviews before writing `passed`.
   source that served it, and stamps every bar's `source` with that source;
 - drops bars outside the pool's session segments (`krx_regular`:
   KRX_REGULAR; `nxt`: NXT_PRE/OVERLAP/POST; `us_regular`: US_REGULAR;
-  `us_day`: US_DAY), so extended hours of a regular-session venue never land
+  `us_day`: US_DAY; `us_pre`: US_PRE; `us_post`: US_POST), so extended hours of a regular-session venue never land
   in a regular pool;
 - records a caller cancellation as nothing: the held slot is released (a
   reserved half-open probe is freed with `ratebudget.Limiter.Release`) and

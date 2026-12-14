@@ -67,7 +67,7 @@ func parseQuery(r *http.Request) (Query, error) {
 	values := r.URL.Query()
 	for name := range values {
 		switch name {
-		case "market", "venue", "symbol", "interval", "from", "to":
+		case "market", "venue", "symbol", "interval", "session", "from", "to":
 		default:
 			return Query{}, errors.New("unknown parameter " + name)
 		}
@@ -77,6 +77,7 @@ func parseQuery(r *http.Request) (Query, error) {
 		Venue:    values.Get("venue"),
 		Symbol:   values.Get("symbol"),
 		Interval: Interval(values.Get("interval")),
+		Session:  values.Get("session"),
 	}
 	if q.Market == "" || q.Venue == "" || q.Symbol == "" || q.Interval == "" || values.Get("from") == "" {
 		return Query{}, errors.New("market, venue, symbol, interval and from are required")
@@ -122,6 +123,7 @@ type wireResponse struct {
 	Venue     string    `json:"venue"`
 	Symbol    string    `json:"symbol"`
 	Interval  Interval  `json:"interval"`
+	Session   string    `json:"session,omitempty"`
 	From      string    `json:"from"`
 	To        string    `json:"to"`
 	AsOf      string    `json:"as_of"`
@@ -145,6 +147,7 @@ func encodeResponse(r *Response) wireResponse {
 		Venue:     r.Series.Venue,
 		Symbol:    r.Series.Symbol,
 		Interval:  r.Series.Interval,
+		Session:   r.Series.Session,
 		From:      stamp(r.From),
 		To:        stamp(r.To),
 		AsOf:      stamp(r.AsOf),

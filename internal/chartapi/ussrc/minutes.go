@@ -77,7 +77,7 @@ func (c *collector) Write(_ context.Context, bar marketminute.Bar) error {
 
 // Fetch implements chartapi.Fetcher.
 func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range) (chartapi.Fetched, error) {
-	pool, ok := PoolOf(s.Venue)
+	pool, ok := PoolOf(s.Venue, s.Session)
 	if s.Market != Market || s.Interval != chartapi.Interval1m || !ok {
 		return chartapi.Fetched{}, fmt.Errorf("%w: %s", ErrSeries, s.Key())
 	}
@@ -85,7 +85,7 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 		return chartapi.Fetched{}, fmt.Errorf("%w: the US minute fetcher needs a calendar", sourcepool.ErrConfig)
 	}
 	fetched := chartapi.Fetched{AsOf: m.now()}
-	schedule := MinuteSchedule{Calendar: m.Calendar, Day: pool == sourcepool.PoolUSDay}
+	schedule := MinuteSchedule{Calendar: m.Calendar, Day: pool == sourcepool.PoolUSDay, Session: s.Session}
 	var items []sourcepool.Item
 	for _, window := range schedule.Windows(r.From, r.Until) {
 		from, to := ceilMinute(laterOf(window[0], r.From)), earlierOf(window[1], r.Until)

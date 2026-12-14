@@ -52,7 +52,7 @@ func TestFetchKeepsKISRowsInsideTheWindowAndMarksLocalFailures(t *testing.T) {
 	if result := source.Fetch(context.Background(), item); !result.Local {
 		t.Fatalf("a missing token must be a local failure: %+v", result)
 	}
-	if source.Host() != sourcepool.HostLive || len(source.Pools()) != 4 {
+	if source.Host() != sourcepool.HostLive || len(source.Pools()) != 6 {
 		t.Fatal("KIS must be the live reference for every pool")
 	}
 }

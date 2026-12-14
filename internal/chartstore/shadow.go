@@ -27,6 +27,7 @@ type ShadowRow struct {
 	Venue           string   `json:"venue"`
 	Symbol          string   `json:"symbol"`
 	Interval        string   `json:"interval"`
+	Session         string   `json:"session,omitempty"`
 	Time            string   `json:"time"`
 	Open            string   `json:"open"`
 	High            string   `json:"high"`
@@ -81,7 +82,7 @@ func (w *ShadowWriter) Write(_ context.Context, s chartapi.Series, bars []charta
 			received = w.now()
 		}
 		row := ShadowRow{
-			Market: s.Market, Venue: s.Venue, Symbol: s.Symbol, Interval: string(s.Interval),
+			Market: s.Market, Venue: s.Venue, Symbol: s.Symbol, Interval: string(s.Interval), Session: s.Session,
 			Time: b.Time.UTC().Format(time.RFC3339),
 			Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume,
 			Source:          b.Source,
@@ -112,6 +113,7 @@ type attemptLine struct {
 	Venue      string   `json:"venue"`
 	Symbol     string   `json:"symbol"`
 	Interval   string   `json:"interval"`
+	Session    string   `json:"session,omitempty"`
 	Slots      []string `json:"slots"`
 	RecordedAt string   `json:"recorded_at"`
 }
@@ -121,7 +123,7 @@ type attemptLine struct {
 // these slots as gaps of the shadow run.
 func (w *ShadowWriter) RecordAttempt(_ context.Context, s chartapi.Series, slots []time.Time) error {
 	line := attemptLine{
-		Kind: KindAttempt, Market: s.Market, Venue: s.Venue, Symbol: s.Symbol, Interval: string(s.Interval),
+		Kind: KindAttempt, Market: s.Market, Venue: s.Venue, Symbol: s.Symbol, Interval: string(s.Interval), Session: s.Session,
 		RecordedAt: w.now().UTC().Format(time.RFC3339Nano),
 	}
 	for _, t := range slots {

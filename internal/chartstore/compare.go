@@ -78,7 +78,7 @@ func (r CompareReport) OK() bool {
 
 // SeriesOf returns the series a shadow row belongs to.
 func SeriesOf(row ShadowRow) chartapi.Series {
-	return chartapi.Series{Market: row.Market, Venue: row.Venue, Symbol: row.Symbol, Interval: chartapi.Interval(row.Interval)}
+	return chartapi.Series{Market: row.Market, Venue: row.Venue, Symbol: row.Symbol, Interval: chartapi.Interval(row.Interval), Session: row.Session}
 }
 
 // ShadowSeries is one series of a shadow file.
