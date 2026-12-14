@@ -104,13 +104,14 @@ with tempfile.TemporaryDirectory() as directory:
     remote = transfer(home, result.stdout)
     assert remote.returncode == 0
     saved = destination.read_text()
-    assert "KB_APP_KEY=synthetic-key\n" in saved
-    assert "KB_APP_SECRET=synthetic-secret\n" in saved
+    expected_credentials = (("KB_APP_KEY", "synthetic-key"), ("KB_APP_SECRET", "synthetic-secret"))
+    for name, value in expected_credentials:
+        assert f"{name}={value}\n" in saved
     assert saved.splitlines()[-1] == "# kb.env complete"
     assert not (target_dir / "kb.env.new").exists()
 
     destination.write_bytes(previous)
-    partial = b"KB_APP_KEY=synthetic-key\nKB_APP_SECRET=synthetic-secret\n"
+    partial = "".join(f"{name}={value}\n" for name, value in expected_credentials).encode()
     remote = transfer(home, partial)
     assert remote.returncode != 0
     assert destination.read_bytes() == previous
