@@ -192,6 +192,41 @@ symbols (or repeated runs merged into one report).
 returns the report; `WriteReport`/`ReadReport` store it as JSON. The report
 file is the evidence an operator reviews before writing `passed`.
 
+### Running a gate: `minute-backfill gate`
+
+```sh
+minute-backfill gate --calendar "$CALENDAR" --source KIWOOM --pool krx_regular \
+  --symbols 005930,000660 --out /var/lib/fillwire/sourcepool/KIWOOM-krx_regular.json
+# gate KIWOOM krx_regular verdict=passed overlap=340 coverage=1.0000 offset_hint=none
+```
+
+Run it while the pool's session is live: the item window is that session's
+open to now (or to the close on the same day). The command refuses, before
+any token read or request, a pool the candidate does not declare
+(KB on `nxt`, TOSS on `krx_regular`), a non-trading day, a session that has
+not opened yet, and a US pool without `--venue NASD|NYSE|AMEX` (the venue
+applies to every symbol, so run one exchange at a time). KB takes
+`--kb-class`; NH takes `--nh-minute-time-field`. The KIS reference is always
+the live host: the token is the shared `kis:access_token` read through
+`charttokens`/`BACKFILL_TOKEN_REDIS_URL`, never issued, and KR items page
+through the same dated TR the backfill uses (the trailing page alone is only
+30 minutes). Candidate tokens come from `charttokens.Open`, the same lookup
+minute-backfill's other subcommands use, including the hk 8896 self-issuance
+exception for Kiwoom/KB/NH.
+
+KIS's domestic page holds about 30 closed minutes per symbol per read, so
+one KR symbol can only prove about 30 overlapping minutes. Pass `--symbols`
+with at least two or three symbols to reach `DefaultMinOverlap` (60); more
+symbols raise the overlap and the report's weight. US symbols share KIS's
+120-row overseas page, so run a US gate within about two hours of the open
+or expect `fetch_errors` and a failed run.
+
+The exit code is 0 whenever the report file was written, passed or failed;
+config and read errors exit non-zero. A passing report is dropped into a
+`passed` entry unchanged — `chart-api -equity-gate` reads that same JSON
+array, and `NewGate` re-verifies source, host, pool and verdict before
+admitting the source.
+
 ## Sharding
 
 `Runner.Run(ctx, pool, items)`:

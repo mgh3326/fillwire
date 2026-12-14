@@ -25,8 +25,10 @@ const usage = `Usage:
   minute-backfill probe --calendar FILE [--market kr|us] [--sources LIST] [options]
   minute-backfill run --market crypto (--symbols LIST | --top N) --from YYYY-MM-DD --to YYYY-MM-DD [options]
   minute-backfill probe --market crypto [--symbols LIST | --top N] [--days LIST] [options]
+  minute-backfill gate --calendar FILE --source KIWOOM|KB|NH|TOSS --pool POOL --symbols LIST --out FILE [options]
 
 Run store writes against the desktop research schema. Probe reports JSON Lines.
+Gate writes a sourcepool equivalence report against KIS during the live session.
 `
 
 type options struct {
@@ -191,8 +193,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		return nil
 	}
 	command := args[0]
+	if command == "gate" {
+		return runGate(ctx, args[1:], stdout, stderr, now)
+	}
 	if command != "run" && command != "probe" {
-		return errors.New("expected subcommand run or probe")
+		return errors.New("expected subcommand run, probe or gate")
 	}
 	o, err := parse(command, args[1:], stderr)
 	if errors.Is(err, flag.ErrHelp) {

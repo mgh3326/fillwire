@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/charttokens"
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
+)
+
+// gateFixtureSource is a sourcepool.Source driven by canned bars.
+type gateFixtureSource struct {
+	name  string
+	host  sourcepool.Host
+	pools []sourcepool.Pool
+	fetch func(context.Context, sourcepool.Item) sourcepool.Result
+}
+
+func (f *gateFixtureSource) Name() string          { return f.name }
+func (f *gateFixtureSource) Host() sourcepool.Host { return f.host }
+func (f *gateFixtureSource) Pools() []sourcepool.Pool {
+	return f.pools
+}
+func (f *gateFixtureSource) Budget() ratebudget.Provider {
+	limit := ratebudget.Limit{Rate: 1000, Burst: 1000}
+	return ratebudget.Provider{Name: f.name, AccountRef: "test", Limit: limit,
+		Endpoints: []ratebudget.Endpoint{{Name: "CHART|/chart", Limit: limit}}}
+}
+func (f *gateFixtureSource) Key(sourcepool.Item) (ratebudget.Key, error) {
+	return ratebudget.Key{Provider: f.name, AccountRef: "test", Endpoint: "CHART|/chart"}, nil
+}
+func (f *gateFixtureSource) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
+	return f.fetch(ctx, item)
+}
+
+type gateStaticToken struct{}
+
+func (gateStaticToken) Token(context.Context) (string, error) { return "t", nil }
+func (gateStaticToken) Reject(context.Context, string)        {}
+func (gateStaticToken) Invalidate(string)                     {}
+
+// gateNow is mid-session of a KRX trading day: 2026-11-30 12:00 KST.
+func gateNow() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, kst.Zone) }
+
+func gateBars(symbol, source string, item sourcepool.Item, differ map[int]string) []marketminute.Bar {
+	n := int(item.To.Sub(item.From) / time.Minute)
+	bars := make([]marketminute.Bar, 0, n)
+	for index := 0; index < n; index++ {
+		at := item.From.Add(time.Duration(index) * time.Minute)
+		close_ := strconv.Itoa(70000 + index)
+		if override, ok := differ[index]; ok {
+			close_ = override
+		}
+		bars = append(bars, marketminute.Bar{
+			TimeUTC: at, SessionDate: marketminute.SessionDate("kr", at), Symbol: symbol, Venue: item.Venue,
+			SessionSegment: marketminute.SegmentKRXRegular, Source: source,
+			Open: "70000", High: "70100", Low: "69900", Close: close_, Volume: "1000",
+		})
+	}
+	return bars
+}
+
+func gateHooksFor(ref, cand sourcepool.Source, tokenCalls *int) gateHooks {
+	return gateHooks{
+		openToken: func(name string) (charttokens.Source, error) {
+			if tokenCalls != nil {
+				*tokenCalls++
+			}
+			return gateStaticToken{}, nil
+		},
+		reference: func(charttokens.Source, *marketminute.Calendar, func() time.Time, func(string) string) (sourcepool.Source, error) {
+			return ref, nil
+		},
+		candidate: func(charttokens.Source) (sourcepool.Source, error) {
+			return cand, nil
+		},
+	}
+}
+
+func gateCalendar(t *testing.T) *marketminute.Calendar {
+	t.Helper()
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return calendar
+}
+
+func gateArgs(out string) gateOptions {
+	return gateOptions{source: "KIWOOM", pool: string(sourcepool.PoolKRXRegular), symbols: "005930", out: out}
+}
+
+func TestGateWritesPassingReportAcceptedByNewGate(t *testing.T) {
+	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)}
+		}}
+	candidate := &gateFixtureSource{name: sourcepool.SourceKiwoom, host: sourcepool.HostLive, pools: []sourcepool.Pool{sourcepool.PoolKRXRegular},
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKiwoom, item, nil)}
+		}}
+	out := filepath.Join(t.TempDir(), "report.json")
+	var stdout strings.Builder
+	err := gateRun(t.Context(), gateArgs(out), gateCalendar(t), gateHooksFor(reference, candidate, nil), gateNow, func(string) string { return "" }, &stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "verdict=passed") {
+		t.Fatalf("verdict line: %q", stdout.String())
+	}
+	report, err := sourcepool.ReadReport(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Verdict != sourcepool.VerdictPass || report.Source != sourcepool.SourceKiwoom || report.Pool != sourcepool.PoolKRXRegular {
+		t.Fatalf("report: %+v", report)
+	}
+	if report.Overlap < sourcepool.DefaultMinOverlap || report.Matched != report.Overlap {
+		t.Fatalf("overlap %d matched %d", report.Overlap, report.Matched)
+	}
+	gate, err := sourcepool.NewGate([]sourcepool.GateEntry{
+		{Source: sourcepool.SourceKiwoom, Pool: sourcepool.PoolKRXRegular, State: sourcepool.GatePassed, Report: out},
+	}, []sourcepool.Source{reference, candidate}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gate.Admitted(candidate, sourcepool.PoolKRXRegular) {
+		t.Fatal("gate did not admit the candidate")
+	}
+}
+
+func TestGateDifferingMinuteYieldsFailedReport(t *testing.T) {
+	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)}
+		}}
+	candidate := &gateFixtureSource{name: sourcepool.SourceKiwoom, host: sourcepool.HostLive, pools: []sourcepool.Pool{sourcepool.PoolKRXRegular},
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKiwoom, item, map[int]string{3: "99999"})}
+		}}
+	out := filepath.Join(t.TempDir(), "report.json")
+	var stdout strings.Builder
+	err := gateRun(t.Context(), gateArgs(out), gateCalendar(t), gateHooksFor(reference, candidate, nil), gateNow, func(string) string { return "" }, &stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "verdict=failed") {
+		t.Fatalf("verdict line: %q", stdout.String())
+	}
+	report, err := sourcepool.ReadReport(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Verdict != sourcepool.VerdictFail || report.MismatchCount != 1 {
+		t.Fatalf("report: %+v", report)
+	}
+}
+
+func TestGateRefusesUnsupportedPoolBeforeAnyRequest(t *testing.T) {
+	for _, pair := range [][2]string{
+		{sourcepool.SourceKB, string(sourcepool.PoolNXT)},
+		{sourcepool.SourceToss, string(sourcepool.PoolKRXRegular)},
+		{sourcepool.SourceKiwoom, string(sourcepool.PoolUSRegular)},
+	} {
+		o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
+		o.source, o.pool = pair[0], pair[1]
+		tokenCalls := 0
+		fetches := 0
+		candidate := &gateFixtureSource{name: pair[0], host: sourcepool.HostLive, pools: nil,
+			fetch: func(context.Context, sourcepool.Item) sourcepool.Result {
+				fetches++
+				return sourcepool.Result{}
+			}}
+		err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(nil, candidate, &tokenCalls), gateNow, func(string) string { return "" }, io.Discard)
+		if err == nil {
+			t.Fatalf("%s on %s: expected refusal", pair[0], pair[1])
+		}
+		if tokenCalls != 0 || fetches != 0 {
+			t.Fatalf("%s on %s made %d token calls and %d fetches after refusal", pair[0], pair[1], tokenCalls, fetches)
+		}
+	}
+}
+
+func TestGateRunNeedsLiveSession(t *testing.T) {
+	// Sunday: no KRX session.
+	sunday := func() time.Time { return time.Date(2026, 11, 29, 12, 0, 0, 0, kst.Zone) }
+	tokenCalls := 0
+	err := gateRun(t.Context(), gateArgs(filepath.Join(t.TempDir(), "report.json")), gateCalendar(t),
+		gateHooksFor(nil, nil, &tokenCalls), sunday, func(string) string { return "" }, io.Discard)
+	if err == nil {
+		t.Fatal("expected a non-trading-day refusal")
+	}
+	if tokenCalls != 0 {
+		t.Fatal("a token was opened after the refusal")
+	}
+}
+
+func TestGateUSPoolNeedsVenue(t *testing.T) {
+	o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
+	o.source, o.pool = sourcepool.SourceToss, string(sourcepool.PoolUSRegular)
+	tokenCalls := 0
+	err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(nil, nil, &tokenCalls),
+		func() time.Time { return time.Date(2026, 11, 30, 11, 0, 0, 0, marketminute.Eastern) },
+		func(string) string { return "" }, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "--venue") {
+		t.Fatalf("expected a --venue error, got %v", err)
+	}
+	if tokenCalls != 0 {
+		t.Fatal("a token was opened after the refusal")
+	}
+}
+
+func TestGateCommandRejectsUnknownSubcommandShape(t *testing.T) {
+	var stderr strings.Builder
+	if _, err := parseGate([]string{"--source", "KIWOOM", "--pool", "krx_regular"}, &stderr); err == nil {
+		t.Fatal("expected missing-flag refusal")
+	}
+	if _, err := parseGate([]string{"--source", "KIWOOM", "--pool", "krx_regular", "--symbols", "005930", "--calendar", "c", "--out", "o", "extra"}, &stderr); err == nil {
+		t.Fatal("expected positional-argument refusal")
+	}
+	fmt.Fprint(io.Discard, stderr.String())
+}
