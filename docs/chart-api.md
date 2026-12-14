@@ -36,6 +36,11 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-equity-calendar` | — | 주식 일봉 활성화 시 필요한 `marketminute` 세션 달력 JSON 경로 |
 | `-kis-rate` / `-kis-burst` | 2 / 2 | KR·US 일봉이 공유하는 프로세스당 KIS 초당 요청 수 / 버킷 용량 |
 
+KB 를 `-equity-gate` 소스로 사용할 때는 `KB_CHART_IP_ADDR` 와
+`KB_CHART_MAC_ADDR` 환경 변수가 필요합니다. 두 값은 KB 요청의 `dataHeader` 에
+전달되며, 하나라도 비어 있으면 서버가 시작 단계에서 환경 변수 이름을 안내하고
+거부합니다.
+
 종료 코드: `0` 정상, `1` 실행 실패(DB 연결 포함), `2` 명령줄 오류, `78` 설정 거부.
 `GET /healthz` 는 토큰 없이 `{"state":"ok","write_mode":...}` 를 돌려줍니다.
 

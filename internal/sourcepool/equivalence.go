@@ -2,6 +2,7 @@ package sourcepool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -56,13 +57,13 @@ func (e *Equivalence) Run(ctx context.Context, pool Pool, items []Item) (Report,
 		if err := item.Validate(); err != nil {
 			return Report{}, err
 		}
-		refBars, refFailure, _ := fetchBudgeted(ctx, e.Limiter, e.Reference, item, slow, wait, sleep, nil)
-		candBars, candFailure, _ := fetchBudgeted(ctx, e.Limiter, e.Candidate, item, slow, wait, sleep, nil)
+		refBars, refFailure, refErr := fetchBudgeted(ctx, e.Limiter, e.Reference, item, slow, wait, sleep, nil)
+		candBars, candFailure, candErr := fetchBudgeted(ctx, e.Limiter, e.Candidate, item, slow, wait, sleep, nil)
 		if err := ctx.Err(); err != nil {
 			return Report{}, err
 		}
 		if refFailure != "" || candFailure != "" {
-			fetchErrors = append(fetchErrors, fmt.Sprintf("%s %s: reference=%s candidate=%s", item.Symbol, item.From.UTC().Format(time.RFC3339), orNone(refFailure), orNone(candFailure)))
+			fetchErrors = append(fetchErrors, fmt.Sprintf("%s %s: reference=%s candidate=%s", item.Symbol, item.From.UTC().Format(time.RFC3339), reportFailure(refFailure, refErr), reportFailure(candFailure, candErr)))
 			continue
 		}
 		reference = append(reference, refBars...)
@@ -80,6 +81,20 @@ func (e *Equivalence) Run(ctx context.Context, pool Pool, items []Item) (Report,
 	}
 	report.GeneratedAt = now().UTC()
 	return report, nil
+}
+
+func reportFailure(failure string, err error) string {
+	if failure == "" {
+		return "ok"
+	}
+	var diagnostic interface {
+		DiagnosticStage() string
+		DiagnosticClass() string
+	}
+	if errors.As(err, &diagnostic) {
+		return fmt.Sprintf("%s stage=%s error_class=%s", failure, diagnostic.DiagnosticStage(), diagnostic.DiagnosticClass())
+	}
+	return failure
 }
 
 func orNone(class string) string {

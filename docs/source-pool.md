@@ -126,8 +126,13 @@ call convention. The chart has no NXT market code, so KB declares
 `krx_regular` only. `mkt_clsf` is per symbol, so a KB item must carry
 `Class: "kospi"` or `"kosdaq"`; the adapter refuses an item without one rather
 than guessing. The KB credentials are `KB_APP_KEY` and `KB_APP_SECRET`, read
-by the token issuer, not by this package. No account, balance or order TR is
-named in the package, and a test enforces it.
+by the token issuer, not by this package. `minute-backfill probe` and `gate`
+also require non-empty `KB_CHART_IP_ADDR` and `KB_CHART_MAC_ADDR`; these are
+sent as `dataHeader.ipAddr` and `dataHeader.macAddr`. The command refuses to
+start before token or chart requests when either value is missing. The KB
+guide's request example includes both header values and directs callers to
+check the request header and body for missing required values. No account,
+balance or order TR is named in the package, and a test enforces it.
 
 ### NH: opt-in live period reads, unverified
 

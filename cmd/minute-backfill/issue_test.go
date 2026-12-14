@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,9 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutebackfill"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
 )
 
@@ -123,7 +127,7 @@ func healthy(target string, n int, body string) reply {
 	case kiwoomTokenURL:
 		return reply{body: fmt.Sprintf(`{"token":"%s-kiwoom-%d","token_type":"bearer","expires_dt":"20301231235959","return_code":0}`, sentinelToken, n)}
 	case kbTokenURL:
-		return reply{body: fmt.Sprintf(`{"access_token":"%s-kb-%d","token_type":"Bearer","expires_in":86400}`, sentinelToken, n)}
+		return reply{body: fmt.Sprintf(`{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"%s-kb-%d","token_type":"Bearer","expires_in":86400}}`, sentinelToken, n)}
 	case nhTokenURL:
 		return reply{body: fmt.Sprintf(`{"access_token":"%s-nh-%d","expires_in":"86400"}`, sentinelToken, n)}
 	case kiwoomChartURL:
@@ -147,6 +151,8 @@ func healthy(target string, n int, body string) reply {
 func selfIssueEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("BACKFILL_TOKEN_REDIS_URL", "")
+	t.Setenv("KB_CHART_IP_ADDR", "127.0.0.1")
+	t.Setenv("KB_CHART_MAC_ADDR", "00-00-00-00-00-00")
 	for _, name := range []string{"KIS", "KIWOOM", "NH", "KB", "TOSS"} {
 		t.Setenv(name+"_TOKEN_CACHE_KEY", "")
 		t.Setenv(name+"_ACCESS_TOKEN", "")
@@ -154,6 +160,100 @@ func selfIssueEnv(t *testing.T) {
 	for _, prefix := range []string{"KIWOOM", "NHPLUG", "KB"} {
 		t.Setenv(prefix+"_APP_KEY", sentinelKey)
 		t.Setenv(prefix+"_APP_SECRET", sentinelSecret)
+	}
+}
+
+func TestProbeReportsKBTokenIssuanceFailureStageWithZeroCalls(t *testing.T) {
+	selfIssueEnv(t)
+	b := fakeBrokers(t, func(target string, _ int, _ string) reply {
+		if target == kbTokenURL {
+			return reply{status: http.StatusUnauthorized, body: sentinelSecret}
+		}
+		return healthy(target, 1, "")
+	})
+	stdout, stderr, err := probeAll(t, "2026-11-30")
+	if err == nil {
+		t.Fatal("failed KB token issuance succeeded")
+	}
+	assertNoSecret(t, "failed probe", stdout, stderr, err.Error())
+	var row probeRow
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		var candidate probeRow
+		if json.Unmarshal([]byte(line), &candidate) == nil && candidate.Source == "KB" {
+			row = candidate
+		}
+	}
+	if row.Status != "error" || row.Calls != 0 || row.End != "adapter_failed" || row.Stage != "token_acquisition" || row.ErrorClass != "token_unavailable" {
+		t.Fatalf("KB probe row = %+v, want adapter failure at token_acquisition/token_unavailable with calls=0; stdout=%s", row, stdout)
+	}
+	if b.count(kbChartURL) != 0 {
+		t.Fatalf("KB chart requests = %d, want zero", b.count(kbChartURL))
+	}
+}
+
+func TestKBProbeLabelsIncompleteAndOpenDayFailures(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := minutebackfill.Scope{Market: "kr", Venue: "KRX"}
+	makeSource := func(result sourcepool.Result) minutebackfill.Source {
+		adapter := &gateFixtureSource{name: sourcepool.SourceKB, host: sourcepool.HostLive, pools: []sourcepool.Pool{sourcepool.PoolKRXRegular},
+			fetch: func(context.Context, sourcepool.Item) sourcepool.Result { return result }}
+		return minutebackfill.Adapter(adapter, 1000, "IVS11560", "UNADJUSTED", "kospi",
+			map[minutebackfill.Scope]minutebackfill.Verification{scope: {Evidence: "fixture", OldestDay: "2026-01-01"}})
+	}
+	probe := func(day string, now time.Time, result sourcepool.Result) probeRow {
+		t.Helper()
+		var stdout strings.Builder
+		env := minutebackfill.Environment{Calendar: calendar, Clock: clockFunc(func() time.Time { return now })}
+		job := minutebackfill.Job{Scope: scope, Symbol: "000660", Day: day}
+		err := printProbe(t.Context(), &stdout, env, []minutebackfill.Source{makeSource(result)}, []minutebackfill.Job{job})
+		if err == nil {
+			t.Fatal("failed KB probe returned no error")
+		}
+		var row probeRow
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &row); err != nil {
+			t.Fatalf("probe JSON %q: %v", stdout.String(), err)
+		}
+		return row
+	}
+	closedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, kst.Zone)
+	incomplete := probe("2026-11-30", closedNow, sourcepool.Result{Incomplete: true})
+	if incomplete.End != "adapter_incomplete" || incomplete.Stage != "chart_response" || incomplete.ErrorClass != "incomplete_response" {
+		t.Fatalf("incomplete KB probe row %+v", incomplete)
+	}
+	openDay := probe("2026-12-13", closedNow, sourcepool.Result{})
+	if openDay.End != "day_not_closed" || openDay.Stage != "input_validation" || openDay.ErrorClass != "day_not_closed" || openDay.Calls != 0 {
+		t.Fatalf("open-day KB probe row %+v", openDay)
+	}
+}
+
+func TestProbeRejectsMissingKBHeaderEnvBeforeNetwork(t *testing.T) {
+	selfIssueEnv(t)
+	t.Setenv("KB_CHART_IP_ADDR", " ")
+	b := fakeBrokers(t, healthy)
+	_, stderr, err := probeAll(t, "2026-11-30")
+	if err == nil || !strings.Contains(err.Error()+stderr, "KB_CHART_IP_ADDR") || !strings.Contains(err.Error()+stderr, "KB_CHART_MAC_ADDR") {
+		t.Fatalf("missing header error = %v, stderr=%q", err, stderr)
+	}
+	if len(b.sent) != 0 {
+		t.Fatalf("network requests = %d, want none", len(b.sent))
+	}
+}
+
+func TestProbeNamesMissingKBTokenConfigurationBeforeNetwork(t *testing.T) {
+	selfIssueEnv(t)
+	t.Setenv("KB_APP_KEY", "")
+	t.Setenv("KB_APP_SECRET", "")
+	b := fakeBrokers(t, healthy)
+	_, stderr, err := probeAll(t, "2026-11-30")
+	if err == nil || !strings.Contains(err.Error()+stderr, "stage=token_configuration") || !strings.Contains(err.Error()+stderr, "error_class=token_source_unavailable") || !strings.Contains(err.Error()+stderr, "KB_APP_KEY") || !strings.Contains(err.Error()+stderr, "KB_APP_SECRET") {
+		t.Fatalf("missing token configuration error = %v, stderr=%q", err, stderr)
+	}
+	assertNoSecret(t, "missing KB token config", stderr, err.Error())
+	if len(b.sent) != 0 {
+		t.Fatalf("network requests = %d, want none", len(b.sent))
 	}
 }
 
@@ -211,7 +311,7 @@ func TestProbeSelfIssuesOneTokenPerBrokerAndReusesIt(t *testing.T) {
 	allowed := []string{kiwoomTokenURL, kiwoomChartURL, kbTokenURL, kbChartURL, nhTokenURL, nhChartURL}
 	wantBody := map[string]string{
 		kiwoomTokenURL: `{"appkey":"SENTINEL-APP-KEY","grant_type":"client_credentials","secretkey":"SENTINEL-APP-SECRET"}`,
-		kbTokenURL:     `{"appKey":"SENTINEL-APP-KEY","appSecret":"SENTINEL-APP-SECRET","grantType":"client_credentials"}`,
+		kbTokenURL:     `{"dataBody":{"appKey":"SENTINEL-APP-KEY","appSecret":"SENTINEL-APP-SECRET","grantType":"client_credentials"},"dataHeader":{}}`,
 		nhTokenURL: url.Values{"appkey": {sentinelKey}, "appsecretkey": {sentinelSecret},
 			"grant_type": {"client_credentials"}, "scope": {"oob"}}.Encode(),
 	}

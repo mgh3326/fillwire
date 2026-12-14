@@ -277,18 +277,20 @@ type clockFunc func() time.Time
 func (f clockFunc) Now() time.Time { return f() }
 
 type probeRow struct {
-	Source   string         `json:"source"`
-	Market   string         `json:"market"`
-	Venue    string         `json:"venue"`
-	Symbol   string         `json:"symbol"`
-	Day      string         `json:"day"`
-	Status   string         `json:"status"`
-	Reason   string         `json:"reason,omitempty"`
-	Oldest   string         `json:"oldest_date_returned,omitempty"`
-	Segments map[string]int `json:"segments"`
-	Calls    int            `json:"calls"`
-	Rows     int            `json:"rows"`
-	End      string         `json:"end_reason,omitempty"`
+	Source     string         `json:"source"`
+	Market     string         `json:"market"`
+	Venue      string         `json:"venue"`
+	Symbol     string         `json:"symbol"`
+	Day        string         `json:"day"`
+	Status     string         `json:"status"`
+	Reason     string         `json:"reason,omitempty"`
+	Oldest     string         `json:"oldest_date_returned,omitempty"`
+	Segments   map[string]int `json:"segments"`
+	Calls      int            `json:"calls"`
+	Rows       int            `json:"rows"`
+	End        string         `json:"end_reason,omitempty"`
+	Stage      string         `json:"failure_stage,omitempty"`
+	ErrorClass string         `json:"error_class,omitempty"`
 }
 
 func printProbe(ctx context.Context, out io.Writer, env minutebackfill.Environment, sources []minutebackfill.Source, jobs []minutebackfill.Job) error {
@@ -304,7 +306,7 @@ func printProbe(ctx context.Context, out io.Writer, env minutebackfill.Environme
 		result, err := env.Probe(ctx, source, sample)
 		for _, m := range result {
 			if err := enc.Encode(probeRow{m.Source, m.Market, m.Venue, m.Symbol, m.Day, m.Status, m.Reason,
-				m.Oldest, m.Coverage(), m.Calls, len(m.Bars), m.End}); err != nil {
+				m.Oldest, m.Coverage(), m.Calls, len(m.Bars), m.End, m.Stage, m.ErrorClass}); err != nil {
 				return err
 			}
 			failed = failed || m.Status == "error"

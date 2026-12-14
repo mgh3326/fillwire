@@ -216,6 +216,11 @@ func (o equityOptions) candidate(name string, calendar *marketminute.Calendar, r
 	default:
 		return nil, fmt.Errorf("unsupported -equity-gate source %q", name)
 	}
+	if name == sourcepool.SourceKB {
+		if err := kbchart.ValidateHeaders(getenv("KB_CHART_IP_ADDR"), getenv("KB_CHART_MAC_ADDR")); err != nil {
+			return nil, err
+		}
+	}
 	token, err := charttokens.Open(name, redis, now, getenv)
 	if err != nil {
 		return nil, err

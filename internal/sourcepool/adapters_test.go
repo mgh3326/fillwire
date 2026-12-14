@@ -70,7 +70,8 @@ func TestFixturesOfEveryKRAdapterAgreeWithKIS(t *testing.T) {
 	clock := func() time.Time { return time.Date(2026, 11, 30, 9, 4, 15, 0, kst.Zone) }
 	kis := &kissource.Source{Reader: kisReader{}, Calendar: calendar, Clock: clock}
 	kiwoom := &kiwoomchart.Source{Enabled: true, Tokens: staticTokens{}, HTTP: serveFile(t, "kiwoomchart/testdata/ka10080_minute.json"), Calendar: calendar, Clock: clock}
-	kb := &kbchart.Source{Enabled: true, Tokens: staticTokens{}, HTTP: serveFile(t, "kbchart/testdata/ivs11560_minute.json"), Calendar: calendar, Clock: clock}
+	kb := &kbchart.Source{Enabled: true, Tokens: staticTokens{}, HTTP: serveFile(t, "kbchart/testdata/ivs11560_minute.json"), Calendar: calendar, Clock: clock,
+		IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00"}
 	sources := []sourcepool.Source{kis, kiwoom, kb}
 	limiter, err := sourcepool.NewLimiter(sources, ratebudget.Config{ResearchShare: 1})
 	if err != nil {

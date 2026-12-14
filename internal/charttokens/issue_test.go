@@ -127,7 +127,7 @@ func healthy(target string, n int, body string) reply {
 	case kiwoomTokenURL:
 		return reply{body: fmt.Sprintf(`{"token":"%s-kiwoom-%d","token_type":"bearer","expires_dt":"20301231235959","return_code":0}`, sentinelToken, n)}
 	case kbTokenURL:
-		return reply{body: fmt.Sprintf(`{"access_token":"%s-kb-%d","token_type":"Bearer","expires_in":86400}`, sentinelToken, n)}
+		return reply{body: fmt.Sprintf(`{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"%s-kb-%d","token_type":"Bearer","expires_in":86400}}`, sentinelToken, n)}
 	case nhTokenURL:
 		return reply{body: fmt.Sprintf(`{"access_token":"%s-nh-%d","expires_in":"86400"}`, sentinelToken, n)}
 	case kiwoomChartURL:
@@ -233,7 +233,7 @@ func TestRefusedTokenIsReissuedByEachChartAdapter(t *testing.T) {
 	sources := map[string]sourcepool.Source{
 		"kiwoom": &kiwoomchart.Source{Enabled: true, Tokens: tokens["KIWOOM"], Calendar: calendar, Clock: clock},
 		"nh":     &nhchart.Source{Enabled: true, Tokens: tokens["NH"], Calendar: calendar, Clock: clock, MinuteTimeField: "hhmmss"},
-		"kb":     &kbchart.Source{Enabled: true, Tokens: tokens["KB"], Calendar: calendar, Clock: clock},
+		"kb":     &kbchart.Source{Enabled: true, Tokens: tokens["KB"], Calendar: calendar, Clock: clock, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00"},
 	}
 	from := time.Date(2026, 11, 30, 0, 0, 0, 0, kst.Zone)
 	for name, source := range sources {
@@ -263,7 +263,7 @@ func TestIssuedTokenIsReusedUntilItsExpiry(t *testing.T) {
 		}, `{"token":"t%d","expires_dt":"20261213130000","return_code":0}`},
 		"kb": {kbTokenURL, func() (*issued, error) {
 			return newIssued(kbTokenTarget, jsonType, nil, parseKBToken, func() time.Time { return now })
-		}, `{"access_token":"t%d","expires_in":3600}`},
+		}, `{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"t%d","expires_in":3600}}`},
 	} {
 		now = time.Date(2026, 12, 13, 12, 0, 0, 0, kst.Zone)
 		b := fakeBrokers(t, func(_ string, n int, _ string) reply {
@@ -299,13 +299,15 @@ func TestUnusableTokenAnswersAreRefused(t *testing.T) {
 		parse  func([]byte, time.Time) (string, time.Time, bool)
 		answer reply
 	}{
-		"kiwoom return code": {parseKiwoomToken, reply{body: `{"token":"t","expires_dt":"20301231235959","return_code":3}`}},
-		"kiwoom expired":     {parseKiwoomToken, reply{body: `{"token":"t","expires_dt":"20261213115959","return_code":0}`}},
-		"kiwoom no expiry":   {parseKiwoomToken, reply{body: `{"token":"t","return_code":0}`}},
-		"kb no expiry":       {parseKBToken, reply{body: `{"access_token":"t"}`}},
-		"kb empty token":     {parseKBToken, reply{body: `{"access_token":" ","expires_in":3600}`}},
-		"kb header break":    {parseKBToken, reply{body: `{"access_token":"a\r\nb","expires_in":3600}`}},
-		"kb server error":    {parseKBToken, reply{status: 500, body: `{"access_token":"t","expires_in":3600}`}},
+		"kiwoom return code":      {parseKiwoomToken, reply{body: `{"token":"t","expires_dt":"20301231235959","return_code":3}`}},
+		"kiwoom expired":          {parseKiwoomToken, reply{body: `{"token":"t","expires_dt":"20261213115959","return_code":0}`}},
+		"kiwoom no expiry":        {parseKiwoomToken, reply{body: `{"token":"t","return_code":0}`}},
+		"kb process code":         {parseKBToken, reply{body: `{"dataHeader":{"processCode":"E021"},"dataBody":{"access_token":"t","expires_in":3600}}`}},
+		"kb missing process code": {parseKBToken, reply{body: `{"dataBody":{"access_token":"t","expires_in":3600}}`}},
+		"kb no expiry":            {parseKBToken, reply{body: `{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"t"}}`}},
+		"kb empty token":          {parseKBToken, reply{body: `{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":" ","expires_in":3600}}`}},
+		"kb header break":         {parseKBToken, reply{body: `{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"a\r\nb","expires_in":3600}}`}},
+		"kb server error":         {parseKBToken, reply{status: 500, body: `{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"t","expires_in":3600}}`}},
 	} {
 		fakeBrokers(t, func(string, int, string) reply { return c.answer })
 		source, err := newIssued(kbTokenTarget, jsonType, nil, c.parse, func() time.Time { return now })

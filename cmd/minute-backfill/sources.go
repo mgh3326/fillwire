@@ -14,6 +14,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/charttokens"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kbchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kiwoomchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
@@ -139,8 +140,16 @@ func rechecks(o options, evidence map[minutebackfill.SourceVenue]minutebackfill.
 func openSources(o options, names []string, evidence map[minutebackfill.SourceVenue]minutebackfill.Verification,
 	calendar *marketminute.Calendar, now func() time.Time,
 ) ([]minutebackfill.Source, error) {
+	if slices.Contains(names, sourcepool.SourceKB) {
+		if err := kbchart.ValidateHeaders(os.Getenv("KB_CHART_IP_ADDR"), os.Getenv("KB_CHART_MAC_ADDR")); err != nil {
+			return nil, err
+		}
+	}
 	redis, err := charttokens.RedisFromEnv(os.Getenv)
 	if err != nil {
+		if slices.Contains(names, sourcepool.SourceKB) {
+			return nil, fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=invalid_token_cache_configuration: %w", err)
+		}
 		return nil, err
 	}
 	var sources []minutebackfill.Source
@@ -169,6 +178,9 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 		}
 		token, err := charttokens.Open(name, redis, now, os.Getenv)
 		if err != nil {
+			if name == sourcepool.SourceKB {
+				return nil, fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=token_source_unavailable: %w", err)
+			}
 			return nil, err
 		}
 		var source minutebackfill.Source

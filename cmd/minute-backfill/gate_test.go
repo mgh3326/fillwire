@@ -49,6 +49,14 @@ func (gateStaticToken) Token(context.Context) (string, error) { return "t", nil 
 func (gateStaticToken) Reject(context.Context, string)        {}
 func (gateStaticToken) Invalidate(string)                     {}
 
+type gateDiagnosticError struct{}
+
+func (gateDiagnosticError) Error() string {
+	return "stage=token_acquisition error_class=token_unavailable"
+}
+func (gateDiagnosticError) DiagnosticStage() string { return "token_acquisition" }
+func (gateDiagnosticError) DiagnosticClass() string { return "token_unavailable" }
+
 // gateNow is mid-session of a KRX trading day: 2026-11-30 12:00 KST.
 func gateNow() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, kst.Zone) }
 
@@ -168,6 +176,52 @@ func TestGateDifferingMinuteYieldsFailedReport(t *testing.T) {
 	}
 	if report.Verdict != sourcepool.VerdictFail || report.MismatchCount != 1 {
 		t.Fatalf("report: %+v", report)
+	}
+}
+
+func TestGatePrintsCandidateFailureStageAndClass(t *testing.T) {
+	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)}
+		}}
+	candidate := &gateFixtureSource{name: sourcepool.SourceKB, host: sourcepool.HostLive, pools: []sourcepool.Pool{sourcepool.PoolKRXRegular},
+		fetch: func(context.Context, sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Err: gateDiagnosticError{}}
+		}}
+	o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
+	o.source = sourcepool.SourceKB
+	var stdout strings.Builder
+	err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(reference, candidate, nil), gateNow,
+		func(key string) string {
+			if key == "KB_CHART_IP_ADDR" {
+				return "127.0.0.1"
+			}
+			if key == "KB_CHART_MAC_ADDR" {
+				return "00-00-00-00-00-00"
+			}
+			return ""
+		}, &stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"verdict=failed", "stage=token_acquisition", "error_class=token_unavailable"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("gate output %q missing %q", stdout.String(), want)
+		}
+	}
+}
+
+func TestGateRejectsMissingKBHeadersBeforeOpeningTokens(t *testing.T) {
+	o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
+	o.source = sourcepool.SourceKB
+	tokenCalls := 0
+	err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(nil, nil, &tokenCalls), gateNow,
+		func(string) string { return "" }, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "KB_CHART_IP_ADDR") || !strings.Contains(err.Error(), "KB_CHART_MAC_ADDR") {
+		t.Fatalf("missing header error = %v", err)
+	}
+	if tokenCalls != 0 {
+		t.Fatalf("opened %d tokens before rejecting missing headers", tokenCalls)
 	}
 }
 

@@ -1284,13 +1284,15 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 2. `<SOURCE>_ACCESS_TOKEN`: 이미 발급된 토큰을 씁니다.
 3. 둘 다 없으면 앱 키로 직접 발급합니다. `<SOURCE>` 는 `KIWOOM`, `NH`, `KB` 이고 앱 키 이름은 아래 표를 따릅니다.
 
-직접 발급한 토큰은 프로세스 메모리에만 두며 출력하거나 저장하지 않습니다. 한 번 발급해 다시 쓰고, 만료 1분 전이나 거절 응답(키움 8005, NH·KB HTTP 401) 뒤에 다시 발급합니다. 발급이 실패했거나 토큰이 거절되면 다음 발급은 직전 발급에서 1분이 지날 때까지 기다립니다. 발급 실패는 따로 표시되지 않고 해당 표본이 `status=error`, `end_reason=adapter_failed` 로 나옵니다.
+직접 발급한 토큰은 프로세스 메모리에만 두며 출력하거나 저장하지 않습니다. 한 번 발급해 다시 쓰고, 만료 1분 전이나 거절 응답(키움 8005, NH·KB HTTP 401) 뒤에 다시 발급합니다. 발급이 실패했거나 토큰이 거절되면 다음 발급은 직전 발급에서 1분이 지날 때까지 기다립니다. KB probe 실패는 JSON 출력의 `failure_stage` 와 `error_class` 로 원인을 구분하며 자격 증명이나 응답 내용은 출력하지 않습니다.
+
+KB `minute-backfill probe` 와 `gate` 에는 항상 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR` 가 필요하며, 직접 토큰을 발급할 때는 `KB_APP_KEY`, `KB_APP_SECRET` 도 필요합니다(공유 캐시 토큰 또는 `KB_ACCESS_TOKEN` 을 쓰는 경우 앱 키는 필요하지 않습니다). IP 와 MAC 값은 KB 차트 조회 요청의 `dataHeader` 에 전달됩니다. 둘 중 하나라도 비어 있으면 명령은 네트워크 요청 전에 환경 변수 이름을 안내하고 중단합니다.
 
 | 소스 | 앱 키 환경 변수 | 발급 | 차트 조회 | 새 발급이 기존 토큰을 무효화하는가 |
 |---|---|---|---|---|
 | `KIWOOM` | `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` (실계좌) | `api.kiwoom.com` `/oauth2/token` (au10001) | `api.kiwoom.com` `ka10080` | [unverified] |
 | `NH` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` | `api.nhplug.com:8443` `/oauth2/token` (NH 는 발급을 실서버에서만 제공) | `moapi.nhplug.com:8443` (기본 모의), `api.nhplug.com:8443` (실서버) | [unverified] |
-| `KB` | `KB_APP_KEY`, `KB_APP_SECRET` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
+| `KB` | `KB_APP_KEY`, `KB_APP_SECRET`, `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
 
 `KIWOOM_APP_KEY` 에는 **실계좌** 앱 키가 들어 있어야 합니다. auto_trader 앱 설정은 같은 키를 `KIWOOM_LIVE_APP_KEY` 로 읽으므로, 그 이름만 있는 env 파일이면 `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` 을 따로 넣어야 합니다.
 
@@ -1368,15 +1370,17 @@ scp /tmp/minute-backfill-linux "$BACKFILL_HOST":minute-backfill/minute-backfill
 scp "$CALENDAR" "$BACKFILL_HOST":minute-backfill/calendar.json
 ```
 
-2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 자격증명 호스트의 0600 파일로 넘깁니다. `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh "$BACKFILL_HOST" 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
+2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 앱 키 및 차트 헤더 값(`KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`)을 자격증명 호스트의 0600 파일로 넘깁니다. `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh "$BACKFILL_HOST" 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
 
 ```sh
 printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/db.env'
 infisical run --silent --env="$INFISICAL_ENV" --path="$KB_SECRET_PATH" -- \
-  sh -c 'printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET"' \
-  | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/kb.env'
+  sh -c ': "${KB_APP_KEY:?KB_APP_KEY가 필요합니다}"; : "${KB_APP_SECRET:?KB_APP_SECRET이 필요합니다}"; : "${KB_CHART_IP_ADDR:?KB_CHART_IP_ADDR가 필요합니다}"; : "${KB_CHART_MAC_ADDR:?KB_CHART_MAC_ADDR가 필요합니다}"; printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET" KB_CHART_IP_ADDR "$KB_CHART_IP_ADDR" KB_CHART_MAC_ADDR "$KB_CHART_MAC_ADDR"; printf "# kb.env complete\n"' \
+  | ssh "$BACKFILL_HOST" 'umask 077; d="$HOME/minute-backfill"; t="$d/kb.env.new"; if cat > "$t" && [ "$(tail -n 1 "$t")" = "# kb.env complete" ]; then mv "$t" "$d/kb.env" || { rm -f "$t"; exit 1; }; else rm -f "$t"; exit 1; fi'
 ssh "$BACKFILL_HOST" 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
 ```
+
+KB 값이 비어 있거나 전송이 끝 표시 줄(`# kb.env complete`) 전에 끊기면 임시 파일을 지우고 기존 `kb.env` 를 유지합니다. 끝 표시 줄까지 도착했을 때만 임시 파일을 `kb.env` 로 옮깁니다.
 
 그 호스트의 Redis 포트나 암호가 다르면 `ssh -t "$BACKFILL_HOST" nano minute-backfill/run.env` 로 고칩니다. `docker --env-file` 은 따옴표를 값에 포함합니다. 다음 명령은 따옴표로 시작하는 앱 키의 **개수**만 출력하며 `0` 이어야 합니다.
 
