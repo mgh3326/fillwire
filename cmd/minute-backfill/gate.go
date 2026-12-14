@@ -30,7 +30,9 @@ const gateUsage = `Usage:
   minute-backfill gate --source KIWOOM|KB|NH|TOSS|ALPACA --pool POOL --symbols LIST --calendar FILE --out FILE [options]
 
 Gate compares the candidate's closed minutes with live KIS and any live
-references passed in --gate-file, then writes the report JSON to --out. The report backs a "passed" source_pool.gate
+references passed in --gate-file, then writes the report JSON to --out. ALPACA
+(SIP minutes, 15 minutes delayed) takes its key from ALPACA_PAPER_API_KEY and
+ALPACA_PAPER_API_SECRET. The report backs a "passed" source_pool.gate
 entry (chart-api -equity-gate). The verdict is printed on one line; the exit
 code is 0 whenever the report was written, pass or fail.
 `
