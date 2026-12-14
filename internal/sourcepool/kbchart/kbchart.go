@@ -19,13 +19,28 @@
 //     lw_prc_p2, cls_prc_p2 (시가·고가·저가·종가, space padded), vlm (거래량),
 //     dl_tw_amt (거래대금). The catalog page does not state the HTTP method;
 //     POST is taken from the guide's call convention.
+//   - GSC10060 통합차트 (operator-supplied spec, hk 9011): POST
+//     /api/v1/gsc10060, the overseas chart. dataBody krx_cd (exchange code),
+//     is_cd, chrt_clsf (2 분), bndl, mdfy_stk_prc_use_f (0 미수정), rcrd_c
+//     (max 5000), srch_strt_dy (과거일자 검색용), clsf. Answer dataHeader
+//     processCode 0024 ok / 2149 no data; dataBody.mrkt_prc_clsf "15분지연";
+//     out2 rows newest first with dt (YYYYMMDD) and tm (HHMMSS) in
+//     America/New_York and opn/hgh/lw/cls_prc_p4, vlm, dl_tw_amt.
 //
 // What the documents do not settle, and this adapter therefore treats as
-// unverified until an equivalence run against KIS proves it: whether tm is
-// the bar's start or end (taken as start), the request rate limit (a
-// conservative default below), and how many rows one minute request returns.
-// The chart does not distinguish NXT, so KB declares the KRX regular pool
-// only. Prices are read unadjusted (info_ccd=1).
+// unverified until an equivalence run against KIS proves it: how many rows
+// one minute request returns, and the exact paging direction of
+// srch_strt_dy (taken as "rows on or before the date, newest first", so a
+// page anchored on the oldest row's date re-reads that date and continues
+// older; identical repeats are deduplicated and a page that does not reach
+// further back ends the read as Incomplete). The 2026-12-14 live probe
+// matched KIS NASD minutes on 390/390 closes with no time shift, so US tm
+// is taken as the bar start like the KR one. GSC10060's krx_cd is verified
+// for NASD→NAS only; NYSE→NYS and AMEX→AMS are refused until a run proves
+// them, and the KST day-market minutes the chart also carries are a
+// different venue than KIS_DAY, so us_day is never declared. The KR chart
+// has no NXT market code, so the KR side declares the KRX regular pool
+// only. Prices are read unadjusted (info_ccd=1, mdfy_stk_prc_use_f=0).
 package kbchart
 
 import (
@@ -48,12 +63,21 @@ import (
 	"github.com/mgh3326/fillwire/internal/sourcepool/guard"
 )
 
-// Pinned destination.
+// Pinned destinations.
 const (
 	Host      = "developer.kbsec.com:32484"
 	BaseURL   = "https://" + Host
 	ChartPath = "/api/v1/ivs11560"
 	ChartTR   = "IVS11560"
+	// USChartPath is GSC10060 통합차트, the overseas minute chart.
+	USChartPath = "/api/v1/gsc10060"
+	USChartTR   = "GSC10060"
+	// usMaxRecords is GSC10060's rcrd_c ceiling.
+	usMaxRecords = 5000
+	// usFeedDelay is the feed's stated delay (dataBody.mrkt_prc_clsf
+	// "15분지연"): a US bar is returned only once it closed at least this
+	// long before the request.
+	usFeedDelay = 15 * time.Minute
 
 	// Credential environment names. This package never reads them: the
 	// token issuer (a gatewayd "kb" provider, follow-up) does, and the
@@ -62,7 +86,7 @@ const (
 	AppSecretEnv = "KB_APP_SECRET"
 )
 
-var chartTarget = guard.Target{Host: Host, Methods: map[string]string{ChartPath: http.MethodPost}}
+var chartTarget = guard.Target{Host: Host, Methods: map[string]string{ChartPath: http.MethodPost, USChartPath: http.MethodPost}}
 
 // Default budget. KB publishes no rate for IVS11560; one request per second
 // is a guess kept deliberately low.
@@ -77,6 +101,7 @@ var (
 	ErrRefused          = errors.New("kbchart: KB refused the read")
 	ErrRateLimited      = errors.New("kbchart: KB rate limited the read")
 	ErrClass            = errors.New("kbchart: item class must be kospi or kosdaq")
+	ErrUSVenue          = errors.New("kbchart: item venue has no verified GSC10060 exchange code")
 )
 
 const (
@@ -135,8 +160,13 @@ type Source struct {
 	// IPAddr and MACAddr fill the dataHeader the guide's sample carries.
 	IPAddr  string
 	MACAddr string
-	// Count is inq_cnt for one request. Zero takes 400.
-	Count         int
+	// Count is inq_cnt for one IVS11560 request. Zero takes 400.
+	Count int
+	// USCount is rcrd_c for one GSC10060 request. Zero takes 5000, the
+	// documented maximum.
+	USCount int
+	// MaxPages bounds the srch_strt_dy pages of one US read. Zero takes 10.
+	MaxPages      int
 	Limit         ratebudget.Limit
 	EndpointLimit ratebudget.Limit
 }
@@ -149,8 +179,12 @@ func (s *Source) Name() string { return sourcepool.SourceKB }
 // Host implements sourcepool.Source.
 func (s *Source) Host() sourcepool.Host { return sourcepool.HostLive }
 
-// Pools implements sourcepool.Source.
-func (s *Source) Pools() []sourcepool.Pool { return []sourcepool.Pool{sourcepool.PoolKRXRegular} }
+// Pools implements sourcepool.Source. GSC10060 also carries the KST
+// day-market minutes, a different venue than KIS_DAY, so us_day is not
+// declared; us_pre and us_post are not declared either.
+func (s *Source) Pools() []sourcepool.Pool {
+	return []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolUSRegular}
+}
 
 // Budget implements sourcepool.Source.
 func (s *Source) Budget() ratebudget.Provider {
@@ -161,12 +195,24 @@ func (s *Source) Budget() ratebudget.Provider {
 	if endpoint == (ratebudget.Limit{}) {
 		endpoint = DefaultEndpointLimit
 	}
-	return ratebudget.Provider{Name: "kb", AccountRef: "live-readonly", Limit: limit, Endpoints: []ratebudget.Endpoint{{Name: ChartTR + "|" + ChartPath, Limit: endpoint}}}
+	return ratebudget.Provider{Name: "kb", AccountRef: "live-readonly", Limit: limit, Endpoints: []ratebudget.Endpoint{
+		{Name: ChartTR + "|" + ChartPath, Limit: endpoint},
+		{Name: USChartTR + "|" + USChartPath, Limit: endpoint},
+	}}
 }
 
 // Key implements sourcepool.Source.
-func (s *Source) Key(sourcepool.Item) (ratebudget.Key, error) {
-	return ratebudget.Key{Provider: "kb", AccountRef: "live-readonly", Endpoint: ChartTR + "|" + ChartPath}, nil
+func (s *Source) Key(item sourcepool.Item) (ratebudget.Key, error) {
+	var endpoint string
+	switch item.Pool {
+	case sourcepool.PoolKRXRegular:
+		endpoint = ChartTR + "|" + ChartPath
+	case sourcepool.PoolUSRegular:
+		endpoint = USChartTR + "|" + USChartPath
+	default:
+		return ratebudget.Key{}, fmt.Errorf("%w: KB does not serve pool %s", sourcepool.ErrConfig, item.Pool)
+	}
+	return ratebudget.Key{Provider: "kb", AccountRef: "live-readonly", Endpoint: endpoint}, nil
 }
 
 func marketClass(class string) (string, error) {
@@ -181,10 +227,14 @@ func marketClass(class string) (string, error) {
 }
 
 // Fetch implements sourcepool.Source: one IVS11560 minute request
-// (chrt_clsf B, one-minute period, unadjusted) from the window's KST date.
+// (chrt_clsf B, one-minute period, unadjusted) from the window's KST date,
+// or GSC10060 pages for a US regular item.
 func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
 	if !sourcepool.Serves(s, item.Pool) {
 		return sourcepool.Result{Err: Failure{Stage: StageInputValidation, ErrorClass: "unsupported_pool", cause: sourcepool.ErrConfig}, Local: true}
+	}
+	if item.Pool == sourcepool.PoolUSRegular {
+		return s.fetchUS(ctx, item)
 	}
 	class, err := marketClass(item.Class)
 	if err != nil {
@@ -240,6 +290,109 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	return result
 }
 
+// usExchange maps an item venue to GSC10060's krx_cd. The 2026-12-14 live
+// probe and the operator's sample prove NASD→NAS only; NYSE→NYS and
+// AMEX→AMS stay refused until an equivalence run proves them.
+func usExchange(venue string) (string, error) {
+	switch venue {
+	case "NASD":
+		return "NAS", nil
+	default:
+		return "", fmt.Errorf("%w: %s", ErrUSVenue, venue)
+	}
+}
+
+// fetchUS reads US minutes through GSC10060 (chrt_clsf 2, unadjusted). out2
+// is newest first; when the window starts before the returned range the read
+// pages backwards with srch_strt_dy anchored on the oldest row's ET date.
+// Only bars closed usFeedDelay before the request are kept: the feed is
+// stated to lag 15 minutes, so anything newer may still be forming.
+func (s *Source) fetchUS(ctx context.Context, item sourcepool.Item) sourcepool.Result {
+	code, err := usExchange(item.Venue)
+	if err != nil {
+		return sourcepool.Result{Err: Failure{Stage: StageInputValidation, ErrorClass: "invalid_input", cause: err}, Local: true}
+	}
+	clock := s.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	observedBefore := clock()
+	count := s.USCount
+	if count <= 0 {
+		count = usMaxRecords
+	}
+	count = min(count, usMaxRecords)
+	maxPages := s.MaxPages
+	if maxPages <= 0 {
+		maxPages = 10
+	}
+	var rows []sourcepool.Row
+	var last sourcepool.Result
+	var oldest, previous time.Time
+	covered, startDate := false, ""
+	for page := 0; page < maxPages && !covered; page++ {
+		out2, result := s.postUS(ctx, map[string]string{
+			"krx_cd": code, "is_cd": item.Symbol, "chrt_clsf": "2", "bndl": "1",
+			"mdfy_stk_prc_use_f": "0", "rcrd_c": fmt.Sprintf("%04d", count),
+			"srch_strt_dy": startDate, "clsf": "",
+		})
+		if result.Err != nil {
+			return result
+		}
+		last = result
+		receivedAt := clock()
+		pageRows := make([]sourcepool.Row, 0, len(out2))
+		for _, raw := range out2 {
+			date, clockText := text(raw["dt"]), text(raw["tm"])
+			if len(date) != 8 || len(clockText) < 4 {
+				return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}
+			}
+			at, err := time.ParseInLocation("200601021504", date+clockText[:4], marketminute.Eastern)
+			if err != nil {
+				return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}
+			}
+			pageRows = append(pageRows, sourcepool.Row{At: at.UTC(), Open: text(raw["opn_prc_p4"]), High: text(raw["hgh_prc_p4"]), Low: text(raw["lw_prc_p4"]), Close: text(raw["cls_prc_p4"]), Volume: text(raw["vlm"])})
+		}
+		sourcepool.StampPageReceipt(pageRows, receivedAt)
+		sourcepool.RecordHistoryPage(ctx, pageRows, sourcepool.LabelStart, item)
+		rows = append(rows, pageRows...)
+		if len(pageRows) == 0 {
+			break
+		}
+		pageOldest := pageRows[0].At
+		for _, row := range pageRows[1:] {
+			if row.At.Before(pageOldest) {
+				pageOldest = row.At
+			}
+		}
+		if oldest.IsZero() || pageOldest.Before(oldest) {
+			oldest = pageOldest
+		}
+		if !oldest.After(item.From) {
+			covered = true
+			break
+		}
+		// A page that reaches no further back than the last one means the
+		// anchor is not moving the window; stop rather than spend pages.
+		if !previous.IsZero() && !pageOldest.Before(previous) {
+			break
+		}
+		next := pageOldest.In(marketminute.Eastern).Format("20060102")
+		if next == startDate {
+			break
+		}
+		previous, startDate = pageOldest, next
+	}
+	last.Incomplete = !covered
+	sort.Slice(rows, func(i, j int) bool { return rows[i].At.Before(rows[j].At) })
+	bars, err := sourcepool.BuildBars(rows, sourcepool.LabelStart, item, s.Name(), observedBefore.Add(-usFeedDelay), s.Calendar)
+	if err != nil {
+		return sourcepool.Result{StatusCode: last.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: err}}
+	}
+	last.Bars = bars
+	return last
+}
+
 // DailyRow is one IVS11560 daily row, unadjusted.
 type DailyRow struct {
 	Date   string `json:"date"`
@@ -280,6 +433,17 @@ func (s *Source) Daily(ctx context.Context, symbol, class, startDate string, cou
 
 // post sends one IVS11560 request after every guard and returns out2.
 func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string]any, sourcepool.Result) {
+	return s.postTR(ctx, ChartPath, body, decode)
+}
+
+// postUS sends one GSC10060 request after every guard and returns out2.
+func (s *Source) postUS(ctx context.Context, body map[string]string) ([]map[string]any, sourcepool.Result) {
+	return s.postTR(ctx, USChartPath, body, decodeUS)
+}
+
+// postTR sends one chart request after every guard and returns out2 through
+// the TR's own decoder.
+func (s *Source) postTR(ctx context.Context, path string, body map[string]string, decodeFn func(*http.Response) ([]map[string]any, sourcepool.Result)) ([]map[string]any, sourcepool.Result) {
 	if !s.Enabled {
 		return nil, sourcepool.Result{Err: ErrDisabled, Local: true}
 	}
@@ -302,7 +466,7 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 		if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
 			return nil, sourcepool.Result{Err: Failure{Stage: StageTokenAcquisition, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+ChartPath, bytes.NewReader(encoded))
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+path, bytes.NewReader(encoded))
 		if err != nil {
 			return nil, sourcepool.Result{Err: Failure{Stage: StageChartRequest, ErrorClass: ClassRequestRefused, cause: sourcepool.ErrMalformed}, Local: true}
 		}
@@ -330,7 +494,7 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 			s.Tokens.Reject(ctx, token)
 			continue
 		}
-		rows, result := decode(response)
+		rows, result := decodeFn(response)
 		if result.Err != nil {
 			class := ClassResponseRejected
 			if result.Err == sourcepool.ErrMalformed {
@@ -377,6 +541,52 @@ func decode(response *http.Response) ([]map[string]any, sourcepool.Result) {
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		result.Err = sourcepool.ErrMalformed
+		return nil, result
+	}
+	if envelope.DataHeader.ResultCode != "200" || envelope.DataHeader.ProcessFlag != "A" {
+		result.Err = ErrRefused
+		return nil, result
+	}
+	return envelope.DataBody.Out2, result
+}
+
+// decodeUS reads a GSC10060 answer. processCode 2149 is KB's "no data": an
+// empty answer, not a refusal, checked before the flag so a no-data answer
+// is never mistaken for a failed read.
+func decodeUS(response *http.Response) ([]map[string]any, sourcepool.Result) {
+	defer response.Body.Close()
+	result := sourcepool.Result{StatusCode: response.StatusCode}
+	switch {
+	case response.StatusCode == http.StatusTooManyRequests:
+		result.RateLimited, result.Err = true, ErrRateLimited
+		if seconds, err := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After"))); err == nil && seconds > 0 {
+			result.RetryAfter = time.Duration(seconds) * time.Second
+		}
+		return nil, result
+	case response.StatusCode != http.StatusOK:
+		result.Err = ErrRefused
+		return nil, result
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	if err != nil {
+		result.Err = sourcepool.ErrMalformed
+		return nil, result
+	}
+	var envelope struct {
+		DataHeader struct {
+			ResultCode  string `json:"resultCode"`
+			ProcessFlag string `json:"processFlag"`
+			ProcessCode string `json:"processCode"`
+		} `json:"dataHeader"`
+		DataBody struct {
+			Out2 []map[string]any `json:"out2"`
+		} `json:"dataBody"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		result.Err = sourcepool.ErrMalformed
+		return nil, result
+	}
+	if envelope.DataHeader.ProcessCode == "2149" {
 		return nil, result
 	}
 	if envelope.DataHeader.ResultCode != "200" || envelope.DataHeader.ProcessFlag != "A" {
