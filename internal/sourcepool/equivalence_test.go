@@ -135,6 +135,64 @@ func TestEquivalenceKISOnlyReferenceSetPreservesLegacyReport(t *testing.T) {
 	}
 }
 
+type reachableFakeSource struct {
+	*fakeSource
+	reach time.Duration
+}
+
+func (f *reachableFakeSource) Reach(pool Pool) time.Duration { return f.reach }
+
+func TestEquivalenceHonorsCandidateReach(t *testing.T) {
+	requestedAt := day0.Add(390 * time.Minute)
+	items := krxItems(1, day0, 390)
+	kis := &fakeSource{name: SourceKIS, pools: Pools(), fetch: barsFor(SourceKIS)}
+	makeCandidate := func(source Source, mismatch bool) Source {
+		base := &fakeSource{name: SourceKB, pools: []Pool{PoolKRXRegular}, fetch: func(_ context.Context, item Item) Result {
+			bars := minuteBars(item.Symbol, SourceKB, item.From, 390)[30:]
+			for i := range bars {
+				bars[i].Venue = item.Venue
+				if mismatch && i == 3 {
+					bars[i].Close = "wrong"
+				}
+			}
+			return Result{Bars: bars}
+		}}
+		if source == nil {
+			return base
+		}
+		return &reachableFakeSource{fakeSource: base, reach: 360 * time.Minute}
+	}
+	run := func(candidate Source) Report {
+		t.Helper()
+		equivalence := &Equivalence{Reference: kis, Candidate: candidate, Limiter: testLimiter(t, kis, candidate),
+			MinOverlap: 60, Now: func() time.Time { return requestedAt }}
+		report, err := equivalence.Run(context.Background(), PoolKRXRegular, items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	t.Run("declared reach excludes earlier reference minutes", func(t *testing.T) {
+		report := run(makeCandidate(&reachableFakeSource{}, false))
+		if report.Verdict != VerdictPass || report.OutOfReach != 30 || report.ReferenceBars != 360 ||
+			report.MissingAtCandidate != 0 || report.Matched != 360 || report.Overlap != 360 {
+			t.Fatalf("report = %+v, want a pass over 360 minutes and 30 out of reach", report)
+		}
+	})
+	t.Run("source without reach still fails on the same missing minutes", func(t *testing.T) {
+		report := run(makeCandidate(nil, false))
+		if report.Verdict != VerdictFail || report.OutOfReach != 0 || report.ReferenceBars != 390 || report.MissingAtCandidate != 30 {
+			t.Fatalf("report = %+v, want a failure with 30 missing minutes", report)
+		}
+	})
+	t.Run("mismatch inside reach still fails", func(t *testing.T) {
+		report := run(makeCandidate(&reachableFakeSource{}, true))
+		if report.Verdict != VerdictFail || report.OutOfReach != 30 || report.MismatchCount != 1 || report.Matched != 359 {
+			t.Fatalf("report = %+v, want an in-reach mismatch and 30 out of reach", report)
+		}
+	})
+}
+
 func TestEquivalenceUSKISAndKBShareOneVote(t *testing.T) {
 	const pool = PoolUSRegular
 	start := time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)

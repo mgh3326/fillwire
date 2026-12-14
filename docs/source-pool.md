@@ -43,7 +43,7 @@ never reaches the transport.
 |---|---|---|---|---|---|---|
 | KIS (baseline reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular`, `nxt` (nxt: `stk_cd` `<symbol>_NX`) | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
-| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular`, `us_regular` (NASD only) | `POST /api/v1/ivs11560` (통합차트 IVS11560), `POST /api/v1/gsc10060` (GSC10060, US minutes) | taken as start; US evidenced 2026-12-14, KR unverified | 1/s (no published rate) |
+| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular`, `us_regular` (NASD only) | `POST /api/v1/ivs11560` (통합차트 IVS11560), `POST /api/v1/gsc10060` (GSC10060, US minutes) | KR 360-minute reach; US start evidenced 2026-12-14, KR start unverified | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (default mock), `https://api.nhplug.com:8443` (opt-in live) | `krx_regular`, `nxt`, `us_regular` (live only) | `POST /krstock/quote/v1/period` (`gubun=5`), `POST /gbstock/quote/v1/period` (`gubun=2`, live only) | taken as start, **unverified** | 1/s |
 | Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
 | Alpaca (comparison only) | `alpacachart` | `https://data.alpaca.markets` | `us_regular`, `us_pre`, `us_post` | `GET /v2/stocks/{symbol}/bars` (`timeframe=1Min`, `feed=sip`, `adjustment=raw`, `next_page_token`) | bar start (evidenced by the API shape), 15-minute delay | 3/s (provider limit unverified) |
@@ -143,6 +143,12 @@ start before token or chart requests when either value is missing. The KB
 guide's request example includes both header values and directs callers to
 check the request header and body for missing required values. No account,
 balance or order TR is named in the package, and a test enforces it.
+
+For equivalence reports, KB declares a 360-minute lookback for `krx_regular`,
+matching the observed latest 360 rows returned by IVS11560. Reference minutes
+that started before the request time minus 360 minutes are reported as
+`out_of_reach` and excluded from missing-minute and coverage counts. KB's
+`us_regular` GSC10060 reads remain unlimited.
 
 #### KB US (`us_regular` pool): GSC10060
 
