@@ -18,6 +18,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/alpacachart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kbchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kissource"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kiwoomchart"
@@ -26,10 +27,12 @@ import (
 )
 
 const gateUsage = `Usage:
-  minute-backfill gate --source KIWOOM|KB|NH|TOSS --pool POOL --symbols LIST --calendar FILE --out FILE [options]
+  minute-backfill gate --source KIWOOM|KB|NH|TOSS|ALPACA --pool POOL --symbols LIST --calendar FILE --out FILE [options]
 
 Gate compares the candidate's closed minutes with live KIS and any live
-references passed in --gate-file, then writes the report JSON to --out. The report backs a "passed" source_pool.gate
+references passed in --gate-file, then writes the report JSON to --out. ALPACA
+(SIP minutes, 15 minutes delayed) takes its key from ALPACA_PAPER_API_KEY and
+ALPACA_PAPER_API_SECRET. The report backs a "passed" source_pool.gate
 entry (chart-api -equity-gate). The verdict is printed on one line; the exit
 code is 0 whenever the report was written, pass or fail.
 `
@@ -48,7 +51,7 @@ func parseGate(args []string, output io.Writer) (gateOptions, error) {
 		fs.PrintDefaults()
 	}
 	var o gateOptions
-	fs.StringVar(&o.source, "source", "", "candidate source: KIWOOM, KB, NH or TOSS")
+	fs.StringVar(&o.source, "source", "", "candidate source: KIWOOM, KB, NH, TOSS or ALPACA")
 	fs.StringVar(&o.pool, "pool", "", "source pool: krx_regular, nxt, us_regular or us_day")
 	fs.StringVar(&o.symbols, "symbols", "", "comma-separated symbols")
 	fs.StringVar(&o.out, "out", "", "report JSON output path")
@@ -177,9 +180,14 @@ func gateCandidate(o gateOptions, calendar *marketminute.Calendar, now func() ti
 			source.Token = token.Token
 			return source
 		}, nil
+	case sourcepool.SourceAlpaca:
+		// The key pair comes from the environment; no token is opened for it.
+		source := &alpacachart.Source{Enabled: true, KeyID: getenv(alpacaKeyEnv), Secret: getenv(alpacaSecretEnv),
+			HTTP: alpacaHTTP(), Calendar: calendar, Clock: now, MaxPages: 20}
+		return source.Pools(), func(charttokens.Source) sourcepool.Source { return source }, nil
 	default:
-		return nil, nil, fmt.Errorf("gate candidate must be %s, %s, %s or %s, not %q",
-			sourcepool.SourceKiwoom, sourcepool.SourceKB, sourcepool.SourceNH, sourcepool.SourceToss, o.source)
+		return nil, nil, fmt.Errorf("gate candidate must be %s, %s, %s, %s or %s, not %q",
+			sourcepool.SourceKiwoom, sourcepool.SourceKB, sourcepool.SourceNH, sourcepool.SourceToss, sourcepool.SourceAlpaca, o.source)
 	}
 }
 
@@ -361,12 +369,15 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 	if err != nil {
 		return err
 	}
-	candToken, err := openToken(o.source)
-	if err != nil {
-		if o.source == sourcepool.SourceKB {
-			return fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=token_source_unavailable: %w", err)
+	var candToken charttokens.Source
+	if o.source != sourcepool.SourceAlpaca {
+		candToken, err = openToken(o.source)
+		if err != nil {
+			if o.source == sourcepool.SourceKB {
+				return fmt.Errorf("KB token configuration failed: stage=token_configuration error_class=token_source_unavailable: %w", err)
+			}
+			return err
 		}
-		return err
 	}
 	cand, err := candidate(candToken)
 	if err != nil {

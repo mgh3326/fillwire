@@ -20,6 +20,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/alpacachart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kbchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kissource"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kiwoomchart"
@@ -211,6 +212,10 @@ func (o equityOptions) candidates(calendar *marketminute.Calendar, redis *kismoc
 }
 
 func (o equityOptions) candidate(name string, calendar *marketminute.Calendar, redis *kismockread.RedisGETClient, now func() time.Time, getenv func(string) string) (sourcepool.Source, error) {
+	if name == sourcepool.SourceAlpaca {
+		// Comparison-only: the chart API never reads or writes Alpaca bars.
+		return nil, alpacachart.ErrComparisonOnly
+	}
 	switch name {
 	case sourcepool.SourceKiwoom, sourcepool.SourceNH, sourcepool.SourceKB, sourcepool.SourceToss:
 	default:
