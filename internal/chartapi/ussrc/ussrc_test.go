@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -92,7 +93,7 @@ func (m *memStore) Read(_ context.Context, s chartapi.Series, r chartapi.Range) 
 	defer m.mu.Unlock()
 	var out []chartapi.Bar
 	for key, bar := range m.bars {
-		if len(key) > len(s.Key()) && key[:len(s.Key())] == s.Key() && r.Contains(bar.Time) {
+		if strings.HasPrefix(key, s.Key()+"#") && r.Contains(bar.Time) {
 			out = append(out, bar)
 		}
 	}
@@ -107,7 +108,7 @@ func (m *memStore) Write(_ context.Context, s chartapi.Series, bars []chartapi.B
 	m.writes++
 	inserted := 0
 	for _, bar := range bars {
-		key := s.Key() + "|" + bar.Time.Format(time.RFC3339)
+		key := s.Key() + "#" + bar.Time.Format(time.RFC3339)
 		if _, held := m.bars[key]; held {
 			continue // ON CONFLICT DO NOTHING
 		}

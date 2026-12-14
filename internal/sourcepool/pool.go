@@ -1,8 +1,8 @@
 // Package sourcepool shares minute-bar reads across several brokers.
 //
-// A pool is one (market, venue, session): KRX regular, NXT, US regular or US
-// day. Each Source declares the pools it can serve and the ratebudget
-// provider it spends. KIS is the reference: it serves every pool and needs no
+// A pool is one (market, venue, session): KRX regular, NXT, US regular, US
+// day, US premarket or US aftermarket. Each Source declares the pools it can
+// serve and the ratebudget provider it spends. KIS is the reference: it serves every pool and needs no
 // gate. Any other source serves a pool only when the gate configuration says
 // it passed an equivalence run against KIS for that pool and the run's report
 // file proves it (see Gate). The Runner shards work items across the admitted
@@ -28,7 +28,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
-// Pool is one (market, venue, session) a writer fills. The four values are
+// Pool is one (market, venue, session) a writer fills. The six values are
 // the only pools; a source never mixes bars of two pools.
 type Pool string
 
@@ -37,36 +37,44 @@ const (
 	PoolNXT        Pool = "nxt"
 	PoolUSRegular  Pool = "us_regular"
 	PoolUSDay      Pool = "us_day"
+	// PoolUSPre and PoolUSPost are the premarket (04:00 ET to the regular
+	// open) and aftermarket (the regular close to 20:00 ET, 17:00 ET on an
+	// early-close day) minutes of NASD, NYSE and AMEX. Only KIS declares them:
+	// no other source serves them until an equivalence run exists for the pool.
+	PoolUSPre  Pool = "us_pre"
+	PoolUSPost Pool = "us_post"
 )
 
 // Pools lists every pool in a fixed order.
-func Pools() []Pool { return []Pool{PoolKRXRegular, PoolNXT, PoolUSRegular, PoolUSDay} }
+func Pools() []Pool {
+	return []Pool{PoolKRXRegular, PoolNXT, PoolUSRegular, PoolUSDay, PoolUSPre, PoolUSPost}
+}
 
 // Market is "kr" or "us".
 func (p Pool) Market() string {
 	switch p {
 	case PoolKRXRegular, PoolNXT:
 		return "kr"
-	case PoolUSRegular, PoolUSDay:
+	case PoolUSRegular, PoolUSDay, PoolUSPre, PoolUSPost:
 		return "us"
 	default:
 		return ""
 	}
 }
 
-// Valid reports whether p is one of the four pools.
+// Valid reports whether p is one of the six pools.
 func (p Pool) Valid() bool { return p.Market() != "" }
 
 // AcceptsVenue reports whether a marketminute venue belongs to the pool:
-// KRX for KRX regular, NTX for NXT, NASD/NYSE/AMEX for US regular and the
-// KIS day-market codes BAQ/BAY/BAA for US day.
+// KRX for KRX regular, NTX for NXT, NASD/NYSE/AMEX for US regular, US pre and
+// US post, and the KIS day-market codes BAQ/BAY/BAA for US day.
 func (p Pool) AcceptsVenue(venue string) bool {
 	switch p {
 	case PoolKRXRegular:
 		return venue == "KRX"
 	case PoolNXT:
 		return venue == "NTX"
-	case PoolUSRegular:
+	case PoolUSRegular, PoolUSPre, PoolUSPost:
 		return venue == "NASD" || venue == "NYSE" || venue == "AMEX"
 	case PoolUSDay:
 		return venue == marketminute.VenueDayNASD || venue == marketminute.VenueDayNYSE || venue == marketminute.VenueDayAMEX
@@ -88,6 +96,10 @@ func (p Pool) AcceptsSegment(segment string) bool {
 		return segment == marketminute.SegmentUSRegular
 	case PoolUSDay:
 		return segment == marketminute.SegmentUSDay
+	case PoolUSPre:
+		return segment == marketminute.SegmentUSPre
+	case PoolUSPost:
+		return segment == marketminute.SegmentUSPost
 	default:
 		return false
 	}
