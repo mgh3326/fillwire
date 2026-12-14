@@ -2,9 +2,9 @@
 //
 // A pool is one (market, venue, session): KRX regular, NXT, US regular, US
 // day, US premarket or US aftermarket. Each Source declares the pools it can
-// serve and the ratebudget provider it spends. KIS is the reference: it serves every pool and needs no
-// gate. Any other source serves a pool only when the gate configuration says
-// it passed an equivalence run against KIS for that pool and the run's report
+// serve and the ratebudget provider it spends. Live KIS serves every pool
+// and needs no gate. Any other source serves a pool only when the gate
+// configuration says it passed an equivalence run for that pool and the report
 // file proves it (see Gate). The Runner shards work items across the admitted
 // sources in proportion to their remaining budget, one goroutine per source,
 // and moves the rest of a failing or slow source's shard to the others. Every
@@ -115,7 +115,7 @@ const (
 	SourceToss   = "TOSS"
 )
 
-// ReferenceSource is the source every other one is compared against.
+// ReferenceSource is the always-admitted live source and KIS-only baseline.
 const ReferenceSource = SourceKIS
 
 // Host says whether a source reads a live or a mock broker host. Mock-host
