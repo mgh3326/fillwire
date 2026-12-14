@@ -212,9 +212,15 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	rows := make([]sourcepool.Row, 0, len(out2))
 	for _, raw := range out2 {
 		date, clockText := text(raw["dt"]), text(raw["tm"])
-		if len(date) != 8 || len(clockText) < 4 {
+		if len(date) != 8 || len(clockText) == 0 || len(clockText) > 6 {
 			return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}
 		}
+		for _, digit := range clockText {
+			if digit < '0' || digit > '9' {
+				return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}
+			}
+		}
+		clockText = strings.Repeat("0", 6-len(clockText)) + clockText
 		at, err := time.ParseInLocation("200601021504", date+clockText[:4], kst.Zone)
 		if err != nil {
 			return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}

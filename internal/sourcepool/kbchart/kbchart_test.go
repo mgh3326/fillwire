@@ -110,6 +110,53 @@ func TestFetchSendsTheDocumentedIVS11560MinuteRequest(t *testing.T) {
 	}
 }
 
+func TestFetchPadsUnpaddedMinuteTimes(t *testing.T) {
+	var requests []sent
+	response := []byte(`{"dataHeader":{"resultCode":"200","processFlag":"A"},"dataBody":{"out2":[
+		{"dt":"20261214","tm":"163500","opn_prc_p2":"1","hgh_prc_p2":"1","lw_prc_p2":"1","cls_prc_p2":"1","vlm":"1"},
+		{"dt":"20261214","tm":"100000","opn_prc_p2":"1","hgh_prc_p2":"1","lw_prc_p2":"1","cls_prc_p2":"1","vlm":"1"},
+		{"dt":"20261214","tm":"95700","opn_prc_p2":"1","hgh_prc_p2":"1","lw_prc_p2":"1","cls_prc_p2":"1","vlm":"1"},
+		{"dt":"20261214","tm":"90000","opn_prc_p2":"1","hgh_prc_p2":"1","lw_prc_p2":"1","cls_prc_p2":"1","vlm":"1"}
+	]}}`)
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return time.Date(2026, 12, 14, 16, 40, 0, 0, kst.Zone) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+		HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, response) })}
+	query := sourcepool.Item{Pool: sourcepool.PoolKRXRegular, Symbol: "005930", Venue: "KRX", Class: "kospi", From: time.Date(2026, 12, 14, 9, 0, 0, 0, kst.Zone).UTC(), To: time.Date(2026, 12, 14, 16, 36, 0, 0, kst.Zone).UTC()}
+	result := source.Fetch(context.Background(), query)
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	want := []time.Time{
+		time.Date(2026, 12, 14, 9, 0, 0, 0, kst.Zone),
+		time.Date(2026, 12, 14, 9, 57, 0, 0, kst.Zone),
+		time.Date(2026, 12, 14, 10, 0, 0, 0, kst.Zone),
+		time.Date(2026, 12, 14, 16, 35, 0, 0, kst.Zone),
+	}
+	if len(result.Bars) != len(want) {
+		t.Fatalf("got %d bars, want %d: %+v", len(result.Bars), len(want), result.Bars)
+	}
+	for i := range want {
+		if !result.Bars[i].TimeUTC.Equal(want[i].UTC()) {
+			t.Errorf("bar %d time = %s, want %s", i, result.Bars[i].TimeUTC, want[i].UTC())
+		}
+	}
+	if got := result.Bars[1].TimeUTC; !got.Equal(time.Date(2026, 12, 14, 0, 57, 0, 0, time.UTC)) {
+		t.Errorf("95700 UTC = %s, want 2026-12-14T00:57:00Z", got)
+	}
+}
+
+func TestFetchRejectsNonDigitMinuteTime(t *testing.T) {
+	var requests []sent
+	response := []byte(`{"dataHeader":{"resultCode":"200","processFlag":"A"},"dataBody":{"out2":[{"dt":"20261214","tm":"9x700","opn_prc_p2":"1","hgh_prc_p2":"1","lw_prc_p2":"1","cls_prc_p2":"1","vlm":"1"}]}}`)
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return time.Date(2026, 12, 14, 16, 40, 0, 0, kst.Zone) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+		HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, response) })}
+	query := sourcepool.Item{Pool: sourcepool.PoolKRXRegular, Symbol: "005930", Venue: "KRX", Class: "kospi", From: time.Date(2026, 12, 14, 9, 0, 0, 0, kst.Zone).UTC(), To: time.Date(2026, 12, 14, 16, 36, 0, 0, kst.Zone).UTC()}
+	result := source.Fetch(context.Background(), query)
+	var failure Failure
+	if !errors.As(result.Err, &failure) || failure.Stage != StageChartResponse || failure.ErrorClass != ClassMalformedResponse {
+		t.Fatalf("got error %+v, want malformed chart response", result.Err)
+	}
+}
+
 func TestDailyReadsKBsPublishedSample(t *testing.T) {
 	var requests []sent
 	source := &Source{Enabled: true, Tokens: &tokens{}, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00", HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, fixture(t, "ivs11560_daily_doc_sample.json")) })}
