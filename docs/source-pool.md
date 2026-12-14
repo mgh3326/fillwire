@@ -49,6 +49,19 @@ never reaches the transport.
 | KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560) | taken as start, **unverified** | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (default mock), `https://api.nhplug.com:8443` (opt-in live) | `krx_regular`, `nxt`, `us_regular` (live only) | `POST /krstock/quote/v1/period` (`gubun=5`), `POST /gbstock/quote/v1/period` (`gubun=2`, live only) | taken as start, **unverified** | 1/s |
 | Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
+| Alpaca (comparison only) | `alpacachart` | `https://data.alpaca.markets` | `us_regular`, `us_pre`, `us_post` | `GET /v2/stocks/{symbol}/bars` (`timeframe=1Min`, `feed=sip`, `adjustment=raw`, `next_page_token`) | bar start (evidenced by the API shape), 15-minute delay | 3/s (provider limit unverified) |
+
+### Alpaca: comparison only
+
+`alpacachart` reads Alpaca's SIP minute bars with the paper data key pair
+(`ALPACA_PAPER_API_KEY`, `ALPACA_PAPER_API_SECRET`, sent as
+`APCA-API-KEY-ID` and `APCA-API-SECRET-KEY`). It is registered only for
+`minute-backfill probe` and `minute-backfill gate` (`--source ALPACA`, US
+pools). It never reads a token cache and is refused by `minute-backfill run`
+(`--verified ALPACA:...` returns `ErrComparisonOnly`) and by the chart API's
+equity gate, so no path writes its bars. Bars that ended less than 15 minutes
+before the request are never returned. Feed and adjustment are fixed to `sip`
+and `raw`; `iex` is a single venue and is not used.
 
 All non-KIS adapters are off until their `Enabled` field is set, and that
 gate is checked when a request is dispatched, not when the source is built.

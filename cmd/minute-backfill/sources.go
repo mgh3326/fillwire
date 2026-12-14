@@ -15,21 +15,34 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/alpacachart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kbchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/kiwoomchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
 	"github.com/mgh3326/fillwire/internal/sourcepool/tosschart"
 )
 
-var brokerOrder = []string{"KIS", "KIWOOM", "NH", "KB", "TOSS", "UPBIT"}
-var brokerCaps = map[string]float64{"KIS": 4, "KIWOOM": 1, "NH": 1, "KB": 1, "TOSS": 2, "UPBIT": 8}
+var brokerOrder = []string{"KIS", "KIWOOM", "NH", "KB", "TOSS", "UPBIT", sourcepool.SourceAlpaca}
+var brokerCaps = map[string]float64{"KIS": 4, "KIWOOM": 1, "NH": 1, "KB": 1, "TOSS": 2, "UPBIT": 8, sourcepool.SourceAlpaca: 3}
 var krx = minutebackfill.Scope{Market: "kr", Venue: "KRX"}
 var nxt = minutebackfill.Scope{Market: "kr", Venue: "NXT"}
 var usCombined = minutebackfill.Scope{Market: "us", Venue: "COMBINED"}
 var upbit = minutebackfill.Scope{Market: "crypto", Venue: "UPBIT"}
 var brokerScopes = map[string][]minutebackfill.Scope{
 	"KIS": {krx, nxt}, "KIWOOM": {krx}, "NH": {krx, nxt}, "KB": {krx}, "TOSS": {usCombined}, "UPBIT": {upbit},
+	sourcepool.SourceAlpaca: {usCombined},
 }
+
+// Alpaca is comparison-only: probe and gate read it, run and chart-api never
+// write its bars. alpacaTransport is nil outside tests.
+const (
+	alpacaKeyEnv    = "ALPACA_PAPER_API_KEY"
+	alpacaSecretEnv = "ALPACA_PAPER_API_SECRET"
+)
+
+var alpacaTransport http.RoundTripper
+
+func alpacaHTTP() *http.Client { return &http.Client{Transport: alpacaTransport} }
 
 // scopesFor is the broker scope table plus the live-only NH US route. The
 // US scope is available only to probe because run does not register --nh-live.
@@ -73,6 +86,9 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 		}
 		scope := minutebackfill.Scope{Market: o.market, Venue: bits[1]}
 		id := minutebackfill.SourceVenue{Source: strings.ToUpper(bits[0]), Scope: scope}
+		if command == "run" && id.Source == sourcepool.SourceAlpaca {
+			return nil, nil, alpacachart.ErrComparisonOnly
+		}
 		if _, err := time.Parse(time.DateOnly, bits[2]); err != nil || id.Source == "KIS" ||
 			!slices.Contains(scopesFor(id.Source, o), scope) || !slices.Contains(venues, scope.Venue) {
 			return nil, nil, errors.New("--verified uses an unsupported source, venue or date")
@@ -175,6 +191,13 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 			if o.market == "us" && o.nhLive && nhUSField(o) == "" {
 				return nil, errors.New("NH US requires --nh-minute-time-field or --nh-us-minute-time-field from an observed minute response")
 			}
+		}
+		if name == sourcepool.SourceAlpaca {
+			// Credentials come from the environment, not a token cache.
+			source := &alpacachart.Source{Enabled: true, KeyID: os.Getenv(alpacaKeyEnv), Secret: os.Getenv(alpacaSecretEnv),
+				HTTP: alpacaHTTP(), Calendar: calendar, Clock: now, MaxPages: 20}
+			sources = append(sources, minutebackfill.Adapter(source, rate, alpacachart.UpstreamID, "UNADJUSTED", "", scopeEvidence))
+			continue
 		}
 		token, err := charttokens.Open(name, redis, now, os.Getenv)
 		if err != nil {

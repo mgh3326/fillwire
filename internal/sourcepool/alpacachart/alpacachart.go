@@ -58,7 +58,7 @@ const (
 	secretHdr   = "APCA-API-SECRET-KEY"
 )
 
-const endpointName = "DATA|GET " + barsPrefix + "{symbol}" + barsSuffix
+const endpointName = "ALPACA_BARS|/v2/stocks/bars"
 
 // symbolPattern is the Alpaca stock symbol shape (BRK.B, BF-B). It excludes
 // every character that could change the path or query.
