@@ -383,3 +383,59 @@ func TestEveryContinuationPageWaitsForItsOwnSlot(t *testing.T) {
 type discard struct{}
 
 func (discard) Write(context.Context, marketminute.Bar) error { return nil }
+
+func TestPoolsDeclareKRXRegularAndNXT(t *testing.T) {
+	got := (&Source{}).Pools()
+	want := []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolNXT}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("Pools() = %v, want %v", got, want)
+	}
+}
+
+func TestRequestSymbolByPool(t *testing.T) {
+	for pool, want := range map[sourcepool.Pool]string{sourcepool.PoolKRXRegular: "005930", sourcepool.PoolNXT: "005930_NX"} {
+		if got := requestSymbol(sourcepool.Item{Pool: pool, Symbol: "005930"}); got != want {
+			t.Errorf("requestSymbol(%s) = %q, want %q", pool, got, want)
+		}
+	}
+}
+
+// An NXT item sends 005930_NX (never _AL), and its bars keep the NTX venue and
+// the KIWOOM source label. The response parsing is the shared KRX parsing.
+func TestNXTItemSendsTheNXTSuffixAndKeepsTheNTXVenue(t *testing.T) {
+	rec := &recorder{answer: func(*http.Request) *http.Response { return jsonResponse(200, fixture(t, "ka10080_minute.json")) }}
+	source := &Source{Enabled: true, Tokens: &tokens{}, HTTP: rec.client(), Calendar: calendar(t), Clock: func() time.Time { return at(9, 4, 15) }}
+	nxt := item()
+	nxt.Pool, nxt.Venue = sourcepool.PoolNXT, "NTX"
+	result := source.Fetch(context.Background(), nxt)
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if len(rec.requests) != 1 || rec.requests[0].apiID != APIMinute {
+		t.Fatalf("requests = %+v, want one ka10080", rec.requests)
+	}
+	if got := rec.requests[0].body["stk_cd"]; got != "005930_NX" {
+		t.Fatalf("stk_cd = %q, want 005930_NX", got)
+	}
+	if len(result.Bars) != 4 {
+		t.Fatalf("got %d bars, want 4: %+v", len(result.Bars), result.Bars)
+	}
+	for _, bar := range result.Bars {
+		if bar.Venue != "NTX" || bar.Source != sourcepool.SourceKiwoom || bar.Symbol != "005930" {
+			t.Fatalf("bar %+v, want venue NTX, source KIWOOM, symbol 005930", bar)
+		}
+	}
+}
+
+// A KRX regular item keeps the bare code: the request body is the same as
+// before the NXT pool was declared.
+func TestKRXItemSendsTheBareCodeAndNoSuffix(t *testing.T) {
+	rec := &recorder{answer: func(*http.Request) *http.Response { return jsonResponse(200, fixture(t, "ka10080_minute.json")) }}
+	source := &Source{Enabled: true, Tokens: &tokens{}, HTTP: rec.client(), Calendar: calendar(t), Clock: func() time.Time { return at(9, 4, 15) }}
+	if result := source.Fetch(context.Background(), item()); result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if len(rec.requests) != 1 || rec.requests[0].body["stk_cd"] != "005930" {
+		t.Fatalf("requests = %+v, want one stk_cd 005930", rec.requests)
+	}
+}

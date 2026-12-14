@@ -45,7 +45,7 @@ never reaches the transport.
 | Source | Package | Host | Pools | Read | Label | Default budget |
 |---|---|---|---|---|---|---|
 | KIS (reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
-| Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular` | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
+| Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular`, `nxt` (nxt: `stk_cd` `<symbol>_NX`) | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
 | KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560) | taken as start, **unverified** | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (**mock**) | `krx_regular`, `nxt` | `POST /krstock/quote/v1/period`, `gubun=5` | taken as start, **unverified** | 1/s |
 | Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
@@ -84,6 +84,23 @@ for them (follow-up); the KB provider reads `KB_APP_KEY` and
 
 Prices are requested unadjusted (`upd_stkpc_tp=0`) and the direction sign
 Kiwoom puts in front of prices (`"-78800"`) is dropped.
+
+#### Kiwoom NXT (`nxt` pool)
+
+The `nxt` pool is requested with the same `ka10080` chart and the symbol
+suffixed `_NX` (`stk_cd` `005930_NX`); a `krx_regular` item still sends the
+bare code. The suffix comes from a live read-only probe on 2026-12-14
+(design session, `ka10080`, `tic_scope` 1, `upd_stkpc_tp` 0, `base_dt`
+20261214): `005930_NX` returned 430 rows, 08:00–15:19 KST; `005930` returned
+the KRX session 09:00–15:30; `005930_AL` (SOR, out of scope) returned
+08:00–15:30. Against the stored KIS NTX 1m rows, the `_NX` rows matched on
+232 of 233 overlapping minutes for close and volume with no time shift (a
+±60 s shift matched about 35%). The response parsing is shared with KRX.
+
+Declaring `nxt` does not turn NXT on. Kiwoom serves the pool only through a
+passed gate entry for `KIWOOM` `nxt` backed by a passing report, the same as
+`krx_regular`. This change does not amend auto_trader's Kiwoom contract, and
+it adds no default source.
 
 ### KB: endpoints and their sources
 
@@ -299,7 +316,8 @@ requires them to agree to the tick.
 - NH: confirm the mock host answers `gubun=5` and set `MinuteTimeField`.
 - KB: confirm the rate limit, the `tm` edge and the row count of one minute
   request; supply `Class` per symbol.
-- Kiwoom NXT is not declared: how ka10080 addresses an NXT symbol is not
-  established, and serving it needs a contract change and a gate run.
+- Kiwoom NXT is declared and requested as `<symbol>_NX` (see the Kiwoom NXT
+  section); serving it needs a passed `minute-backfill gate --pool nxt` run on
+  a live NXT session.
 - Turning Kiwoom on in a writer is bulk collection, which the auto_trader
   contract calls Stage 2 and keeps behind a separate approval.

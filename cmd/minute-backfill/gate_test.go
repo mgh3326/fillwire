@@ -60,9 +60,14 @@ func gateBars(symbol, source string, item sourcepool.Item, differ map[int]string
 		if override, ok := differ[index]; ok {
 			close_ = override
 		}
+		// An NXT item's bars carry an NXT segment; a KRX item's bars the regular one.
+		segment := marketminute.SegmentKRXRegular
+		if item.Pool == sourcepool.PoolNXT {
+			segment = marketminute.SegmentNXTOverlap
+		}
 		bars = append(bars, marketminute.Bar{
 			TimeUTC: at, SessionDate: marketminute.SessionDate("kr", at), Symbol: symbol, Venue: item.Venue,
-			SessionSegment: marketminute.SegmentKRXRegular, Source: source,
+			SessionSegment: segment, Source: source,
 			Open: "70000", High: "70100", Low: "69900", Close: close_, Volume: "1000",
 		})
 	}
@@ -244,4 +249,67 @@ func TestGateCommandRejectsUnknownSubcommandShape(t *testing.T) {
 		t.Fatal("expected positional-argument refusal")
 	}
 	fmt.Fprint(io.Discard, stderr.String())
+}
+
+// The pool check takes KIWOOM's pools from the real source, not a fixture.
+func TestGateKiwoomDeclaresKRXRegularAndNXTFromTheRealSource(t *testing.T) {
+	pools, _, err := gateCandidate(gateArgs(""), gateCalendar(t), gateNow, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolNXT}
+	if len(pools) != len(want) || pools[0] != want[0] || pools[1] != want[1] {
+		t.Fatalf("KIWOOM pools = %v, want %v", pools, want)
+	}
+}
+
+// (KIWOOM, nxt) is admitted only by a passed gate entry backed by a passing
+// report. The report is written by the gate command on the real pools.
+func TestGateAcceptsKiwoomNXTOnlyThroughAPassedReport(t *testing.T) {
+	pools, _, err := gateCandidate(gateArgs(""), gateCalendar(t), gateNow, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)}
+		}}
+	candidate := &gateFixtureSource{name: sourcepool.SourceKiwoom, host: sourcepool.HostLive, pools: pools,
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKiwoom, item, nil)}
+		}}
+	out := filepath.Join(t.TempDir(), "report.json")
+	o := gateArgs(out)
+	o.pool = string(sourcepool.PoolNXT)
+	if err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(reference, candidate, nil), gateNow, func(string) string { return "" }, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	report, err := sourcepool.ReadReport(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Verdict != sourcepool.VerdictPass || report.Source != sourcepool.SourceKiwoom || report.Pool != sourcepool.PoolNXT || report.Host != sourcepool.HostLive {
+		t.Fatalf("report: %+v", report)
+	}
+	passed, err := sourcepool.NewGate([]sourcepool.GateEntry{
+		{Source: sourcepool.SourceKiwoom, Pool: sourcepool.PoolNXT, State: sourcepool.GatePassed, Report: out},
+	}, []sourcepool.Source{reference, candidate}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !passed.Admitted(candidate, sourcepool.PoolNXT) {
+		t.Fatal("gate did not admit KIWOOM on nxt with a passed report")
+	}
+	if passed.Admitted(candidate, sourcepool.PoolKRXRegular) {
+		t.Fatal("an nxt report admitted KIWOOM on krx_regular")
+	}
+	unverified, err := sourcepool.NewGate([]sourcepool.GateEntry{
+		{Source: sourcepool.SourceKiwoom, Pool: sourcepool.PoolNXT, State: sourcepool.GateUnverified},
+	}, []sourcepool.Source{reference, candidate}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unverified.Admitted(candidate, sourcepool.PoolNXT) {
+		t.Fatal("an unverified entry admitted KIWOOM on nxt")
+	}
 }
