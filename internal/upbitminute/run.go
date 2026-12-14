@@ -8,6 +8,28 @@ import (
 )
 
 type candleSink func(context.Context, Bar) error
+
+// marketSink delivers one market's closed bars together with the minute spans
+// they complete. It returns how many leading bars were delivered, so a failed
+// delivery retries only the rest.
+type marketSink func(ctx context.Context, market string, bars []Bar, covered []minuteWindow) (int, error)
+
+// eachBar adapts a bar-at-a-time output, which records no coverage.
+func eachBar(write candleSink) marketSink {
+	return func(ctx context.Context, _ string, bars []Bar, _ []minuteWindow) (int, error) {
+		for i, bar := range bars {
+			if err := ctx.Err(); err != nil {
+				return i, err
+			}
+			bar.PublishedAt = time.Now().UTC()
+			if err := write(ctx, bar); err != nil {
+				return i, err
+			}
+		}
+		return len(bars), nil
+	}
+}
+
 type holdingsSource func(context.Context) ([]string, error)
 type candleSource func(context.Context, string, time.Time, time.Time) (map[time.Time]Bar, error)
 
@@ -16,7 +38,7 @@ const closeMargin = 2 * time.Second
 type collector struct {
 	public   *publicClient
 	held     holdingsSource
-	write    candleSink
+	write    marketSink
 	logger   *slog.Logger
 	endpoint string
 	topN     int
@@ -138,7 +160,7 @@ func (c collector) run(ctx context.Context) error {
 			if market == verifyMarket && sample != nil {
 				verification = sample
 			}
-			if err := state.flush(ctx, c.write); err != nil && ctx.Err() == nil {
+			if err := state.flush(ctx, market, c.write); err != nil && ctx.Err() == nil {
 				c.logger.Warn("Upbit minute delivery failed", "market", market, "error", err)
 			}
 			if state.finished() {
@@ -247,26 +269,41 @@ type marketProgress struct {
 	next, stopAt time.Time
 	gaps         []minuteWindow
 	pending      []Bar
+	// Minutes settled but not yet delivered as coverage. Each one's candle, if
+	// it traded, is in pending or already delivered.
+	proven []minuteWindow
+}
+
+func (p *marketProgress) prove(at time.Time) {
+	if last := len(p.proven) - 1; last >= 0 && p.proven[last].until == at {
+		p.proven[last].until = at.Add(time.Minute)
+		return
+	}
+	p.proven = append(p.proven, minuteWindow{at, at.Add(time.Minute)})
 }
 
 func (p *marketProgress) finished() bool {
-	return !p.stopAt.IsZero() && !p.next.Before(p.stopAt) && len(p.gaps) == 0 && len(p.pending) == 0
+	return !p.stopAt.IsZero() && !p.next.Before(p.stopAt) && len(p.gaps) == 0 && len(p.pending) == 0 && len(p.proven) == 0
 }
 
-func (p *marketProgress) flush(ctx context.Context, write candleSink) error {
-	for len(p.pending) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		bar := p.pending[0]
-		bar.PublishedAt = time.Now().UTC()
-		if err := write(ctx, bar); err != nil {
-			return err
-		}
-		p.pending[0] = Bar{}
-		p.pending = p.pending[1:]
+func (p *marketProgress) flush(ctx context.Context, market string, write marketSink) error {
+	if !slices.Contains(fixedMarkets, market) {
+		p.proven = nil
 	}
-	p.pending = nil
+	// Quiet minutes have spans to deliver and no bars.
+	if len(p.pending) == 0 && len(p.proven) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	written, err := write(ctx, market, p.pending, p.proven)
+	clear(p.pending[:written])
+	p.pending = p.pending[written:]
+	if err != nil {
+		return err
+	}
+	p.pending, p.proven = nil, nil
 	return nil
 }
 
@@ -286,6 +323,7 @@ func (p *marketProgress) collect(stream *tradeStream, market string, until, now 
 		if hasTrades {
 			p.pending = append(p.pending, bar)
 		}
+		p.prove(at)
 		sample = &restRequest{market, minuteWindow{at, at.Add(time.Minute)}, true, bar, hasTrades}
 		return true
 	})
@@ -319,6 +357,7 @@ func (p *marketProgress) collect(stream *tradeStream, market string, until, now 
 		if hasTrades {
 			p.pending = append(p.pending, bar)
 		}
+		p.prove(from)
 		if p.next == until {
 			return &restRequest{market, minuteWindow{from, p.next}, true, bar, hasTrades}
 		}
@@ -331,6 +370,7 @@ func (p *marketProgress) recovered(window minuteWindow, rows map[time.Time]Bar) 
 		if bar, exists := rows[at]; exists {
 			p.pending = append(p.pending, bar)
 		}
+		p.prove(at)
 		return true
 	})
 }

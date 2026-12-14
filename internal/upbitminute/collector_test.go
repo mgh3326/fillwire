@@ -120,7 +120,7 @@ func TestReconnectRecoversPartialMinuteAndSkipsNoTrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.recovered(req.window, rows)
-	if err := state.flush(ctx, sink); err != nil || state.next != until || len(written) != 5 {
+	if err := state.flush(ctx, "KRW-BTC", eachBar(sink)); err != nil || state.next != until || len(written) != 5 {
 		t.Fatalf("recovery cursor=%s, rows=%d, err=%v", state.next, len(written), err)
 	}
 	for i, bar := range written {
@@ -167,21 +167,21 @@ func TestFailedWriteKeepsUncommittedCursor(t *testing.T) {
 	state := marketProgress{next: from}
 	state.collect(&s, "KRW-BTC", until, now)
 	var receipt time.Time
-	err := state.flush(t.Context(), func(_ context.Context, b Bar) error {
+	err := state.flush(t.Context(), "KRW-BTC", eachBar(func(_ context.Context, b Bar) error {
 		receipt = b.ReceivedAt
 		return failure
-	})
+	}))
 	if !errors.Is(err, failure) || len(state.pending) != 1 {
 		t.Fatalf("failed write discarded pending row, error %v", err)
 	}
 	s.since = time.Time{} // Reconnecting cannot discard an already observed bar.
 	state.collect(&s, "KRW-BTC", until, now)
-	err = state.flush(t.Context(), func(_ context.Context, b Bar) error {
+	err = state.flush(t.Context(), "KRW-BTC", eachBar(func(_ context.Context, b Bar) error {
 		if b.Source != SourceWS || b.Time != from || b.ReceivedAt != receipt {
 			t.Errorf("unexpected retried bar %+v", b)
 		}
 		return nil
-	})
+	}))
 	if state.next != until || len(state.pending) != 0 || err != nil {
 		t.Fatalf("retried write ended at %s, error %v", state.next, err)
 	}
@@ -350,10 +350,10 @@ func TestWebsocketPublishesWhileRESTIsBlocked(t *testing.T) {
 	s.add(tradeForRESTMinute(t, from))
 	state.collect(&s, "KRW-BTC", closed, closed.Add(closeMargin))
 	wrote := false
-	if err := state.flush(t.Context(), func(_ context.Context, b Bar) error {
+	if err := state.flush(t.Context(), "KRW-BTC", eachBar(func(_ context.Context, b Bar) error {
 		wrote = b.Source == SourceWS && b.Time == from
 		return nil
-	}); err != nil || !wrote || !slices.Equal(state.gaps, []minuteWindow{oldGap}) {
+	})); err != nil || !wrote || !slices.Equal(state.gaps, []minuteWindow{oldGap}) {
 		t.Fatalf("in-flight REST blocked current websocket publication: wrote=%v, gaps=%v, error=%v", wrote, state.gaps, err)
 	}
 }
@@ -382,11 +382,11 @@ func TestRetiringMarketDrainsStagedAndBoundaryMinutes(t *testing.T) {
 		seen++
 		return nil
 	}
-	if err := state.flush(t.Context(), deliver); err != nil || state.finished() {
+	if err := state.flush(t.Context(), "KRW-BTC", eachBar(deliver)); err != nil || state.finished() {
 		t.Fatalf("retired before boundary recovery: %v", err)
 	}
 	state.recovered(state.gaps[0], map[time.Time]Bar{before: {Time: before, Source: SourceREST}})
-	if err := state.flush(t.Context(), deliver); err != nil || !state.finished() || seen != 2 {
+	if err := state.flush(t.Context(), "KRW-BTC", eachBar(deliver)); err != nil || !state.finished() || seen != 2 {
 		t.Fatalf("retirement did not drain both staged and recovered bars: seen %d, err %v", seen, err)
 	}
 }

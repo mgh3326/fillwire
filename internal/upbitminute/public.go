@@ -96,6 +96,9 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	return receivedAt, nil
 }
 
+// Always collected, and the only markets whose collection coverage is recorded.
+var fixedMarkets = []string{"KRW-BTC", "KRW-ETH", "KRW-XRP"}
+
 // ServerPast reports whether a response proves that Upbit's clock had reached
 // at when the request was sent. Upbit's authenticated HTTPS Date is in whole
 // seconds. Subtracting the measured header round trip bounds the server time
@@ -146,7 +149,10 @@ func (p *publicClient) targets(ctx context.Context, held []string, topN int) ([]
 	for _, m := range markets {
 		available[m] = true
 	}
-	selected := map[string]bool{"KRW-BTC": true, "KRW-XRP": true, "KRW-ETH": true}
+	selected := make(map[string]bool)
+	for _, m := range fixedMarkets {
+		selected[m] = true
+	}
 	for _, m := range held {
 		if available[m] {
 			selected[m] = true
