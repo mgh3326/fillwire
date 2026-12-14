@@ -287,3 +287,31 @@ func TestRateLimitIsReportedWithItsRetryAfter(t *testing.T) {
 		t.Fatalf("result %+v", result)
 	}
 }
+
+// A pre-market bar in a us_pre item keeps the US_PRE segment the adapter
+// labels; the runner, not this adapter, drops bars outside the pool
+// (sourcepool runner, AcceptsSegment).
+func TestFetchLabelsPreMarketBarsWithTheirOwnSegment(t *testing.T) {
+	server := &fakeServer{replies: []reply{{status: 200, body: `{"bars":[{"t":"2026-12-11T13:00:00Z","o":1,"h":1,"l":1,"c":1,"v":1}],"next_page_token":null}`}}}
+	source := newSource(t, server, time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC))
+	item := sourcepool.Item{Pool: sourcepool.PoolUSPre, Symbol: "MSFT", Venue: "NASD",
+		From: time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC), To: time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)}
+	result := source.Fetch(context.Background(), item)
+	if result.Err != nil || len(result.Bars) != 1 {
+		t.Fatalf("result %+v", result)
+	}
+	if got := result.Bars[0].SessionSegment; got != marketminute.SegmentUSPre {
+		t.Fatalf("segment %q, want %q", got, marketminute.SegmentUSPre)
+	}
+}
+
+// An empty settled window sends nothing and reports Local, so the budget
+// records no broker outcome for a request that never happened.
+func TestEmptySettledWindowIsLocalAndSendsNothing(t *testing.T) {
+	server := &fakeServer{}
+	source := newSource(t, server, time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC))
+	result := source.Fetch(context.Background(), msftItem(time.Date(2026, 12, 11, 14, 50, 0, 0, time.UTC), time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)))
+	if result.Err != nil || !result.Local || len(server.requests) != 0 {
+		t.Fatalf("result %+v, requests %d", result, len(server.requests))
+	}
+}

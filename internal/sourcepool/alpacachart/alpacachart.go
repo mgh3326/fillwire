@@ -44,7 +44,9 @@ const (
 	BaseURL    = "https://" + Host
 	barsPrefix = "/v2/stocks/"
 	barsSuffix = "/bars"
-	// UpstreamID labels the upstream read in probe and gate reports.
+	// UpstreamID is the TR label minute-backfill gives the adapter (its
+	// Source.TR). The gate's reference-set majority keys on the source name
+	// (ALPACA) through referenceUpstream, not on this id.
 	UpstreamID = "alpaca_sip"
 	Timeframe  = "1Min"
 	Feed       = "sip"
@@ -177,8 +179,10 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		end = ready
 	}
 	if !item.From.UTC().Before(end) {
-		// Nothing in the window has settled yet; send no request.
-		return sourcepool.Result{}
+		// Nothing in the window has settled yet; send no request. Local keeps
+		// the budget from recording a status-0 observation for a request
+		// that was never sent.
+		return sourcepool.Result{Local: true}
 	}
 	maxPages := s.MaxPages
 	if maxPages <= 0 {
