@@ -207,6 +207,22 @@ type Source interface {
 	Fetch(context.Context, Item) Result
 }
 
+// ReachSource optionally limits how far back a source can read for a pool.
+// A zero or negative reach means unlimited. The window is measured back from
+// the request time, and only minute bars starting at or after that boundary
+// can be judged by an equivalence report.
+type ReachSource interface {
+	Reach(Pool) time.Duration
+}
+
+// Reach reports the source's declared lookback, or zero when it has no limit.
+func Reach(s Source, pool Pool) time.Duration {
+	if bounded, ok := s.(ReachSource); ok {
+		return bounded.Reach(pool)
+	}
+	return 0
+}
+
 // Serves reports whether s declares pool p.
 func Serves(s Source, p Pool) bool {
 	for _, pool := range s.Pools() {

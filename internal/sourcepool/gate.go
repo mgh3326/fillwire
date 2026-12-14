@@ -89,6 +89,9 @@ type Report struct {
 	// ExtraAtCandidate counts candidate minutes outside the reference series
 	// and unresolved minutes. Extras do not affect the verdict.
 	MissingAtCandidate int `json:"missing_at_candidate"`
+	// OutOfReach counts reference minutes earlier than the candidate source's
+	// declared lookback. They are excluded from coverage and the verdict.
+	OutOfReach int `json:"out_of_reach,omitempty"`
 	// Coverage is Matched / ReferenceBars.
 	Coverage           float64    `json:"coverage"`
 	ExtraAtCandidate   int        `json:"extra_at_candidate"`
@@ -109,12 +112,20 @@ const maxMismatchesKept = 50
 // passes only when the overlap reaches minOverlap, no overlapping minute
 // differs and no KIS minute is missing at the candidate.
 func Compare(source string, host Host, pool Pool, reference, candidate []marketminute.Bar, minOverlap int) Report {
-	report := compare(source, host, pool, reference, candidate, minOverlap, ReferenceSource)
+	report := compare(source, host, pool, reference, candidate, minOverlap, ReferenceSource, 0, time.Time{})
 	report.ReferenceSet = []string{ReferenceSource}
 	return report
 }
 
-func compare(source string, host Host, pool Pool, reference, candidate []marketminute.Bar, minOverlap int, referenceKind string) Report {
+// CompareWithReach judges a candidate against the reference bars it could
+// have read at requestedAt. A zero reach retains the unlimited behavior.
+func CompareWithReach(source string, host Host, pool Pool, reference, candidate []marketminute.Bar, minOverlap int, reach time.Duration, requestedAt time.Time) Report {
+	report := compare(source, host, pool, reference, candidate, minOverlap, ReferenceSource, reach, requestedAt)
+	report.ReferenceSet = []string{ReferenceSource}
+	return report
+}
+
+func compare(source string, host Host, pool Pool, reference, candidate []marketminute.Bar, minOverlap int, referenceKind string, reach time.Duration, requestedAt time.Time) Report {
 	if minOverlap <= 0 {
 		minOverlap = DefaultMinOverlap
 	}
@@ -136,6 +147,18 @@ func compare(source string, host Host, pool Pool, reference, candidate []marketm
 	}
 	sort.Strings(report.Symbols)
 
+	if reach > 0 && !requestedAt.IsZero() {
+		boundary := requestedAt.Add(-reach)
+		inReach := make([]marketminute.Bar, 0, len(reference))
+		for _, bar := range reference {
+			if bar.TimeUTC.Before(boundary) {
+				report.OutOfReach++
+				continue
+			}
+			inReach = append(inReach, bar)
+		}
+		reference = inReach
+	}
 	tally := compareShifted(reference, candidate, 0)
 	report.ReferenceBars, report.CandidateBars = tally.references, tally.candidates
 	report.DuplicateConflicts = tally.conflicts

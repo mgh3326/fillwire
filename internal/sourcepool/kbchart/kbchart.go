@@ -173,6 +173,15 @@ type Source struct {
 
 var _ sourcepool.Source = (*Source)(nil)
 
+// Reach reports the IVS11560 KR chart's observed 360-minute lookback. The US
+// GSC10060 chart keeps the source's existing unbounded reach.
+func (s *Source) Reach(pool sourcepool.Pool) time.Duration {
+	if pool == sourcepool.PoolKRXRegular {
+		return 360 * time.Minute
+	}
+	return 0
+}
+
 // Name implements sourcepool.Source.
 func (s *Source) Name() string { return sourcepool.SourceKB }
 

@@ -80,7 +80,7 @@ func TestFixturesOfEveryKRAdapterAgreeWithKIS(t *testing.T) {
 	item := sourcepool.Item{Pool: sourcepool.PoolKRXRegular, Symbol: "005930", Venue: "KRX", Class: "kospi",
 		From: time.Date(2026, 11, 30, 9, 0, 0, 0, kst.Zone).UTC(), To: time.Date(2026, 11, 30, 9, 30, 0, 0, kst.Zone).UTC()}
 	for _, candidate := range []sourcepool.Source{kiwoom, kb} {
-		run := &sourcepool.Equivalence{Reference: kis, Candidate: candidate, Limiter: limiter, MinOverlap: 4}
+		run := &sourcepool.Equivalence{Reference: kis, Candidate: candidate, Limiter: limiter, MinOverlap: 4, Now: clock}
 		report, err := run.Run(context.Background(), sourcepool.PoolKRXRegular, []sourcepool.Item{item})
 		if err != nil {
 			t.Fatal(err)

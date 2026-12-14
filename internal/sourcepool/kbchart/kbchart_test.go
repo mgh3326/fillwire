@@ -83,6 +83,16 @@ func item() sourcepool.Item {
 	return sourcepool.Item{Pool: sourcepool.PoolKRXRegular, Symbol: "005930", Venue: "KRX", Class: "kospi", From: at(9, 0, 0).UTC(), To: at(9, 30, 0).UTC()}
 }
 
+func TestSourceReachIsLimitedToKRChart(t *testing.T) {
+	source := &Source{}
+	if got := source.Reach(sourcepool.PoolKRXRegular); got != 360*time.Minute {
+		t.Fatalf("KR reach = %s, want 360m", got)
+	}
+	if got := source.Reach(sourcepool.PoolUSRegular); got != 0 {
+		t.Fatalf("US reach = %s, want unlimited", got)
+	}
+}
+
 func TestFetchSendsTheDocumentedIVS11560MinuteRequest(t *testing.T) {
 	var requests []sent
 	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return at(9, 4, 15).Add(time.Duration(len(requests)) * time.Second) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",

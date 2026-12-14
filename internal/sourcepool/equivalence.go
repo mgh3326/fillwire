@@ -59,22 +59,23 @@ func (e *Equivalence) Run(ctx context.Context, pool Pool, items []Item) (Report,
 	if sleep == nil {
 		sleep = ctxwait.Sleep
 	}
+	now := time.Now
+	if e.Now != nil {
+		now = e.Now
+	}
+	requestedAt := now().UTC()
 	fetch := func(source Source, item Item) ([]marketminute.Bar, string, error) {
 		return fetchBudgeted(ctx, e.Limiter, source, item, slow, wait, sleep, nil)
 	}
 	var err error
 	var report Report
 	if len(references) == 1 {
-		report, err = e.runKIS(ctx, pool, items, references[0], fetch)
+		report, err = e.runKIS(ctx, pool, items, references[0], fetch, requestedAt)
 	} else {
-		report, err = e.runMajority(ctx, pool, items, references, fetch)
+		report, err = e.runMajority(ctx, pool, items, references, fetch, requestedAt)
 	}
 	if err != nil {
 		return Report{}, err
-	}
-	now := time.Now
-	if e.Now != nil {
-		now = e.Now
 	}
 	report.GeneratedAt = now().UTC()
 	return report, nil
@@ -110,7 +111,7 @@ func validateEquivalenceItem(pool Pool, item Item) error {
 	return item.Validate()
 }
 
-func (e *Equivalence) runKIS(ctx context.Context, pool Pool, items []Item, kis Source, fetch equivalenceFetch) (Report, error) {
+func (e *Equivalence) runKIS(ctx context.Context, pool Pool, items []Item, kis Source, fetch equivalenceFetch, requestedAt time.Time) (Report, error) {
 	var reference, candidate []marketminute.Bar
 	var fetchErrors []string
 	for _, item := range items {
@@ -129,7 +130,7 @@ func (e *Equivalence) runKIS(ctx context.Context, pool Pool, items []Item, kis S
 		reference = append(reference, refBars...)
 		candidate = append(candidate, candBars...)
 	}
-	report := Compare(e.Candidate.Name(), e.Candidate.Host(), pool, reference, candidate, e.MinOverlap)
+	report := CompareWithReach(e.Candidate.Name(), e.Candidate.Host(), pool, reference, candidate, e.MinOverlap, Reach(e.Candidate, pool), requestedAt)
 	report.FetchErrors = fetchErrors
 	if len(fetchErrors) > 0 {
 		report.Verdict = VerdictFail
@@ -145,7 +146,7 @@ type referenceRead struct {
 	readable bool
 }
 
-func (e *Equivalence) runMajority(ctx context.Context, pool Pool, items []Item, sources []Source, fetch equivalenceFetch) (Report, error) {
+func (e *Equivalence) runMajority(ctx context.Context, pool Pool, items []Item, sources []Source, fetch equivalenceFetch, requestedAt time.Time) (Report, error) {
 	reads := make([]referenceRead, len(sources))
 	for i, source := range sources {
 		name := source.Name()
@@ -189,7 +190,7 @@ func (e *Equivalence) runMajority(ctx context.Context, pool Pool, items []Item, 
 		}
 		candidate = append(candidate, bars...)
 	}
-	report := compareMajority(e.Candidate.Name(), e.Candidate.Host(), pool, window, reads, candidate, e.MinOverlap)
+	report := compareMajority(e.Candidate.Name(), e.Candidate.Host(), pool, window, reads, candidate, e.MinOverlap, Reach(e.Candidate, pool), requestedAt)
 	report.FetchErrors = fetchErrors
 	if candidateFailed {
 		report.Verdict = VerdictFail
@@ -217,7 +218,18 @@ type vote struct {
 	bar      marketminute.Bar
 }
 
-func compareMajority(source string, host Host, pool Pool, window map[string]Minute, reads []referenceRead, candidate []marketminute.Bar, minOverlap int) Report {
+func compareMajority(source string, host Host, pool Pool, window map[string]Minute, reads []referenceRead, candidate []marketminute.Bar, minOverlap int, reach time.Duration, requestedAt time.Time) Report {
+	outOfReach := 0
+	if reach > 0 && !requestedAt.IsZero() {
+		boundary := requestedAt.Add(-reach)
+		for key, minute := range window {
+			at, err := time.Parse(time.RFC3339, minute.TimeUTC)
+			if err == nil && at.Before(boundary) {
+				delete(window, key)
+				outOfReach++
+			}
+		}
+	}
 	ballots := make(map[string][]vote, len(window))
 	names := append(make([]string, 0, len(reads)), SourceKIS)
 	readable, duplicateConflicts := 0, 0
@@ -270,7 +282,8 @@ func compareMajority(source string, host Host, pool Pool, window map[string]Minu
 		reference = append(reference, winner)
 		majority = append(majority, MajorityMinute{Minute: minute, Open: winner.Open, High: winner.High, Low: winner.Low, Close: winner.Close, Volume: winner.Volume})
 	}
-	report := compare(source, host, pool, reference, candidate, minOverlap, majorityReference)
+	report := compare(source, host, pool, reference, candidate, minOverlap, majorityReference, 0, time.Time{})
+	report.OutOfReach = outOfReach
 	report.ReferenceSet = names
 	report.MajorityMinutes = majority
 	report.UnresolvedMinutes = unresolved
