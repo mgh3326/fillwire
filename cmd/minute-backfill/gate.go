@@ -35,8 +35,9 @@ code is 0 whenever the report was written, pass or fail.
 `
 
 type gateOptions struct {
-	source, pool, symbols, out, calendarPath string
-	venue, kbClass, nhTimeField              string
+	source, pool, symbols, out, calendarPath   string
+	venue, kbClass, nhTimeField, nhUSTimeField string
+	nhLive                                     bool
 }
 
 func parseGate(args []string, output io.Writer) (gateOptions, error) {
@@ -54,7 +55,9 @@ func parseGate(args []string, output io.Writer) (gateOptions, error) {
 	fs.StringVar(&o.calendarPath, "calendar", "", "exchange calendar JSON")
 	fs.StringVar(&o.venue, "venue", "", "us pools only: every symbol's venue (NASD, NYSE, AMEX, or a day-market code)")
 	fs.StringVar(&o.kbClass, "kb-class", "kospi", "KB symbols' market class (kospi or kosdaq)")
-	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "NH response field verified to hold the minute")
+	fs.BoolVar(&o.nhLive, "nh-live", false, "use the NH live data host (default: mock host)")
+	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "NH KR response field verified to hold the minute")
+	fs.StringVar(&o.nhUSTimeField, "nh-us-minute-time-field", "", "NH US response field verified to hold the minute")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -150,10 +153,19 @@ func gateCandidate(o gateOptions, calendar *marketminute.Calendar, now func() ti
 			return source
 		}, nil
 	case sourcepool.SourceNH:
-		if o.nhTimeField == "" {
-			return nil, nil, errors.New("NH requires --nh-minute-time-field from an observed minute response")
+		usField := o.nhUSTimeField
+		if usField == "" {
+			usField = o.nhTimeField
 		}
-		source := &nhchart.Source{Enabled: true, Calendar: calendar, Clock: now, MinuteTimeField: o.nhTimeField, Count: 1000}
+		if sourcepool.Pool(o.pool).Market() == "us" {
+			if usField == "" {
+				return nil, nil, errors.New("NH US requires --nh-minute-time-field or --nh-us-minute-time-field from an observed minute response")
+			}
+		} else if o.nhTimeField == "" {
+			return nil, nil, errors.New("NH KR requires --nh-minute-time-field from an observed minute response")
+		}
+		source := &nhchart.Source{Enabled: true, Live: o.nhLive, Calendar: calendar, Clock: now,
+			MinuteTimeField: o.nhTimeField, USMinuteTimeField: usField, Count: 1000}
 		return source.Pools(), func(token charttokens.Source) sourcepool.Source {
 			source.Tokens = token
 			return source

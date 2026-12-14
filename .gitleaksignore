@@ -26,3 +26,7 @@ ab106b1caa5a21849c554d9631c498686266c07d:internal/krdisclosure/opendart_test.go:
 # a credential; same kind as the hk 7499 and hk 7714 entries. A later commit composes the constant
 # from nhchart's values; no history rewrite.
 08106a784a9eb2cd13c248f0c04d93fe2c556daa:cmd/minute-backfill/issue_test.go:generic-api-key:44
+#
+# hk 9002: this historical match is the public NH URL in a synthetic redirect
+# Location header. The current fixture composes it from the public host constant.
+6b2659b6d219817a332748836017bed0c03c5e03:internal/sourcepool/nhchart/nhchart_test.go:generic-api-key:267

@@ -1,22 +1,32 @@
-// Package nhchart is the NH PLUG period-chart source of the source pool,
-// pinned to the NH PLUG MOCK data host (https://moapi.nhplug.com:8443). It is
-// the only NH host this repository may read, and mock-host data is not real
-// market data: the source reports HostMock, starts unverified, and serves a
+// Package nhchart is the NH PLUG period-chart source of the source pool. It
+// is pinned to the NH PLUG MOCK data host (https://moapi.nhplug.com:8443)
+// unless Live explicitly selects the read-only live host
+// (https://api.nhplug.com:8443). Mock-host data is not real market data: a
+// mock source reports HostMock. Either host starts unverified and serves a
 // pool only after an equivalence run against KIS passes and the operator
-// records it in the gate. There is no live-host constant in this package.
+// records it in the gate.
 //
-// The route is POST /krstock/quote/v1/period with {"Input_0": {...}}, the
-// same body auto_trader's app/services/brokers/nhplug/live_quotes.py sends
-// for daily rows (gubun=1). auto_trader docs/research/
+// The KR route is POST /krstock/quote/v1/period with {"Input_0": {...}},
+// the same body auto_trader's app/services/brokers/nhplug/live_quotes.py
+// sends for daily rows (gubun=1). auto_trader docs/research/
 // 7260-broker-data-capability-matrix.md lists gubun=5 with xtick=1 as the
 // one-minute form and notes the operation is documented for the live host
-// only; whether the mock host serves it is part of what the gate run checks.
+// only. The NH OpenAPI text generated from specification 261015 also marks
+// view_main_yn required on the live KR route; the live source sends it,
+// while the mock request keeps its established shape.
 //
-// The minute row's time field is not documented anywhere this repository
-// has read. Rather than guess, the source refuses to read minutes until
-// MinuteTimeField names the field an operator saw in a mock response. Date
-// and price fields follow the daily answer: bsop_date, stck_oprc, stck_hgpr,
-// stck_lwpr, stck_prpr, vol in Output_1.
+// The live US route is POST /gbstock/quote/v1/period. The NH OpenAPI
+// specification 261015 and the auto_trader capability matrix above document
+// gubun=2 as minutes and market_cls=1 as the regular session. The NH OpenAPI
+// specification defines xtick as a four-digit minute unit. It documents no broker day-market
+// scope, so the source declares us_regular but not us_day.
+//
+// Rather than guess a minute row's time field, the source refuses to read
+// minutes until the route's configured time field names the field an operator
+// saw in a response. KR date and price fields follow the daily answer:
+// bsop_date, stck_oprc, stck_hgpr, stck_lwpr, stck_prpr, vol in Output_1.
+// The US fields are the documented trade_date, open_prc, high, low,
+// close_prc and movolume.
 package nhchart
 
 import (
@@ -39,14 +49,25 @@ import (
 	"github.com/mgh3326/fillwire/internal/sourcepool/guard"
 )
 
-// Pinned mock destination.
+// Pinned destinations.
 const (
-	MockHost   = "moapi.nhplug.com:8443"
-	MockURL    = "https://" + MockHost
-	PeriodPath = "/krstock/quote/v1/period"
+	MockHost     = "moapi.nhplug.com:8443"
+	MockURL      = "https://" + MockHost
+	LiveHost     = "api.nhplug.com:8443"
+	LiveURL      = "https://" + LiveHost
+	KRPeriodPath = "/krstock/quote/v1/period"
+	// PeriodPath is the KR path's compatibility name.
+	PeriodPath   = KRPeriodPath
+	USPeriodPath = "/gbstock/quote/v1/period"
 )
 
-var periodTarget = guard.Target{Host: MockHost, Methods: map[string]string{PeriodPath: http.MethodPost}}
+var (
+	mockPeriodTarget = guard.Target{Host: MockHost, Methods: map[string]string{KRPeriodPath: http.MethodPost}}
+	livePeriodTarget = guard.Target{Host: LiveHost, Methods: map[string]string{
+		KRPeriodPath: http.MethodPost,
+		USPeriodPath: http.MethodPost,
+	}}
+)
 
 // Default budget: NH publishes no quota for this route; one request per
 // second.
@@ -56,10 +77,10 @@ var (
 )
 
 var (
-	ErrDisabled = errors.New("nhchart: NH PLUG mock chart is disabled")
+	ErrDisabled = errors.New("nhchart: NH PLUG chart is disabled")
 	// ErrMinuteShapeUnverified reports a minute read before the operator
 	// named the minute time field.
-	ErrMinuteShapeUnverified = errors.New("nhchart: the NH minute row's time field is unverified; set MinuteTimeField from a mock response")
+	ErrMinuteShapeUnverified = errors.New("nhchart: the NH minute row's time field is unverified; configure the route's time field from an observed response")
 	ErrTokenUnavailable      = errors.New("nhchart: access token unavailable")
 	ErrRefused               = errors.New("nhchart: NH refused the read")
 	ErrRateLimited           = errors.New("nhchart: NH rate limited the read")
@@ -71,17 +92,22 @@ type TokenSource interface {
 	Invalidate(string)
 }
 
-// Source reads NH PLUG mock minute charts for the KRX regular and NXT pools.
+// Source reads NH PLUG minute charts. Live is the explicit opt-in to the
+// live host; false keeps the established mock host.
 type Source struct {
 	Enabled  bool
+	Live     bool
 	Tokens   TokenSource
 	HTTP     *http.Client
 	Calendar *marketminute.Calendar
 	Clock    func() time.Time
-	// MinuteTimeField is the Output_1 field holding the bar's HHMMSS. Empty
-	// (the default) refuses every minute read.
+	// MinuteTimeField is the KR Output_1 field holding the bar's HHMMSS.
+	// Empty (the default) refuses every KR minute read.
 	MinuteTimeField string
-	// Count is array_cnt. Zero takes 400.
+	// USMinuteTimeField is the US Output_1 field holding the bar's HHMMSS.
+	// Empty (the default) refuses every US minute read.
+	USMinuteTimeField string
+	// Count is array_cnt/count. Zero takes 400.
 	Count         int
 	Limit         ratebudget.Limit
 	EndpointLimit ratebudget.Limit
@@ -92,15 +118,46 @@ var _ sourcepool.Source = (*Source)(nil)
 // Name implements sourcepool.Source.
 func (s *Source) Name() string { return sourcepool.SourceNH }
 
-// Host implements sourcepool.Source: always the mock host.
-func (s *Source) Host() sourcepool.Host { return sourcepool.HostMock }
+// Host implements sourcepool.Source.
+func (s *Source) Host() sourcepool.Host {
+	if s.Live {
+		return sourcepool.HostLive
+	}
+	return sourcepool.HostMock
+}
 
-// Pools implements sourcepool.Source.
+// Pools implements sourcepool.Source. The live gbstock route documents
+// minute bars for regular or all US sessions; because it documents no broker
+// day-market scope, PoolUSDay is deliberately absent.
 func (s *Source) Pools() []sourcepool.Pool {
+	if s.Live {
+		return []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolNXT, sourcepool.PoolUSRegular}
+	}
 	return []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolNXT}
 }
 
-const endpointName = "PERIOD_1M|" + PeriodPath
+func endpointName(path string) string { return "PERIOD_1M|" + path }
+
+func (s *Source) accountRef() string {
+	if s.Live {
+		return "live-readonly"
+	}
+	return "mock-readonly"
+}
+
+func (s *Source) target() guard.Target {
+	if s.Live {
+		return livePeriodTarget
+	}
+	return mockPeriodTarget
+}
+
+func (s *Source) baseURL() string {
+	if s.Live {
+		return LiveURL
+	}
+	return MockURL
+}
 
 // Budget implements sourcepool.Source.
 func (s *Source) Budget() ratebudget.Provider {
@@ -111,12 +168,26 @@ func (s *Source) Budget() ratebudget.Provider {
 	if endpoint == (ratebudget.Limit{}) {
 		endpoint = DefaultEndpointLimit
 	}
-	return ratebudget.Provider{Name: "nhplug", AccountRef: "mock-readonly", Limit: limit, Endpoints: []ratebudget.Endpoint{{Name: endpointName, Limit: endpoint}}}
+	endpoints := []ratebudget.Endpoint{{Name: endpointName(KRPeriodPath), Limit: endpoint}}
+	if s.Live {
+		endpoints = append(endpoints, ratebudget.Endpoint{Name: endpointName(USPeriodPath), Limit: endpoint})
+	}
+	return ratebudget.Provider{Name: "nhplug", AccountRef: s.accountRef(), Limit: limit, Endpoints: endpoints}
 }
 
 // Key implements sourcepool.Source.
-func (s *Source) Key(sourcepool.Item) (ratebudget.Key, error) {
-	return ratebudget.Key{Provider: "nhplug", AccountRef: "mock-readonly", Endpoint: endpointName}, nil
+func (s *Source) Key(item sourcepool.Item) (ratebudget.Key, error) {
+	if s.Live && !sourcepool.Serves(s, item.Pool) {
+		return ratebudget.Key{}, fmt.Errorf("%w: NH does not serve %s", sourcepool.ErrConfig, item.Pool)
+	}
+	return ratebudget.Key{Provider: "nhplug", AccountRef: s.accountRef(), Endpoint: endpointName(s.periodPath(item.Pool))}, nil
+}
+
+func (s *Source) periodPath(pool sourcepool.Pool) string {
+	if s.Live && pool.Market() == "us" {
+		return USPeriodPath
+	}
+	return KRPeriodPath
 }
 
 // Fetch implements sourcepool.Source.
@@ -127,7 +198,12 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	if !s.Enabled {
 		return sourcepool.Result{Err: ErrDisabled, Local: true}
 	}
-	if s.MinuteTimeField == "" {
+	path := s.periodPath(item.Pool)
+	timeField := s.MinuteTimeField
+	if path == USPeriodPath {
+		timeField = s.USMinuteTimeField
+	}
+	if timeField == "" {
 		return sourcepool.Result{Err: ErrMinuteShapeUnverified, Local: true}
 	}
 	if s.Tokens == nil {
@@ -138,38 +214,63 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 		clock = time.Now
 	}
 	observedBefore := clock()
-	market := "KRX"
-	if item.Pool == sourcepool.PoolNXT {
-		market = "NXT"
-	}
 	count := s.Count
 	if count <= 0 {
 		count = 400
 	}
-	input := map[string]string{
-		"market_cd": market, "iem_cd": item.Symbol, "mrkt_div_cls_code": "1",
-		"edate":     item.To.Add(-time.Nanosecond).In(kst.Zone).Format("20060102"),
-		"array_cnt": fmt.Sprintf("%04d", min(count, 9999)), "maxavg": "000",
-		"gubun": "5", "xtick": "001", "today_cls_code": "0", "fake_tick": "1",
-		"sur_flag": "0", "sur_gb_day_cnt": "00", "sur_bf_end_time": "000000",
-		"out1_scale_change": "0", "out2_scale_change": "0",
+	var input map[string]string
+	dateField := "bsop_date"
+	zone := kst.Zone
+	openField, highField, lowField, closeField, volumeField := "stck_oprc", "stck_hgpr", "stck_lwpr", "stck_prpr", "vol"
+	if path == USPeriodPath {
+		dateField = "trade_date"
+		zone = marketminute.Eastern
+		openField, highField, lowField, closeField, volumeField = "open_prc", "high", "low", "close_prc", "movolume"
+		input = map[string]string{
+			"iem_cd": item.Symbol,
+			"end_dt": item.To.Add(-time.Nanosecond).In(zone).Format("20060102"),
+			"count":  fmt.Sprintf("%04d", min(count, 9999)), "maxavg": "000",
+			"gubun": "2", "xtick": "0001", "today_cls": "0", "market_cls": "1",
+		}
+	} else {
+		market := "KRX"
+		if item.Pool == sourcepool.PoolNXT {
+			market = "NXT"
+		}
+		input = map[string]string{
+			"market_cd": market, "iem_cd": item.Symbol, "mrkt_div_cls_code": "1",
+			"edate":     item.To.Add(-time.Nanosecond).In(zone).Format("20060102"),
+			"array_cnt": fmt.Sprintf("%04d", min(count, 9999)), "maxavg": "000",
+			"gubun": "5", "xtick": "001", "today_cls_code": "0", "fake_tick": "1",
+			"sur_flag": "0", "sur_gb_day_cnt": "00", "sur_bf_end_time": "000000",
+			"out1_scale_change": "0", "out2_scale_change": "0",
+		}
+		if s.Live {
+			// The live KR route documents view_main_yn as required. Keep the
+			// established mock request unchanged.
+			if item.Pool == sourcepool.PoolKRXRegular {
+				input["view_main_yn"] = "Y"
+			} else {
+				input["view_main_yn"] = "N"
+			}
+		}
 	}
-	output, result := s.post(ctx, input)
+	output, result := s.post(ctx, input, path)
 	if result.Err != nil {
 		return result
 	}
 	receivedAt := clock()
 	rows := make([]sourcepool.Row, 0, len(output))
 	for _, raw := range output {
-		date, clockText := text(raw["bsop_date"]), text(raw[s.MinuteTimeField])
+		date, clockText := text(raw[dateField]), text(raw[timeField])
 		if len(date) != 8 || len(clockText) < 4 {
 			return sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
 		}
-		at, err := time.ParseInLocation("200601021504", date+clockText[:4], kst.Zone)
+		at, err := time.ParseInLocation("200601021504", date+clockText[:4], zone)
 		if err != nil {
 			return sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
 		}
-		rows = append(rows, sourcepool.Row{At: at.UTC(), Open: text(raw["stck_oprc"]), High: text(raw["stck_hgpr"]), Low: text(raw["stck_lwpr"]), Close: text(raw["stck_prpr"]), Volume: text(raw["vol"])})
+		rows = append(rows, sourcepool.Row{At: at.UTC(), Open: text(raw[openField]), High: text(raw[highField]), Low: text(raw[lowField]), Close: text(raw[closeField]), Volume: text(raw[volumeField])})
 	}
 	sourcepool.StampPageReceipt(rows, receivedAt)
 	sourcepool.RecordHistoryPage(ctx, rows, sourcepool.LabelStart, item)
@@ -184,7 +285,11 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	return result
 }
 
-func (s *Source) post(ctx context.Context, input map[string]string) ([]map[string]any, sourcepool.Result) {
+func (s *Source) post(ctx context.Context, input map[string]string, path string) ([]map[string]any, sourcepool.Result) {
+	target := s.target()
+	if target.Methods[path] != http.MethodPost {
+		return nil, sourcepool.Result{Err: guard.ErrRefused, Local: true}
+	}
 	encoded, err := json.Marshal(map[string]any{"Input_0": input})
 	if err != nil {
 		return nil, sourcepool.Result{Err: sourcepool.ErrMalformed, Local: true}
@@ -194,7 +299,7 @@ func (s *Source) post(ctx context.Context, input map[string]string) ([]map[strin
 		if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
 			return nil, sourcepool.Result{Err: ErrTokenUnavailable, Local: true}
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, MockURL+PeriodPath, bytes.NewReader(encoded))
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL()+path, bytes.NewReader(encoded))
 		if err != nil {
 			return nil, sourcepool.Result{Err: sourcepool.ErrMalformed, Local: true}
 		}
@@ -204,7 +309,7 @@ func (s *Source) post(ctx context.Context, input map[string]string) ([]map[strin
 		if err := sourcepool.AcquireRequest(ctx); err != nil {
 			return nil, sourcepool.Result{Err: err, Local: true}
 		}
-		response, err := guard.Do(s.HTTP, request, periodTarget)
+		response, err := guard.Do(s.HTTP, request, target)
 		if err != nil {
 			failed := sourcepool.Result{Err: ErrRefused}
 			switch {

@@ -24,6 +24,10 @@
 // rounding differences in the adjusted-price back-calculation). Kiwoom prefixes
 // prices with a direction sign that is not a negation; the magnitude is used.
 //
+// An NXT item is requested as "<symbol>_NX" (requestSymbol); a KRX regular
+// item is requested as the bare code. Both pools are served only through a
+// passed gate entry.
+//
 // The minute label (cntr_tm) is taken as the bar START, like KIS. That is
 // not established by Kiwoom's documentation; the equivalence report's offset
 // hint is what proves or refutes it.
@@ -103,7 +107,7 @@ type TokenSource interface {
 	Reject(context.Context, string)
 }
 
-// Source reads Kiwoom live charts for the KRX regular pool.
+// Source reads Kiwoom live charts for the KRX regular and NXT pools.
 type Source struct {
 	// Enabled is the dispatch-time gate. False (the default) refuses every
 	// request before a token is read.
@@ -127,10 +131,28 @@ func (s *Source) Name() string { return sourcepool.SourceKiwoom }
 // Host implements sourcepool.Source.
 func (s *Source) Host() sourcepool.Host { return sourcepool.HostLive }
 
-// Pools implements sourcepool.Source. NXT is not declared: how ka10080
-// addresses an NXT symbol is not established, and it is not part of the
-// read-only contract.
-func (s *Source) Pools() []sourcepool.Pool { return []sourcepool.Pool{sourcepool.PoolKRXRegular} }
+// Pools implements sourcepool.Source. NXT is declared; the gate still decides
+// whether it is served (no passed gate entry, no NXT read).
+func (s *Source) Pools() []sourcepool.Pool {
+	return []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolNXT}
+}
+
+// nxtSuffix is the Kiwoom stk_cd suffix that selects the NXT market. Probed on
+// 2026-12-14 (read-only ka10080, tic_scope 1, upd_stkpc_tp 0, base_dt
+// 20261214): "005930_NX" returned 430 NXT rows 08:00-15:19 KST, matching the
+// stored KIS NTX 1m rows on 232 of 233 overlapping minutes for close and
+// volume with no time shift.
+const nxtSuffix = "_NX"
+
+// requestSymbol is the stk_cd a chart request carries for an item's pool. KRX
+// regular items go out as the bare code; NXT items carry nxtSuffix. The
+// suffix is never "_AL" (SOR), which is out of scope.
+func requestSymbol(item sourcepool.Item) string {
+	if item.Pool == sourcepool.PoolNXT {
+		return item.Symbol + nxtSuffix
+	}
+	return item.Symbol
+}
 
 // Budget implements sourcepool.Source.
 func (s *Source) Budget() ratebudget.Provider {
@@ -163,7 +185,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	}
 	observedBefore := clock()
 	baseDate := item.To.Add(-time.Nanosecond).In(kst.Zone).Format("20060102")
-	body := map[string]string{"stk_cd": item.Symbol, "tic_scope": "1", "upd_stkpc_tp": "0", "base_dt": baseDate}
+	body := map[string]string{"stk_cd": requestSymbol(item), "tic_scope": "1", "upd_stkpc_tp": "0", "base_dt": baseDate}
 	maxPages := s.MaxPages
 	if maxPages <= 0 {
 		maxPages = 3

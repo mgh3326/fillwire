@@ -32,13 +32,13 @@ Gate writes a sourcepool equivalence report against KIS during the live session.
 `
 
 type options struct {
-	calendar, market, venues, symbols string
-	from, to, days, sources, batch    string
-	nhTimeField, kbClass              string
-	verified, recheck                 []string
-	crossCheck, top                   int
-	allowDaytime                      bool
-	rates                             map[string]*float64
+	calendar, market, venues, symbols   string
+	from, to, days, sources, batch      string
+	nhTimeField, nhUSTimeField, kbClass string
+	verified, recheck                   []string
+	crossCheck, top                     int
+	allowDaytime, nhLive                bool
+	rates                               map[string]*float64
 }
 
 func parse(command string, args []string, output io.Writer) (options, error) {
@@ -55,13 +55,15 @@ func parse(command string, args []string, output io.Writer) (options, error) {
 	fs.StringVar(&o.symbols, "symbols", "", "comma-separated symbols")
 	fs.IntVar(&o.top, "top", 0, "crypto: instead of --symbols, the N KRW markets with the largest 24h trade value now")
 	fs.BoolVar(&o.allowDaytime, "allow-daytime", false, "allow KIS on XKRX sessions from 08:00 to 20:00 KST")
-	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "NH response field verified to hold the minute")
+	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "NH KR response field verified to hold the minute")
 	fs.StringVar(&o.kbClass, "kb-class", "kospi", "KB symbols' market class (kospi or kosdaq)")
 	for _, source := range brokerOrder {
 		o.rates[source] = fs.Float64(strings.ToLower(source)+"-rate", brokerCaps[source], source+" request cap per second")
 	}
 	switch command {
 	case "probe":
+		fs.BoolVar(&o.nhLive, "nh-live", false, "use the NH live data host (default: mock host)")
+		fs.StringVar(&o.nhUSTimeField, "nh-us-minute-time-field", "", "NH US response field verified to hold the minute")
 		fs.StringVar(&o.sources, "sources", "", "comma-separated brokers to probe (kr default: KIS; us default: TOSS)")
 		fs.StringVar(&o.days, "days", "", "comma-separated sample dates (default: 1, 3, 6, 11 months ago, on open days)")
 	case "run":
