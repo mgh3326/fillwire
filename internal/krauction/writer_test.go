@@ -39,9 +39,9 @@ func auctionSnapshot(t *testing.T) snapshotTable {
 	if err := json.Unmarshal(data, &tables); err != nil {
 		t.Fatal(err)
 	}
-	table, ok := tables["research.kr_auction_observations"]
+	table, ok := tables["public.kr_auction_observations"]
 	if !ok {
-		t.Fatal("research.kr_auction_observations missing from the Auto Trader snapshot")
+		t.Fatal("public.kr_auction_observations missing from the Auto Trader snapshot")
 	}
 	return table
 }
@@ -77,7 +77,7 @@ func TestContractMatchesAutoTraderSnapshot(t *testing.T) {
 
 	// InsertSQL names every column once, in Columns order, casts each
 	// parameter to the snapshot's type, and conflicts on the primary key.
-	match := regexp.MustCompile(`(?s)INSERT INTO research\.kr_auction_observations\s*\(([^)]*)\)\s*VALUES\s*\((.*)\)\s*ON CONFLICT \(([^)]*)\) DO NOTHING$`).FindStringSubmatch(InsertSQL)
+	match := regexp.MustCompile(`(?s)INSERT INTO public\.kr_auction_observations\s*\(([^)]*)\)\s*VALUES\s*\((.*)\)\s*ON CONFLICT \(([^)]*)\) DO NOTHING$`).FindStringSubmatch(InsertSQL)
 	if match == nil {
 		t.Fatal("InsertSQL is not an INSERT ... ON CONFLICT (...) DO NOTHING")
 	}
@@ -240,7 +240,7 @@ func TestNoMutatingSQLInPackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutation := regexp.MustCompile(`(?i)\b(UPDATE\s+research|DELETE\s+FROM|TRUNCATE\s|DO\s+UPDATE)`)
+	mutation := regexp.MustCompile(`(?i)\b(UPDATE\s+(?:research|public)\.kr_auction_observations|DELETE\s+FROM|TRUNCATE\s|DO\s+UPDATE)`)
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue

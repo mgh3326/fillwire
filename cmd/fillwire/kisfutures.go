@@ -16,7 +16,7 @@ import (
 
 // errKisFuturesIngest refuses the ingest switch at config load. auto_trader's
 // research minute ingest accepts market kr and us only, so there is no path to
-// research.kr_futures_candles_1m yet (hk 6430); the POST client follows it.
+// public.kr_futures_candles_1m yet (hk 6430); the POST client follows it.
 var errKisFuturesIngest = errors.New("config: [kis_futures] ingest must stay false: auto_trader has no futures minute ingest yet (hk 6430); bars go to Redis or JSONL only")
 
 // kisFuturesFileConfig is the [kis_futures] table. It is decoded strictly,

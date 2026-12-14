@@ -16,7 +16,7 @@ const (
 	TRNXT = "H0NXANC0"
 )
 
-// Venues stored in research.kr_auction_observations.venue.
+// Venues stored in public.kr_auction_observations.venue.
 const (
 	VenueKRX = "KRX"
 	VenueNXT = "NXT"

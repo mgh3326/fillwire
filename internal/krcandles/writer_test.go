@@ -145,7 +145,7 @@ func clockAt(at time.Time) func() time.Time { return func() time.Time { return a
 // The insert writes the public store with its column names and ends with the
 // hk 8715 bridge's KR conflict clause (auto_trader 407635618,
 // 20261211_hk8715_public_minutes.py, placeholders filled in). The revision
-// reads its first receipt from the same store and stays in research.
+// reads its first receipt from the same store and writes the public revisions table (hk 8716).
 func TestInsertStatementTargetsThePublicStore(t *testing.T) {
 	const bridgeConflict = `ON CONFLICT (time, symbol, venue) DO UPDATE SET
 	    session_date_kst = EXCLUDED.session_date_kst, session_segment = EXCLUDED.session_segment,
@@ -172,7 +172,7 @@ func TestInsertStatementTargetsThePublicStore(t *testing.T) {
 	}
 	revision := squash(revisionSQL)
 	for _, want := range []string{
-		"INSERT INTO research.kr_auction_minute_revisions (time_utc, symbol, venue,",
+		"INSERT INTO public.kr_auction_minute_revisions (time_utc, symbol, venue,",
 		"SELECT time, symbol, venue,",
 		"FROM public.kr_candles_1m WHERE (time, symbol, venue) = ($1::timestamptz, $2::text, $3::text)",
 		"ON CONFLICT (time_utc, symbol, venue) DO NOTHING",

@@ -109,7 +109,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		t.Fatalf("the CI job must provision fillwire_ci as a member of at_marketdata_writer (err %v)", err)
 	}
 	var existing int
-	if err := admin.QueryRow(ctx, `SELECT count(*) FROM (VALUES (to_regclass('research.kr_auction_observations')),
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM (VALUES (to_regclass('public.kr_auction_observations')),
 		(to_regclass('public.kr_symbol_universe'))) AS r(oid) WHERE oid IS NOT NULL`).Scan(&existing); err != nil || existing != 0 {
 		t.Fatalf("refusing to build fixtures: %d fixture relations already exist (err %v)", existing, err)
 	}
@@ -131,14 +131,12 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	}
 	definitions = append(definitions, migrationChecks()...)
 	for _, stmt := range []string{
-		"CREATE SCHEMA IF NOT EXISTS research",
-		"CREATE TABLE research.kr_auction_observations (" + strings.Join(definitions, ",") + ")",
-		`CREATE OR REPLACE FUNCTION research.kr_auction_observations_reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+		"CREATE TABLE public.kr_auction_observations (" + strings.Join(definitions, ",") + ")",
+		`CREATE OR REPLACE FUNCTION public.kr_auction_observations_reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION '% is insert-only', TG_TABLE_NAME USING ERRCODE = 'restrict_violation'; END; $$`,
 		`CREATE TRIGGER trg_kr_auction_observations_insert_only BEFORE UPDATE OR DELETE OR TRUNCATE
-		ON research.kr_auction_observations FOR EACH STATEMENT EXECUTE FUNCTION research.kr_auction_observations_reject_mutation()`,
-		"GRANT USAGE ON SCHEMA research TO at_marketdata_writer",
-		"GRANT SELECT, INSERT ON research.kr_auction_observations TO at_marketdata_writer",
+		ON public.kr_auction_observations FOR EACH STATEMENT EXECUTE FUNCTION public.kr_auction_observations_reject_mutation()`,
+		"GRANT SELECT, INSERT ON public.kr_auction_observations TO at_marketdata_writer",
 		"CREATE TABLE public.kr_symbol_universe (symbol varchar(6) PRIMARY KEY, name varchar(100) NOT NULL, exchange varchar(10) NOT NULL, nxt_eligible boolean NOT NULL DEFAULT false, is_active boolean NOT NULL DEFAULT true)",
 		`INSERT INTO public.kr_symbol_universe VALUES
 			('005930', '삼성전자', 'KOSPI', true, true), ('005935', '삼성전자우', 'KOSPI', false, true),
@@ -191,7 +189,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	var received time.Time
 	var qty, providerUTC *string
 	if err := admin.QueryRow(ctx, `SELECT expected_price::text, expected_qty::text, provider_time_utc::text,
-		field_reasons::text, batch_id, first_received_at FROM research.kr_auction_observations
+		field_reasons::text, batch_id, first_received_at FROM public.kr_auction_observations
 		WHERE symbol = '005935' AND tr_id = 'H0STANC0'`).Scan(&price, &qty, &providerUTC, &reasons, &batch, &received); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +207,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	if _, err := conn.Exec(ctx, "SET ROLE at_marketdata_writer"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(ctx, "UPDATE research.kr_auction_observations SET batch_id = 'x'"); err == nil {
+	if _, err := conn.Exec(ctx, "UPDATE public.kr_auction_observations SET batch_id = 'x'"); err == nil {
 		t.Fatal("the writer role updated an observation")
 	}
 }

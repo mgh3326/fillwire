@@ -7,7 +7,6 @@
 -- Hypertable, caggs, indexes, grants and the guard trigger are omitted: they do
 -- not change what a first INSERT accepts. Used only by the opt-in integration
 -- test.
-CREATE SCHEMA IF NOT EXISTS research;
 
 CREATE TABLE public.kr_candles_1m (
     time TIMESTAMPTZ NOT NULL,
@@ -33,7 +32,7 @@ CREATE TABLE public.kr_candles_1m (
         UNIQUE (time, symbol, venue)
 );
 
-CREATE TABLE research.kr_auction_minute_revisions (
+CREATE TABLE public.kr_auction_minute_revisions (
     time_utc TIMESTAMPTZ NOT NULL,
     symbol TEXT NOT NULL,
     venue TEXT NOT NULL CHECK (venue = 'KRX'),

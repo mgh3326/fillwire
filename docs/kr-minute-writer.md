@@ -35,7 +35,7 @@ auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Pytho
   `NXT_PRE`/`NXT_OVERLAP`/`NXT_POST`/`UNKNOWN`)인지, 세션 날짜가 봉의 KST 날짜인지 검사하고, 하나라도
   어긋나면 그 읽기 전체를 거절합니다(`refused`).
 - **경매 정정(hk 6757).** REST KRX 읽기가 KST 09:05–09:30 에 관측되면 08:59–09:00 봉, 15:35–16:00 이면
-  15:19–15:30 봉 중 이미 저장된(충돌한) 거래량 > 0 인 봉을 `research.kr_auction_minute_revisions` 에 한 번
+  15:19–15:30 봉 중 이미 저장된(충돌한) 거래량 > 0 인 봉을 `public.kr_auction_minute_revisions` 에 한 번
   넣습니다. 저장 행의 `retrieved_at` 이 관측 시각보다 앞서고 `batch_id` 가 backfill·promote 가 아닐 때만이며,
   거래일(달력)에만 적용합니다. 웹소켓 봉은 이 분들을 만들지 않으므로 정정하지 않습니다.
 

@@ -1,5 +1,5 @@
 {
-  "research.toss_investor_ranking_rows": {
+  "public.toss_investor_ranking_rows": {
     "columns": {
       "amount_krw": {
         "nullable": false,
@@ -32,7 +32,7 @@
           "columns": [
             "id"
           ],
-          "table": "research.toss_investor_ranking_snapshots"
+          "table": "public.toss_investor_ranking_snapshots"
         }
       },
       {
@@ -44,7 +44,7 @@
       }
     ]
   },
-  "research.toss_investor_ranking_snapshots": {
+  "public.toss_investor_ranking_snapshots": {
     "columns": {
       "first_received_at": {
         "nullable": false,
@@ -100,7 +100,7 @@
       }
     ]
   },
-  "research.toss_sector_members": {
+  "public.toss_sector_members": {
     "columns": {
       "sector_id": {
         "nullable": false,
@@ -127,7 +127,7 @@
             "version_id",
             "sector_id"
           ],
-          "table": "research.toss_sectors"
+          "table": "public.toss_sectors"
         }
       },
       {
@@ -140,7 +140,7 @@
       }
     ]
   },
-  "research.toss_sector_ranking_rows": {
+  "public.toss_sector_ranking_rows": {
     "columns": {
       "change_rate": {
         "nullable": true,
@@ -185,7 +185,7 @@
           "columns": [
             "id"
           ],
-          "table": "research.toss_sector_ranking_snapshots"
+          "table": "public.toss_sector_ranking_snapshots"
         }
       },
       {
@@ -197,7 +197,7 @@
       }
     ]
   },
-  "research.toss_sector_ranking_snapshots": {
+  "public.toss_sector_ranking_snapshots": {
     "columns": {
       "content_sha256": {
         "nullable": false,
@@ -245,7 +245,7 @@
       }
     ]
   },
-  "research.toss_sector_tree_versions": {
+  "public.toss_sector_tree_versions": {
     "columns": {
       "content_sha256": {
         "nullable": false,
@@ -275,7 +275,7 @@
       }
     ]
   },
-  "research.toss_sectors": {
+  "public.toss_sectors": {
     "columns": {
       "level": {
         "nullable": false,
@@ -308,7 +308,7 @@
           "columns": [
             "id"
           ],
-          "table": "research.toss_sector_tree_versions"
+          "table": "public.toss_sector_tree_versions"
         }
       },
       {
@@ -322,7 +322,7 @@
             "version_id",
             "sector_id"
           ],
-          "table": "research.toss_sectors"
+          "table": "public.toss_sectors"
         }
       },
       {

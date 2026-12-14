@@ -15,10 +15,10 @@ import (
 )
 
 // Table is the only table bars are inserted into, the operational minute store
-// (auto_trader hk 8715). Revisions go to RevisionTable, still in research.
+// (auto_trader hk 8715). Revisions go to RevisionTable (auto_trader hk 8716).
 const (
 	Table         = "public.kr_candles_1m"
-	RevisionTable = "research.kr_auction_minute_revisions"
+	RevisionTable = "public.kr_auction_minute_revisions"
 )
 
 // Venues and their KIS market codes (auto_trader KR_VENUE_MARKET_CODE).

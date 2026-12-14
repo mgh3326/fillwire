@@ -43,7 +43,7 @@ func loadTossFlowSnapshot(t *testing.T) map[string]schemaTable {
 	return tables
 }
 
-var insertColumnsRE = regexp.MustCompile(`(?s)INSERT INTO (research\.toss_\w+)\s*\(([^)]*)\)`)
+var insertColumnsRE = regexp.MustCompile(`(?s)INSERT INTO (public\.toss_\w+)\s*\(([^)]*)\)`)
 
 func insertColumns(t *testing.T, sql string) (string, []string) {
 	t.Helper()
@@ -84,13 +84,13 @@ func sameKeys(got []schemaKey, want []schemaKey) bool {
 func TestWriterInsertsMatchTossFlowSchema(t *testing.T) {
 	tables := loadTossFlowSnapshot(t)
 	inserts := map[string]string{
-		"research.toss_investor_ranking_snapshots": investorSnapshotsInsertSQL,
-		"research.toss_investor_ranking_rows":      investorRowsInsertSQL,
-		"research.toss_sector_tree_versions":       sectorTreeVersionsInsertSQL,
-		"research.toss_sectors":                    sectorsInsertSQL,
-		"research.toss_sector_members":             sectorMembersInsertSQL,
-		"research.toss_sector_ranking_snapshots":   sectorRankingSnapshotsInsertSQL,
-		"research.toss_sector_ranking_rows":        sectorRankingRowsInsertSQL,
+		"public.toss_investor_ranking_snapshots": investorSnapshotsInsertSQL,
+		"public.toss_investor_ranking_rows":      investorRowsInsertSQL,
+		"public.toss_sector_tree_versions":       sectorTreeVersionsInsertSQL,
+		"public.toss_sectors":                    sectorsInsertSQL,
+		"public.toss_sector_members":             sectorMembersInsertSQL,
+		"public.toss_sector_ranking_snapshots":   sectorRankingSnapshotsInsertSQL,
+		"public.toss_sector_ranking_rows":        sectorRankingRowsInsertSQL,
 	}
 	if len(inserts) != len(writerTables) {
 		t.Fatalf("writer insert map has %d tables, writerTables has %d", len(inserts), len(writerTables))
@@ -137,7 +137,7 @@ func TestWriterInsertsMatchTossFlowSchema(t *testing.T) {
 func TestTossFlowSchemaColumnsAndKeys(t *testing.T) {
 	tables := loadTossFlowSnapshot(t)
 	wantColumns := map[string]map[string]schemaColumn{
-		"research.toss_investor_ranking_snapshots": {
+		"public.toss_investor_ranking_snapshots": {
 			"id":                {Type: "bigint", Nullable: false},
 			"market":            {Type: "text", Nullable: false},
 			"investor":          {Type: "text", Nullable: false},
@@ -148,31 +148,31 @@ func TestTossFlowSchemaColumnsAndKeys(t *testing.T) {
 			"row_count":         {Type: "integer", Nullable: false},
 			"source":            {Type: "text", Nullable: false},
 		},
-		"research.toss_investor_ranking_rows": {
+		"public.toss_investor_ranking_rows": {
 			"snapshot_id": {Type: "bigint", Nullable: false},
 			"rank":        {Type: "integer", Nullable: false},
 			"symbol":      {Type: "text", Nullable: false},
 			"amount_krw":  {Type: "numeric", Nullable: false},
 			"currency":    {Type: "text", Nullable: false},
 		},
-		"research.toss_sector_tree_versions": {
+		"public.toss_sector_tree_versions": {
 			"id":             {Type: "bigint", Nullable: false},
 			"fetched_at":     {Type: "timestamp with time zone", Nullable: false},
 			"content_sha256": {Type: "text", Nullable: false},
 		},
-		"research.toss_sectors": {
+		"public.toss_sectors": {
 			"version_id": {Type: "bigint", Nullable: false},
 			"sector_id":  {Type: "text", Nullable: false},
 			"name":       {Type: "text", Nullable: false},
 			"parent_id":  {Type: "text", Nullable: true},
 			"level":      {Type: "smallint", Nullable: false},
 		},
-		"research.toss_sector_members": {
+		"public.toss_sector_members": {
 			"version_id": {Type: "bigint", Nullable: false},
 			"sector_id":  {Type: "text", Nullable: false},
 			"symbol":     {Type: "text", Nullable: false},
 		},
-		"research.toss_sector_ranking_snapshots": {
+		"public.toss_sector_ranking_snapshots": {
 			"id":                   {Type: "bigint", Nullable: false},
 			"market":               {Type: "text", Nullable: false},
 			"ranking_type":         {Type: "text", Nullable: false},
@@ -183,7 +183,7 @@ func TestTossFlowSchemaColumnsAndKeys(t *testing.T) {
 			"content_sha256":       {Type: "text", Nullable: false},
 			"source":               {Type: "text", Nullable: false},
 		},
-		"research.toss_sector_ranking_rows": {
+		"public.toss_sector_ranking_rows": {
 			"snapshot_id":    {Type: "bigint", Nullable: false},
 			"rank":           {Type: "integer", Nullable: false},
 			"sector_id":      {Type: "text", Nullable: false},
@@ -195,38 +195,38 @@ func TestTossFlowSchemaColumnsAndKeys(t *testing.T) {
 		},
 	}
 	wantKeys := map[string][]schemaKey{
-		"research.toss_investor_ranking_snapshots": {
+		"public.toss_investor_ranking_snapshots": {
 			{Kind: "primary_key", Columns: []string{"id"}},
 			{Kind: "unique", Columns: []string{"investor", "side", "ranked_at"}},
 		},
-		"research.toss_investor_ranking_rows": {
+		"public.toss_investor_ranking_rows": {
 			{Kind: "primary_key", Columns: []string{"snapshot_id", "rank"}},
 			{Kind: "foreign_key", Columns: []string{"snapshot_id"}, References: schemaReference{
-				Table: "research.toss_investor_ranking_snapshots", Columns: []string{"id"}}},
+				Table: "public.toss_investor_ranking_snapshots", Columns: []string{"id"}}},
 		},
-		"research.toss_sector_tree_versions": {
+		"public.toss_sector_tree_versions": {
 			{Kind: "primary_key", Columns: []string{"id"}},
 			{Kind: "unique", Columns: []string{"content_sha256"}},
 		},
-		"research.toss_sectors": {
+		"public.toss_sectors": {
 			{Kind: "primary_key", Columns: []string{"version_id", "sector_id"}},
 			{Kind: "foreign_key", Columns: []string{"version_id"}, References: schemaReference{
-				Table: "research.toss_sector_tree_versions", Columns: []string{"id"}}},
+				Table: "public.toss_sector_tree_versions", Columns: []string{"id"}}},
 			{Kind: "foreign_key", Columns: []string{"version_id", "parent_id"}, References: schemaReference{
-				Table: "research.toss_sectors", Columns: []string{"version_id", "sector_id"}}},
+				Table: "public.toss_sectors", Columns: []string{"version_id", "sector_id"}}},
 		},
-		"research.toss_sector_members": {
+		"public.toss_sector_members": {
 			{Kind: "primary_key", Columns: []string{"version_id", "sector_id", "symbol"}},
 			{Kind: "foreign_key", Columns: []string{"version_id", "sector_id"}, References: schemaReference{
-				Table: "research.toss_sectors", Columns: []string{"version_id", "sector_id"}}},
+				Table: "public.toss_sectors", Columns: []string{"version_id", "sector_id"}}},
 		},
-		"research.toss_sector_ranking_snapshots": {
+		"public.toss_sector_ranking_snapshots": {
 			{Kind: "primary_key", Columns: []string{"id"}},
 		},
-		"research.toss_sector_ranking_rows": {
+		"public.toss_sector_ranking_rows": {
 			{Kind: "primary_key", Columns: []string{"snapshot_id", "rank"}},
 			{Kind: "foreign_key", Columns: []string{"snapshot_id"}, References: schemaReference{
-				Table: "research.toss_sector_ranking_snapshots", Columns: []string{"id"}}},
+				Table: "public.toss_sector_ranking_snapshots", Columns: []string{"id"}}},
 		},
 	}
 	for table, want := range wantColumns {

@@ -899,7 +899,7 @@
       }
     ]
   },
-  "research.kr_auction_minute_revisions": {
+  "public.kr_auction_minute_revisions": {
     "columns": {
       "close": {
         "nullable": false,
@@ -953,7 +953,7 @@
       }
     ]
   },
-  "research.kr_auction_observations": {
+  "public.kr_auction_observations": {
     "columns": {
       "batch_id": {
         "nullable": false,
@@ -1193,7 +1193,7 @@
       }
     ]
   },
-  "research.kr_futures_candles_1m": {
+  "public.kr_futures_candles_1m": {
     "columns": {
       "batch_id": {
         "nullable": false,

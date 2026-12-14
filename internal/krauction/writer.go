@@ -209,7 +209,7 @@ func EndsTorn(path string) (bool, error) {
 // InsertSQL is the only statement write mode runs against the table: an
 // insert that leaves an existing key (and its first_received_at, batch_id
 // and values) untouched. Explicit casts pin each parameter's type.
-const InsertSQL = `INSERT INTO research.kr_auction_observations
+const InsertSQL = `INSERT INTO public.kr_auction_observations
     (symbol, session_date, phase, venue, source, tr_id, frame_sha256,
      provider_time_raw, provider_time_utc, first_received_at,
      expected_price, expected_qty, expected_change_pct,

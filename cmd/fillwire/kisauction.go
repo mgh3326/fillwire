@@ -18,7 +18,7 @@ import (
 
 // auctionSettings are the [kis_book_tape] auction_* keys (hk 7544): KIS
 // expected executions during the KRX auctions, written to
-// research.kr_auction_observations. Off unless auction names a mode.
+// public.kr_auction_observations. Off unless auction names a mode.
 type auctionSettings struct {
 	mode          krcandles.Mode
 	out           string

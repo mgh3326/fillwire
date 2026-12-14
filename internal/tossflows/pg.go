@@ -13,38 +13,38 @@ import (
 )
 
 var writerTables = []string{
-	"research.toss_investor_ranking_snapshots",
-	"research.toss_investor_ranking_rows",
-	"research.toss_sector_tree_versions",
-	"research.toss_sectors",
-	"research.toss_sector_members",
-	"research.toss_sector_ranking_snapshots",
-	"research.toss_sector_ranking_rows",
+	"public.toss_investor_ranking_snapshots",
+	"public.toss_investor_ranking_rows",
+	"public.toss_sector_tree_versions",
+	"public.toss_sectors",
+	"public.toss_sector_members",
+	"public.toss_sector_ranking_snapshots",
+	"public.toss_sector_ranking_rows",
 }
 
 const (
-	investorSnapshotsInsertSQL = `INSERT INTO research.toss_investor_ranking_snapshots
+	investorSnapshotsInsertSQL = `INSERT INTO public.toss_investor_ranking_snapshots
 		(market, investor, side, ranked_at, first_received_at, provisional, row_count, source)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id`
-	investorRowsInsertSQL = `INSERT INTO research.toss_investor_ranking_rows
+	investorRowsInsertSQL = `INSERT INTO public.toss_investor_ranking_rows
 		(snapshot_id, rank, symbol, amount_krw, currency)
 		SELECT $1, rank, symbol, amount_krw, currency
 		FROM jsonb_to_recordset($2::jsonb) AS r(rank int, symbol text, amount_krw numeric, currency text)`
-	sectorTreeVersionsInsertSQL = `INSERT INTO research.toss_sector_tree_versions (fetched_at, content_sha256)
+	sectorTreeVersionsInsertSQL = `INSERT INTO public.toss_sector_tree_versions (fetched_at, content_sha256)
 		VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING id`
-	sectorsInsertSQL = `INSERT INTO research.toss_sectors
+	sectorsInsertSQL = `INSERT INTO public.toss_sectors
 		(version_id, sector_id, name, parent_id, level)
 		SELECT $1, sector_id, name, parent_id, level
 		FROM jsonb_to_recordset($2::jsonb) AS s(sector_id text, name text, parent_id text, level smallint)`
-	sectorMembersInsertSQL = `INSERT INTO research.toss_sector_members
+	sectorMembersInsertSQL = `INSERT INTO public.toss_sector_members
 		(version_id, sector_id, symbol)
 		SELECT $1, sector_id, symbol
 		FROM jsonb_to_recordset($2::jsonb) AS s(sector_id text, members jsonb)
 		CROSS JOIN LATERAL jsonb_array_elements_text(s.members) AS m(symbol)`
-	sectorRankingSnapshotsInsertSQL = `INSERT INTO research.toss_sector_ranking_snapshots
+	sectorRankingSnapshotsInsertSQL = `INSERT INTO public.toss_sector_ranking_snapshots
 		(market, ranking_type, duration, provider_time, provider_time_reason, first_received_at, content_sha256, source)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`
-	sectorRankingRowsInsertSQL = `INSERT INTO research.toss_sector_ranking_rows
+	sectorRankingRowsInsertSQL = `INSERT INTO public.toss_sector_ranking_rows
 		(snapshot_id, rank, sector_id, name, change_rate, trading_amount, market_cap, currency)
 		SELECT $1, rank, sector_id, name, change_rate, trading_amount, market_cap, currency
 		FROM jsonb_to_recordset($2::jsonb) AS r(rank int, sector_id text, name text,
@@ -78,9 +78,9 @@ func checkWriter(ctx context.Context, pool *pgxpool.Pool) error {
 		return errors.New("writer DSN must connect as a member of at_marketdata_writer")
 	}
 	var schemaAccess bool
-	err = pool.QueryRow(ctx, `SELECT has_schema_privilege('research', 'USAGE')`).Scan(&schemaAccess)
+	err = pool.QueryRow(ctx, `SELECT has_schema_privilege('public', 'USAGE')`).Scan(&schemaAccess)
 	if err != nil || !schemaAccess {
-		return errors.New("writer needs USAGE on the research schema")
+		return errors.New("writer needs USAGE on the public schema")
 	}
 	for _, name := range writerTables {
 		var insert, mutate bool
@@ -171,7 +171,7 @@ func (w *pgWriter) rankings(ctx context.Context, at time.Time, s sectorRanking) 
 		}
 		var latestHash string
 		var latestAt time.Time
-		err := tx.QueryRow(ctx, `SELECT content_sha256, first_received_at FROM research.toss_sector_ranking_snapshots
+		err := tx.QueryRow(ctx, `SELECT content_sha256, first_received_at FROM public.toss_sector_ranking_snapshots
 			WHERE market = $1 AND ranking_type = $2 AND duration = $3
 			ORDER BY first_received_at DESC, id DESC LIMIT 1`, market, s.Type, s.Duration).Scan(&latestHash, &latestAt)
 		switch {
