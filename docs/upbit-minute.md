@@ -45,6 +45,7 @@ instrument SELECT. An unregistered instrument is logged and its candle is
 skipped. Resolve registration in Auto Trader and use the startup lookback to
 recover the skipped minutes. The storage key is `(instrument_id, time)`.
 Conflict handling preserves the first committed candle and receipt timestamp.
+
 The minute's local first receipt is stored in `source_event_at`. This is the
 collector clock at closed-bar materialization for websocket bars or at response
 receipt for REST recovery. Source tags are `upbit_ws_1m` and
@@ -64,15 +65,17 @@ with no candle had no trade. Spans are short, usually one per minute, and
 readers take their union. A minute is covered once the websocket proves it
 closed on an uninterrupted connection, or a REST recovery response reaches it.
 A minute awaiting proof or recovery, including one whose REST request failed,
-is in no span. If the instrument is unregistered, neither its candles nor their
-spans are written.
+is in no span. A market with no registered instrument gets no candles and no
+spans.
 
 A market's candles and spans from one flush commit in one transaction; a span
 over quiet minutes commits alone. The writer role needs SELECT and INSERT on
 the coverage table (Auto Trader hk 8998). If PostgreSQL refuses the coverage
 insert for lack of permission (SQLSTATE 42501), the candles still commit, one
-warning is logged for that flush and those spans are dropped. They are not
-written after the grant arrives, so readers treat those minutes as unproven.
+warning is logged for that flush and those spans are dropped. The running
+process does not write them after the grant arrives, so readers treat those
+minutes as unproven. A restart whose startup lookback reaches them proves them
+again.
 Any other coverage error fails the whole transaction, which is retried.
 
 Coverage that the collector has not committed is in memory. A restart proves
@@ -81,7 +84,8 @@ hole in coverage until a restart with a lookback that reaches it.
 
 ## Parallel comparison
 
-Run shadow mode while Auto Trader's Python writer is producing
+The Python writer is retired, so this comparison covers only intervals before
+its retirement. Run shadow mode while Auto Trader's Python writer is producing
 `upbit_rest_1m` rows. Wait for Python to finish collecting the intended UTC
 interval. Set `UPBIT_MINUTE_COMPARE_DSN` to a reader for the candle and
 instrument tables. Install Psycopg 3 in the Python environment used to run
