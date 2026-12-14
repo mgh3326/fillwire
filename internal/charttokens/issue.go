@@ -64,8 +64,12 @@ func selfIssued(name string, now func() time.Time, getenv func(string) string) (
 			"grant_type": "client_credentials", "appkey": key, "secretkey": secret,
 		}, parseKiwoomToken, now)
 	case "KB":
+		dataHeader, headerErr := kbchart.DataHeader(getenv("KB_CHART_IP_ADDR"), getenv("KB_CHART_MAC_ADDR"))
+		if headerErr != nil {
+			return nil, fmt.Errorf("KB token issuer requires chart headers: %w", headerErr)
+		}
 		source, err = newIssued(kbTokenTarget, jsonType, map[string]any{
-			"dataHeader": map[string]string{},
+			"dataHeader": dataHeader,
 			"dataBody": map[string]string{
 				"grantType": "client_credentials", "appKey": key, "appSecret": secret,
 			},

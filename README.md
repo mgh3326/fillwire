@@ -1350,12 +1350,12 @@ scp "$CALENDAR" "$BACKFILL_HOST":minute-backfill/calendar.json
 ```sh
 printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/db.env'
 infisical run --silent --env="$INFISICAL_ENV" --path="$KB_SECRET_PATH" -- \
-  sh -c ': "${KB_CHART_IP_ADDR:?KB_CHART_IP_ADDR가 필요합니다}"; : "${KB_CHART_MAC_ADDR:?KB_CHART_MAC_ADDR가 필요합니다}"; printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET" KB_CHART_IP_ADDR "$KB_CHART_IP_ADDR" KB_CHART_MAC_ADDR "$KB_CHART_MAC_ADDR"' \
-  | ssh "$BACKFILL_HOST" 'umask 077; tmp="$HOME/minute-backfill/kb.env.new"; dest="$HOME/minute-backfill/kb.env"; if cat > "$tmp" && [ -s "$tmp" ]; then mv "$tmp" "$dest" || { rm -f "$tmp"; exit 1; }; else rm -f "$tmp"; exit 1; fi'
+  sh -c ': "${KB_CHART_IP_ADDR:?KB_CHART_IP_ADDR가 필요합니다}"; : "${KB_CHART_MAC_ADDR:?KB_CHART_MAC_ADDR가 필요합니다}"; printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET" KB_CHART_IP_ADDR "$KB_CHART_IP_ADDR" KB_CHART_MAC_ADDR "$KB_CHART_MAC_ADDR"; printf "# kb.env complete\n"' \
+  | ssh "$BACKFILL_HOST" 'umask 077; d="$HOME/minute-backfill"; t="$d/kb.env.new"; if cat > "$t" && [ "$(tail -n 1 "$t")" = "# kb.env complete" ]; then mv "$t" "$d/kb.env" || { rm -f "$t"; exit 1; }; else rm -f "$t"; exit 1; fi'
 ssh "$BACKFILL_HOST" 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
 ```
 
-KB 값이 비어 있거나 전달이 실패하면 임시 파일만 지우고 기존 `kb.env` 를 유지합니다.
+KB 값이 비어 있거나 전송이 끝 표시 줄(`# kb.env complete`) 전에 끊기면 임시 파일을 지우고 기존 `kb.env` 를 유지합니다. 끝 표시 줄까지 도착했을 때만 임시 파일을 `kb.env` 로 옮깁니다.
 
 그 호스트의 Redis 포트나 암호가 다르면 `ssh -t "$BACKFILL_HOST" nano minute-backfill/run.env` 로 고칩니다. `docker --env-file` 은 따옴표를 값에 포함합니다. 다음 명령은 따옴표로 시작하는 앱 키의 **개수**만 출력하며 `0` 이어야 합니다.
 

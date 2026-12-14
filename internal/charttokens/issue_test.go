@@ -159,6 +159,60 @@ func selfIssueEnv(t *testing.T) {
 		t.Setenv(prefix+"_APP_KEY", sentinelKey)
 		t.Setenv(prefix+"_APP_SECRET", sentinelSecret)
 	}
+	t.Setenv("KB_CHART_IP_ADDR", "192.0.2.10")
+	t.Setenv("KB_CHART_MAC_ADDR", "02-00-00-00-00-10")
+}
+
+func TestKBIssuancePassesChartHeaders(t *testing.T) {
+	selfIssueEnv(t)
+	b := fakeBrokers(t, func(target string, _ int, body string) reply {
+		if target != kbTokenURL {
+			return reply{status: http.StatusNotFound}
+		}
+		var request struct {
+			DataHeader struct {
+				IPAddr  string `json:"ipAddr"`
+				MACAddr string `json:"macAddr"`
+			} `json:"dataHeader"`
+			DataBody struct {
+				GrantType string `json:"grantType"`
+				AppKey    string `json:"appKey"`
+				AppSecret string `json:"appSecret"`
+			} `json:"dataBody"`
+		}
+		if err := json.Unmarshal([]byte(body), &request); err != nil {
+			t.Fatalf("decode token request: %v", err)
+		}
+		if request.DataHeader.IPAddr != "192.0.2.10" || request.DataHeader.MACAddr != "02-00-00-00-00-10" {
+			t.Errorf("token request headers = %+v", request.DataHeader)
+		}
+		if request.DataBody.GrantType != "client_credentials" || request.DataBody.AppKey != sentinelKey || request.DataBody.AppSecret != sentinelSecret {
+			t.Errorf("token request body fields = %+v", request.DataBody)
+		}
+		return reply{body: `{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"issued-kb","expires_in":3600}}`}
+	})
+
+	token, err := selfIssued("KB", time.Now, os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := token.Token(t.Context())
+	if err != nil || value != "issued-kb" || b.count(kbTokenURL) != 1 {
+		t.Fatalf("KB token = %q, issuances=%d, err=%v", value, b.count(kbTokenURL), err)
+	}
+}
+
+func TestKBIssuanceRefusesMissingChartHeadersBeforeRequest(t *testing.T) {
+	selfIssueEnv(t)
+	t.Setenv("KB_CHART_MAC_ADDR", " ")
+	b := fakeBrokers(t, func(string, int, string) reply { return reply{} })
+	if _, err := selfIssued("KB", time.Now, os.Getenv); err == nil ||
+		!strings.Contains(err.Error(), "KB_CHART_IP_ADDR") || !strings.Contains(err.Error(), "KB_CHART_MAC_ADDR") {
+		t.Fatalf("missing chart header error = %v", err)
+	}
+	if got := b.count(kbTokenURL); got != 0 {
+		t.Fatalf("KB token requests = %d, want 0", got)
+	}
 }
 
 func assertNoSecret(t *testing.T, where string, texts ...string) {
