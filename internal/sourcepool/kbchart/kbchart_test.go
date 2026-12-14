@@ -112,7 +112,7 @@ func TestFetchSendsTheDocumentedIVS11560MinuteRequest(t *testing.T) {
 
 func TestDailyReadsKBsPublishedSample(t *testing.T) {
 	var requests []sent
-	source := &Source{Enabled: true, Tokens: &tokens{}, HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, fixture(t, "ivs11560_daily_doc_sample.json")) })}
+	source := &Source{Enabled: true, Tokens: &tokens{}, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00", HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, fixture(t, "ivs11560_daily_doc_sample.json")) })}
 	rows, result := source.Daily(context.Background(), "005930", "kospi", "20261001", 100)
 	if result.Err != nil {
 		t.Fatal(result.Err)
@@ -148,12 +148,19 @@ func TestRefusalsHappenBeforeTheNetwork(t *testing.T) {
 	if toks.reads != 0 {
 		t.Fatal("a refused read took a token")
 	}
+	missingHeaders := &Source{Enabled: true, Tokens: toks, HTTP: noNetwork, Calendar: calendar(t)}
+	if result := missingHeaders.Fetch(context.Background(), item()); result.Err == nil || !result.Local || !strings.Contains(result.Err.Error(), "KB_CHART_IP_ADDR") || !strings.Contains(result.Err.Error(), ClassMissingInput) {
+		t.Fatalf("missing header input: %+v", result)
+	}
+	if toks.reads != 0 {
+		t.Fatal("missing KB header inputs took a token")
+	}
 }
 
 func TestFailureAnswers(t *testing.T) {
 	var requests []sent
 	toks := &tokens{}
-	source := &Source{Enabled: true, Tokens: toks, Calendar: calendar(t), HTTP: client(t, &requests, func(n int) *http.Response {
+	source := &Source{Enabled: true, Tokens: toks, Calendar: calendar(t), IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00", HTTP: client(t, &requests, func(n int) *http.Response {
 		if n == 1 {
 			return jsonResponse(401, []byte(`{}`))
 		}

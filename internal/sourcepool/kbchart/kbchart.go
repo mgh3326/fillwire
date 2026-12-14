@@ -79,6 +79,43 @@ var (
 	ErrClass            = errors.New("kbchart: item class must be kospi or kosdaq")
 )
 
+const (
+	StageInputValidation   = "input_validation"
+	StageTokenIssuance     = "token_issuance"
+	StageChartRequest      = "chart_request"
+	StageChartResponse     = "chart_response"
+	ClassMissingInput      = "missing_required_input"
+	ClassTokenUnavailable  = "token_unavailable"
+	ClassTransportError    = "transport_error"
+	ClassRequestRefused    = "request_refused"
+	ClassMalformedResponse = "malformed_response"
+	ClassResponseRejected  = "response_rejected"
+	ClassRequestBudget     = "request_budget"
+)
+
+// Failure is a safe diagnostic for operators; it never includes a request,
+// response body, credential, token, or underlying transport error.
+type Failure struct {
+	Stage, ErrorClass string
+	cause             error
+}
+
+func (e Failure) Error() string {
+	return fmt.Sprintf("stage=%s error_class=%s", e.Stage, e.ErrorClass)
+}
+
+func (e Failure) DiagnosticStage() string { return e.Stage }
+func (e Failure) DiagnosticClass() string { return e.ErrorClass }
+func (e Failure) Unwrap() error           { return e.cause }
+
+// ValidateHeaders checks the required values carried in the KB dataHeader.
+func ValidateHeaders(ipAddr, macAddr string) error {
+	if strings.TrimSpace(ipAddr) == "" || strings.TrimSpace(macAddr) == "" {
+		return fmt.Errorf("KB 필수 입력이 없습니다. KB_CHART_IP_ADDR 및 KB_CHART_MAC_ADDR 환경 변수를 설정하세요: %w", Failure{Stage: StageInputValidation, ErrorClass: ClassMissingInput})
+	}
+	return nil
+}
+
 // TokenSource returns a KB access token from a read-only source (gatewayd
 // fetch); Reject reports a token KB refused.
 type TokenSource interface {
@@ -146,11 +183,11 @@ func marketClass(class string) (string, error) {
 // (chrt_clsf B, one-minute period, unadjusted) from the window's KST date.
 func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
 	if !sourcepool.Serves(s, item.Pool) {
-		return sourcepool.Result{Err: fmt.Errorf("%w: KB does not serve %s", sourcepool.ErrConfig, item.Pool), Local: true}
+		return sourcepool.Result{Err: Failure{Stage: StageInputValidation, ErrorClass: "unsupported_pool", cause: sourcepool.ErrConfig}, Local: true}
 	}
 	class, err := marketClass(item.Class)
 	if err != nil {
-		return sourcepool.Result{Err: err, Local: true}
+		return sourcepool.Result{Err: Failure{Stage: StageInputValidation, ErrorClass: "invalid_input", cause: err}, Local: true}
 	}
 	clock := s.Clock
 	if clock == nil {
@@ -175,11 +212,11 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	for _, raw := range out2 {
 		date, clockText := text(raw["dt"]), text(raw["tm"])
 		if len(date) != 8 || len(clockText) < 4 {
-			return sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
+			return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}
 		}
 		at, err := time.ParseInLocation("200601021504", date+clockText[:4], kst.Zone)
 		if err != nil {
-			return sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
+			return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: sourcepool.ErrMalformed}}
 		}
 		rows = append(rows, sourcepool.Row{At: at.UTC(), Open: text(raw["opn_prc_p2"]), High: text(raw["hgh_prc_p2"]), Low: text(raw["lw_prc_p2"]), Close: text(raw["cls_prc_p2"]), Volume: text(raw["vlm"])})
 	}
@@ -190,7 +227,7 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	result.Incomplete = len(rows) >= min(count, 9999) && len(rows) > 0 && rows[0].At.After(item.From)
 	bars, err := sourcepool.BuildBars(rows, sourcepool.LabelStart, item, s.Name(), observedBefore, s.Calendar)
 	if err != nil {
-		return sourcepool.Result{StatusCode: result.StatusCode, Err: err}
+		return sourcepool.Result{StatusCode: result.StatusCode, Err: Failure{Stage: StageChartResponse, ErrorClass: ClassMalformedResponse, cause: err}}
 	}
 	result.Bars = bars
 	return result
@@ -240,7 +277,10 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 		return nil, sourcepool.Result{Err: ErrDisabled, Local: true}
 	}
 	if s.Tokens == nil {
-		return nil, sourcepool.Result{Err: ErrTokenUnavailable, Local: true}
+		return nil, sourcepool.Result{Err: Failure{Stage: StageTokenIssuance, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
+	}
+	if err := ValidateHeaders(s.IPAddr, s.MACAddr); err != nil {
+		return nil, sourcepool.Result{Err: err, Local: true}
 	}
 	encoded, err := json.Marshal(map[string]any{
 		"dataHeader": map[string]string{"ipAddr": s.IPAddr, "macAddr": s.MACAddr},
@@ -252,26 +292,26 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 	for attempt := range 2 {
 		token, err := s.Tokens.Token(ctx)
 		if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
-			return nil, sourcepool.Result{Err: ErrTokenUnavailable, Local: true}
+			return nil, sourcepool.Result{Err: Failure{Stage: StageTokenIssuance, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+ChartPath, bytes.NewReader(encoded))
 		if err != nil {
-			return nil, sourcepool.Result{Err: sourcepool.ErrMalformed, Local: true}
+			return nil, sourcepool.Result{Err: Failure{Stage: StageChartRequest, ErrorClass: ClassRequestRefused, cause: sourcepool.ErrMalformed}, Local: true}
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
 		request.Header.Set("Content-Type", "application/json")
 		// Every request, a token retry included, takes its own slot.
 		if err := sourcepool.AcquireRequest(ctx); err != nil {
-			return nil, sourcepool.Result{Err: err, Local: true}
+			return nil, sourcepool.Result{Err: Failure{Stage: StageChartRequest, ErrorClass: ClassRequestBudget, cause: err}, Local: true}
 		}
 		response, err := guard.Do(s.HTTP, request, chartTarget)
 		if err != nil {
-			failed := sourcepool.Result{Err: ErrRefused}
+			failed := sourcepool.Result{Err: Failure{Stage: StageChartRequest, ErrorClass: ClassTransportError, cause: ErrRefused}}
 			switch {
 			case errors.Is(err, guard.ErrRefused):
-				failed = sourcepool.Result{Err: err, Local: true}
+				failed = sourcepool.Result{Err: Failure{Stage: StageChartRequest, ErrorClass: ClassRequestRefused, cause: err}, Local: true}
 			case ctx.Err() != nil:
-				failed = sourcepool.Result{Err: ctx.Err(), Local: true}
+				failed = sourcepool.Result{Err: Failure{Stage: StageChartRequest, ErrorClass: ClassRequestRefused, cause: ctx.Err()}, Local: true}
 			}
 			sourcepool.ObserveRequest(ctx, failed)
 			return nil, failed
@@ -283,6 +323,16 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 			continue
 		}
 		rows, result := decode(response)
+		if result.Err != nil {
+			class := ClassResponseRejected
+			if result.Err == sourcepool.ErrMalformed {
+				class = ClassMalformedResponse
+			}
+			if result.RateLimited {
+				class = "rate_limited"
+			}
+			result.Err = Failure{Stage: StageChartResponse, ErrorClass: class, cause: result.Err}
+		}
 		sourcepool.ObserveRequest(ctx, result)
 		return rows, result
 	}

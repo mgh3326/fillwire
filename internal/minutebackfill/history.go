@@ -87,6 +87,7 @@ type History struct {
 	Bars                           []marketminute.Bar
 	Pages, Raw, OtherDate, Invalid int
 	Oldest, End                    string
+	Stage, ErrorClass              string
 	Err                            error
 }
 
@@ -121,6 +122,14 @@ func Adapter(adapter sourcepool.Source, rate float64, tr, adjustment, class stri
 			history := History{Bars: result.Bars, Err: result.Err, End: "adapter_complete"}
 			if result.Err != nil {
 				history.End = "adapter_failed"
+				var diagnostic interface {
+					DiagnosticStage() string
+					DiagnosticClass() string
+				}
+				if errors.As(result.Err, &diagnostic) {
+					history.Stage = diagnostic.DiagnosticStage()
+					history.ErrorClass = diagnostic.DiagnosticClass()
+				}
 			}
 			if result.Incomplete {
 				history.Err = errIncomplete

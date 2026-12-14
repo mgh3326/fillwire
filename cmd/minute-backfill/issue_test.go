@@ -145,6 +145,8 @@ func healthy(target string, n int, body string) reply {
 func selfIssueEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("BACKFILL_TOKEN_REDIS_URL", "")
+	t.Setenv("KB_CHART_IP_ADDR", "127.0.0.1")
+	t.Setenv("KB_CHART_MAC_ADDR", "00-00-00-00-00-00")
 	for _, name := range []string{"KIS", "KIWOOM", "NH", "KB", "TOSS"} {
 		t.Setenv(name+"_TOKEN_CACHE_KEY", "")
 		t.Setenv(name+"_ACCESS_TOKEN", "")
@@ -152,6 +154,47 @@ func selfIssueEnv(t *testing.T) {
 	for _, prefix := range []string{"KIWOOM", "NHPLUG", "KB"} {
 		t.Setenv(prefix+"_APP_KEY", sentinelKey)
 		t.Setenv(prefix+"_APP_SECRET", sentinelSecret)
+	}
+}
+
+func TestProbeReportsKBTokenIssuanceFailureStageWithZeroCalls(t *testing.T) {
+	selfIssueEnv(t)
+	b := fakeBrokers(t, func(target string, _ int, _ string) reply {
+		if target == kbTokenURL {
+			return reply{status: http.StatusUnauthorized, body: sentinelSecret}
+		}
+		return healthy(target, 1, "")
+	})
+	stdout, stderr, err := probeAll(t, "2026-11-30")
+	if err == nil {
+		t.Fatal("failed KB token issuance succeeded")
+	}
+	assertNoSecret(t, "failed probe", stdout, stderr, err.Error())
+	var row probeRow
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		var candidate probeRow
+		if json.Unmarshal([]byte(line), &candidate) == nil && candidate.Source == "KB" {
+			row = candidate
+		}
+	}
+	if row.Status != "error" || row.Calls != 0 || row.End != "adapter_failed" || row.Stage != "token_issuance" || row.ErrorClass != "token_unavailable" {
+		t.Fatalf("KB probe row = %+v, want adapter failure at token_issuance/token_unavailable with calls=0; stdout=%s", row, stdout)
+	}
+	if b.count(kbChartURL) != 0 {
+		t.Fatalf("KB chart requests = %d, want zero", b.count(kbChartURL))
+	}
+}
+
+func TestProbeRejectsMissingKBHeaderEnvBeforeNetwork(t *testing.T) {
+	selfIssueEnv(t)
+	t.Setenv("KB_CHART_IP_ADDR", " ")
+	b := fakeBrokers(t, healthy)
+	_, stderr, err := probeAll(t, "2026-11-30")
+	if err == nil || !strings.Contains(err.Error()+stderr, "KB_CHART_IP_ADDR") || !strings.Contains(err.Error()+stderr, "KB_CHART_MAC_ADDR") {
+		t.Fatalf("missing header error = %v, stderr=%q", err, stderr)
+	}
+	if len(b.sent) != 0 {
+		t.Fatalf("network requests = %d, want none", len(b.sent))
 	}
 }
 

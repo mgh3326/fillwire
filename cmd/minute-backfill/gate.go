@@ -239,6 +239,11 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 		}
 		items = append(items, item)
 	}
+	if o.source == sourcepool.SourceKB {
+		if err := kbchart.ValidateHeaders(getenv("KB_CHART_IP_ADDR"), getenv("KB_CHART_MAC_ADDR")); err != nil {
+			return err
+		}
+	}
 	openToken := hooks.openToken
 	if openToken == nil {
 		redis, err := charttokens.RedisFromEnv(getenv)
@@ -294,8 +299,12 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 	if hint == "" {
 		hint = "none"
 	}
-	fmt.Fprintf(stdout, "gate %s %s verdict=%s overlap=%d coverage=%.4f offset_hint=%s\n",
+	fmt.Fprintf(stdout, "gate %s %s verdict=%s overlap=%d coverage=%.4f offset_hint=%s",
 		report.Source, report.Pool, verdict, report.Overlap, report.Coverage, hint)
+	if len(report.FetchErrors) > 0 {
+		fmt.Fprintf(stdout, " fetch_errors=%s", strings.Join(report.FetchErrors, ";"))
+	}
+	fmt.Fprintln(stdout)
 	return nil
 }
 
