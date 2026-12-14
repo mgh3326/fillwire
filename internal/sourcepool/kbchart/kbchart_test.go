@@ -219,6 +219,163 @@ func TestFailureAnswers(t *testing.T) {
 	}
 }
 
+func usAt(day, hour, minute int) time.Time {
+	return time.Date(2026, 12, day, hour, minute, 0, 0, marketminute.Eastern).UTC()
+}
+
+func usItem() sourcepool.Item {
+	return sourcepool.Item{Pool: sourcepool.PoolUSRegular, Symbol: "MSFT", Venue: "NASD", From: usAt(11, 11, 0), To: usAt(11, 11, 30)}
+}
+
+func usMinuteRow(dt, hhmm string) map[string]any {
+	return map[string]any{
+		"dt": dt, "tm": hhmm + "00",
+		"opn_prc_p4": " 204.0000", "hgh_prc_p4": " 205.0000", "lw_prc_p4": " 203.0000",
+		"cls_prc_p4": " 204.5000", "vlm": "1000", "dl_tw_amt": "204500",
+	}
+}
+
+func usAnswer(processCode string, rows ...map[string]any) []byte {
+	body, _ := json.Marshal(map[string]any{
+		"dataHeader": map[string]string{"resultCode": "200", "processFlag": "A", "processCode": processCode},
+		"dataBody":   map[string]any{"mrkt_prc_clsf": "15분지연", "out2": rows},
+	})
+	return body
+}
+
+func TestFetchUSReadsGSC10060MinuteBars(t *testing.T) {
+	var requests []sent
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return usAt(11, 11, 30) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+		HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, fixture(t, "gsc10060_minute.json")) })}
+	result := source.Fetch(context.Background(), usItem())
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("%d requests, want one page", len(requests))
+	}
+	request := requests[0]
+	if request.url != "https://developer.kbsec.com:32484/api/v1/gsc10060" || request.auth != "Bearer kb-token-a" {
+		t.Fatalf("request %+v", request)
+	}
+	want := map[string]string{"krx_cd": "NAS", "is_cd": "MSFT", "chrt_clsf": "2", "bndl": "1", "mdfy_stk_prc_use_f": "0", "rcrd_c": "5000", "srch_strt_dy": "", "clsf": ""}
+	for key, value := range want {
+		if request.body[key] != value {
+			t.Fatalf("dataBody[%s] = %q, want %q", key, request.body[key], value)
+		}
+	}
+	// The feed lags 15 minutes: at 11:30 ET only bars closed by 11:15 are
+	// certain, and the 70-second close grace keeps starts through 11:13.
+	if len(result.Bars) != 14 {
+		t.Fatalf("got %d bars, want the fourteen the delay allows: %+v", len(result.Bars), result.Bars)
+	}
+	first, last := result.Bars[0], result.Bars[len(result.Bars)-1]
+	if !first.TimeUTC.Equal(usAt(11, 11, 0)) || first.Open != "205.0500" {
+		t.Fatalf("first bar %+v", first)
+	}
+	if first.Close != "205.0300" || first.Volume != "1345670" || first.Source != sourcepool.SourceKB || first.Venue != "NASD" || first.SessionSegment != "US_REGULAR" {
+		t.Fatalf("first bar %+v", first)
+	}
+	if !last.TimeUTC.Equal(usAt(11, 11, 13)) {
+		t.Fatalf("newest bar %v, want the 11:13 start the 15-minute delay allows", last.TimeUTC)
+	}
+}
+
+func TestFetchUSPagesBackWithSearchStartDay(t *testing.T) {
+	var requests []sent
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return usAt(11, 11, 30) }, USCount: 3, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+		HTTP: client(t, &requests, func(n int) *http.Response {
+			if n == 1 {
+				return jsonResponse(200, usAnswer("0024",
+					usMinuteRow("20261211", "1115"), usMinuteRow("20261211", "1114"), usMinuteRow("20261211", "1113")))
+			}
+			return jsonResponse(200, usAnswer("0024",
+				usMinuteRow("20261210", "1202"), usMinuteRow("20261210", "1201"), usMinuteRow("20261210", "1200")))
+		})}
+	item := usItem()
+	item.From = usAt(10, 12, 0)
+	result := source.Fetch(context.Background(), item)
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if result.Incomplete {
+		t.Fatal("the second page reached the window start")
+	}
+	if len(requests) != 2 || requests[0].body["srch_strt_dy"] != "" || requests[1].body["srch_strt_dy"] != "20261211" {
+		t.Fatalf("paging requests %+v", requests)
+	}
+	if requests[1].body["rcrd_c"] != "0003" {
+		t.Fatalf("rcrd_c %q", requests[1].body["rcrd_c"])
+	}
+	// Dec 10 12:00-12:02 and Dec 11 11:13; the delay drops the 11:14-11:15 rows.
+	if len(result.Bars) != 4 || !result.Bars[0].TimeUTC.Equal(usAt(10, 12, 0)) || !result.Bars[3].TimeUTC.Equal(usAt(11, 11, 13)) {
+		t.Fatalf("bars %+v", result.Bars)
+	}
+}
+
+func TestFetchUSPagingStopsOnNoData(t *testing.T) {
+	var requests []sent
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return usAt(11, 11, 30) }, USCount: 3, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+		HTTP: client(t, &requests, func(n int) *http.Response {
+			if n == 1 {
+				return jsonResponse(200, usAnswer("0024",
+					usMinuteRow("20261211", "1115"), usMinuteRow("20261211", "1114"), usMinuteRow("20261211", "1113")))
+			}
+			return jsonResponse(200, usAnswer("2149"))
+		})}
+	item := usItem()
+	item.From = usAt(10, 12, 0)
+	result := source.Fetch(context.Background(), item)
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if !result.Incomplete || len(requests) != 2 {
+		t.Fatalf("2149 page: incomplete %v, %d requests", result.Incomplete, len(requests))
+	}
+	if len(result.Bars) != 1 || !result.Bars[0].TimeUTC.Equal(usAt(11, 11, 13)) {
+		t.Fatalf("bars %+v", result.Bars)
+	}
+}
+
+func TestFetchUSProcessCode2149IsAnEmptyAnswer(t *testing.T) {
+	var requests []sent
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), Clock: func() time.Time { return usAt(11, 11, 30) }, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00",
+		HTTP: client(t, &requests, func(int) *http.Response { return jsonResponse(200, usAnswer("2149")) })}
+	result := source.Fetch(context.Background(), usItem())
+	if result.Err != nil || len(result.Bars) != 0 || !result.Incomplete {
+		t.Fatalf("2149 answer: %+v", result)
+	}
+}
+
+func TestFetchUSVenueMapping(t *testing.T) {
+	var requests []sent
+	noNetwork := client(t, &requests, func(int) *http.Response { t.Fatal("request sent"); return nil })
+	source := &Source{Enabled: true, Tokens: &tokens{}, Calendar: calendar(t), IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00", HTTP: noNetwork}
+	for _, venue := range []string{"NYSE", "AMEX"} {
+		item := usItem()
+		item.Venue = venue
+		result := source.Fetch(context.Background(), item)
+		if !errors.Is(result.Err, ErrUSVenue) || !result.Local {
+			t.Fatalf("venue %s: %+v", venue, result)
+		}
+	}
+	for _, pool := range []sourcepool.Pool{sourcepool.PoolUSPre, sourcepool.PoolUSPost, sourcepool.PoolUSDay} {
+		item := usItem()
+		item.Pool = pool
+		result := source.Fetch(context.Background(), item)
+		if !errors.Is(result.Err, sourcepool.ErrConfig) || !result.Local {
+			t.Fatalf("pool %s: %+v", pool, result)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatal("a refused US read took the network")
+	}
+	pools := source.Pools()
+	if len(pools) != 2 || pools[0] != sourcepool.PoolKRXRegular || pools[1] != sourcepool.PoolUSRegular {
+		t.Fatalf("pools %v", pools)
+	}
+}
+
 // accountOrOrder matches KB account, balance and order surfaces: the
 // guide's account TRs (ss*), the 계좌잔고/주식주문 groups, and account words.
 var accountOrOrder = regexp.MustCompile(`(?i)/api/v1/ss|acct|acnt|account|order|계좌|주문`)

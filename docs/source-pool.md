@@ -46,7 +46,7 @@ never reaches the transport.
 |---|---|---|---|---|---|---|
 | KIS (reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular`, `nxt` (nxt: `stk_cd` `<symbol>_NX`) | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
-| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560) | taken as start, **unverified** | 1/s (no published rate) |
+| KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular`, `us_regular` (NASD only) | `POST /api/v1/ivs11560` (통합차트 IVS11560), `POST /api/v1/gsc10060` (GSC10060, US minutes) | taken as start; US evidenced 2026-12-14, KR unverified | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (default mock), `https://api.nhplug.com:8443` (opt-in live) | `krx_regular`, `nxt`, `us_regular` (live only) | `POST /krstock/quote/v1/period` (`gubun=5`), `POST /gbstock/quote/v1/period` (`gubun=2`, live only) | taken as start, **unverified** | 1/s |
 | Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
 
@@ -133,6 +133,28 @@ start before token or chart requests when either value is missing. The KB
 guide's request example includes both header values and directs callers to
 check the request header and body for missing required values. No account,
 balance or order TR is named in the package, and a test enforces it.
+
+#### KB US (`us_regular` pool): GSC10060
+
+The overseas chart is `POST /api/v1/gsc10060` (operator-supplied spec, hk
+9011): `krx_cd`, `is_cd`, `chrt_clsf` 2 (분), `bndl`, `mdfy_stk_prc_use_f` 0,
+`rcrd_c` (max 5000), `srch_strt_dy`, `clsf`. Answers carry
+`dataHeader.processCode` 0024 (ok) or 2149 (no data, an empty answer), and
+`dataBody.mrkt_prc_clsf` "15분지연" — the feed lags 15 minutes, so the
+adapter returns only bars closed at least that long before the request.
+`out2` rows are newest first with `dt`/`tm` in America/New_York and
+space-padded `_p4` prices.
+
+The 2026-12-14 live probe matched stored KIS NASD minutes on 390/390 closes
+with no time shift, so US `tm` is the bar start like the KR one. `krx_cd`
+is verified for NASD→NAS only: NYSE→NYS and AMEX→AMS are refused locally
+until an equivalence run proves them, so run a US gate one venue at a time
+with `--venue NASD`. The chart also carries the KST day-market minutes, a
+different venue than KIS_DAY, so KB never declares `us_day`. `srch_strt_dy`
+pages backwards when a window starts before the returned range; its exact
+semantics are unverified, so a page that reaches no further back ends the
+read as `Incomplete` rather than guessing. Like `krx_regular`, KB serves
+`us_regular` only through a passed gate entry backed by a passing report.
 
 ### NH: opt-in live period reads, unverified
 
@@ -343,8 +365,9 @@ requires them to agree to the tick.
 - Run a gate overlap per source and pool on real data and store the reports;
   until then only KIS serves.
 - NH: confirm the live minute response time field separately for KR and US.
-- KB: confirm the rate limit, the `tm` edge and the row count of one minute
-  request; supply `Class` per symbol.
+- KB: confirm the rate limit and the row count of one minute request; prove
+  the NYS and AMS `krx_cd` codes and the `srch_strt_dy` paging direction on
+  live data; supply `Class` per symbol for `krx_regular`.
 - Kiwoom NXT is declared and requested as `<symbol>_NX` (see the Kiwoom NXT
   section); serving it needs a passed `minute-backfill gate --pool nxt` run on
   a live NXT session.
