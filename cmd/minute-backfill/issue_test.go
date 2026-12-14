@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,9 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutebackfill"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/sourcepool/nhchart"
 )
 
@@ -177,11 +181,49 @@ func TestProbeReportsKBTokenIssuanceFailureStageWithZeroCalls(t *testing.T) {
 			row = candidate
 		}
 	}
-	if row.Status != "error" || row.Calls != 0 || row.End != "adapter_failed" || row.Stage != "token_issuance" || row.ErrorClass != "token_unavailable" {
-		t.Fatalf("KB probe row = %+v, want adapter failure at token_issuance/token_unavailable with calls=0; stdout=%s", row, stdout)
+	if row.Status != "error" || row.Calls != 0 || row.End != "adapter_failed" || row.Stage != "token_acquisition" || row.ErrorClass != "token_unavailable" {
+		t.Fatalf("KB probe row = %+v, want adapter failure at token_acquisition/token_unavailable with calls=0; stdout=%s", row, stdout)
 	}
 	if b.count(kbChartURL) != 0 {
 		t.Fatalf("KB chart requests = %d, want zero", b.count(kbChartURL))
+	}
+}
+
+func TestKBProbeLabelsIncompleteAndOpenDayFailures(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := minutebackfill.Scope{Market: "kr", Venue: "KRX"}
+	makeSource := func(result sourcepool.Result) minutebackfill.Source {
+		adapter := &gateFixtureSource{name: sourcepool.SourceKB, host: sourcepool.HostLive, pools: []sourcepool.Pool{sourcepool.PoolKRXRegular},
+			fetch: func(context.Context, sourcepool.Item) sourcepool.Result { return result }}
+		return minutebackfill.Adapter(adapter, 1000, "IVS11560", "UNADJUSTED", "kospi",
+			map[minutebackfill.Scope]minutebackfill.Verification{scope: {Evidence: "fixture", OldestDay: "2026-01-01"}})
+	}
+	probe := func(day string, now time.Time, result sourcepool.Result) probeRow {
+		t.Helper()
+		var stdout strings.Builder
+		env := minutebackfill.Environment{Calendar: calendar, Clock: clockFunc(func() time.Time { return now })}
+		job := minutebackfill.Job{Scope: scope, Symbol: "000660", Day: day}
+		err := printProbe(t.Context(), &stdout, env, []minutebackfill.Source{makeSource(result)}, []minutebackfill.Job{job})
+		if err == nil {
+			t.Fatal("failed KB probe returned no error")
+		}
+		var row probeRow
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &row); err != nil {
+			t.Fatalf("probe JSON %q: %v", stdout.String(), err)
+		}
+		return row
+	}
+	closedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, kst.Zone)
+	incomplete := probe("2026-11-30", closedNow, sourcepool.Result{Incomplete: true})
+	if incomplete.End != "adapter_incomplete" || incomplete.Stage != "chart_response" || incomplete.ErrorClass != "incomplete_response" {
+		t.Fatalf("incomplete KB probe row %+v", incomplete)
+	}
+	openDay := probe("2026-12-13", closedNow, sourcepool.Result{})
+	if openDay.End != "day_not_closed" || openDay.Stage != "input_validation" || openDay.ErrorClass != "day_not_closed" || openDay.Calls != 0 {
+		t.Fatalf("open-day KB probe row %+v", openDay)
 	}
 }
 

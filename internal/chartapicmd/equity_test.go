@@ -285,6 +285,14 @@ func TestKRGatedKiwoomWritesFirstPageReceipt(t *testing.T) {
 	}
 }
 
+func TestKBCandidateRefusesMissingChartHeadersBeforeTokenOpen(t *testing.T) {
+	o := equityOptions{kbClass: "kospi"}
+	_, err := o.candidate(sourcepool.SourceKB, nil, nil, time.Now, func(string) string { return "" })
+	if err == nil || !strings.Contains(err.Error(), "KB_CHART_IP_ADDR") || !strings.Contains(err.Error(), "KB_CHART_MAC_ADDR") {
+		t.Fatalf("KB candidate error = %v", err)
+	}
+}
+
 func TestUSKISTrailingPageWritesVerifiedBars(t *testing.T) {
 	dir := t.TempDir()
 	cal, shadow := filepath.Join(dir, "calendar.json"), filepath.Join(dir, "shadow.jsonl")

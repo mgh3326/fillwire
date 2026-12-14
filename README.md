@@ -1345,12 +1345,12 @@ scp /tmp/minute-backfill-linux "$BACKFILL_HOST":minute-backfill/minute-backfill
 scp "$CALENDAR" "$BACKFILL_HOST":minute-backfill/calendar.json
 ```
 
-2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 키를 자격증명 호스트의 0600 파일로 넘깁니다. `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh "$BACKFILL_HOST" 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
+2. 데스크톱: `RESEARCH_PG_DSN` 과 KB 앱 키 및 차트 헤더 값(`KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`)을 자격증명 호스트의 0600 파일로 넘깁니다. `infisical run` 명령은 실행해 보지 않았습니다 [unverified]. KB 를 쓰지 않으면 `kb.env` 명령 대신 `ssh "$BACKFILL_HOST" 'umask 077; : > ~/minute-backfill/kb.env'` 를 실행하세요.
 
 ```sh
 printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/db.env'
 infisical run --silent --env="$INFISICAL_ENV" --path="$KB_SECRET_PATH" -- \
-  sh -c 'printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET"' \
+  sh -c ': "${KB_CHART_IP_ADDR:?KB_CHART_IP_ADDR가 필요합니다}"; : "${KB_CHART_MAC_ADDR:?KB_CHART_MAC_ADDR가 필요합니다}"; printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET" KB_CHART_IP_ADDR "$KB_CHART_IP_ADDR" KB_CHART_MAC_ADDR "$KB_CHART_MAC_ADDR"' \
   | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/kb.env'
 ssh "$BACKFILL_HOST" 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
 ```

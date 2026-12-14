@@ -14,6 +14,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/kbchart"
 )
 
 const DateLayout = "2006-01-02"
@@ -134,6 +135,10 @@ func Adapter(adapter sourcepool.Source, rate float64, tr, adjustment, class stri
 			if result.Incomplete {
 				history.Err = errIncomplete
 				history.End = "adapter_incomplete"
+				if adapter.Name() == sourcepool.SourceKB {
+					history.Stage = kbchart.StageChartResponse
+					history.ErrorClass = kbchart.ClassIncompleteResponse
+				}
 			}
 			return history
 		},
@@ -231,7 +236,12 @@ func (r reader) fetch(ctx context.Context, job Job) (History, int) {
 		closed = marketminute.IsClosed(item.To.Add(-time.Minute), now)
 	}
 	if !closed {
-		return History{End: "day_not_closed", Err: errors.New("trading day is still open")}, 0
+		history := History{End: "day_not_closed", Err: errors.New("trading day is still open")}
+		if r.Name == sourcepool.SourceKB {
+			history.Stage = kbchart.StageInputValidation
+			history.ErrorClass = "day_not_closed"
+		}
+		return history, 0
 	}
 	if !r.canProbe(job.Scope) {
 		return History{Err: errors.New("unsupported source venue")}, 0

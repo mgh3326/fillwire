@@ -51,9 +51,9 @@ func (gateStaticToken) Invalidate(string)                     {}
 type gateDiagnosticError struct{}
 
 func (gateDiagnosticError) Error() string {
-	return "stage=token_issuance error_class=token_unavailable"
+	return "stage=token_acquisition error_class=token_unavailable"
 }
-func (gateDiagnosticError) DiagnosticStage() string { return "token_issuance" }
+func (gateDiagnosticError) DiagnosticStage() string { return "token_acquisition" }
 func (gateDiagnosticError) DiagnosticClass() string { return "token_unavailable" }
 
 // gateNow is mid-session of a KRX trading day: 2026-11-30 12:00 KST.
@@ -198,7 +198,7 @@ func TestGatePrintsCandidateFailureStageAndClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"verdict=failed", "stage=token_issuance", "error_class=token_unavailable"} {
+	for _, want := range []string{"verdict=failed", "stage=token_acquisition", "error_class=token_unavailable"} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("gate output %q missing %q", stdout.String(), want)
 		}

@@ -80,17 +80,18 @@ var (
 )
 
 const (
-	StageInputValidation   = "input_validation"
-	StageTokenIssuance     = "token_issuance"
-	StageChartRequest      = "chart_request"
-	StageChartResponse     = "chart_response"
-	ClassMissingInput      = "missing_required_input"
-	ClassTokenUnavailable  = "token_unavailable"
-	ClassTransportError    = "transport_error"
-	ClassRequestRefused    = "request_refused"
-	ClassMalformedResponse = "malformed_response"
-	ClassResponseRejected  = "response_rejected"
-	ClassRequestBudget     = "request_budget"
+	StageInputValidation    = "input_validation"
+	StageTokenAcquisition   = "token_acquisition"
+	StageChartRequest       = "chart_request"
+	StageChartResponse      = "chart_response"
+	ClassMissingInput       = "missing_required_input"
+	ClassTokenUnavailable   = "token_unavailable"
+	ClassTransportError     = "transport_error"
+	ClassRequestRefused     = "request_refused"
+	ClassMalformedResponse  = "malformed_response"
+	ClassResponseRejected   = "response_rejected"
+	ClassRequestBudget      = "request_budget"
+	ClassIncompleteResponse = "incomplete_response"
 )
 
 // Failure is a safe diagnostic for operators; it never includes a request,
@@ -277,7 +278,7 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 		return nil, sourcepool.Result{Err: ErrDisabled, Local: true}
 	}
 	if s.Tokens == nil {
-		return nil, sourcepool.Result{Err: Failure{Stage: StageTokenIssuance, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
+		return nil, sourcepool.Result{Err: Failure{Stage: StageTokenAcquisition, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
 	}
 	if err := ValidateHeaders(s.IPAddr, s.MACAddr); err != nil {
 		return nil, sourcepool.Result{Err: err, Local: true}
@@ -292,7 +293,7 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 	for attempt := range 2 {
 		token, err := s.Tokens.Token(ctx)
 		if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
-			return nil, sourcepool.Result{Err: Failure{Stage: StageTokenIssuance, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
+			return nil, sourcepool.Result{Err: Failure{Stage: StageTokenAcquisition, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+ChartPath, bytes.NewReader(encoded))
 		if err != nil {
