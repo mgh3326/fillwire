@@ -1,6 +1,7 @@
 package upbitminute
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -114,6 +115,16 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		"GRANT USAGE ON SCHEMA public TO at_marketdata_writer",
 		"GRANT SELECT ON public.crypto_instruments TO at_marketdata_writer",
 		"GRANT SELECT, INSERT ON public.crypto_candles_1m TO at_marketdata_writer",
+		// Auto Trader hk 7266 DDL, without the writer grant (hk 8998).
+		`CREATE TABLE public.upbit_minute_collection_coverage (
+			market TEXT NOT NULL CHECK (market IN ('KRW-BTC', 'KRW-ETH', 'KRW-XRP')),
+			covered_from TIMESTAMPTZ NOT NULL,
+			covered_until TIMESTAMPTZ NOT NULL,
+			completed_at TIMESTAMPTZ NOT NULL,
+			PRIMARY KEY (market, covered_from, covered_until),
+			CHECK (covered_from < covered_until AND covered_until <= completed_at),
+			CHECK (covered_from = date_trunc('minute', covered_from, 'UTC')
+			   AND covered_until = date_trunc('minute', covered_until, 'UTC')))`,
 	} {
 		if _, err := admin.ExecContext(ctx, stmt); err != nil {
 			t.Fatal(dbError("create CI test objects", err))
@@ -130,7 +141,11 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	if err := checkWriterRole(ctx, admin); err == nil {
 		t.Fatal("superuser accepted as the writer role")
 	}
-	write := postgresSink(writer, slog.New(slog.DiscardHandler))
+	sink := postgresSink(writer, slog.New(slog.DiscardHandler))
+	write := func(ctx context.Context, b Bar, spans ...minuteWindow) error {
+		_, err := sink(ctx, b.Market, []Bar{b}, spans)
+		return err
+	}
 	at := fixtureMinute
 	receipt := at.Add(time.Minute + closeMargin)
 	bar := Bar{
@@ -138,8 +153,33 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		BaseVolume: "0.002453560123456789", QuoteVolume: "199999.489840",
 		Source: SourceWS, ReceivedAt: receipt,
 	}
-	if err := write(ctx, bar); err != nil {
+	// Without the coverage grant the candle must still commit.
+	span := minuteWindow{at, at.Add(2 * time.Minute)}
+	if err := write(ctx, bar, span); err != nil {
 		t.Fatal(err)
+	}
+	spanCount := func() (n int) {
+		t.Helper()
+		if err := admin.QueryRowContext(ctx, `SELECT count(*) FROM public.upbit_minute_collection_coverage
+			WHERE market='KRW-BTC' AND covered_from=$1 AND covered_until=$2`, span.from, span.until).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := spanCount(); n != 0 {
+		t.Fatalf("coverage written without a grant: %d", n)
+	}
+	if _, err := admin.ExecContext(ctx, "GRANT SELECT, INSERT ON public.upbit_minute_collection_coverage TO at_marketdata_writer"); err != nil {
+		t.Fatal(dbError("grant CI coverage", err))
+	}
+	// A quiet flush has no bars; repeating it adds nothing.
+	for range 2 {
+		if _, err := sink(ctx, "KRW-BTC", nil, []minuteWindow{span}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := spanCount(); n != 1 {
+		t.Fatalf("stored coverage rows %d", n)
 	}
 	conflict := bar
 	conflict.Source, conflict.ReceivedAt, conflict.BaseVolume = SourceREST, receipt.Add(time.Minute), "123"
@@ -163,5 +203,21 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	var count int
 	if err := writer.QueryRowContext(ctx, "SELECT count(*) FROM public.crypto_candles_1m").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("stored candle count %d, error %v", count, err)
+	}
+
+	// One flush with several candles and spans, one candle already stored.
+	second, third := bar, bar
+	second.Time, third.Time = at.Add(time.Minute), at.Add(2*time.Minute)
+	if _, err := sink(ctx, "KRW-BTC", []Bar{bar, second, third}, []minuteWindow{
+		{second.Time, third.Time}, {third.Time, third.Time.Add(time.Minute)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.QueryRowContext(ctx, `SELECT count(*) FROM public.crypto_candles_1m
+		WHERE base_volume::text = $1`, bar.BaseVolume).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("stored candle count after a multi-row flush %d, error %v", count, err)
+	}
+	if err := writer.QueryRowContext(ctx, "SELECT count(*) FROM public.upbit_minute_collection_coverage").Scan(&count); err != nil || count != 3 {
+		t.Fatalf("stored coverage rows after a multi-row flush %d, error %v", count, err)
 	}
 }

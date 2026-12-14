@@ -84,13 +84,13 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var write candleSink
+	var write marketSink
 	switch *mode {
 	case "dry":
-		write = func(_ context.Context, bar Bar) error {
+		write = eachBar(func(_ context.Context, bar Bar) error {
 			logger.Info("closed Upbit minute", "bar", bar)
 			return nil
-		}
+		})
 	case "shadow":
 		key := sha256.Sum256([]byte(filepath.Base(*out)))
 		lock, err := recording.AcquireStreamLock(filepath.Dir(*out), fmt.Sprintf("upbit-minute-%x", key[:8]))
@@ -105,7 +105,7 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 			return 1
 		}
 		defer f.Close()
-		write = func(_ context.Context, bar Bar) error { return f.Append(bar) }
+		write = eachBar(func(_ context.Context, bar Bar) error { return f.Append(bar) })
 	case "write":
 		db, err := openDB(getenv("UPBIT_MINUTE_WRITER_DSN"))
 		if err != nil {
