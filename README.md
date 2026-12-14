@@ -1292,7 +1292,7 @@ KB `minute-backfill probe` 와 `gate` 에는 항상 `KB_CHART_IP_ADDR`, `KB_CHAR
 |---|---|---|---|---|
 | `KIWOOM` | `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` (실계좌) | `api.kiwoom.com` `/oauth2/token` (au10001) | `api.kiwoom.com` `ka10080` | [unverified] |
 | `NH` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` | `api.nhplug.com:8443` `/oauth2/token` (NH 는 발급을 실서버에서만 제공) | `moapi.nhplug.com:8443` (기본 모의), `api.nhplug.com:8443` (실서버) | [unverified] |
-| `KB` | `KB_APP_KEY`, `KB_APP_SECRET` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
+| `KB` | `KB_APP_KEY`, `KB_APP_SECRET`, `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
 
 `KIWOOM_APP_KEY` 에는 **실계좌** 앱 키가 들어 있어야 합니다. auto_trader 앱 설정은 같은 키를 `KIWOOM_LIVE_APP_KEY` 로 읽으므로, 그 이름만 있는 env 파일이면 `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` 을 따로 넣어야 합니다.
 
