@@ -72,13 +72,14 @@ func TestAlpacaIsRefusedByRunBeforeAnyCredentialOrStore(t *testing.T) {
 	if err := os.WriteFile(calendar, []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"--calendar", calendar, "--market", "us", "--venues", "COMBINED", "--symbols", "MSFT",
-		"--verified", "ALPACA:COMBINED:2026-12-11=evidence"}
-	o, err := parse("run", args, io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := selected("run", o); !errors.Is(err, alpacachart.ErrComparisonOnly) {
+	// No research DSN and no tokens: the refusal must come before both.
+	t.Setenv("RESEARCH_PG_DSN", "")
+	t.Setenv("BACKFILL_TOKEN_REDIS_URL", "")
+	useAlpacaFake(t, &alpacaFake{})
+	err := run(t.Context(), []string{"run", "--calendar", calendar, "--market", "us", "--venues", "COMBINED",
+		"--symbols", "MSFT", "--from", "2026-12-11", "--to", "2026-12-11",
+		"--verified", "ALPACA:COMBINED:2026-12-11=evidence"}, io.Discard, io.Discard, time.Now)
+	if !errors.Is(err, alpacachart.ErrComparisonOnly) {
 		t.Fatalf("run with --verified ALPACA: err = %v, want ErrComparisonOnly", err)
 	}
 }
