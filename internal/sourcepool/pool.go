@@ -113,6 +113,9 @@ const (
 	SourceKB     = "KB"
 	SourceNH     = "NH"
 	SourceToss   = "TOSS"
+	// SourceAlpaca is comparison-only: alpacachart is never admitted to a
+	// pool that writes bars (run and chart-api refuse it).
+	SourceAlpaca = "ALPACA"
 )
 
 // ReferenceSource is the source every other one is compared against.
