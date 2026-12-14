@@ -1228,7 +1228,7 @@ KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com
 
 ### 소스 풀 동등성 게이트 (`gate`)
 
-`minute-backfill gate`는 라이브 세션 중에 KIS(실 서버)와 후보 소스 하나에서 같은 종목의 마감된 분봉을 읽어 `sourcepool` 동등성 보고서를 `--out`에 씁니다. 이 보고서가 `chart-api -equity-gate`의 `passed` 항목을 뒷받침합니다([docs/source-pool.md](docs/source-pool.md) §Equivalence gate). KIS 국내 분봉 TR은 페이지당 30분만 돌려주므로, 겹치는 분 60개(`DefaultMinOverlap`)를 채우려면 종목 여러 개가 필요합니다. 세션 전·거래일 아님·소스가 선언하지 않은 풀이면 어떤 요청도 보내기 전에 거부합니다. 보고서가 쓰이면 판정과 무관하게 종료 코드 0이며, 판정 한 줄을 stdout에 출력합니다.
+`minute-backfill gate`는 라이브 세션 중에 KIS(실 서버)와 후보 소스 하나에서 같은 종목의 마감된 분봉을 읽어 `sourcepool` 동등성 보고서를 `--out`에 씁니다. 이 보고서가 `chart-api -equity-gate`의 `passed` 항목을 뒷받침합니다([docs/source-pool.md](docs/source-pool.md) §Equivalence gate). KR 항목은 KIS 날짜 지정 페이지를 윈도 시작까지 거슬러 읽으므로(`minutebackfill.ReadKISWindow`) 종목 하나가 시가 이후의 모든 마감 분봉을 커버합니다. 겹치는 분은 시가 후 경과 시간과 종목 수만큼 늘며, 시가 약 1시간 뒤면 `DefaultMinOverlap` 60개에 도달합니다. 세션 전·거래일 아님·소스가 선언하지 않은 풀이면 어떤 요청도 보내기 전에 거부합니다. 보고서가 쓰이면 판정과 무관하게 종료 코드 0이며, 판정 한 줄을 stdout에 출력합니다.
 
 ```sh
 /tmp/minute-backfill gate --calendar "$CALENDAR" --source KIWOOM --pool krx_regular \

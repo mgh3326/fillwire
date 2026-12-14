@@ -184,9 +184,10 @@ KIS by rounding (2026-08-03).
 Every report also carries `coverage` (matched KIS minutes / KIS minutes).
 
 A gate run has to happen while the session is live, because KIS's domestic
-minute TR reads today only and answers 30 rows a page: about 30 closed
-minutes per KR symbol per read. Reaching 60 overlapping minutes needs several
-symbols (or repeated runs merged into one report).
+minute TR reads today only and a candidate's bars are only comparable once
+they closed. The overlap grows with the minutes elapsed since the open and
+with the symbol count; one symbol reaches 60 overlapping minutes about an
+hour after the open.
 
 `sourcepool.Equivalence` runs the overlap through the shared limiter and
 returns the report; `WriteReport`/`ReadReport` store it as JSON. The report
@@ -214,12 +215,12 @@ through the same dated TR the backfill uses (the trailing page alone is only
 minute-backfill's other subcommands use, including the hk 8896 self-issuance
 exception for Kiwoom/KB/NH.
 
-KIS's domestic page holds about 30 closed minutes per symbol per read, so
-one KR symbol can only prove about 30 overlapping minutes. Pass `--symbols`
-with at least two or three symbols to reach `DefaultMinOverlap` (60); more
-symbols raise the overlap and the report's weight. US symbols share KIS's
-120-row overseas page, so run a US gate within about two hours of the open
-or expect `fetch_errors` and a failed run.
+A KR item walks KIS's dated pages back to the window start
+(`minutebackfill.ReadKISWindow`), so one symbol covers every closed minute
+since the open: the overlap reaches `DefaultMinOverlap` (60) about an hour
+after the open, and more symbols raise it further. US items share KIS's
+120-row overseas page instead, so run a US gate within about two hours of
+the open or expect `fetch_errors` and a failed run.
 
 The exit code is 0 whenever the report file was written, passed or failed;
 config and read errors exit non-zero. A passing report is dropped into a

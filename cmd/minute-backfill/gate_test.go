@@ -96,7 +96,7 @@ func gateCalendar(t *testing.T) *marketminute.Calendar {
 }
 
 func gateArgs(out string) gateOptions {
-	return gateOptions{source: "KIWOOM", pool: string(sourcepool.PoolKRXRegular), symbols: "005930", out: out}
+	return gateOptions{source: "KIWOOM", pool: string(sourcepool.PoolKRXRegular), symbols: "005930", out: out, kbClass: "kospi"}
 }
 
 func TestGateWritesPassingReportAcceptedByNewGate(t *testing.T) {
@@ -166,26 +166,42 @@ func TestGateDifferingMinuteYieldsFailedReport(t *testing.T) {
 }
 
 func TestGateRefusesUnsupportedPoolBeforeAnyRequest(t *testing.T) {
-	for _, pair := range [][2]string{
-		{sourcepool.SourceKB, string(sourcepool.PoolNXT)},
-		{sourcepool.SourceToss, string(sourcepool.PoolKRXRegular)},
-		{sourcepool.SourceKiwoom, string(sourcepool.PoolUSRegular)},
+	for _, pair := range [][3]string{
+		{sourcepool.SourceKB, string(sourcepool.PoolNXT), ""},
+		{sourcepool.SourceToss, string(sourcepool.PoolKRXRegular), ""},
+		// us_regular needs --venue; give it so the pool check is what refuses.
+		{sourcepool.SourceKiwoom, string(sourcepool.PoolUSRegular), "NASD"},
 	} {
 		o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
-		o.source, o.pool = pair[0], pair[1]
+		o.source, o.pool, o.venue = pair[0], pair[1], pair[2]
 		tokenCalls := 0
-		fetches := 0
-		candidate := &gateFixtureSource{name: pair[0], host: sourcepool.HostLive, pools: nil,
-			fetch: func(context.Context, sourcepool.Item) sourcepool.Result {
-				fetches++
-				return sourcepool.Result{}
-			}}
-		err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(nil, candidate, &tokenCalls), gateNow, func(string) string { return "" }, io.Discard)
+		referenceBuilt := false
+		hooks := gateHooks{
+			openToken: func(name string) (charttokens.Source, error) {
+				tokenCalls++
+				return gateStaticToken{}, nil
+			},
+			reference: func(charttokens.Source, *marketminute.Calendar, func() time.Time, func(string) string) (sourcepool.Source, error) {
+				referenceBuilt = true
+				return nil, nil
+			},
+			// The real build path attaches the token to the source; with no
+			// token opened it can never run, so tokenCalls == 0 is the
+			// zero-request claim.
+			candidate: func(charttokens.Source) (sourcepool.Source, error) {
+				t.Error("candidate was built after the pool refusal")
+				return nil, nil
+			},
+		}
+		err := gateRun(t.Context(), o, gateCalendar(t), hooks, gateNow, func(string) string { return "" }, io.Discard)
 		if err == nil {
 			t.Fatalf("%s on %s: expected refusal", pair[0], pair[1])
 		}
-		if tokenCalls != 0 || fetches != 0 {
-			t.Fatalf("%s on %s made %d token calls and %d fetches after refusal", pair[0], pair[1], tokenCalls, fetches)
+		if !strings.Contains(err.Error(), "does not serve pool") {
+			t.Fatalf("%s on %s refused for the wrong reason: %v", pair[0], pair[1], err)
+		}
+		if tokenCalls != 0 || referenceBuilt {
+			t.Fatalf("%s on %s opened %d tokens and built the reference after refusal", pair[0], pair[1], tokenCalls)
 		}
 	}
 }
