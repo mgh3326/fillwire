@@ -125,7 +125,7 @@ func healthy(target string, n int, body string) reply {
 	case kiwoomTokenURL:
 		return reply{body: fmt.Sprintf(`{"token":"%s-kiwoom-%d","token_type":"bearer","expires_dt":"20301231235959","return_code":0}`, sentinelToken, n)}
 	case kbTokenURL:
-		return reply{body: fmt.Sprintf(`{"access_token":"%s-kb-%d","token_type":"Bearer","expires_in":86400}`, sentinelToken, n)}
+		return reply{body: fmt.Sprintf(`{"dataHeader":{"processCode":"0000"},"dataBody":{"access_token":"%s-kb-%d","token_type":"Bearer","expires_in":86400}}`, sentinelToken, n)}
 	case nhTokenURL:
 		return reply{body: fmt.Sprintf(`{"access_token":"%s-nh-%d","expires_in":"86400"}`, sentinelToken, n)}
 	case kiwoomChartURL:
@@ -309,7 +309,7 @@ func TestProbeSelfIssuesOneTokenPerBrokerAndReusesIt(t *testing.T) {
 	allowed := []string{kiwoomTokenURL, kiwoomChartURL, kbTokenURL, kbChartURL, nhTokenURL, nhChartURL}
 	wantBody := map[string]string{
 		kiwoomTokenURL: `{"appkey":"SENTINEL-APP-KEY","grant_type":"client_credentials","secretkey":"SENTINEL-APP-SECRET"}`,
-		kbTokenURL:     `{"appKey":"SENTINEL-APP-KEY","appSecret":"SENTINEL-APP-SECRET","grantType":"client_credentials"}`,
+		kbTokenURL:     `{"dataBody":{"appKey":"SENTINEL-APP-KEY","appSecret":"SENTINEL-APP-SECRET","grantType":"client_credentials"},"dataHeader":{}}`,
 		nhTokenURL: url.Values{"appkey": {sentinelKey}, "appsecretkey": {sentinelSecret},
 			"grant_type": {"client_credentials"}, "scope": {"oob"}}.Encode(),
 	}

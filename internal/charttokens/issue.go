@@ -64,8 +64,11 @@ func selfIssued(name string, now func() time.Time, getenv func(string) string) (
 			"grant_type": "client_credentials", "appkey": key, "secretkey": secret,
 		}, parseKiwoomToken, now)
 	case "KB":
-		source, err = newIssued(kbTokenTarget, jsonType, map[string]string{
-			"grantType": "client_credentials", "appKey": key, "appSecret": secret,
+		source, err = newIssued(kbTokenTarget, jsonType, map[string]any{
+			"dataHeader": map[string]string{},
+			"dataBody": map[string]string{
+				"grantType": "client_credentials", "appKey": key, "appSecret": secret,
+			},
 		}, parseKBToken, now)
 	case "NH":
 		// NH PLUG issues only on its live authentication host, also for the
@@ -92,7 +95,7 @@ type issued struct {
 	expires time.Time
 }
 
-func newIssued(target guard.Target, contentType string, body map[string]string,
+func newIssued(target guard.Target, contentType string, body any,
 	parse func([]byte, time.Time) (string, time.Time, bool), now func() time.Time,
 ) (*issued, error) {
 	encoded, err := json.Marshal(body)
@@ -156,17 +159,22 @@ func parseKiwoomToken(data []byte, _ time.Time) (string, time.Time, bool) {
 
 func parseKBToken(data []byte, now time.Time) (string, time.Time, bool) {
 	var answer struct {
-		AccessToken string      `json:"access_token"`
-		ExpiresIn   json.Number `json:"expires_in"`
+		DataHeader struct {
+			ProcessCode string `json:"processCode"`
+		} `json:"dataHeader"`
+		DataBody struct {
+			AccessToken string      `json:"access_token"`
+			ExpiresIn   json.Number `json:"expires_in"`
+		} `json:"dataBody"`
 	}
-	if json.Unmarshal(data, &answer) != nil {
+	if json.Unmarshal(data, &answer) != nil || answer.DataHeader.ProcessCode != "0000" {
 		return "", time.Time{}, false
 	}
-	seconds, err := answer.ExpiresIn.Int64()
+	seconds, err := answer.DataBody.ExpiresIn.Int64()
 	if err != nil || seconds <= 0 || seconds > 366*24*60*60 {
 		return "", time.Time{}, false
 	}
-	return answer.AccessToken, now.Add(time.Duration(seconds) * time.Second), true
+	return answer.DataBody.AccessToken, now.Add(time.Duration(seconds) * time.Second), true
 }
 
 // pacedToken keeps a wrong credential, or a token another holder keeps
