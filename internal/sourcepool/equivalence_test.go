@@ -193,6 +193,33 @@ func TestEquivalenceHonorsCandidateReach(t *testing.T) {
 	})
 }
 
+func TestEquivalenceMajorityHonorsCandidateReach(t *testing.T) {
+	requestedAt := day0.Add(390 * time.Minute)
+	items := krxItems(1, day0, 390)
+	ref := func(name string) *fakeSource {
+		return &fakeSource{name: name, pools: []Pool{PoolKRXRegular}, fetch: func(_ context.Context, item Item) Result {
+			return Result{Bars: minuteBars(item.Symbol, name, item.From, 390)}
+		}}
+	}
+	kis, kiwoom := ref(SourceKIS), ref(SourceKiwoom)
+	base := &fakeSource{name: SourceNH, pools: []Pool{PoolKRXRegular}, fetch: func(_ context.Context, item Item) Result {
+		bars := minuteBars(item.Symbol, SourceNH, item.From, 390)[30:]
+		return Result{Bars: bars}
+	}}
+	candidate := &reachableFakeSource{fakeSource: base, reach: 360 * time.Minute}
+	run := &Equivalence{References: []Source{kis, kiwoom}, Candidate: candidate,
+		Limiter: testLimiter(t, kis, kiwoom, candidate), Now: func() time.Time { return requestedAt }}
+	report, err := run.Run(context.Background(), PoolKRXRegular, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Verdict != VerdictPass || report.OutOfReach != 30 || report.ReferenceBars != 360 ||
+		report.MissingAtCandidate != 0 || report.Matched != 360 || len(report.MajorityMinutes) != 360 ||
+		len(report.UnresolvedMinutes) != 0 {
+		t.Fatalf("report = %+v, want a 360-minute majority pass and 30 out of reach", report)
+	}
+}
+
 func TestEquivalenceUSKISAndKBShareOneVote(t *testing.T) {
 	const pool = PoolUSRegular
 	start := time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)
