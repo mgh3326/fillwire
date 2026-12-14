@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 func TestEquivalenceReferenceMajority(t *testing.T) {
@@ -130,5 +132,43 @@ func TestEquivalenceKISOnlyReferenceSetPreservesLegacyReport(t *testing.T) {
 		if report.Verdict != want || !reflect.DeepEqual(report, legacy) || !slices.Equal(report.ReferenceSet, []string{SourceKIS}) {
 			t.Fatalf("set report %+v differs from legacy %+v or expected verdict %s", report, legacy, want)
 		}
+	}
+}
+
+func TestEquivalenceUSKISAndKBShareOneVote(t *testing.T) {
+	const pool = PoolUSRegular
+	start := time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)
+	item := Item{Pool: pool, Symbol: "MSFT", Venue: "NASD", From: start, To: start.Add(100 * time.Minute)}
+	source := func(name string, differs bool) *fakeSource {
+		return &fakeSource{name: name, pools: []Pool{pool}, fetch: func(_ context.Context, item Item) Result {
+			bars := minuteBars(item.Symbol, name, item.From, 100)
+			for i := range bars {
+				bars[i].Venue = item.Venue
+				bars[i].SessionSegment = marketminute.SegmentUSRegular
+				if differs {
+					bars[i].Volume = "50000"
+				}
+			}
+			return Result{Bars: bars}
+		}}
+	}
+	kis, kb := source(SourceKIS, false), source(SourceKB, false)
+	independent, candidate := source(SourceToss, true), source(SourceNH, false)
+	run := &Equivalence{
+		References: []Source{kis, kb, independent},
+		Candidate:  candidate, Limiter: testLimiter(t, kis, kb, independent, candidate),
+	}
+	report, err := run.Run(t.Context(), pool, []Item{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []*fakeSource{kis, kb, independent} {
+		if got := ref.askedSymbols(); !slices.Equal(got, []string{item.Symbol}) {
+			t.Fatalf("reference %s read %v, want one read of %s", ref.Name(), got, item.Symbol)
+		}
+	}
+	if report.Verdict != VerdictFail || len(report.MajorityMinutes) != 0 || len(report.UnresolvedMinutes) != 100 {
+		t.Fatalf("verdict=%s, majority=%d, unresolved=%d; want a failed run with all 100 minutes unresolved",
+			report.Verdict, len(report.MajorityMinutes), len(report.UnresolvedMinutes))
 	}
 }

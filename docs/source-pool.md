@@ -240,12 +240,18 @@ exact and reversible, such as moving an end label to the bar start. A
 residual difference, such as NH's observed volume difference, prevents
 admission. Corrections to stored bars are a separate operation.
 
-Each reference has one vote per venue, symbol and minute start. Each vote is
-the complete OHLCV tuple for a closed, unadjusted bar. All five fields must
-agree as decimals (`"70100"` equals `"70100.0"`). A majority needs at least
-two matching votes and strictly more than half the references that returned
-the minute. A failed or incomplete reference fetch supplies no votes for the
-item. The candidate never votes, even if an earlier report passed.
+Each reference has an upstream identifier. The identifier is its source
+name by default. In US pools, KIS and KB provisionally share `kis-kb-us`
+(hk 9020, December 14 measurements). Each upstream has one vote per venue,
+symbol and minute start, even if multiple references return the same bar. A
+vote is the complete OHLCV tuple for a closed, unadjusted bar. All five
+fields must agree as decimals (`"70100"` equals `"70100.0"`). If references
+from the same upstream return different bars for a minute, that upstream
+counts as having returned data and supports no value. A majority needs
+matching votes from at least two upstreams and strictly more than half the
+upstreams that returned the minute. A failed or incomplete reference fetch
+supplies no vote for the item. The candidate never votes, even if an earlier
+report passed.
 
 With a reference set of two or more sources, the run needs at least two
 readable references and at least 60 overlapping minutes

@@ -140,6 +140,7 @@ func (e *Equivalence) runKIS(ctx context.Context, pool Pool, items []Item, kis S
 
 type referenceRead struct {
 	name     string
+	upstream string
 	bars     []marketminute.Bar
 	readable bool
 }
@@ -147,7 +148,8 @@ type referenceRead struct {
 func (e *Equivalence) runMajority(ctx context.Context, pool Pool, items []Item, sources []Source, fetch equivalenceFetch) (Report, error) {
 	reads := make([]referenceRead, len(sources))
 	for i, source := range sources {
-		reads[i].name = source.Name()
+		name := source.Name()
+		reads[i] = referenceRead{name: name, upstream: referenceUpstream(name, pool)}
 	}
 	window := make(map[string]Minute)
 	var candidate []marketminute.Bar
@@ -200,9 +202,19 @@ func sourceFetchError(item Item, source, failure string, err error) string {
 	return fmt.Sprintf("%s %s: %s=%s", item.Symbol, item.From.UTC().Format(time.RFC3339), source, reportFailure(failure, err))
 }
 
+// Reference upstreams default to the source's own identifier. In US pools,
+// KIS and KB provisionally share an upstream (hk 9020 measurements).
+func referenceUpstream(source string, pool Pool) string {
+	if pool.Market() == "us" && (source == SourceKIS || source == SourceKB) {
+		return "kis-kb-us"
+	}
+	return source
+}
+
 type vote struct {
-	source string
-	bar    marketminute.Bar
+	source   string
+	upstream string
+	bar      marketminute.Bar
 }
 
 func compareMajority(source string, host Host, pool Pool, window map[string]Minute, reads []referenceRead, candidate []marketminute.Bar, minOverlap int) Report {
@@ -220,7 +232,7 @@ func compareMajority(source string, host Host, pool Pool, window map[string]Minu
 		duplicateConflicts += conflicts
 		for key, bar := range bars {
 			if _, ok := window[key]; ok {
-				ballots[key] = append(ballots[key], vote{source: read.name, bar: bar})
+				ballots[key] = append(ballots[key], vote{source: read.name, upstream: read.upstream, bar: bar})
 			}
 		}
 	}
@@ -282,14 +294,36 @@ func compareMajority(source string, host Host, pool Pool, window map[string]Minu
 }
 
 func majorityBar(votes []vote) (marketminute.Bar, bool) {
-	for i, voter := range votes {
+	type upstreamVote struct {
+		bar        marketminute.Bar
+		conflicted bool
+	}
+	byUpstream := make(map[string]int, len(votes))
+	ballots := make([]upstreamVote, 0, len(votes))
+	for _, voter := range votes {
+		if index, seen := byUpstream[voter.upstream]; seen {
+			if !SameOHLCV(ballots[index].bar, voter.bar) {
+				ballots[index].conflicted = true
+			}
+			continue
+		}
+		byUpstream[voter.upstream] = len(ballots)
+		ballots = append(ballots, upstreamVote{bar: voter.bar})
+	}
+
+	// A conflicted upstream has no value to support, but it still returned
+	// data and counts toward the majority denominator.
+	for i, voter := range ballots {
+		if voter.conflicted {
+			continue
+		}
 		count := 1
-		for _, other := range votes[i+1:] {
-			if SameOHLCV(voter.bar, other.bar) {
+		for _, other := range ballots[i+1:] {
+			if !other.conflicted && SameOHLCV(voter.bar, other.bar) {
 				count++
 			}
 		}
-		if count >= 2 && count > len(votes)/2 {
+		if count >= 2 && count > len(ballots)/2 {
 			return voter.bar, true
 		}
 	}
