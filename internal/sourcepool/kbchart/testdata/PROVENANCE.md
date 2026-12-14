@@ -12,3 +12,8 @@ credential and called no KB API.
   space-padded prices) for chrt_clsf B. KB publishes no minute sample; the
   values are synthetic and equal the Kiwoom fixture's closed bars so the two
   can be compared in tests.
+- `gsc10060_minute.json`: built from the operator-supplied GSC10060 spec
+  and sample (hk 9011 attachments) for chrt_clsf 2 minute reads: dt/tm in
+  America/New_York, space-padded _p4 prices, vlm, dl_tw_amt, and the
+  mrkt_prc_clsf "15분지연" feed-delay field. KB publishes no minute sample;
+  the values are synthetic.
