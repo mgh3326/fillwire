@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -244,4 +245,54 @@ func TestGateCommandRejectsUnknownSubcommandShape(t *testing.T) {
 		t.Fatal("expected positional-argument refusal")
 	}
 	fmt.Fprint(io.Discard, stderr.String())
+}
+
+func TestGateRunUsesLiveNHCandidateHost(t *testing.T) {
+	b := fakeBrokers(t, func(target string, _ int, body string) reply {
+		if target != nhLiveKRChartURL {
+			return reply{status: 599}
+		}
+		var request struct {
+			Input map[string]string `json:"Input_0"`
+		}
+		if err := json.Unmarshal([]byte(body), &request); err != nil {
+			t.Error(err)
+		}
+		if request.Input["market_cd"] != "KRX" || request.Input["view_main_yn"] != "Y" || request.Input["gubun"] != "5" {
+			t.Errorf("live gate input %v", request.Input)
+		}
+		rows := make([]string, 0, sourcepool.DefaultMinOverlap)
+		for index := range sourcepool.DefaultMinOverlap {
+			minute := 9*60 + index
+			rows = append(rows, fmt.Sprintf(`{"bsop_date":"20261130","hhmmss":"%02d%02d00","stck_oprc":"70000","stck_hgpr":"70100","stck_lwpr":"69900","stck_prpr":"%d","vol":"1000"}`,
+				minute/60, minute%60, 70000+index))
+		}
+		return reply{body: `{"rsp_cd":"00000","Output_1":[` + strings.Join(rows, ",") + "]}"}
+	})
+	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)[:sourcepool.DefaultMinOverlap]}
+		}}
+	hooks := gateHooks{
+		openToken: func(string) (charttokens.Source, error) { return gateStaticToken{}, nil },
+		reference: func(charttokens.Source, *marketminute.Calendar, func() time.Time, func(string) string) (sourcepool.Source, error) {
+			return reference, nil
+		},
+	}
+	o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
+	o.source, o.nhLive, o.nhTimeField = sourcepool.SourceNH, true, "hhmmss"
+	var stdout strings.Builder
+	if err := gateRun(t.Context(), o, gateCalendar(t), hooks, gateNow, func(string) string { return "" }, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	report, err := sourcepool.ReadReport(o.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Verdict != sourcepool.VerdictPass || report.Host != sourcepool.HostLive || report.Source != sourcepool.SourceNH {
+		t.Fatalf("report %+v, stdout %q", report, stdout.String())
+	}
+	if b.count(nhLiveKRChartURL) != 1 || b.count(nhChartURL) != 0 {
+		t.Fatalf("live KR=%d mock=%d", b.count(nhLiveKRChartURL), b.count(nhChartURL))
+	}
 }

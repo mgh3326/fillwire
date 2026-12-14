@@ -34,11 +34,12 @@ const (
 )
 
 type equityOptions struct {
-	kr, us                         bool
-	calendarPath                   string
-	kisRate                        float64
-	kisBurst                       int
-	gatePath, nhTimeField, kbClass string
+	kr, us, nhLive         bool
+	calendarPath           string
+	kisRate                float64
+	kisBurst               int
+	gatePath, nhTimeField  string
+	nhUSTimeField, kbClass string
 }
 
 func (o *equityOptions) flags(fs *flag.FlagSet) {
@@ -48,7 +49,9 @@ func (o *equityOptions) flags(fs *flag.FlagSet) {
 	fs.Float64Var(&o.kisRate, "kis-rate", 2, "KIS quotation requests per second shared by KR and US")
 	fs.IntVar(&o.kisBurst, "kis-burst", 2, "shared KIS bucket capacity")
 	fs.StringVar(&o.gatePath, "equity-gate", "", "JSON array of passed sourcepool gate entries")
-	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "observed NH minute response time field")
+	fs.BoolVar(&o.nhLive, "nh-live", false, "use the NH live data host (default: mock host)")
+	fs.StringVar(&o.nhTimeField, "nh-minute-time-field", "", "observed NH KR minute response time field")
+	fs.StringVar(&o.nhUSTimeField, "nh-us-minute-time-field", "", "observed NH US minute response time field")
 	fs.StringVar(&o.kbClass, "kb-class", "", "KB KRX market class (kospi or kosdaq)")
 }
 
@@ -170,12 +173,30 @@ func (o equityOptions) candidates(calendar *marketminute.Calendar, redis *kismoc
 	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
 		return nil, nil, errors.New("-equity-gate needs a JSON array of passed gate entries")
 	}
-	var sources []sourcepool.Source
-	opened := make(map[string]bool)
+	nhKR, nhUS := false, false
 	for _, entry := range entries {
 		if entry.State != sourcepool.GatePassed || !(entry.Pool.Market() == "kr" && o.kr || entry.Pool.Market() == "us" && o.us) {
 			return nil, nil, errors.New("-equity-gate needs passed entries for enabled markets")
 		}
+		if entry.Source == sourcepool.SourceNH {
+			nhKR = nhKR || entry.Pool.Market() == "kr"
+			nhUS = nhUS || entry.Pool.Market() == "us"
+		}
+	}
+	if nhKR && o.nhTimeField == "" {
+		return nil, nil, errors.New("NH KR requires -nh-minute-time-field from an observed minute response")
+	}
+	if nhUS && o.nhUSTimeField == "" {
+		if !nhKR && o.nhTimeField != "" {
+			// A US-only service can use the single-market flag for the US field.
+			o.nhUSTimeField = o.nhTimeField
+		} else {
+			return nil, nil, errors.New("NH US requires -nh-us-minute-time-field from an observed minute response")
+		}
+	}
+	var sources []sourcepool.Source
+	opened := make(map[string]bool)
+	for _, entry := range entries {
 		if opened[entry.Source] {
 			continue
 		}
@@ -203,10 +224,8 @@ func (o equityOptions) candidate(name string, calendar *marketminute.Calendar, r
 	case sourcepool.SourceKiwoom:
 		return &kiwoomchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, MaxPages: 10}, nil
 	case sourcepool.SourceNH:
-		if o.nhTimeField == "" {
-			return nil, errors.New("NH requires -nh-minute-time-field from an observed minute response")
-		}
-		return &nhchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, MinuteTimeField: o.nhTimeField, Count: 1000}, nil
+		return &nhchart.Source{Enabled: true, Live: o.nhLive, Tokens: token, Calendar: calendar, Clock: now,
+			MinuteTimeField: o.nhTimeField, USMinuteTimeField: o.nhUSTimeField, Count: 1000}, nil
 	case sourcepool.SourceKB:
 		if o.kbClass != "kospi" && o.kbClass != "kosdaq" {
 			return nil, errors.New("KB requires -kb-class kospi or kosdaq")
