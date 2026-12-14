@@ -21,7 +21,7 @@ origin/main `e6f8cd27b8dad5f0c5b61d4ad971673b9ba15db2` 의
 | KR | KIS `FHKST03010100`(시장 `J`, 수정주가) **만** | 실행 시각의 **KST 날짜와 같거나 뒤인 봉은 버림**(아직 거래 중). 16:30 실행은 D-1 까지, 다음 날 07:10 실행이 D 를 씀. venue 는 `KRX` 만. Python 은 KIS 실패 시 Toss 로 대체하지만, Toss KR 일봉은 KRX+NXT 통합값이라 KRX 일봉과 다르므로 쓰지 않음(hk 7495 운영자 범위) |
 | US | 레인 `[kis]`, Toss 를 켜면 `[kis, toss]`. 첫 레인은 `sha256(symbol)[:8] mod 레인 수`, 오류·빈 응답이면 다음 레인, 끝으로 Yahoo | **한 실행에서 종목당 원천 하나**. 라벨 `kis`·`toss_fallback`(Toss 레인은 배정 레인이어도 이 라벨)·`yahoo_fallback`. 100 종목 단위 동시 수집, KIS 10 동시·10/s, Toss 15 동시(요청은 아래 ratebudget), Yahoo 5 동시 |
 | binance-usdm | Binance USD-M `GET /fapi/v1/klines`(Futures Demo 공개 호스트) | 아래 "Binance USD-M 레인" |
-| crypto | Upbit `/v1/candles/days` | 닫힌 버킷만(KST 09:00 경계). 경계는 요청 **전에** 정하고 열린 버킷의 시작을 `to`(배타)로 보냄. 그래서 09:00 직전 요청의 응답이 09:00 뒤에 끝나도 열린 날은 들어오지 않고, 열린 봉이 요청 개수를 차지하지도 않음. `source=upbit`, `is_closed=TRUE`, `crypto_instruments.id` 로 저장. 파티션은 `KRW-`/`USDT-` 시장 코드에서만 유도 |
+| crypto | Upbit `/v1/candles/days` | 닫힌 버킷만(KST 09:00 경계). 경계는 요청 **전에** 정하고 열린 버킷의 시작을 `to`(배타)로 보냄. 그래서 09:00 직전 요청의 응답이 09:00 뒤에 끝나도 열린 날은 들어오지 않고, 열린 봉이 요청 개수를 차지하지도 않음. `source=upbit`, `is_closed=TRUE`, `crypto_instruments.id` 로 저장. 파티션은 `KRW-`/`USDT-` 시장 코드에서만 유도. 요청은 초당 8 개로 Upbit 캔들 그룹 한도(IP 당 초당 10 회) 안에서 간격을 두고, 재시도도 같은 간격을 지킴. 429 는 `Retry-After`(없으면 지터 백오프 창)만큼 기다려 종목당 최대 3 회 다시 시도하고, 그래도 실패하면 그 종목만 `rate_limited` 실패로 보고 |
 
 공통 규칙:
 - 봉 시각은 봉 날짜의 00:00 UTC 입니다.

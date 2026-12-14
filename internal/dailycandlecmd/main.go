@@ -242,7 +242,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 		}
 		cfg.Yahoo = &dailycandle.YahooClient{Host: opts.yahooHost}
 	} else if !usdm {
-		cfg.Upbit = &dailycandle.UpbitClient{Host: opts.upbitHost, Limiter: dailycandle.NewLimiter(8)}
+		cfg.Upbit = &dailycandle.UpbitClient{Host: opts.upbitHost, Limiter: dailycandle.NewLimiter(dailycandle.UpbitPaceRate)}
 	}
 
 	// Every run has an id, printed in the summary, so a scheduled check can

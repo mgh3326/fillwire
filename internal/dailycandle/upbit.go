@@ -2,6 +2,8 @@ package dailycandle
 
 import (
 	"context"
+	"errors"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
@@ -15,6 +17,11 @@ import (
 // UpbitHost is the public Upbit REST API; the day-candle read needs no key.
 const UpbitHost = "https://api.upbit.com"
 
+// UpbitPaceRate spaces candle requests below Upbit's documented candle-group
+// limit of 10 requests/second per IP (docs.upbit.com rate-limit section),
+// leaving headroom for the other Upbit readers sharing this host's IP.
+const UpbitPaceRate = 8
+
 // UpbitClient reads GET /v1/candles/days.
 type UpbitClient struct {
 	Host string
@@ -22,6 +29,18 @@ type UpbitClient struct {
 	Now  func() time.Time
 	// Limiter spaces candle requests (Upbit allows 10/s per IP).
 	Limiter *Limiter
+	// Sleep waits out a 429 backoff; nil sleeps on a timer.
+	Sleep func(context.Context, time.Duration) error
+}
+
+// upbitThrottleBackoff bounds the 429 retries of one Daily read when Upbit
+// sends no Retry-After: jittered windows, as the KIS throttle retries. The
+// number of windows is the retry bound; a 429 past it stays a reported
+// rate_limited failure.
+var upbitThrottleBackoff = [][2]time.Duration{
+	{time.Second, 2 * time.Second},
+	{2 * time.Second, 4 * time.Second},
+	{4 * time.Second, 8 * time.Second},
 }
 
 func (c *UpbitClient) host() string {
@@ -55,9 +74,6 @@ func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, e
 		return nil, err
 	}
 	count := min(max(n, 1), 200)
-	if err := c.Limiter.Wait(ctx); err != nil {
-		return nil, err
-	}
 	now := time.Now()
 	if c.Now != nil {
 		now = c.Now()
@@ -73,7 +89,7 @@ func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, e
 	query.Set("to", openStart.Format("2006-01-02T15:04:05Z"))
 	header := http.Header{}
 	header.Set("Accept", "application/json")
-	body, _, err := getJSON(ctx, c.HTTP, c.host()+"/v1/candles/days?"+query.Encode(), header)
+	body, err := c.get(ctx, c.host()+"/v1/candles/days?"+query.Encode(), header)
 	if err != nil {
 		return nil, err
 	}
@@ -113,4 +129,30 @@ func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, e
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].date < rows[j].date })
 	return convert(rows, target, SourceUpbit, started)
+}
+
+// get performs the candle GET. Every attempt takes a limiter slot, and a 429
+// is retried up to len(upbitThrottleBackoff) times: Upbit's Retry-After when
+// it sends one, else a jittered backoff window. Any other answer, and a 429
+// past the bound, is returned as is.
+func (c *UpbitClient) get(ctx context.Context, target string, header http.Header) ([]byte, error) {
+	throttled := 0
+	for {
+		if err := c.Limiter.Wait(ctx); err != nil {
+			return nil, err
+		}
+		body, _, retryAfter, err := getJSONRetry(ctx, c.HTTP, target, header)
+		if !errors.Is(err, ErrRateLimited) || throttled >= len(upbitThrottleBackoff) {
+			return body, err
+		}
+		delay := retryAfter
+		if delay <= 0 {
+			window := upbitThrottleBackoff[throttled]
+			delay = window[0] + time.Duration(rand.Int64N(int64(window[1]-window[0])+1))
+		}
+		throttled++
+		if err := sleepCtx(ctx, c.Sleep, delay); err != nil {
+			return nil, err
+		}
+	}
 }
