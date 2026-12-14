@@ -1226,6 +1226,21 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 
 KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_time_dailychartprice/inquire_time_dailychartprice.py)을 따릅니다.
 
+### 소스 풀 동등성 게이트 (`gate`)
+
+`minute-backfill gate`는 라이브 세션 중에 KIS(실 서버)와 후보 소스 하나에서 같은 종목의 마감된 분봉을 읽어 `sourcepool` 동등성 보고서를 `--out`에 씁니다. 이 보고서가 `chart-api -equity-gate`의 `passed` 항목을 뒷받침합니다([docs/source-pool.md](docs/source-pool.md) §Equivalence gate). KR 항목은 KIS 날짜 지정 페이지를 윈도 시작까지 거슬러 읽으므로(`minutebackfill.ReadKISWindow`) 종목 하나가 시가 이후의 모든 마감 분봉을 커버합니다. 겹치는 분은 시가 후 경과 시간과 종목 수만큼 늘며, 시가 약 1시간 뒤면 `DefaultMinOverlap` 60개에 도달합니다. 세션 전·거래일 아님·소스가 선언하지 않은 풀이면 어떤 요청도 보내기 전에 거부합니다. 보고서가 쓰이면 판정과 무관하게 종료 코드 0이며, 판정 한 줄을 stdout에 출력합니다.
+
+```sh
+/tmp/minute-backfill gate --calendar "$CALENDAR" --source KIWOOM --pool krx_regular \
+  --symbols 005930,000660 --out /tmp/KIWOOM-krx_regular.json
+# gate KIWOOM krx_regular verdict=passed overlap=... coverage=... offset_hint=none
+```
+
+- 지원 조합: KIWOOM·KB는 `krx_regular`, NH는 `krx_regular`·`nxt`, TOSS는 `us_regular`입니다. `us_day` 후보 소스는 아직 없습니다.
+- KIS 토큰은 `BACKFILL_TOKEN_REDIS_URL`의 `kis:access_token`을 읽기만 합니다(발급하지 않음). `KIS_APP_KEY`·`KIS_APP_SECRET`이 필요합니다. 후보 토큰은 `charttokens.Open`과 같게 관리 캐시, `<SOURCE>_ACCESS_TOKEN`, 그다음 hk 8896 예외의 자체 발급 순으로 찾습니다.
+- KB는 `--kb-class`, NH는 `--nh-minute-time-field`가 필요합니다. 미국 풀은 모든 종목의 거래소를 `--venue NASD|NYSE|AMEX`로 지정합니다(거래소별로 나눠 실행하세요).
+- 통과 보고서는 `[source_pool.gate]`/`chart-api -equity-gate`의 `state="passed"` 항목에 `report=` 경로로 연결합니다.
+
 ### 연구 DB 적재 교차 검증
 
 KR 후보 소스(Kiwoom·NH·KB)는 소스·거래소마다 최대 `--cross-check-days`개(기본 2개)의 종목·거래일을 KIS와 비교합니다.
