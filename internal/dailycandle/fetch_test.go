@@ -464,6 +464,115 @@ func TestUpbitCutoffIsFixedBeforeTheRequest(t *testing.T) {
 	}
 }
 
+func upbitFixtureClient(server *httptest.Server, waits *[]time.Duration) *UpbitClient {
+	return &UpbitClient{
+		Host: server.URL,
+		Now:  func() time.Time { return time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC) },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			*waits = append(*waits, d)
+			return nil
+		},
+	}
+}
+
+var upbitTarget = Target{Market: MarketCrypto, Symbol: "KRW-BTC", Partition: PartitionUpbitKRW}
+
+// A 429 on the Upbit day-candle read waits and retries the same symbol: a
+// jittered backoff window per retry when Upbit sends no Retry-After, then the
+// read succeeds unchanged.
+func TestUpbitDailyRetriesRateLimit(t *testing.T) {
+	server, log := serveStatus(t,
+		[]int{http.StatusTooManyRequests, http.StatusTooManyRequests, http.StatusOK},
+		[]byte(`{"error":{"name":"too_many_requests"}}`),
+		[]byte(`{"error":{"name":"too_many_requests"}}`),
+		fixture(t, "upbit_days_krw_btc.json"))
+	var waits []time.Duration
+	bars, err := upbitFixtureClient(server, &waits).Daily(context.Background(), upbitTarget, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGolden(t, "upbit", bars)
+	if len(log.requests) != 3 || len(waits) != 2 {
+		t.Fatalf("requests %d waits %v, want 3 attempts and 2 backoff waits", len(log.requests), waits)
+	}
+	for index, wait := range waits {
+		window := upbitThrottleBackoff[index]
+		if wait < window[0] || wait > window[1] {
+			t.Errorf("retry %d waited %s, outside the %s..%s window", index, wait, window[0], window[1])
+		}
+	}
+}
+
+// A 429's Retry-After is the wait before the retry, not a backoff window.
+func TestUpbitDailyWaitsRetryAfter(t *testing.T) {
+	log := &recorded{}
+	var served int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		log.add(request)
+		mu.Lock()
+		served++
+		first := served == 1
+		mu.Unlock()
+		if first {
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(fixture(t, "upbit_days_krw_btc.json"))
+	}))
+	t.Cleanup(server.Close)
+	var waits []time.Duration
+	bars, err := upbitFixtureClient(server, &waits).Daily(context.Background(), upbitTarget, 10)
+	if err != nil || len(bars) == 0 {
+		t.Fatalf("bars %d err %v", len(bars), err)
+	}
+	if len(waits) != 1 || waits[0] != 3*time.Second || len(log.requests) != 2 {
+		t.Fatalf("waits %v requests %d, want one 3s Retry-After wait and a second request", waits, len(log.requests))
+	}
+}
+
+// A symbol still rate-limited after the bound stays a reported rate_limited
+// failure; the run keeps it in failed_symbols (exit 3), never drops it.
+func TestUpbitDailyRateLimitGivesUp(t *testing.T) {
+	server, log := serveStatus(t, []int{http.StatusTooManyRequests}, []byte(`{"error":{"name":"too_many_requests"}}`))
+	var waits []time.Duration
+	_, err := upbitFixtureClient(server, &waits).Daily(context.Background(), upbitTarget, 10)
+	if ErrorClass(err) != "rate_limited" {
+		t.Fatalf("err %v", err)
+	}
+	if want := 1 + len(upbitThrottleBackoff); len(log.requests) != want || len(waits) != len(upbitThrottleBackoff) {
+		t.Fatalf("requests %d waits %d, want %d attempts and %d retries", len(log.requests), len(waits), want, len(upbitThrottleBackoff))
+	}
+}
+
+// Only a 429 retries: any other refusal fails the symbol on the first answer.
+func TestUpbitDailyDoesNotRetryOtherErrors(t *testing.T) {
+	server, log := serveStatus(t, []int{http.StatusInternalServerError}, []byte(`{"error":{"name":"internal"}}`))
+	var waits []time.Duration
+	_, err := upbitFixtureClient(server, &waits).Daily(context.Background(), upbitTarget, 10)
+	if ErrorClass(err) != "fetch_error" || len(log.requests) != 1 || len(waits) != 0 {
+		t.Fatalf("err %v requests %d waits %v", err, len(log.requests), waits)
+	}
+}
+
+// Every attempt, retries included, takes a limiter slot: four paced attempts
+// at 50 ms intervals cannot finish in under ~150 ms.
+func TestUpbitDailyPacesEveryAttempt(t *testing.T) {
+	server, _ := serveStatus(t, []int{http.StatusTooManyRequests}, []byte(`{}`))
+	client := upbitFixtureClient(server, &[]time.Duration{})
+	client.Limiter = NewLimiter(20)
+	start := time.Now()
+	_, err := client.Daily(context.Background(), upbitTarget, 10)
+	if ErrorClass(err) != "rate_limited" {
+		t.Fatalf("err %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 120*time.Millisecond {
+		t.Fatalf("4 paced attempts took %s; the limiter did not space the retries", elapsed)
+	}
+}
+
 // Toss pages take a ratebudget slot (decision/2026-11-30/fillwire-toss-rest-
 // allowed): a refused slot waits its RetryAfter, and a 429 closes the
 // endpoint for the next page.
