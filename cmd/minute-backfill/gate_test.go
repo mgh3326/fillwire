@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -61,9 +60,14 @@ func gateBars(symbol, source string, item sourcepool.Item, differ map[int]string
 		if override, ok := differ[index]; ok {
 			close_ = override
 		}
+		// An NXT item's bars carry an NXT segment; a KRX item's bars the regular one.
+		segment := marketminute.SegmentKRXRegular
+		if item.Pool == sourcepool.PoolNXT {
+			segment = marketminute.SegmentNXTOverlap
+		}
 		bars = append(bars, marketminute.Bar{
 			TimeUTC: at, SessionDate: marketminute.SessionDate("kr", at), Symbol: symbol, Venue: item.Venue,
-			SessionSegment: marketminute.SegmentKRXRegular, Source: source,
+			SessionSegment: segment, Source: source,
 			Open: "70000", High: "70100", Low: "69900", Close: close_, Volume: "1000",
 		})
 	}
@@ -247,52 +251,65 @@ func TestGateCommandRejectsUnknownSubcommandShape(t *testing.T) {
 	fmt.Fprint(io.Discard, stderr.String())
 }
 
-func TestGateRunUsesLiveNHCandidateHost(t *testing.T) {
-	b := fakeBrokers(t, func(target string, _ int, body string) reply {
-		if target != nhLiveKRChartURL {
-			return reply{status: 599}
-		}
-		var request struct {
-			Input map[string]string `json:"Input_0"`
-		}
-		if err := json.Unmarshal([]byte(body), &request); err != nil {
-			t.Error(err)
-		}
-		if request.Input["market_cd"] != "KRX" || request.Input["view_main_yn"] != "Y" || request.Input["gubun"] != "5" {
-			t.Errorf("live gate input %v", request.Input)
-		}
-		rows := make([]string, 0, sourcepool.DefaultMinOverlap)
-		for index := range sourcepool.DefaultMinOverlap {
-			minute := 9*60 + index
-			rows = append(rows, fmt.Sprintf(`{"bsop_date":"20261130","hhmmss":"%02d%02d00","stck_oprc":"70000","stck_hgpr":"70100","stck_lwpr":"69900","stck_prpr":"%d","vol":"1000"}`,
-				minute/60, minute%60, 70000+index))
-		}
-		return reply{body: `{"rsp_cd":"00000","Output_1":[` + strings.Join(rows, ",") + "]}"}
-	})
-	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
-		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
-			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)[:sourcepool.DefaultMinOverlap]}
-		}}
-	hooks := gateHooks{
-		openToken: func(string) (charttokens.Source, error) { return gateStaticToken{}, nil },
-		reference: func(charttokens.Source, *marketminute.Calendar, func() time.Time, func(string) string) (sourcepool.Source, error) {
-			return reference, nil
-		},
-	}
-	o := gateArgs(filepath.Join(t.TempDir(), "report.json"))
-	o.source, o.nhLive, o.nhTimeField = sourcepool.SourceNH, true, "hhmmss"
-	var stdout strings.Builder
-	if err := gateRun(t.Context(), o, gateCalendar(t), hooks, gateNow, func(string) string { return "" }, &stdout); err != nil {
-		t.Fatal(err)
-	}
-	report, err := sourcepool.ReadReport(o.out)
+// The pool check takes KIWOOM's pools from the real source, not a fixture.
+func TestGateKiwoomDeclaresKRXRegularAndNXTFromTheRealSource(t *testing.T) {
+	pools, _, err := gateCandidate(gateArgs(""), gateCalendar(t), gateNow, func(string) string { return "" })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Verdict != sourcepool.VerdictPass || report.Host != sourcepool.HostLive || report.Source != sourcepool.SourceNH {
-		t.Fatalf("report %+v, stdout %q", report, stdout.String())
+	want := []sourcepool.Pool{sourcepool.PoolKRXRegular, sourcepool.PoolNXT}
+	if len(pools) != len(want) || pools[0] != want[0] || pools[1] != want[1] {
+		t.Fatalf("KIWOOM pools = %v, want %v", pools, want)
 	}
-	if b.count(nhLiveKRChartURL) != 1 || b.count(nhChartURL) != 0 {
-		t.Fatalf("live KR=%d mock=%d", b.count(nhLiveKRChartURL), b.count(nhChartURL))
+}
+
+// (KIWOOM, nxt) is admitted only by a passed gate entry backed by a passing
+// report. The report is written by the gate command on the real pools.
+func TestGateAcceptsKiwoomNXTOnlyThroughAPassedReport(t *testing.T) {
+	pools, _, err := gateCandidate(gateArgs(""), gateCalendar(t), gateNow, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := &gateFixtureSource{name: sourcepool.SourceKIS, host: sourcepool.HostLive, pools: sourcepool.Pools(),
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)}
+		}}
+	candidate := &gateFixtureSource{name: sourcepool.SourceKiwoom, host: sourcepool.HostLive, pools: pools,
+		fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+			return sourcepool.Result{Bars: gateBars(item.Symbol, sourcepool.SourceKiwoom, item, nil)}
+		}}
+	out := filepath.Join(t.TempDir(), "report.json")
+	o := gateArgs(out)
+	o.pool = string(sourcepool.PoolNXT)
+	if err := gateRun(t.Context(), o, gateCalendar(t), gateHooksFor(reference, candidate, nil), gateNow, func(string) string { return "" }, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	report, err := sourcepool.ReadReport(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Verdict != sourcepool.VerdictPass || report.Source != sourcepool.SourceKiwoom || report.Pool != sourcepool.PoolNXT || report.Host != sourcepool.HostLive {
+		t.Fatalf("report: %+v", report)
+	}
+	passed, err := sourcepool.NewGate([]sourcepool.GateEntry{
+		{Source: sourcepool.SourceKiwoom, Pool: sourcepool.PoolNXT, State: sourcepool.GatePassed, Report: out},
+	}, []sourcepool.Source{reference, candidate}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !passed.Admitted(candidate, sourcepool.PoolNXT) {
+		t.Fatal("gate did not admit KIWOOM on nxt with a passed report")
+	}
+	if passed.Admitted(candidate, sourcepool.PoolKRXRegular) {
+		t.Fatal("an nxt report admitted KIWOOM on krx_regular")
+	}
+	unverified, err := sourcepool.NewGate([]sourcepool.GateEntry{
+		{Source: sourcepool.SourceKiwoom, Pool: sourcepool.PoolNXT, State: sourcepool.GateUnverified},
+	}, []sourcepool.Source{reference, candidate}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unverified.Admitted(candidate, sourcepool.PoolNXT) {
+		t.Fatal("an unverified entry admitted KIWOOM on nxt")
 	}
 }
