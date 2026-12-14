@@ -104,3 +104,22 @@ func TestBinaryLinksNoOrderOrSharedIssuerPackage(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRejectsLiveNHBeforePlanningWrites(t *testing.T) {
+	for _, tc := range []struct{ market, venue, symbol string }{
+		{"us", "COMBINED", "AAPL"},
+		{"kr", "KRX", "005930"},
+	} {
+		t.Run(tc.market, func(t *testing.T) {
+			_, err := parse("run", []string{
+				"--calendar", "fixture.json", "--market", tc.market, "--symbols", tc.symbol,
+				"--from", "2026-11-30", "--to", "2026-11-30",
+				"--verified", "NH:" + tc.venue + ":2026-11-30=fixture",
+				"--nh-live", "--nh-minute-time-field", "fixture_time",
+			}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "nh-live") {
+				t.Fatalf("run with --nh-live: got %v, want flag rejection", err)
+			}
+		})
+	}
+}

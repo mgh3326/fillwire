@@ -1218,7 +1218,7 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 
 - KIS는 `KIS_APP_KEY`, `KIS_APP_SECRET`과 발급된 토큰을 사용합니다. 장시간 실행은 `BACKFILL_TOKEN_REDIS_URL`에 읽기 전용 캐시 연결을 설정하세요. KIS의 기본 키는 `kis:access_token`입니다. KIS와 Toss 토큰은 여기서 발급하지 않습니다. 다른 브로커의 토큰 선택은 아래 [토큰](#연구-db-적재-토큰)을 보세요.
 - 기본 probe는 1·3·6·11개월 전 거래일을 사용하며 `--days`로 날짜를 지정할 수 있습니다. `oldest_date_returned`와 `segments`를 함께 보세요. 예를 들어 KRX 장후는 `KRX_AFTER` 행 수를 확인합니다. 응답에 이전 거래일만 있으면 요청일 내 행 수는 0입니다.
-- KIS 외에는 거래소별 probe 근거를 확인한 뒤 `--verified KIWOOM:KRX:2026-01-02=<근거-ID>` 형식으로 추가합니다. 날짜에는 근거에서 확인한 가장 오래된 **요청일**을 넣으세요. Kiwoom과 KB는 KRX 전용이고, NH는 KRX/NXT를 각각 검증합니다. NH는 기본적으로 모의 호스트를 사용합니다. 실서버 검증과 적재에는 `--nh-live`와 확인한 분봉 시간 필드를 지정하세요. KB는 한 실행에서 `--kb-class kospi|kosdaq` 한 종류를 사용하며 필요한 헤더 값은 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`로 지정합니다.
+- KIS 외에는 거래소별 probe 근거를 확인한 뒤 `--verified KIWOOM:KRX:2026-01-02=<근거-ID>` 형식으로 추가합니다. 날짜에는 근거에서 확인한 가장 오래된 **요청일**을 넣으세요. Kiwoom과 KB는 KRX 전용이고, NH는 KRX/NXT를 각각 검증합니다. NH 적재는 기존 모의 호스트와 모의 호스트에서 확인한 probe 근거를 사용합니다. KB는 한 실행에서 `--kb-class kospi|kosdaq` 한 종류를 사용하며 필요한 헤더 값은 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`로 지정합니다.
 - 미국 적재는 검증한 `--verified TOSS:COMBINED:YYYY-MM-DD=<근거-ID>`와 함께 `--market us --venues COMBINED`를 사용합니다. 통합 피드의 미국 장전·정규·장후를 저장합니다. 현재 미국 비교 소스는 하나입니다. Toss는 한국 거래소별 적재 대상에서 제외됩니다.
 - 기본 요청 상한은 KIS 4회/s, Kiwoom·NH·KB 각 1회/s, Toss 2회/s입니다. `--kis-rate`처럼 브로커별 플래그로 조정하며, 토큰 공유 키에는 한 프로세스만 실행하세요. XKRX 거래일 08:00–20:00 KST에는 KIS를 거부합니다. 이 시간대 실행을 명시적으로 선택하려면 `--allow-daytime`을 사용하세요. 계획치인 종목·거래일당 약 12회라면 100종목 × 1년(약 245거래일)은 약 29.4만 회, 4회/s로 약 20시간의 요청 시간이 필요합니다. 거래일 중단과 요청 지연은 경과 시간을 늘리고, 검증된 다른 소스의 병행 처리는 KIS 부하를 줄입니다.
 - 적재 전에 KR 후보 소스는 [교차 검증](#연구-db-적재-교차-검증)을 통과해야 합니다.
@@ -1300,7 +1300,7 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 
 `minute-backfill probe`, `minute-backfill gate`, `chart-api serve`에
 `--nh-live`를 지정하면 `https://api.nhplug.com:8443`의 조회 전용
-period 경로를 사용합니다. 기본 호스트는 `https://moapi.nhplug.com:8443`입니다.
+period 경로를 사용합니다. 연구 DB에 적재하는 `minute-backfill run`에는 기존 모의 호스트 설정을 사용합니다. 기본 호스트는 `https://moapi.nhplug.com:8443`입니다.
 NH는 토큰 재발급 시 보안 경보가 발생할 수 있다고 안내합니다.
 `NH_TOKEN_CACHE_KEY`와 `BACKFILL_TOKEN_REDIS_URL`로 공유 토큰을 재사용하거나
 `NH_ACCESS_TOKEN`으로 기존 토큰을 사용하세요. 직접 발급한 토큰도 메모리에서

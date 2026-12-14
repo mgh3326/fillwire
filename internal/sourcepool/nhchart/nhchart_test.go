@@ -264,7 +264,7 @@ func TestLiveRedirectIsRefused(t *testing.T) {
 	source := &Source{Enabled: true, Live: true, Tokens: &tokens{}, Calendar: calendar(t), MinuteTimeField: "test_time_field", Clock: func() time.Time { return at(9, 5) },
 		HTTP: &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
 			calls++
-			return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"https://api.nhplug.com:8443/krstock/order/v1/cashBuy"}}, Body: io.NopCloser(bytes.NewReader(nil)), Request: request}, nil
+			return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {LiveURL + "/krstock/order/v1/cashBuy"}}, Body: io.NopCloser(bytes.NewReader(nil)), Request: request}, nil
 		})}}
 	result := source.Fetch(context.Background(), item(sourcepool.PoolKRXRegular, "KRX"))
 	if !errors.Is(result.Err, guard.ErrRefused) || calls != 1 {

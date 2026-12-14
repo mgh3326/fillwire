@@ -31,7 +31,7 @@ var brokerScopes = map[string][]minutebackfill.Scope{
 }
 
 // scopesFor is the broker scope table plus the live-only NH US route. The
-// default NH mock host remains scoped to KR exactly as without --nh-live.
+// US scope is available only to probe because run does not register --nh-live.
 func scopesFor(name string, o options) []minutebackfill.Scope {
 	scopes := brokerScopes[name]
 	if name != "NH" || !o.nhLive {
@@ -41,7 +41,7 @@ func scopesFor(name string, o options) []minutebackfill.Scope {
 	return append(out, usCombined)
 }
 
-// nhUSField lets a single-market probe or run use --nh-minute-time-field for
+// nhUSField lets a single-market probe use --nh-minute-time-field for
 // the US route, while chart-api can use --nh-us-minute-time-field when it
 // reads KR and US in one process.
 func nhUSField(o options) string {

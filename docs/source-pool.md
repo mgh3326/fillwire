@@ -133,7 +133,9 @@ named in the package, and a test enforces it.
 
 `minute-backfill probe`, `minute-backfill gate` and `chart-api serve` take
 `--nh-live` to select `https://api.nhplug.com:8443` and report `HostLive`.
-The default is `https://moapi.nhplug.com:8443` (`HostMock`). The live
+The default is `https://moapi.nhplug.com:8443` (`HostMock`). Research DB
+backfill via `minute-backfill run` retains its existing mock routing and
+requires evidence from that same host. The live
 allowlist contains only the two POST period paths above, and redirects are
 disabled. The NH OpenAPI specification (261015) documents US regular minutes
 using `market_cls=1`. The broker's US day market has no documented scope on
