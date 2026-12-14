@@ -48,6 +48,8 @@ Authorization: Bearer <token>
 
 - `from` 필수, `to` 생략 시 지금까지. 둘 다 RFC3339(오프셋 필수), 봉 **시작** 시각 기준
   `[from, to)`. 아직 시작하지 않은 봉은 기대하지 않으므로 `to` 는 현재 봉 다음으로 잘립니다.
+- `session`(선택): `market=us&interval=1m` 에서만 쓰는 세션 선택자입니다(`regular`·`pre`·`post`,
+  [아래](#us-주식-1분봉-프리장애프터장-세션-hk-8994)). 다른 시장·간격에 값이 있으면(`regular` 포함) 400.
 - 한 요청 상한: 1m 1440봉, 1d 1000봉(넘으면 400).
 - 오류: 400 `invalid_request`, 401 `unauthorized`, 404 `unsupported_series`(시장·venue·간격
   조합 없음), 503 `store_unavailable`(DB 읽기 실패: 호출자는 DB 를 직접 읽고 미수집 표시).
@@ -162,6 +164,38 @@ KRX 시리즈에, KRX 봉이 NXT 시리즈에 섞이지 않음). 코드는 6자�
   수신이 `DO UPDATE` 로 대체할 수 있고 영수증 인식 독자가 첫 수신으로 믿지 않습니다.
 - **읽기**: 저장된 봉은 기본 열 값을 읽고, `backfill`·`promote-` 배치나 배치 없는 행의 `retrieved_at` 은
   첫 수신으로 내놓지 않습니다.
+
+### US 주식 1분봉 프리장·애프터장 세션 (hk 8994)
+
+`market=us&venue=NASD|NYSE|AMEX&interval=1m` 은 `session` 파라미터로 세션을 고릅니다. 세션은
+시리즈 정체성의 일부라서(채우기 합치기 키 `market|venue|symbol|interval|session`, 로그 포함)
+한 시리즈에 두 세션의 봉이 섞이지 않습니다.
+
+| `session` | 시리즈 | 기대 봉(XNYS 달력, ET) | 풀 | 저장 `session_segment` |
+|---|---|---|---|---|
+| 생략 또는 `regular` | 정규장 | 09:30 ~ 정규 마감(조기 마감일은 그 시각) | `us_regular` | `US_REGULAR` |
+| `pre` | 프리장 | 04:00 ~ 정규 개장 | `us_pre` | `US_PRE` |
+| `post` | 애프터장 | 정규 마감 ~ 20:00(조기 마감일은 17:00) | `us_post` | `US_POST` |
+
+- **정규장은 그대로**: `session` 을 생략한 요청과 `session=regular` 의 응답은 이전과 바이트 단위로
+  같고(응답에 `session` 키도 없음), 저장 행도 바뀌지 않습니다. 응답 본문의 `session` 키는 `pre`·`post`
+  일 때만 나옵니다.
+- **400 `invalid_request`**: `regular`·`pre`·`post` 이외의 값, 그리고 `market=us` 1분봉이 아닌 모든
+  요청(kr·crypto·US 1d)의 비어 있지 않은 `session`. 낮 시장 venue(`BAQ`·`BAY`·`BAA`)와 `session` 을
+  함께 쓰면 404 `unsupported_series` 입니다(그 venue 는 세션 파라미터를 받지 않음).
+- **풀**: `internal/sourcepool` 에 `us_pre`·`us_post` 풀을 더했습니다(venue `NASD`·`NYSE`·`AMEX`, 세그먼트
+  `US_PRE`·`US_POST`만 인정). KIS 해외 분봉(`HHDFS76950200`, `PINC=1`)만 이 풀을 선언합니다. 후보 출처는
+  equivalence 게이트 실행이 생기기 전까지 이 풀을 선언하지 않으므로 다른 출처로 채우지 않습니다.
+- **기대 봉**: 세션 창 안의 분만 슬롯입니다. 휴장일·주말은 없고, 창 밖 분은 응답에 나오지 않습니다.
+  채우기는 창 안의 구간만 요청하며(창 밖 분은 요청도 저장도 하지 않음), 확정된 분을 출처가 주지 않으면
+  `not_collected` 입니다(`no_trade` 로 답하거나 봉을 만들지 않음).
+- **저장**: 상장 거래소 venue(`NASD`·`NYSE`·`AMEX`)와 `session_segment` `US_PRE`/`US_POST` 로
+  `public.us_candles_1m` 에 정규장과 같은 규칙(확정 시작 + 70초, 페이지 수신 시각의 첫 수신 영수증,
+  `ON CONFLICT (time, symbol, exchange) DO NOTHING`)으로 씁니다. `pre`·`post` 시리즈는 KIS 봉만 받고,
+  달력이 그 세션으로 라벨하지 않는 분은 쓰기를 거부합니다. 읽기도 `session_segment` 로 걸러, 같은 venue 의
+  정규장·미표시 행이 이 시리즈의 답이 되지 않습니다.
+- **한계**: KIS 분봉 응답은 최신 쪽(120행)만 주므로, 지금으로부터 한 쪽보다 먼저인 프리·애프터 분은
+  채우지 못하고 `not_collected` 로 남습니다(정규장과 같은 한계).
 
 ### 주식 일봉 등록 및 KIS 예산
 
