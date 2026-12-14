@@ -233,7 +233,7 @@ func TestRefusedTokenIsReissuedByEachChartAdapter(t *testing.T) {
 	sources := map[string]sourcepool.Source{
 		"kiwoom": &kiwoomchart.Source{Enabled: true, Tokens: tokens["KIWOOM"], Calendar: calendar, Clock: clock},
 		"nh":     &nhchart.Source{Enabled: true, Tokens: tokens["NH"], Calendar: calendar, Clock: clock, MinuteTimeField: "hhmmss"},
-		"kb":     &kbchart.Source{Enabled: true, Tokens: tokens["KB"], Calendar: calendar, Clock: clock},
+		"kb":     &kbchart.Source{Enabled: true, Tokens: tokens["KB"], Calendar: calendar, Clock: clock, IPAddr: "127.0.0.1", MACAddr: "00-00-00-00-00-00"},
 	}
 	from := time.Date(2026, 11, 30, 0, 0, 0, 0, kst.Zone)
 	for name, source := range sources {
