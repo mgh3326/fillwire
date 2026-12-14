@@ -11,8 +11,12 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
-// Tolerance is the documented equivalence rule every report states.
+// Tolerance is the documented KIS-only equivalence rule.
 const Tolerance = "closed one-minute bars, unadjusted prices; volume exact; open, high, low and close the same tick (equal as decimals); every KIS bar in the window present at the candidate"
+
+const majorityReference = "majority"
+
+const majorityTolerance = "closed one-minute bars, unadjusted prices; volume exact; open, high, low and close the same tick (equal as decimals); every reference majority bar in the window present at the candidate"
 
 // ReportVersion is the report file's schema version.
 const ReportVersion = 1
@@ -29,7 +33,7 @@ const (
 	VerdictFail Verdict = "fail"
 )
 
-// Mismatch is one minute where the candidate differs from KIS.
+// Mismatch is one minute where the candidate differs from the reference series.
 type Mismatch struct {
 	Symbol    string               `json:"symbol"`
 	TimeUTC   string               `json:"time_utc"`
@@ -38,18 +42,40 @@ type Mismatch struct {
 	Candidate marketminute.RowJSON `json:"candidate"`
 }
 
-// Report is the stored result of one overlap run of a candidate source
-// against KIS. It is written by WriteReport and read back by the gate.
+// Minute identifies one venue, symbol and bar start in a gate window.
+type Minute struct {
+	Symbol  string `json:"symbol"`
+	Venue   string `json:"venue"`
+	TimeUTC string `json:"time_utc"`
+}
+
+// MajorityMinute records the agreed OHLCV for one minute.
+type MajorityMinute struct {
+	Minute
+	Open   string `json:"open"`
+	High   string `json:"high"`
+	Low    string `json:"low"`
+	Close  string `json:"close"`
+	Volume string `json:"volume"`
+}
+
+// Report is the stored result of one overlap run. WriteReport and ReadReport
+// persist it as evidence for the gate.
 type Report struct {
-	Version     int       `json:"version"`
-	Source      string    `json:"source"`
-	Host        Host      `json:"host"`
-	Pool        Pool      `json:"pool"`
-	Reference   string    `json:"reference"`
-	Tolerance   string    `json:"tolerance"`
-	GeneratedAt time.Time `json:"generated_at"`
-	Symbols     []string  `json:"symbols"`
-	MinOverlap  int       `json:"min_overlap"`
+	Version           int                 `json:"version"`
+	Source            string              `json:"source"`
+	Host              Host                `json:"host"`
+	Pool              Pool                `json:"pool"`
+	Reference         string              `json:"reference"`
+	Tolerance         string              `json:"tolerance"`
+	GeneratedAt       time.Time           `json:"generated_at"`
+	Symbols           []string            `json:"symbols"`
+	MinOverlap        int                 `json:"min_overlap"`
+	ReferenceSet      []string            `json:"reference_set,omitempty"`
+	MajorityMinutes   []MajorityMinute    `json:"majority_minutes,omitempty"`
+	KISDeviations     []Minute            `json:"kis_deviations,omitempty"`
+	Deviations        map[string][]Minute `json:"deviations,omitempty"`
+	UnresolvedMinutes []Minute            `json:"unresolved_minutes,omitempty"`
 	// ReferenceBars and CandidateBars count the distinct closed minutes
 	// (venue, symbol, start) each source returned; a minute read twice counts
 	// once, and DuplicateConflicts counts minutes read twice with different
@@ -59,18 +85,17 @@ type Report struct {
 	// Overlap counts minutes both returned; Matched of them agree.
 	Overlap int `json:"overlap"`
 	Matched int `json:"matched"`
-	// MissingAtCandidate are KIS minutes the candidate did not return;
-	// ExtraAtCandidate the reverse (reported, not failing: KIS pages are
-	// shorter than some brokers').
+	// MissingAtCandidate counts reference minutes absent at the candidate.
+	// ExtraAtCandidate counts candidate minutes outside the reference series
+	// and unresolved minutes. Extras do not affect the verdict.
 	MissingAtCandidate int `json:"missing_at_candidate"`
-	// Coverage is Matched / ReferenceBars: the share of KIS's confirmed
-	// minutes the candidate reproduced exactly (decision §9 quality measure).
+	// Coverage is Matched / ReferenceBars.
 	Coverage           float64    `json:"coverage"`
 	ExtraAtCandidate   int        `json:"extra_at_candidate"`
 	DuplicateConflicts int        `json:"duplicate_conflicts"`
 	MismatchCount      int        `json:"mismatch_count"`
 	Mismatches         []Mismatch `json:"mismatches,omitempty"`
-	// OffsetHint is set when the candidate matches KIS after moving every
+	// OffsetHint is set when the candidate matches the reference after moving every
 	// candidate bar by one minute: its timestamp is the other bar edge.
 	OffsetHint  string   `json:"offset_hint,omitempty"`
 	FetchErrors []string `json:"fetch_errors,omitempty"`
@@ -84,12 +109,23 @@ const maxMismatchesKept = 50
 // passes only when the overlap reaches minOverlap, no overlapping minute
 // differs and no KIS minute is missing at the candidate.
 func Compare(source string, host Host, pool Pool, reference, candidate []marketminute.Bar, minOverlap int) Report {
+	report := compare(source, host, pool, reference, candidate, minOverlap, ReferenceSource)
+	report.ReferenceSet = []string{ReferenceSource}
+	return report
+}
+
+func compare(source string, host Host, pool Pool, reference, candidate []marketminute.Bar, minOverlap int, referenceKind string) Report {
 	if minOverlap <= 0 {
 		minOverlap = DefaultMinOverlap
 	}
 	report := Report{
-		Version: ReportVersion, Source: source, Host: host, Pool: pool, Reference: ReferenceSource,
+		Version: ReportVersion, Source: source, Host: host, Pool: pool, Reference: referenceKind,
 		Tolerance: Tolerance, MinOverlap: minOverlap,
+	}
+	referenceLabel := ReferenceSource
+	if referenceKind == majorityReference {
+		report.Tolerance = majorityTolerance
+		referenceLabel = "reference majority"
 	}
 	symbols := map[string]bool{}
 	for _, bar := range reference {
@@ -122,7 +158,7 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 		report.Reasons = append(report.Reasons, fmt.Sprintf("%d overlapping minutes differ", report.MismatchCount))
 	}
 	if report.MissingAtCandidate > 0 {
-		report.Reasons = append(report.Reasons, fmt.Sprintf("%d KIS minutes are missing at the candidate", report.MissingAtCandidate))
+		report.Reasons = append(report.Reasons, fmt.Sprintf("%d %s minutes are missing at the candidate", report.MissingAtCandidate, referenceLabel))
 	}
 	if report.DuplicateConflicts > 0 {
 		report.Reasons = append(report.Reasons, fmt.Sprintf("%d minutes were read twice with different values", report.DuplicateConflicts))
@@ -135,7 +171,7 @@ func Compare(source string, host Host, pool Pool, reference, candidate []marketm
 	for _, shift := range []time.Duration{-time.Minute, time.Minute} {
 		moved := compareShifted(reference, candidate, shift)
 		if moved.overlap >= minOverlap && len(moved.mismatches) == 0 && moved.conflicts == 0 && moved.matched > tally.matched {
-			report.OffsetHint = fmt.Sprintf("candidate matches KIS when its bars move by %s: its timestamp names the other edge of the minute", shift)
+			report.OffsetHint = fmt.Sprintf("candidate matches %s when its bars move by %s: its timestamp names the other edge of the minute", referenceLabel, shift)
 		}
 	}
 	return report
@@ -247,7 +283,7 @@ type GateEntry struct {
 
 // Gate decides which source serves which pool. Admission is configuration:
 // a non-reference source is admitted only by a "passed" entry whose report
-// file is a passing run of that exact source, host and pool against KIS. The
+// file is a passing run of that exact source, host and pool. The
 // gate never promotes a source on its own. Demote removes a source for the
 // rest of the process; nothing re-admits it at runtime.
 type Gate struct {
@@ -316,7 +352,7 @@ func (r Report) backs(source string, host Host, pool Pool) error {
 		return fmt.Errorf("the report is for %s %s", r.Source, r.Pool)
 	case r.Host != host:
 		return fmt.Errorf("the report read the %s host, the source reads the %s host", r.Host, host)
-	case r.Reference != ReferenceSource:
+	case r.Reference != ReferenceSource && !r.hasMajorityEvidence():
 		return fmt.Errorf("the reference is %q, not %s", r.Reference, ReferenceSource)
 	case r.Verdict != VerdictPass:
 		return fmt.Errorf("the verdict is %q", r.Verdict)
@@ -326,6 +362,22 @@ func (r Report) backs(source string, host Host, pool Pool) error {
 		return fmt.Errorf("the report records differences")
 	}
 	return nil
+}
+
+func (r Report) hasMajorityEvidence() bool {
+	if r.Reference != majorityReference || len(r.ReferenceSet) < 2 ||
+		len(r.MajorityMinutes) != r.ReferenceBars || r.ReferenceBars != r.Matched ||
+		len(r.UnresolvedMinutes)*20 > len(r.MajorityMinutes)+len(r.UnresolvedMinutes) {
+		return false
+	}
+	seen := make(map[string]bool, len(r.ReferenceSet))
+	for _, source := range r.ReferenceSet {
+		if source == "" || source == r.Source || seen[source] {
+			return false
+		}
+		seen[source] = true
+	}
+	return seen[ReferenceSource]
 }
 
 // Admitted reports whether source may serve pool now. The reference is

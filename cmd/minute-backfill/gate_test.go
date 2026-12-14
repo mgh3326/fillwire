@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -416,5 +418,133 @@ func TestGateRunUsesLiveNHCandidateHost(t *testing.T) {
 	}
 	if b.count(nhLiveKRChartURL) != 1 || b.count(nhChartURL) != 0 {
 		t.Fatalf("live KR=%d mock=%d", b.count(nhLiveKRChartURL), b.count(nhChartURL))
+	}
+}
+
+func TestGateFileUsesPassedLiveReferencesInTheRequestedPool(t *testing.T) {
+	pool := sourcepool.PoolKRXRegular
+	dir := t.TempDir()
+	from := gateNow().Add(-3 * time.Hour)
+	item := sourcepool.Item{Pool: pool, Venue: "KRX", Symbol: "005930", From: from, To: gateNow()}
+	legacyBars := gateBars(item.Symbol, sourcepool.SourceKIS, item, nil)
+	passed := func(name string, host sourcepool.Host) sourcepool.GateEntry {
+		path := filepath.Join(dir, name+"-evidence.json")
+		report := sourcepool.Compare(name, host, pool, legacyBars, legacyBars, 0)
+		// Existing evidence predates the optional reference set field.
+		report.ReferenceSet = nil
+		if err := sourcepool.WriteReport(path, report); err != nil {
+			t.Fatal(err)
+		}
+		return sourcepool.GateEntry{Source: name, Pool: pool, State: sourcepool.GatePassed, Report: path}
+	}
+	kiwoom := passed(sourcepool.SourceKiwoom, sourcepool.HostLive)
+	kb := passed(sourcepool.SourceKB, sourcepool.HostLive)
+	mockNH := passed(sourcepool.SourceNH, sourcepool.HostMock)
+	fixture := func(name string, differ map[int]string) *gateFixtureSource {
+		return &gateFixtureSource{name: name, host: sourcepool.HostLive, pools: []sourcepool.Pool{pool},
+			fetch: func(_ context.Context, item sourcepool.Item) sourcepool.Result {
+				if name == sourcepool.SourceKB && item.Class != "kosdaq" {
+					t.Errorf("KB reference got class %q, want kosdaq", item.Class)
+				}
+				return sourcepool.Result{Bars: gateBars(item.Symbol, name, item, differ)}
+			}}
+	}
+	for _, tc := range []struct {
+		name, candidate string
+		entries         []sourcepool.GateEntry
+		wantOpened      []string
+		wantRefs        []string
+		wantDeviations  int
+		wantError       string
+	}{
+		{
+			name: "same pool live evidence only", candidate: sourcepool.SourceNH,
+			entries: []sourcepool.GateEntry{
+				kiwoom, kb, mockNH,
+				{Source: sourcepool.SourceToss, Pool: sourcepool.PoolUSRegular, State: sourcepool.GatePassed},
+				{Source: "UNVERIFIED", Pool: pool, State: sourcepool.GateUnverified},
+			},
+			wantOpened:     []string{sourcepool.SourceKIS, sourcepool.SourceNH, sourcepool.SourceKiwoom, sourcepool.SourceKB},
+			wantRefs:       []string{sourcepool.SourceKIS, sourcepool.SourceKB, sourcepool.SourceKiwoom},
+			wantDeviations: 1,
+		},
+		{
+			name: "mock admission never votes", candidate: sourcepool.SourceKiwoom,
+			entries:    []sourcepool.GateEntry{kiwoom, mockNH},
+			wantOpened: []string{sourcepool.SourceKIS, sourcepool.SourceKiwoom},
+			wantRefs:   []string{sourcepool.SourceKIS},
+		},
+		{
+			name: "misbound evidence fails configuration", candidate: sourcepool.SourceNH,
+			entries:   []sourcepool.GateEntry{{Source: sourcepool.SourceKB, Pool: pool, State: sourcepool.GatePassed, Report: kiwoom.Report}},
+			wantError: "the report is for KIWOOM krx_regular",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, gateFile := filepath.Join(t.TempDir(), "report.json"), filepath.Join(t.TempDir(), "gate.json")
+			data, err := json.Marshal(tc.entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(gateFile, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			o, err := parseGate([]string{"--source", tc.candidate, "--pool", string(pool), "--symbols", "005930",
+				"--calendar", "fixture", "--out", out, "--gate-file", gateFile, "--kb-class", "kosdaq",
+				"--nh-live", "--nh-minute-time-field", "hhmmss"}, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var kisDiff map[int]string
+			if tc.wantDeviations > 0 {
+				kisDiff = map[int]string{3: "99999"}
+			}
+			hooks := gateHooksFor(fixture(sourcepool.SourceKIS, kisDiff), fixture(tc.candidate, nil), nil)
+			var opened []string
+			hooks.openToken = func(name string) (charttokens.Source, error) {
+				opened = append(opened, name)
+				return gateStaticToken{}, nil
+			}
+			hooks.passedReference = func(source sourcepool.Source) sourcepool.Source {
+				return fixture(source.Name(), nil)
+			}
+			err = gateRun(t.Context(), o, gateCalendar(t), hooks, gateNow, func(key string) string {
+				switch key {
+				case "KB_CHART_IP_ADDR":
+					return "127.0.0.1"
+				case "KB_CHART_MAC_ADDR":
+					return "00-00-00-00-00-00"
+				}
+				return ""
+			}, io.Discard)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error = %v, want %q", err, tc.wantError)
+				}
+				if _, err := os.Stat(out); !os.IsNotExist(err) {
+					t.Fatalf("output after invalid evidence: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := sourcepool.ReadReport(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.Verdict != sourcepool.VerdictPass || !slices.Equal(report.ReferenceSet, tc.wantRefs) ||
+				len(report.KISDeviations) != tc.wantDeviations || !slices.Equal(opened, tc.wantOpened) {
+				t.Fatalf("verdict=%s, reference set=%v, KIS deviations=%v, opened=%v", report.Verdict, report.ReferenceSet, report.KISDeviations, opened)
+			}
+			if tc.wantDeviations > 0 && report.KISDeviations[0].TimeUTC != from.Add(3*time.Minute).UTC().Format(time.RFC3339) {
+				t.Fatalf("wrong KIS deviation: %v", report.KISDeviations)
+			}
+			admission, err := sourcepool.NewGate([]sourcepool.GateEntry{{Source: tc.candidate, Pool: pool, State: sourcepool.GatePassed, Report: out}},
+				[]sourcepool.Source{fixture(tc.candidate, nil)}, nil)
+			if err != nil || !admission.Admitted(fixture(tc.candidate, nil), pool) {
+				t.Fatalf("report cannot back admission: %v", err)
+			}
+		})
 	}
 }

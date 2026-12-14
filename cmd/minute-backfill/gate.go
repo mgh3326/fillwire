@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,18 +29,16 @@ import (
 const gateUsage = `Usage:
   minute-backfill gate --source KIWOOM|KB|NH|TOSS|ALPACA --pool POOL --symbols LIST --calendar FILE --out FILE [options]
 
-Gate reads the same closed minutes of the live session from KIS (live host)
-and one candidate source, runs the sourcepool equivalence check and writes
-the report JSON --out points to. ALPACA (SIP minutes, 15 minutes delayed)
-takes its key from ALPACA_PAPER_API_KEY and ALPACA_PAPER_API_SECRET. The report backs a "passed" source_pool.gate
+Gate compares the candidate's closed minutes with live KIS and any live
+references passed in --gate-file, then writes the report JSON to --out. The report backs a "passed" source_pool.gate
 entry (chart-api -equity-gate). The verdict is printed on one line; the exit
 code is 0 whenever the report was written, pass or fail.
 `
 
 type gateOptions struct {
-	source, pool, symbols, out, calendarPath   string
-	venue, kbClass, nhTimeField, nhUSTimeField string
-	nhLive                                     bool
+	source, pool, symbols, out, calendarPath, gatePath string
+	venue, kbClass, nhTimeField, nhUSTimeField         string
+	nhLive                                             bool
 }
 
 func parseGate(args []string, output io.Writer) (gateOptions, error) {
@@ -54,6 +53,7 @@ func parseGate(args []string, output io.Writer) (gateOptions, error) {
 	fs.StringVar(&o.pool, "pool", "", "source pool: krx_regular, nxt, us_regular or us_day")
 	fs.StringVar(&o.symbols, "symbols", "", "comma-separated symbols")
 	fs.StringVar(&o.out, "out", "", "report JSON output path")
+	fs.StringVar(&o.gatePath, "gate-file", "", "chart-api JSON gate entries for selecting live references")
 	fs.StringVar(&o.calendarPath, "calendar", "", "exchange calendar JSON")
 	fs.StringVar(&o.venue, "venue", "", "us pools only: every symbol's venue (NASD, NYSE, AMEX, or a day-market code)")
 	fs.StringVar(&o.kbClass, "kb-class", "kospi", "KB symbols' market class (kospi or kosdaq)")
@@ -194,9 +194,10 @@ func gateCandidate(o gateOptions, calendar *marketminute.Calendar, now func() ti
 // the KIS read (never issued) and the candidate's managed or self-issued
 // token.
 type gateHooks struct {
-	openToken func(name string) (charttokens.Source, error)
-	reference func(token charttokens.Source, calendar *marketminute.Calendar, now func() time.Time, getenv func(string) string) (sourcepool.Source, error)
-	candidate func(token charttokens.Source) (sourcepool.Source, error)
+	openToken       func(name string) (charttokens.Source, error)
+	reference       func(token charttokens.Source, calendar *marketminute.Calendar, now func() time.Time, getenv func(string) string) (sourcepool.Source, error)
+	candidate       func(token charttokens.Source) (sourcepool.Source, error)
+	passedReference func(sourcepool.Source) sourcepool.Source
 }
 
 // gateKIS is the reference: kissource for US items, the dated-page KR read
@@ -224,6 +225,71 @@ func gateReference(token charttokens.Source, calendar *marketminute.Calendar, no
 	return gateKIS{Source: &kissource.Source{Reader: minutes, Calendar: calendar, Clock: now}, minutes: minutes}, nil
 }
 
+// gateEntries takes the same JSON array as chart-api -equity-gate. The
+// candidate cannot vote on its own run, even when it previously passed.
+func gateEntries(path, candidate string, pool sourcepool.Pool) ([]sourcepool.GateEntry, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read --gate-file: %w", err)
+	}
+	var entries []sourcepool.GateEntry
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return nil, errors.New("--gate-file needs a JSON array of sourcepool gate entries")
+	}
+	var passed []sourcepool.GateEntry
+	seen := make(map[string]bool)
+	for _, entry := range entries {
+		if entry.Pool != pool || entry.State != sourcepool.GatePassed || entry.Source == candidate {
+			continue
+		}
+		if seen[entry.Source] {
+			return nil, fmt.Errorf("--gate-file has duplicate passed entries for %s %s", entry.Source, pool)
+		}
+		seen[entry.Source] = true
+		passed = append(passed, entry)
+	}
+	return passed, nil
+}
+
+func gatePassedReference(entry sourcepool.GateEntry, o gateOptions, calendar *marketminute.Calendar, hooks gateHooks, openToken func(string) (charttokens.Source, error), now func() time.Time, getenv func(string) string) (sourcepool.Source, error) {
+	report, err := sourcepool.ReadReport(entry.Report)
+	if err != nil {
+		return nil, err
+	}
+	verify := func(source sourcepool.Source) error {
+		_, err := sourcepool.NewGate([]sourcepool.GateEntry{entry}, []sourcepool.Source{source}, func(string) (sourcepool.Report, error) {
+			return report, nil
+		})
+		return err
+	}
+	// NH is the only adapter with a mock mode. A valid mock admission
+	// never supplies evidence for live minutes.
+	if entry.Source == sourcepool.SourceNH && report.Host == sourcepool.HostMock {
+		return nil, verify(&nhchart.Source{Enabled: true})
+	}
+	o.source = entry.Source
+	o.nhLive = true
+	_, build, err := gateCandidate(o, calendar, now, getenv)
+	if err != nil {
+		return nil, err
+	}
+	token, err := openToken(entry.Source)
+	if err != nil {
+		return nil, err
+	}
+	source := build(token)
+	if err := verify(source); err != nil {
+		return nil, err
+	}
+	if hooks.passedReference != nil {
+		source = hooks.passedReference(source)
+	}
+	return source, nil
+}
+
 // gateRun validates everything that needs no network first — pool, venue,
 // the candidate's declared pools, the live session window — and only then
 // opens tokens and reads. It writes the report and prints the verdict.
@@ -247,10 +313,17 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 	if err != nil {
 		return err
 	}
+	entries, err := gateEntries(o.gatePath, o.source, pool)
+	if err != nil {
+		return err
+	}
+	usesKB := o.source == sourcepool.SourceKB || slices.ContainsFunc(entries, func(entry sourcepool.GateEntry) bool {
+		return entry.Source == sourcepool.SourceKB
+	})
 	var items []sourcepool.Item
 	for _, symbol := range list(o.symbols) {
 		item := sourcepool.Item{Pool: pool, Symbol: symbol, Venue: venue, From: from, To: to}
-		if o.source == sourcepool.SourceKB {
+		if usesKB {
 			item.Class = o.kbClass
 		}
 		if err := item.Validate(); err != nil {
@@ -258,7 +331,7 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 		}
 		items = append(items, item)
 	}
-	if o.source == sourcepool.SourceKB {
+	if usesKB {
 		if err := kbchart.ValidateHeaders(getenv("KB_CHART_IP_ADDR"), getenv("KB_CHART_MAC_ADDR")); err != nil {
 			return err
 		}
@@ -308,11 +381,21 @@ func gateRun(ctx context.Context, o gateOptions, calendar *marketminute.Calendar
 	if err != nil {
 		return err
 	}
-	limiter, err := sourcepool.NewLimiter([]sourcepool.Source{ref, cand}, ratebudget.Config{ResearchShare: 1})
+	references := []sourcepool.Source{ref}
+	for _, entry := range entries {
+		source, err := gatePassedReference(entry, o, calendar, hooks, openToken, now, getenv)
+		if err != nil {
+			return fmt.Errorf("--gate-file reference %s %s: %w", entry.Source, pool, err)
+		}
+		if source != nil {
+			references = append(references, source)
+		}
+	}
+	limiter, err := sourcepool.NewLimiter(append(slices.Clone(references), cand), ratebudget.Config{ResearchShare: 1})
 	if err != nil {
 		return err
 	}
-	report, err := (&sourcepool.Equivalence{Reference: ref, Candidate: cand, Limiter: limiter}).Run(ctx, pool, items)
+	report, err := (&sourcepool.Equivalence{References: references, Candidate: cand, Limiter: limiter, Calendar: calendar}).Run(ctx, pool, items)
 	if err != nil {
 		return err
 	}

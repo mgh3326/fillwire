@@ -28,7 +28,7 @@ const usage = `Usage:
   minute-backfill gate --calendar FILE --source KIWOOM|KB|NH|TOSS --pool POOL --symbols LIST --out FILE [options]
 
 Run store writes against the desktop research schema. Probe reports JSON Lines.
-Gate writes a sourcepool equivalence report against KIS during the live session.
+Gate writes a sourcepool equivalence report during the live session.
 `
 
 type options struct {
