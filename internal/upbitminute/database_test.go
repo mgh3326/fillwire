@@ -204,4 +204,20 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	if err := writer.QueryRowContext(ctx, "SELECT count(*) FROM public.crypto_candles_1m").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("stored candle count %d, error %v", count, err)
 	}
+
+	// One flush with several candles and spans, one candle already stored.
+	second, third := bar, bar
+	second.Time, third.Time = at.Add(time.Minute), at.Add(2*time.Minute)
+	if _, err := sink(ctx, "KRW-BTC", []Bar{bar, second, third}, []minuteWindow{
+		{second.Time, third.Time}, {third.Time, third.Time.Add(time.Minute)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.QueryRowContext(ctx, `SELECT count(*) FROM public.crypto_candles_1m
+		WHERE base_volume::text = $1`, bar.BaseVolume).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("stored candle count after a multi-row flush %d, error %v", count, err)
+	}
+	if err := writer.QueryRowContext(ctx, "SELECT count(*) FROM public.upbit_minute_collection_coverage").Scan(&count); err != nil || count != 3 {
+		t.Fatalf("stored coverage rows after a multi-row flush %d, error %v", count, err)
+	}
 }

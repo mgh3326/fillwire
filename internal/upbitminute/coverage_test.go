@@ -190,7 +190,9 @@ func TestRunRecordsNoCoverageForFailedREST(t *testing.T) {
 
 // fakePostgres keeps the one PostgreSQL behaviour the coverage write depends on:
 // a failed statement aborts the transaction until a rollback to the savepoint.
+// Each statement costs latency, as a network round trip does.
 type fakePostgres struct {
+	latency           time.Duration
 	denied            bool
 	code              string
 	inTx, aborted     bool
@@ -221,7 +223,20 @@ func (f *fakePostgres) Rollback() error {
 	return nil
 }
 
-func (f *fakePostgres) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (f *fakePostgres) roundTrip(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(f.latency):
+		return nil
+	}
+}
+
+func (f *fakePostgres) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if err := f.roundTrip(ctx); err != nil {
+		return nil, err
+	}
+	coverage := strings.Contains(query, "INSERT INTO public.upbit_minute_collection_coverage")
 	switch {
 	case query == "ROLLBACK TO SAVEPOINT coverage":
 		f.staged, f.aborted = f.staged[:f.savepoint], false
@@ -229,20 +244,29 @@ func (f *fakePostgres) ExecContext(_ context.Context, query string, _ []driver.N
 		return nil, &pgconn.PgError{Code: "25P02"}
 	case query == "SAVEPOINT coverage":
 		f.savepoint = len(f.staged)
-	case query == insertCoverageSQL && f.denied:
+	case coverage && f.denied:
 		f.aborted = true
 		return nil, &pgconn.PgError{Code: f.code}
-	case query == insertCoverageSQL:
-		f.staged = append(f.staged, "coverage")
-	case query == insertCandleSQL:
-		f.staged = append(f.staged, "candle")
+	case coverage:
+		// One row for each server timestamp in the statement.
+		for range strings.Count(query, "clock_timestamp()") {
+			f.staged = append(f.staged, "coverage")
+		}
+	case strings.Contains(query, "INSERT INTO public.crypto_candles_1m"):
+		// One row for each is_closed literal in the statement.
+		for range strings.Count(query, "TRUE") {
+			f.staged = append(f.staged, "candle")
+		}
 	default:
 		return nil, errors.New("unexpected statement")
 	}
 	return driver.ResultNoRows, nil
 }
 
-func (f *fakePostgres) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+func (f *fakePostgres) QueryContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	if err := f.roundTrip(ctx); err != nil {
+		return nil, err
+	}
 	return &oneID{}, nil
 }
 
@@ -292,5 +316,29 @@ func TestCoveragePermissionErrorKeepsCandles(t *testing.T) {
 				t.Fatalf("expected %d warnings: %s", warnings, &log)
 			}
 		})
+	}
+}
+
+// A recovery page can hold a traded candle for each of its minutes. The write
+// must not cost a round trip per candle, or a slow link never meets its deadline.
+func TestFullRecoveryPageCommitsOnSlowLink(t *testing.T) {
+	bars := make([]Bar, pageSize)
+	for i := range bars {
+		bars[i] = Bar{Market: "KRW-BTC", Time: at(i)}
+	}
+	fake := &fakePostgres{latency: 60 * time.Millisecond}
+	db := sql.OpenDB(fake)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	write := postgresSink(db, slog.New(slog.DiscardHandler))
+	written, err := write(t.Context(), "KRW-BTC", bars, []minuteWindow{{at(0), at(pageSize)}})
+	candles := 0
+	for _, row := range fake.committed {
+		if row == "candle" {
+			candles++
+		}
+	}
+	if err != nil || written != pageSize || candles != pageSize || len(fake.committed) != pageSize+1 {
+		t.Fatalf("written %d, error %v, committed %d candles of %d rows", written, err, candles, len(fake.committed))
 	}
 }
