@@ -1218,7 +1218,7 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 
 - KIS는 `KIS_APP_KEY`, `KIS_APP_SECRET`과 발급된 토큰을 사용합니다. 장시간 실행은 `BACKFILL_TOKEN_REDIS_URL`에 읽기 전용 캐시 연결을 설정하세요. KIS의 기본 키는 `kis:access_token`입니다. KIS와 Toss 토큰은 여기서 발급하지 않습니다. 다른 브로커의 토큰 선택은 아래 [토큰](#연구-db-적재-토큰)을 보세요.
 - 기본 probe는 1·3·6·11개월 전 거래일을 사용하며 `--days`로 날짜를 지정할 수 있습니다. `oldest_date_returned`와 `segments`를 함께 보세요. 예를 들어 KRX 장후는 `KRX_AFTER` 행 수를 확인합니다. 응답에 이전 거래일만 있으면 요청일 내 행 수는 0입니다.
-- KIS 외에는 거래소별 probe 근거를 확인한 뒤 `--verified KIWOOM:KRX:2026-01-02=<근거-ID>` 형식으로 추가합니다. 날짜에는 근거에서 확인한 가장 오래된 **요청일**을 넣으세요. Kiwoom과 KB는 KRX 전용이고, NH는 KRX/NXT를 각각 검증합니다. NH는 기존 모의 호스트와 `--nh-minute-time-field`를 사용합니다. KB는 한 실행에서 `--kb-class kospi|kosdaq` 한 종류를 사용하며 필요한 헤더 값은 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`로 지정합니다.
+- KIS 외에는 거래소별 probe 근거를 확인한 뒤 `--verified KIWOOM:KRX:2026-01-02=<근거-ID>` 형식으로 추가합니다. 날짜에는 근거에서 확인한 가장 오래된 **요청일**을 넣으세요. Kiwoom과 KB는 KRX 전용이고, NH는 KRX/NXT를 각각 검증합니다. NH 적재는 기존 모의 호스트와 모의 호스트에서 확인한 probe 근거를 사용합니다. KB는 한 실행에서 `--kb-class kospi|kosdaq` 한 종류를 사용하며 필요한 헤더 값은 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR`로 지정합니다.
 - 미국 적재는 검증한 `--verified TOSS:COMBINED:YYYY-MM-DD=<근거-ID>`와 함께 `--market us --venues COMBINED`를 사용합니다. 통합 피드의 미국 장전·정규·장후를 저장합니다. 현재 미국 비교 소스는 하나입니다. Toss는 한국 거래소별 적재 대상에서 제외됩니다.
 - 기본 요청 상한은 KIS 4회/s, Kiwoom·NH·KB 각 1회/s, Toss 2회/s입니다. `--kis-rate`처럼 브로커별 플래그로 조정하며, 토큰 공유 키에는 한 프로세스만 실행하세요. XKRX 거래일 08:00–20:00 KST에는 KIS를 거부합니다. 이 시간대 실행을 명시적으로 선택하려면 `--allow-daytime`을 사용하세요. 계획치인 종목·거래일당 약 12회라면 100종목 × 1년(약 245거래일)은 약 29.4만 회, 4회/s로 약 20시간의 요청 시간이 필요합니다. 거래일 중단과 요청 지연은 경과 시간을 늘리고, 검증된 다른 소스의 병행 처리는 KIS 부하를 줄입니다.
 - 적재 전에 KR 후보 소스는 [교차 검증](#연구-db-적재-교차-검증)을 통과해야 합니다.
@@ -1236,9 +1236,9 @@ KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com
 # gate KIWOOM krx_regular verdict=passed overlap=... coverage=... offset_hint=none
 ```
 
-- 지원 조합: KIWOOM·KB는 `krx_regular`, NH는 `krx_regular`·`nxt`, TOSS는 `us_regular`입니다. `us_day` 후보 소스는 아직 없습니다.
+- 지원 조합: KIWOOM·KB는 `krx_regular`, NH는 `krx_regular`·`nxt`·`us_regular`(실서버 전용), TOSS는 `us_regular`입니다. `us_day` 후보 소스는 아직 없습니다.
 - KIS 토큰은 `BACKFILL_TOKEN_REDIS_URL`의 `kis:access_token`을 읽기만 합니다(발급하지 않음). `KIS_APP_KEY`·`KIS_APP_SECRET`이 필요합니다. 후보 토큰은 `charttokens.Open`과 같게 관리 캐시, `<SOURCE>_ACCESS_TOKEN`, 그다음 hk 8896 예외의 자체 발급 순으로 찾습니다.
-- KB는 `--kb-class`, NH는 `--nh-minute-time-field`가 필요합니다. 미국 풀은 모든 종목의 거래소를 `--venue NASD|NYSE|AMEX`로 지정합니다(거래소별로 나눠 실행하세요).
+- KB는 `--kb-class`, NH 실서버에는 `--nh-live --nh-minute-time-field`가 필요합니다. 미국 풀은 모든 종목의 거래소를 `--venue NASD|NYSE|AMEX`로 지정합니다(거래소별로 나눠 실행하세요).
 - 통과 보고서는 `[source_pool.gate]`/`chart-api -equity-gate`의 `state="passed"` 항목에 `report=` 경로로 연결합니다.
 
 ### 연구 DB 적재 교차 검증
@@ -1289,12 +1289,37 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 | 소스 | 앱 키 환경 변수 | 발급 | 차트 조회 | 새 발급이 기존 토큰을 무효화하는가 |
 |---|---|---|---|---|
 | `KIWOOM` | `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` (실계좌) | `api.kiwoom.com` `/oauth2/token` (au10001) | `api.kiwoom.com` `ka10080` | [unverified] |
-| `NH` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` | `api.nhplug.com:8443` `/oauth2/token` (NH 는 발급을 실서버에서만 제공) | `moapi.nhplug.com:8443` (모의) | [unverified] |
+| `NH` | `NHPLUG_APP_KEY`, `NHPLUG_APP_SECRET` | `api.nhplug.com:8443` `/oauth2/token` (NH 는 발급을 실서버에서만 제공) | `moapi.nhplug.com:8443` (기본 모의), `api.nhplug.com:8443` (실서버) | [unverified] |
 | `KB` | `KB_APP_KEY`, `KB_APP_SECRET` | `developer.kbsec.com:32484` `/oauth2/token` | 같은 호스트 `IVS11560` | [unverified] |
 
 `KIWOOM_APP_KEY` 에는 **실계좌** 앱 키가 들어 있어야 합니다. auto_trader 앱 설정은 같은 키를 `KIWOOM_LIVE_APP_KEY` 로 읽으므로, 그 이름만 있는 env 파일이면 `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET` 을 따로 넣어야 합니다.
 
 무효화 여부를 확인하지 못했으므로, 같은 앱 키를 쓰는 다른 프로세스가 있으면 그쪽 토큰을 공유하세요. auto_trader 의 키움 실계좌 읽기 전용 클라이언트는 `kiwoom:live-ro:oauth:<앱 키 지문>:access_token` 에 토큰을 캐시합니다. 그 클라이언트를 켠 호스트에서는 `KIWOOM_TOKEN_CACHE_KEY` 에 그 키를 지정하세요(`redis-cli --scan --pattern 'kiwoom:live-ro:oauth:*:access_token'` 은 키 이름만 출력합니다). NH 는 `fillwire serve` 의 모의 체결 웹소켓도 자기 프로세스에서 토큰을 발급합니다. KB 개발 가이드에는 만료 응답 코드가 없어 HTTP 401 만 처리합니다 [unverified].
+
+### NH 실서버 분봉 조회
+
+`minute-backfill probe`, `minute-backfill gate`, `chart-api serve`에
+`--nh-live`를 지정하면 `https://api.nhplug.com:8443`의 조회 전용
+period 경로를 사용합니다. 연구 DB에 적재하는 `minute-backfill run`에는 기존 모의 호스트 설정을 사용합니다. 기본 호스트는 `https://moapi.nhplug.com:8443`입니다.
+NH는 토큰 재발급 시 보안 경보가 발생할 수 있다고 안내합니다.
+`NH_TOKEN_CACHE_KEY`와 `BACKFILL_TOKEN_REDIS_URL`로 공유 토큰을 재사용하거나
+`NH_ACCESS_TOKEN`으로 기존 토큰을 사용하세요. 직접 발급한 토큰도 메모리에서
+재사용하며, 조회 중 HTTP 401이 오면 한 번만 재시도합니다.
+
+첫 실서버 probe에서는 NH API 콘솔이나 기존 응답의 `Output_1`을 확인해
+인접한 분봉에서 1분씩 바뀌는 현지 시각 필드를 찾습니다. 해당 필드를 지정해
+거래일의 세션별 봉 수와 `status=ok`를 확인합니다.
+
+```sh
+minute-backfill probe --calendar "$CALENDAR" --sources NH --nh-live \
+  --venues KRX,NXT --days "$PROBE_DAY" --nh-minute-time-field "$NH_KR_TIME_FIELD"
+minute-backfill probe --calendar "$CALENDAR" --sources NH --nh-live \
+  --market us --symbols AAPL --days "$PROBE_DAY" --nh-minute-time-field "$NH_US_TIME_FIELD"
+```
+
+gate에도 같은 호스트와 필드를 지정합니다. chart-api에서 두 시장을 함께
+사용할 때는 통과한 gate 보고서와 함께 KR에 `--nh-minute-time-field`, 미국에
+`--nh-us-minute-time-field`를 지정합니다.
 
 ### probe 근거 (`--verified`)
 

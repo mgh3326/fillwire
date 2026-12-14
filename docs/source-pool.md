@@ -47,7 +47,7 @@ never reaches the transport.
 | KIS (reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular`, `nxt` (nxt: `stk_cd` `<symbol>_NX`) | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
 | KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular` | `POST /api/v1/ivs11560` (통합차트 IVS11560) | taken as start, **unverified** | 1/s (no published rate) |
-| NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (**mock**) | `krx_regular`, `nxt` | `POST /krstock/quote/v1/period`, `gubun=5` | taken as start, **unverified** | 1/s |
+| NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (default mock), `https://api.nhplug.com:8443` (opt-in live) | `krx_regular`, `nxt`, `us_regular` (live only) | `POST /krstock/quote/v1/period` (`gubun=5`), `POST /gbstock/quote/v1/period` (`gubun=2`, live only) | taken as start, **unverified** | 1/s |
 | Toss | `tosschart` | `https://openapi.tossinvest.com` | `us_regular` | `GET /api/v1/candles?interval=1m` | bar end (evidenced), moved to start | 2/s |
 
 All non-KIS adapters are off until their `Enabled` field is set, and that
@@ -129,18 +129,42 @@ than guessing. The KB credentials are `KB_APP_KEY` and `KB_APP_SECRET`, read
 by the token issuer, not by this package. No account, balance or order TR is
 named in the package, and a test enforces it.
 
-### NH: mock host only, unverified
+### NH: opt-in live period reads, unverified
 
-The only NH host this repository may read is the mock data host, and mock
-data is not real data. `nhchart` pins `moapi.nhplug.com:8443`, reports
-`HostMock`, and has no live host constant. auto_trader's capability matrix
-(`docs/research/7260-broker-data-capability-matrix.md`) lists the minute form
-of the period route (`gubun=5`) as documented for the live host only, so
-whether the mock host serves minutes at all is part of what a gate run has to
-show. The minute row's time field is not documented anywhere this work read:
-the adapter refuses every minute read until `MinuteTimeField` names the field
-an operator saw in a mock answer. Until a gate run passes and the operator
-records it, NH serves no pool.
+`minute-backfill probe`, `minute-backfill gate` and `chart-api serve` take
+`--nh-live` to select `https://api.nhplug.com:8443` and report `HostLive`.
+The default is `https://moapi.nhplug.com:8443` (`HostMock`). Research DB
+backfill via `minute-backfill run` retains its existing mock routing and
+requires evidence from that same host. The live
+allowlist contains only the two POST period paths above, and redirects are
+disabled. The NH OpenAPI specification (261015) documents US regular minutes
+using `market_cls=1`. The broker's US day market has no documented scope on
+this route. Each live pool needs a passing gate report and a matching entry.
+
+Reuse the token via `NH_TOKEN_CACHE_KEY` and `BACKFILL_TOKEN_REDIS_URL`, or
+provide an existing token via `NH_ACCESS_TOKEN`. NH warns that issuing a
+replacement via `POST /oauth2/token` can trigger a vendor security alert.
+When using the existing app-key issuer, the process caches the token and
+paces reissuance. A data HTTP 401 permits one retry per read. A shared-cache
+reader leaves issuance to the cache owner.
+
+For the first probe, inspect a known trading day's minute sample from the
+NH API console or existing response capture. In `Output_1`, identify the
+field whose local clock advances by one minute across adjacent rows. The
+probe needs that field to parse bars and prints coverage summaries. Confirm
+the field against a known session with these commands:
+
+```sh
+minute-backfill probe --calendar "$CALENDAR" --sources NH --nh-live \
+  --venues KRX,NXT --days "$PROBE_DAY" --nh-minute-time-field "$NH_KR_TIME_FIELD"
+minute-backfill probe --calendar "$CALENDAR" --sources NH --nh-live \
+  --market us --symbols AAPL --days "$PROBE_DAY" --nh-minute-time-field "$NH_US_TIME_FIELD"
+```
+
+Check for `status=ok` and the expected session segments and row counts.
+Use the observed field and `--nh-live` for the gate run. In a chart-api
+process that uses both markets, set `--nh-minute-time-field` for KR and
+`--nh-us-minute-time-field` for US alongside `--nh-live` and the gate file.
 
 ### KIS: the live reference, and what its trailing page proves
 
@@ -226,7 +250,7 @@ any token read or request, a pool the candidate does not declare
 (KB on `nxt`, TOSS on `krx_regular`), a non-trading day, a session that has
 not opened yet, and a US pool without `--venue NASD|NYSE|AMEX` (the venue
 applies to every symbol, so run one exchange at a time). KB takes
-`--kb-class`; NH takes `--nh-minute-time-field`. The KIS reference is always
+`--kb-class`; NH takes `--nh-live --nh-minute-time-field` for a live gate run. The KIS reference is always
 the live host: the token is the shared `kis:access_token` read through
 `charttokens`/`BACKFILL_TOKEN_REDIS_URL`, never issued, and KR items page
 through the same dated TR the backfill uses (the trailing page alone is only
@@ -313,7 +337,7 @@ requires them to agree to the tick.
 
 - Run a gate overlap per source and pool on real data and store the reports;
   until then only KIS serves.
-- NH: confirm the mock host answers `gubun=5` and set `MinuteTimeField`.
+- NH: confirm the live minute response time field separately for KR and US.
 - KB: confirm the rate limit, the `tm` edge and the row count of one minute
   request; supply `Class` per symbol.
 - Kiwoom NXT is declared and requested as `<symbol>_NX` (see the Kiwoom NXT

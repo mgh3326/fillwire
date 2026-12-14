@@ -30,6 +30,27 @@ var brokerScopes = map[string][]minutebackfill.Scope{
 	"KIS": {krx, nxt}, "KIWOOM": {krx}, "NH": {krx, nxt}, "KB": {krx}, "TOSS": {usCombined}, "UPBIT": {upbit},
 }
 
+// scopesFor is the broker scope table plus the live-only NH US route. The
+// US scope is available only to probe because run does not register --nh-live.
+func scopesFor(name string, o options) []minutebackfill.Scope {
+	scopes := brokerScopes[name]
+	if name != "NH" || !o.nhLive {
+		return scopes
+	}
+	out := append([]minutebackfill.Scope{}, scopes...)
+	return append(out, usCombined)
+}
+
+// nhUSField lets a single-market probe use --nh-minute-time-field for
+// the US route, while chart-api can use --nh-us-minute-time-field when it
+// reads KR and US in one process.
+func nhUSField(o options) string {
+	if o.nhUSTimeField != "" {
+		return o.nhUSTimeField
+	}
+	return o.nhTimeField
+}
+
 // upbitTransport is nil outside tests.
 var upbitTransport http.RoundTripper
 
@@ -52,7 +73,7 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 		scope := minutebackfill.Scope{Market: o.market, Venue: bits[1]}
 		id := minutebackfill.SourceVenue{Source: strings.ToUpper(bits[0]), Scope: scope}
 		if _, err := time.Parse(time.DateOnly, bits[2]); err != nil || id.Source == "KIS" ||
-			!slices.Contains(brokerScopes[id.Source], scope) || !slices.Contains(venues, scope.Venue) {
+			!slices.Contains(scopesFor(id.Source, o), scope) || !slices.Contains(venues, scope.Venue) {
 			return nil, nil, errors.New("--verified uses an unsupported source, venue or date")
 		}
 		if _, duplicate := evidence[id]; duplicate {
@@ -70,7 +91,7 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 		names = []string{"UPBIT"}
 	default:
 		for _, name := range brokerOrder {
-			for _, scope := range brokerScopes[name] {
+			for _, scope := range scopesFor(name, o) {
 				id := minutebackfill.SourceVenue{Source: name, Scope: scope}
 				if scope.Market == o.market && slices.Contains(venues, scope.Venue) &&
 					(name == "KIS" || evidence[id].Evidence != "") {
@@ -84,7 +105,7 @@ func selected(command string, o options) ([]string, map[minutebackfill.SourceVen
 		return nil, nil, errors.New("no verified broker for the requested market; run probe first")
 	}
 	for _, name := range names {
-		if !slices.ContainsFunc(brokerScopes[name], func(scope minutebackfill.Scope) bool {
+		if !slices.ContainsFunc(scopesFor(name, o), func(scope minutebackfill.Scope) bool {
 			return scope.Market == o.market && slices.Contains(venues, scope.Venue)
 		}) {
 			return nil, nil, fmt.Errorf("%s does not support any requested venue", name)
@@ -135,8 +156,16 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 			continue
 		}
 		scopeEvidence := make(map[minutebackfill.Scope]minutebackfill.Verification)
-		for _, scope := range brokerScopes[name] {
+		for _, scope := range scopesFor(name, o) {
 			scopeEvidence[scope] = evidence[minutebackfill.SourceVenue{Source: name, Scope: scope}]
+		}
+		if name == "NH" {
+			if o.market == "kr" && o.nhTimeField == "" {
+				return nil, errors.New("NH KR requires --nh-minute-time-field from an observed minute response")
+			}
+			if o.market == "us" && o.nhLive && nhUSField(o) == "" {
+				return nil, errors.New("NH US requires --nh-minute-time-field or --nh-us-minute-time-field from an observed minute response")
+			}
 		}
 		token, err := charttokens.Open(name, redis, now, os.Getenv)
 		if err != nil {
@@ -154,10 +183,8 @@ func openSources(o options, names []string, evidence map[minutebackfill.SourceVe
 			source = minutebackfill.Adapter(&kiwoomchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, MaxPages: 10},
 				rate, kiwoomchart.APIMinute, "UNADJUSTED", "", scopeEvidence)
 		case "NH":
-			if o.nhTimeField == "" {
-				return nil, errors.New("NH requires --nh-minute-time-field from an observed minute response")
-			}
-			source = minutebackfill.Adapter(&nhchart.Source{Enabled: true, Tokens: token, Calendar: calendar, Clock: now, MinuteTimeField: o.nhTimeField, Count: 1000},
+			source = minutebackfill.Adapter(&nhchart.Source{Enabled: true, Live: o.nhLive, Tokens: token, Calendar: calendar, Clock: now,
+				MinuteTimeField: o.nhTimeField, USMinuteTimeField: nhUSField(o), Count: 1000},
 				rate, "NH_PERIOD_1M", "AS_RETURNED_UNSPECIFIED", "", scopeEvidence)
 		case "KB":
 			if o.kbClass != "kospi" && o.kbClass != "kosdaq" {

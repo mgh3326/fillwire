@@ -28,12 +28,14 @@ const (
 )
 
 const (
-	kiwoomTokenURL = "POST https://api.kiwoom.com/oauth2/token"
-	kiwoomChartURL = "POST https://api.kiwoom.com/api/dostk/chart"
-	kbTokenURL     = "POST https://developer.kbsec.com:32484/oauth2/token"
-	kbChartURL     = "POST https://developer.kbsec.com:32484/api/v1/ivs11560"
-	nhTokenURL     = "POST https://api.nhplug.com:8443/oauth2/token"
-	nhChartURL     = "POST " + nhchart.MockURL + nhchart.PeriodPath
+	kiwoomTokenURL   = "POST https://api.kiwoom.com/oauth2/token"
+	kiwoomChartURL   = "POST https://api.kiwoom.com/api/dostk/chart"
+	kbTokenURL       = "POST https://developer.kbsec.com:32484/oauth2/token"
+	kbChartURL       = "POST https://developer.kbsec.com:32484/api/v1/ivs11560"
+	nhTokenURL       = "POST https://api.nhplug.com:8443/oauth2/token"
+	nhChartURL       = "POST " + nhchart.MockURL + nhchart.PeriodPath
+	nhLiveKRChartURL = "POST " + nhchart.LiveURL + nhchart.KRPeriodPath
+	nhLiveUSChartURL = "POST " + nhchart.LiveURL + nhchart.USPeriodPath
 )
 
 type sent struct{ target, auth, contentType, body string }
@@ -274,4 +276,101 @@ func TestFailedIssuancePrintsNoCredential(t *testing.T) {
 		t.Errorf("sent %d requests, want one issuance per broker: %+v", len(b.sent), b.sent)
 	}
 
+}
+
+func probeArgs(t *testing.T, extra ...string) (string, string, error) {
+	t.Helper()
+	calendar := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(calendar, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	started, base := time.Now(), time.Date(2026, 12, 13, 12, 0, 0, 0, kst.Zone)
+	now := func() time.Time { return base.Add(time.Since(started)) }
+	var stdout, stderr bytes.Buffer
+	err := run(t.Context(), append([]string{"probe", "--calendar", calendar}, extra...), &stdout, &stderr, now)
+	return stdout.String(), stderr.String(), err
+}
+
+func TestLiveNHProbeUsesThePinnedLiveKRRoute(t *testing.T) {
+	selfIssueEnv(t)
+	b := fakeBrokers(t, func(target string, n int, body string) reply {
+		switch target {
+		case nhTokenURL:
+			return reply{body: fmt.Sprintf(`{"access_token":"%s-nh-%d","expires_in":"86400"}`, sentinelToken, n)}
+		case nhLiveKRChartURL:
+			var request struct {
+				Input map[string]string `json:"Input_0"`
+			}
+			if err := json.Unmarshal([]byte(body), &request); err != nil {
+				t.Error(err)
+			}
+			if request.Input["view_main_yn"] != "Y" || request.Input["gubun"] != "5" {
+				t.Errorf("live KR input %v", request.Input)
+			}
+			d := request.Input["edate"]
+			row := `{"bsop_date":"%s","hhmmss":"%s00","stck_oprc":"70000","stck_hgpr":"70100","stck_lwpr":"69900","stck_prpr":"70050","vol":"10"}`
+			return reply{body: `{"rsp_cd":"00000","Output_1":[` + fmt.Sprintf(row, d, "0900") + "," + fmt.Sprintf(row, d, "0901") + "]}"}
+		}
+		return reply{status: http.StatusNotFound}
+	})
+	stdout, stderr, err := probeArgs(t, "--venues", "KRX", "--sources", "NH", "--days", "2026-11-30",
+		"--nh-live", "--nh-minute-time-field", "hhmmss", "--nh-rate", "1000")
+	if err != nil {
+		t.Fatalf("probe: %v\n%s%s", err, stdout, stderr)
+	}
+	assertNoSecret(t, "live NH probe", stdout, stderr)
+	if b.count(nhLiveKRChartURL) != 1 || b.count(nhChartURL) != 0 || b.count(nhTokenURL) != 1 {
+		t.Fatalf("live KR=%d mock=%d token=%d", b.count(nhLiveKRChartURL), b.count(nhChartURL), b.count(nhTokenURL))
+	}
+	if !strings.Contains(stdout, `"status":"ok"`) {
+		t.Fatalf("probe output %s", stdout)
+	}
+}
+
+func TestLiveNHProbeUsesThePinnedLiveUSRoute(t *testing.T) {
+	selfIssueEnv(t)
+	b := fakeBrokers(t, func(target string, n int, body string) reply {
+		switch target {
+		case nhTokenURL:
+			return reply{body: fmt.Sprintf(`{"access_token":"%s-nh-%d","expires_in":"86400"}`, sentinelToken, n)}
+		case nhLiveUSChartURL:
+			var request struct {
+				Input map[string]string `json:"Input_0"`
+			}
+			if err := json.Unmarshal([]byte(body), &request); err != nil {
+				t.Error(err)
+			}
+			if request.Input["gubun"] != "2" || request.Input["xtick"] != "0001" || request.Input["market_cls"] != "1" {
+				t.Errorf("live US input %v", request.Input)
+			}
+			d := request.Input["end_dt"]
+			row := `{"trade_date":"%s","trade_time":"%s00","open_prc":"100","high":"101","low":"99","close_prc":"100.5","movolume":"10"}`
+			return reply{body: `{"rsp_cd":"00000","Output_1":[` + fmt.Sprintf(row, d, "093000") + "," + fmt.Sprintf(row, d, "093100") + "]}"}
+		}
+		return reply{status: http.StatusNotFound}
+	})
+	stdout, stderr, err := probeArgs(t, "--market", "us", "--sources", "NH", "--days", "2026-11-30",
+		"--nh-live", "--nh-minute-time-field", "trade_time", "--nh-rate", "1000")
+	if err != nil {
+		t.Fatalf("probe: %v\n%s%s", err, stdout, stderr)
+	}
+	assertNoSecret(t, "live NH US probe", stdout, stderr)
+	if b.count(nhLiveUSChartURL) != 1 || b.count(nhLiveKRChartURL) != 0 || b.count(nhChartURL) != 0 || b.count(nhTokenURL) != 1 {
+		t.Fatalf("live US=%d live KR=%d mock=%d token=%d", b.count(nhLiveUSChartURL), b.count(nhLiveKRChartURL), b.count(nhChartURL), b.count(nhTokenURL))
+	}
+	if !strings.Contains(stdout, `"status":"ok"`) || !strings.Contains(stdout, `"US_REGULAR":2`) {
+		t.Fatalf("probe output %s", stdout)
+	}
+}
+
+func TestLiveNHProbeValidatesTheTimeFieldBeforeAnyTokenOrRequest(t *testing.T) {
+	selfIssueEnv(t)
+	b := fakeBrokers(t, func(string, int, string) reply { return reply{status: http.StatusTeapot} })
+	_, _, err := probeArgs(t, "--market", "us", "--sources", "NH", "--days", "2026-11-30", "--nh-live")
+	if err == nil || !strings.Contains(err.Error(), "NH US requires") {
+		t.Fatalf("err %v", err)
+	}
+	if len(b.sent) != 0 {
+		t.Fatalf("sent %+v after the validation refusal", b.sent)
+	}
 }
