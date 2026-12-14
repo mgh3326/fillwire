@@ -8,12 +8,9 @@ symbol or date with goroutines.
 
 §9–10 set the cutover bar as per-market quality (coverage against expected
 bars, post-close latency, accuracy against the exchange's REST confirmed
-values, gap recovery), not sameness with the Python collectors. This gate
-fits that: it never compares with a Python collector. It compares each
-broker with KIS's REST confirmed bars (accuracy) and reports how many of those
-bars the broker reproduced (`coverage`). Its job is narrower than the
-cutover comparison: to decide whether a second broker's bars may stand in for
-KIS's in a pool.
+values, gap recovery). The equivalence gate measures whether a candidate
+broker reproduces the reference series for a pool (`coverage`) before it can
+serve that pool.
 
 This is a library. Nothing in `fillwire serve` starts it. The KR and US minute
 writers (hk 7492/7493) and the chart API (hk 7490) wire it in, behind a
@@ -44,7 +41,7 @@ never reaches the transport.
 
 | Source | Package | Host | Pools | Read | Label | Default budget |
 |---|---|---|---|---|---|---|
-| KIS (reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
+| KIS (baseline reference) | `kissource` | live only (derived from the reader's host) | all six | existing `marketminute` reader: `FHKST03010200`, `HHDFS76950200`, day-market codes | bar start (evidenced) | 20/s, as market-tap |
 | Kiwoom | `kiwoomchart` | `https://api.kiwoom.com` | `krx_regular`, `nxt` (nxt: `stk_cd` `<symbol>_NX`) | `POST /api/dostk/chart`, api-id `ka10080` (minute) and `ka10081` (daily) only | taken as start, **unverified** | 1/s provider, 0.5/s per TR (the contract's 2 s pace) |
 | KB | `kbchart` | `https://developer.kbsec.com:32484` | `krx_regular`, `us_regular` (NASD only) | `POST /api/v1/ivs11560` (통합차트 IVS11560), `POST /api/v1/gsc10060` (GSC10060, US minutes) | taken as start; US evidenced 2026-12-14, KR unverified | 1/s (no published rate) |
 | NH PLUG | `nhchart` | `https://moapi.nhplug.com:8443` (default mock), `https://api.nhplug.com:8443` (opt-in live) | `krx_regular`, `nxt`, `us_regular` (live only) | `POST /krstock/quote/v1/period` (`gubun=5`), `POST /gbstock/quote/v1/period` (`gubun=2`, live only) | taken as start, **unverified** | 1/s |
@@ -193,7 +190,7 @@ Use the observed field and `--nh-live` for the gate run. In a chart-api
 process that uses both markets, set `--nh-minute-time-field` for KR and
 `--nh-us-minute-time-field` for US alongside `--nh-live` and the gate file.
 
-### KIS: the live reference, and what its trailing page proves
+### Live KIS and its trailing page
 
 `kissource.Source.Host` is derived from the reader: live only when the reader
 is a `marketminute.Client` on `marketminute.DefaultHost` (or a reader that
@@ -221,8 +218,7 @@ A non-KIS source serves a pool only when **both** hold:
 
 1. the gate configuration has a `passed` entry for that source and pool;
 2. the entry's `report` file is a passing equivalence report of that exact
-   source, host (`live`/`mock`) and pool against KIS on its live host. A
-   paper-host KIS reader is neither admitted nor accepted as a reference.
+   source, host (`live`/`mock`) and pool. Only live reads qualify as references.
 
 `sourcepool.NewGate` refuses the configuration otherwise. The gate never
 promotes a source by itself.
@@ -235,23 +231,59 @@ state = "passed"            # or "unverified" (the default)
 report = "/var/lib/fillwire/sourcepool/KIWOOM-krx_regular.json"
 ```
 
-A minute is counted once per venue, symbol and start, however many items
-read it; two different values for one minute (`duplicate_conflicts`) fail
-the run, so repeated windows cannot inflate the overlap.
+The truth order from hk `decision/2026-12-14/at-minute-reference-consensus`
+is exchange-published values where available (such as KRX official daily
+OHLC and closing-auction revisions), then agreement of at least two independent
+admitted sources, then a single source, including KIS. This gate tests
+agreement on minute bars. Source labels can be normalized when the rule is
+exact and reversible, such as moving an end label to the bar start. A
+residual difference, such as NH's observed volume difference, prevents
+admission. Corrections to stored bars are a separate operation.
 
-**Tolerance** (stated in every report as `tolerance`): closed one-minute
-bars, unadjusted prices; volume exact; open, high, low and close the same
-tick, compared as decimals (`"70100"` equals `"70100.0"`); every KIS bar in the
-window present at the candidate. A run passes only with at least 60
-overlapping minutes (`DefaultMinOverlap`), no differing minute, no KIS minute
-missing at the candidate, and no read error. An empty or small overlap never
-passes. When the candidate matches only after moving its bars by one minute,
-the report says so in `offset_hint`: that is how the unverified label
-conventions (Kiwoom, KB, NH) get proven or refuted. Adjusted prices are
-excluded because auto_trader measured that adjusted Kiwoom prices differ from
-KIS by rounding (2026-08-03).
+Each reference has an upstream identifier. The identifier is its source
+name by default. In US pools, KIS and KB provisionally share `kis-kb-us`
+(hk 9020, December 14 measurements). Each upstream has one vote per venue,
+symbol and minute start, even if multiple references return the same bar. A
+vote is the complete OHLCV tuple for a closed, unadjusted bar. All five
+fields must agree as decimals (`"70100"` equals `"70100.0"`). If references
+from the same upstream return different bars for a minute, that upstream
+counts as having returned data and supports no value. A majority needs
+matching votes from at least two upstreams and strictly more than half the
+upstreams that returned the minute. A failed or incomplete reference fetch
+supplies no vote for the item. The candidate never votes, even if an earlier
+report passed.
 
-Every report also carries `coverage` (matched KIS minutes / KIS minutes).
+With a reference set of two or more sources, the run needs at least two
+readable references and at least 60 overlapping minutes
+(`DefaultMinOverlap`). The candidate must reproduce every majority bar and
+finish without fetch errors or conflicting duplicates. Coverage is matched
+minutes divided by majority minutes. Conflicting duplicates in reference
+reads also fail the run. An unresolved minute is a closed minute within the
+pool's session with no majority, including a split, a single vote, or no
+votes. It contributes neither to coverage nor to candidate differences. The
+run fails when unresolved minutes exceed 5% of the distinct venue, symbol
+and minute slots in the window.
+
+When only KIS is configured as a reference, the candidate must reproduce
+each live KIS bar, meet the same minimum overlap, and have no conflicting
+duplicates or fetch errors from either source. The legacy report fields and
+verdict retain their KIS-only semantics. In either mode, `offset_hint`
+reports when shifting the candidate by one minute improves alignment with
+the reference series.
+
+The JSON report adds these fields:
+
+| Field | Meaning |
+|---|---|
+| `reference_set` | Configured live reference names, starting with KIS. For KIS-only runs this is `["KIS"]`. |
+| `majority_minutes` | Agreed OHLCV and the venue, symbol and UTC start of each resolved minute in a consensus run. |
+| `deviations` | Map from each deviating reference name to the minutes it disagreed with the majority. Missing votes are excluded. |
+| `kis_deviations` | The KIS entries from `deviations`. A candidate that agrees with the other references' majority is credited for these minutes. |
+| `unresolved_minutes` | Venue, symbol and UTC start of each minute without a majority. |
+
+Empty consensus fields are omitted. For a consensus report, `reference`
+is `"majority"` and `reference_bars` counts the resolved minutes. Read
+failures appear under `fetch_errors`, with the source name for consensus runs.
 
 A gate run has to happen while the session is live, because KIS's domestic
 minute TR reads today only and a candidate's bars are only comparable once
@@ -267,7 +299,8 @@ file is the evidence an operator reviews before writing `passed`.
 
 ```sh
 minute-backfill gate --calendar "$CALENDAR" --source KIWOOM --pool krx_regular \
-  --symbols 005930,000660 --out /var/lib/fillwire/sourcepool/KIWOOM-krx_regular.json
+  --symbols 005930,000660 --gate-file "$GATE_FILE" \
+  --out /var/lib/fillwire/sourcepool/KIWOOM-krx_regular.json
 # gate KIWOOM krx_regular verdict=passed overlap=340 coverage=1.0000 offset_hint=none
 ```
 
@@ -276,8 +309,14 @@ open to now (or to the close on the same day). The command refuses, before
 any token read or request, a pool the candidate does not declare
 (KB on `nxt`, TOSS on `krx_regular`), a non-trading day, a session that has
 not opened yet, and a US pool without `--venue NASD|NYSE|AMEX` (the venue
-applies to every symbol, so run one exchange at a time). KB takes
-`--kb-class`; NH takes `--nh-live --nh-minute-time-field` for a live gate run. The KIS reference is always
+applies to every symbol, so run one exchange at a time). Optional
+`--gate-file` takes the same JSON array as `chart-api -equity-gate`. Only
+entries marked `passed` for this pool with valid live evidence can vote.
+An omitted file, or one with no eligible entries, gives a KIS-only run.
+KB takes `--kb-class` when it is the candidate or a reference. NH takes
+`--nh-live --nh-minute-time-field` as a live candidate, and a previously
+passed live NH reference needs the observed minute-field option for the
+pool. KIS always uses
 the live host: the token is the shared `kis:access_token` read through
 `charttokens`/`BACKFILL_TOKEN_REDIS_URL`, never issued, and KR items page
 through the same dated TR the backfill uses (the trailing page alone is only
@@ -293,7 +332,8 @@ after the open, and more symbols raise it further. US items share KIS's
 the open or expect `fetch_errors` and a failed run.
 
 The exit code is 0 whenever the report file was written, passed or failed;
-config and read errors exit non-zero. A passing report is dropped into a
+configuration and output errors exit non-zero. The gate writes only the
+JSON report. A passing report is dropped into a
 `passed` entry unchanged — `chart-api -equity-gate` reads that same JSON
 array, and `NewGate` re-verifies source, host, pool and verdict before
 admitting the source.
