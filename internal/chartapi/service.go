@@ -135,8 +135,28 @@ type Query struct {
 	Venue    string
 	Symbol   string
 	Interval Interval
-	From     time.Time
-	To       time.Time
+	// Session is the optional session parameter: only market us, interval 1m
+	// takes it (SessionRegular, SessionPre or SessionPost).
+	Session string
+	From    time.Time
+	To      time.Time
+}
+
+// checkSession refuses a session parameter that is not allowed: any value
+// other than the three, and any value at all outside market us, interval 1m.
+func checkSession(q Query) error {
+	if q.Session == "" {
+		return nil
+	}
+	switch q.Session {
+	case SessionRegular, SessionPre, SessionPost:
+	default:
+		return fmt.Errorf("%w: session must be regular, pre or post", ErrInvalid)
+	}
+	if q.Market != "us" || q.Interval != Interval1m {
+		return fmt.Errorf("%w: session applies to market us interval 1m only", ErrInvalid)
+	}
+	return nil
 }
 
 // BarStatus is one expected bar and its answer. Bar is nil when there are no
@@ -200,7 +220,10 @@ type fillResult struct {
 // Bars answers q: stored bars first, then a bounded, coalesced fill of the
 // missing ones.
 func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
-	adapter, err := s.registry.Lookup(q.Market, q.Venue, q.Interval)
+	if err := checkSession(q); err != nil {
+		return nil, err
+	}
+	adapter, err := s.registry.Lookup(q.Market, q.Venue, q.Interval, q.Session)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +245,7 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if !q.To.IsZero() && !from.Before(q.To) {
 		return nil, fmt.Errorf("%w: from must be before to", ErrInvalid)
 	}
-	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval}
+	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval, Session: adapter.Session}
 	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: s.modeFor(series)}
 	if !from.Before(to) {
 		resp.To = from

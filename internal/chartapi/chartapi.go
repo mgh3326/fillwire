@@ -46,6 +46,14 @@ const (
 	StatusNotCollected Status = "not_collected"
 )
 
+// The values of the optional session request parameter (US 1m on NASD, NYSE
+// and AMEX only). Omitting it is the regular session.
+const (
+	SessionRegular = "regular"
+	SessionPre     = "pre"
+	SessionPost    = "post"
+)
+
 // Series names one bar sequence. It is one venue and one interval: the
 // service never merges venues or sessions into a series.
 type Series struct {
@@ -53,11 +61,20 @@ type Series struct {
 	Venue    string
 	Symbol   string
 	Interval Interval
+	// Session is SessionPre or SessionPost for an extended-hours US 1m series
+	// and empty for every other series, the regular session included (its
+	// identity is the one it had before the session parameter existed).
+	Session string
 }
 
-// Key is the series identity used for coalescing and logs.
+// Key is the series identity used for coalescing and logs. An extended-hours
+// series carries its session, so a pre and a post fill never coalesce.
 func (s Series) Key() string {
-	return s.Market + "|" + s.Venue + "|" + s.Symbol + "|" + string(s.Interval)
+	key := s.Market + "|" + s.Venue + "|" + s.Symbol + "|" + string(s.Interval)
+	if s.Session != "" {
+		key += "|" + s.Session
+	}
+	return key
 }
 
 // Bar is one OHLCV bar keyed by its open time. Prices and volumes are the
@@ -196,8 +213,15 @@ type Adapter struct {
 	Market   string
 	Venue    string
 	Interval Interval
-	Schedule Schedule
-	Fetcher  Fetcher
+	// Session is SessionPre or SessionPost for an extended-hours adapter and
+	// empty otherwise. It is part of the route.
+	Session string
+	// SessionParam marks a session-aware route whose Session is empty: the
+	// regular session, which a request may also name with session=regular.
+	// Every other route with an empty Session refuses an explicit session.
+	SessionParam bool
+	Schedule     Schedule
+	Fetcher      Fetcher
 	// Symbol validates and returns the canonical symbol; an error is a 400.
 	Symbol func(string) (string, error)
 	// OmitsNoTrade is true when the upstream sends no bar for a slot without
@@ -207,7 +231,7 @@ type Adapter struct {
 	MaxBars int
 }
 
-// Registry maps a (market, venue, interval) to its adapter.
+// Registry maps a (market, venue, interval, session) to its adapter.
 type Registry struct {
 	adapters map[string]Adapter
 }
@@ -215,8 +239,8 @@ type Registry struct {
 // ErrUnsupported marks a series no adapter serves.
 var ErrUnsupported = errors.New("chartapi: series not served")
 
-func routeKey(market, venue string, interval Interval) string {
-	return market + "|" + venue + "|" + string(interval)
+func routeKey(market, venue string, interval Interval, session string) string {
+	return market + "|" + venue + "|" + string(interval) + "|" + session
 }
 
 // NewRegistry validates and indexes the adapters.
@@ -226,19 +250,34 @@ func NewRegistry(adapters ...Adapter) (*Registry, error) {
 		if a.Market == "" || a.Venue == "" || a.Interval == "" || a.Schedule == nil || a.Symbol == nil || a.MaxBars <= 0 {
 			return nil, fmt.Errorf("chartapi: adapter %s/%s/%s is incomplete", a.Market, a.Venue, a.Interval)
 		}
-		key := routeKey(a.Market, a.Venue, a.Interval)
-		if _, dup := reg.adapters[key]; dup {
-			return nil, fmt.Errorf("chartapi: adapter %s registered twice", key)
+		if a.Session != "" && a.Session != SessionPre && a.Session != SessionPost {
+			return nil, fmt.Errorf("chartapi: adapter %s/%s/%s has session %q", a.Market, a.Venue, a.Interval, a.Session)
 		}
-		reg.adapters[key] = a
+		if a.SessionParam && a.Session != "" {
+			return nil, fmt.Errorf("chartapi: adapter %s/%s/%s: only the regular route takes SessionParam", a.Market, a.Venue, a.Interval)
+		}
+		keys := []string{routeKey(a.Market, a.Venue, a.Interval, a.Session)}
+		if a.SessionParam {
+			keys = append(keys, routeKey(a.Market, a.Venue, a.Interval, SessionRegular))
+		}
+		for _, key := range keys {
+			if _, dup := reg.adapters[key]; dup {
+				return nil, fmt.Errorf("chartapi: adapter %s registered twice", key)
+			}
+			reg.adapters[key] = a
+		}
 	}
 	return reg, nil
 }
 
-// Lookup returns the adapter for a series route.
-func (r *Registry) Lookup(market, venue string, interval Interval) (Adapter, error) {
-	a, ok := r.adapters[routeKey(market, venue, interval)]
+// Lookup returns the adapter for a series route. session is the request's
+// session parameter: empty (omitted), or one of the Session values.
+func (r *Registry) Lookup(market, venue string, interval Interval, session string) (Adapter, error) {
+	a, ok := r.adapters[routeKey(market, venue, interval, session)]
 	if !ok {
+		if session != "" {
+			return Adapter{}, fmt.Errorf("%w: market=%q venue=%q interval=%q session=%q", ErrUnsupported, market, venue, interval, session)
+		}
 		return Adapter{}, fmt.Errorf("%w: market=%q venue=%q interval=%q", ErrUnsupported, market, venue, interval)
 	}
 	return a, nil

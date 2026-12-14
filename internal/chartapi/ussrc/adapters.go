@@ -2,14 +2,25 @@ package ussrc
 
 import "github.com/mgh3326/fillwire/internal/chartapi"
 
-// MinuteAdapters returns the 1m adapters: one per regular venue (NASD, NYSE,
-// AMEX) and one per day-market venue (BAQ, BAY, BAA).
+// MinuteAdapters returns the 1m adapters: per regular venue (NASD, NYSE, AMEX)
+// the regular session (which also answers session=regular), the premarket and
+// the aftermarket, and one per day-market venue (BAQ, BAY, BAA).
 func MinuteAdapters(m *Minutes) []chartapi.Adapter {
 	var out []chartapi.Adapter
-	for _, venue := range append(append([]string(nil), regularVenues...), dayVenues...) {
+	for _, venue := range regularVenues {
+		for _, session := range []string{"", chartapi.SessionPre, chartapi.SessionPost} {
+			out = append(out, chartapi.Adapter{
+				Market: Market, Venue: venue, Interval: chartapi.Interval1m,
+				Session: session, SessionParam: session == "",
+				Schedule: MinuteSchedule{Calendar: m.Calendar, Session: session},
+				Fetcher:  m, Symbol: Symbol, MaxBars: MaxMinuteBars,
+			})
+		}
+	}
+	for _, venue := range dayVenues {
 		out = append(out, chartapi.Adapter{
 			Market: Market, Venue: venue, Interval: chartapi.Interval1m,
-			Schedule: MinuteSchedule{Calendar: m.Calendar, Day: contains(dayVenues, venue)},
+			Schedule: MinuteSchedule{Calendar: m.Calendar, Day: true},
 			Fetcher:  m, Symbol: Symbol, MaxBars: MaxMinuteBars,
 		})
 	}

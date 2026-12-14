@@ -37,12 +37,44 @@ func earlierOf(a, b time.Time) time.Time {
 }
 
 // MinuteSchedule is the 1m schedule of one session kind: the regular session
-// (XNYS open to close of each trading day) or the calendar's day-market
-// windows. A slot outside every window is not expected.
+// (XNYS open to close of each trading day), the premarket or aftermarket of a
+// trading day, or the calendar's day-market windows. A slot outside every
+// window is not expected.
 type MinuteSchedule struct {
 	Calendar *marketminute.Calendar
 	// Day selects the day-market windows instead of the regular session.
 	Day bool
+	// Session selects the premarket (chartapi.SessionPre) or the aftermarket
+	// (chartapi.SessionPost) of each XNYS trading day; empty is the regular
+	// session. It is ignored when Day is set.
+	Session string
+}
+
+// Extended-hours bounds in ET: the premarket opens at 04:00; the aftermarket
+// ends at 20:00, or at 17:00 on an early-close day.
+const (
+	premarketOpenHour    = 4
+	aftermarketEndHour   = 20
+	earlyAftermarketEnd  = 17
+	regularCloseHourET   = 16
+	regularCloseMinuteET = 0
+)
+
+// extendedWindow is the premarket or aftermarket window of the trading day
+// whose regular bounds are open and closeAt, [start, end) in UTC.
+func (s MinuteSchedule) extendedWindow(open, closeAt time.Time) (start, end time.Time) {
+	local := open.In(marketminute.Eastern)
+	date := func(hour, minute int) time.Time {
+		return time.Date(local.Year(), local.Month(), local.Day(), hour, minute, 0, 0, marketminute.Eastern).UTC()
+	}
+	if s.Session == chartapi.SessionPre {
+		return date(premarketOpenHour, 0), open.UTC()
+	}
+	endHour := aftermarketEndHour
+	if early := closeAt.In(marketminute.Eastern); early.Hour() != regularCloseHourET || early.Minute() != regularCloseMinuteET {
+		endHour = earlyAftermarketEnd
+	}
+	return closeAt.UTC(), date(endHour, 0)
 }
 
 // Windows returns the session windows that overlap [from, until), ascending,
@@ -57,8 +89,15 @@ func (s MinuteSchedule) Windows(from, until time.Time) [][2]time.Time {
 	day := time.Date(eastern.Year(), eastern.Month(), eastern.Day(), 12, 0, 0, 0, marketminute.Eastern)
 	for ; day.Before(until.Add(24 * time.Hour)); day = day.AddDate(0, 0, 1) {
 		open, closeAt, ok := s.Calendar.USRegularBounds(day)
-		if ok && open.Before(until) && from.Before(closeAt) {
-			out = append(out, [2]time.Time{open.UTC(), closeAt.UTC()})
+		if !ok {
+			continue
+		}
+		start, end := open.UTC(), closeAt.UTC()
+		if s.Session != "" {
+			start, end = s.extendedWindow(open, closeAt)
+		}
+		if start.Before(until) && from.Before(end) {
+			out = append(out, [2]time.Time{start, end})
 		}
 	}
 	return out

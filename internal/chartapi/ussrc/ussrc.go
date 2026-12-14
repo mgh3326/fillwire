@@ -7,7 +7,12 @@
 //   - 1m on NASD, NYSE or AMEX: the regular session only (09:30 to the XNYS
 //     close, early closes honoured), served by the source pool us_regular. The
 //     premarket and aftermarket minutes the same exchange code can label are not
-//     part of the series.
+//     part of this series.
+//   - 1m on NASD, NYSE or AMEX with session=pre or session=post: the premarket
+//     (04:00 ET to the regular open) or the aftermarket (the regular close to
+//     20:00 ET, 17:00 ET on an early-close day) minutes, each its own series
+//     served by the pool us_pre or us_post (KIS only) and stored under the
+//     listing venue with session_segment US_PRE or US_POST.
 //   - 1m on BAQ, BAY or BAA (the KIS day-market codes): the calendar's listed
 //     day-market windows only, served by the pool us_day and stored under the
 //     table venue KIS_DAY.
@@ -83,12 +88,22 @@ func contains(list []string, value string) bool {
 	return false
 }
 
-// PoolOf returns the source pool that serves a 1m venue.
-func PoolOf(venue string) (sourcepool.Pool, bool) {
+// PoolOf returns the source pool that serves a 1m series: the regular pool
+// for NASD, NYSE and AMEX without a session, the premarket or aftermarket pool
+// for the same venues with session pre or post, and the day-market pool for
+// the day venues (which take no session).
+func PoolOf(venue, session string) (sourcepool.Pool, bool) {
 	switch {
 	case contains(regularVenues, venue):
-		return sourcepool.PoolUSRegular, true
-	case contains(dayVenues, venue):
+		switch session {
+		case "":
+			return sourcepool.PoolUSRegular, true
+		case chartapi.SessionPre:
+			return sourcepool.PoolUSPre, true
+		case chartapi.SessionPost:
+			return sourcepool.PoolUSPost, true
+		}
+	case contains(dayVenues, venue) && session == "":
 		return sourcepool.PoolUSDay, true
 	}
 	return "", false

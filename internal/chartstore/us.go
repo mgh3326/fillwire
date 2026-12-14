@@ -54,11 +54,15 @@ const (
 
 var usMinBarStart = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// usRoute is the table and stored venue of a US series.
+// usRoute is the table and stored venue of a US series. segment is the
+// session_segment an extended-hours series (session pre or post) holds and
+// reads; it is empty for the regular and day-market series, whose reads and
+// rows are unchanged.
 type usRoute struct {
 	table    string
 	exchange string
 	daily    bool
+	segment  string
 }
 
 func usRouteOf(s chartapi.Series) (usRoute, error) {
@@ -68,7 +72,21 @@ func usRouteOf(s chartapi.Series) (usRoute, error) {
 		if !ok {
 			return usRoute{}, fmt.Errorf("chartstore: no table for %s", s.Key())
 		}
-		return usRoute{table: usMinuteTable, exchange: exchange}, nil
+		route := usRoute{table: usMinuteTable, exchange: exchange}
+		switch s.Session {
+		case "":
+		case chartapi.SessionPre, chartapi.SessionPost:
+			if exchange != s.Venue {
+				return usRoute{}, fmt.Errorf("chartstore: no table for %s", s.Key())
+			}
+			route.segment = usminute.SegmentPre
+			if s.Session == chartapi.SessionPost {
+				route.segment = usminute.SegmentPost
+			}
+		default:
+			return usRoute{}, fmt.Errorf("chartstore: no table for %s", s.Key())
+		}
+		return route, nil
 	case chartapi.Interval1d:
 		if s.Venue == "NASD" || s.Venue == "NYSE" || s.Venue == "AMEX" {
 			return usRoute{table: usDayTable, exchange: s.Venue, daily: true}, nil
@@ -85,15 +103,27 @@ FROM ` + usMinuteTable + `
 WHERE symbol = $1 AND exchange = $2 AND time >= $3 AND time < $4
 ORDER BY time`
 
+// readUSExtendedSQL is the minute read of a premarket or aftermarket series:
+// the same columns, restricted to the series' session_segment so a regular or
+// unlabelled row at the same venue never answers it.
+const readUSExtendedSQL = `SELECT time, open::text, high::text, low::text, close::text, volume::text, value::text,
+       COALESCE(source, 'UNKNOWN'),
+       CASE WHEN batch_id IS NOT NULL AND batch_id NOT ILIKE '%backfill%' AND batch_id NOT ILIKE 'promote-%'
+            THEN retrieved_at END
+FROM ` + usMinuteTable + `
+WHERE symbol = $1 AND exchange = $2 AND time >= $3 AND time < $4 AND session_segment = $5
+ORDER BY time`
+
 const readUSDaySQL = `SELECT time, open::text, high::text, low::text, close::text, volume::text, value::text,
        source, first_received_at
 FROM ` + usDayTable + `
 WHERE symbol = $1 AND exchange = $2 AND time >= $3 AND time < $4
 ORDER BY time`
 
-// readUS reads the stored US bars of one series. Rows outside the series'
-// session are not filtered here: the schedule expects only in-session slots, so
-// a premarket row at a regular series' venue is never one of its slots.
+// readUS reads the stored US bars of one series. A regular or day-market read
+// does not filter by session: the schedule expects only in-session slots, so a
+// premarket row at a regular series' venue is never one of its slots. A
+// premarket or aftermarket read filters by session_segment (US_PRE, US_POST).
 func (p *PG) readUS(ctx context.Context, s chartapi.Series, r chartapi.Range) (chartapi.StoredRead, error) {
 	route, err := usRouteOf(s)
 	if err != nil {
@@ -103,7 +133,12 @@ func (p *PG) readUS(ctx context.Context, s chartapi.Series, r chartapi.Range) (c
 	if route.daily {
 		query = readUSDaySQL
 	}
-	rows, err := p.db.Query(ctx, query, s.Symbol, route.exchange, r.From, r.Until)
+	args := []any{s.Symbol, route.exchange, r.From, r.Until}
+	if route.segment != "" {
+		query = readUSExtendedSQL
+		args = append(args, route.segment)
+	}
+	rows, err := p.db.Query(ctx, query, args...)
 	if err != nil {
 		return chartapi.StoredRead{}, fmt.Errorf("chartstore: read %s: %w", route.table, err)
 	}
@@ -183,6 +218,9 @@ func buildUSMinuteRow(s chartapi.Series, b chartapi.Bar, cal *marketminute.Calen
 		return usMinuteRow{}, refuseUS(s, b, "venue is not a US minute venue")
 	}
 	start := b.Time.UTC()
+	if s.Session != "" && b.Source != usminute.SourceKIS {
+		return usMinuteRow{}, refuseUS(s, b, "%s series takes KIS bars only, not source %q", s.Session, b.Source)
+	}
 	switch {
 	case !b.Closed || b.Source == "":
 		return usMinuteRow{}, refuseUS(s, b, "not a closed, sourced bar")
@@ -220,6 +258,11 @@ func buildUSMinuteRow(s chartapi.Series, b chartapi.Bar, cal *marketminute.Calen
 	}
 	if start.Add(usCloseMargin).After(receipt) {
 		return usMinuteRow{}, refuseUS(s, b, "minute is not closed at its receipt")
+	}
+	if route, err := usRouteOf(s); err != nil {
+		return usMinuteRow{}, refuseUS(s, b, "%v", err)
+	} else if route.segment != "" && row.segment != route.segment {
+		return usMinuteRow{}, refuseUS(s, b, "%s series bar labelled %q, not %q", s.Session, row.segment, route.segment)
 	}
 	if exchange == usminute.VenueKISDay {
 		if row.segment != usminute.SegmentDay && row.segment != usminute.SegmentUnknown {
