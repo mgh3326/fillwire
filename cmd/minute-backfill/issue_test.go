@@ -340,7 +340,7 @@ func TestLiveNHProbeUsesThePinnedLiveUSRoute(t *testing.T) {
 			if err := json.Unmarshal([]byte(body), &request); err != nil {
 				t.Error(err)
 			}
-			if request.Input["gubun"] != "2" || request.Input["xtick"] != "0001" || request.Input["market_cls"] != "0" {
+			if request.Input["gubun"] != "2" || request.Input["xtick"] != "0001" || request.Input["market_cls"] != "1" {
 				t.Errorf("live US input %v", request.Input)
 			}
 			d := request.Input["end_dt"]

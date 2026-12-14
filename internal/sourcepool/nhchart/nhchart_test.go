@@ -232,7 +232,7 @@ func TestLiveUSUsesThePinnedMinuteRouteAndParsesRows(t *testing.T) {
 	if url != LiveURL+USPeriodPath {
 		t.Fatalf("live US url %s", url)
 	}
-	if input["iem_cd"] != "AAPL" || input["gubun"] != "2" || input["xtick"] != "0001" || input["market_cls"] != "0" || input["end_dt"] != "20261130" {
+	if input["iem_cd"] != "AAPL" || input["gubun"] != "2" || input["xtick"] != "0001" || input["market_cls"] != "1" || input["end_dt"] != "20261130" {
 		t.Fatalf("live US input %v", input)
 	}
 	if len(result.Bars) != 2 {

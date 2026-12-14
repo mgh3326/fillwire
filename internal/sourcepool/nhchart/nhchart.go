@@ -15,9 +15,10 @@
 // view_main_yn required on the live KR route; the live source sends it,
 // while the mock request keeps its established shape.
 //
-// The live US route is POST /gbstock/quote/v1/period. The same NH OpenAPI
-// text documents gubun=2 as minutes, xtick as a four-digit minute unit, and
-// market_cls 0/1 as all/regular sessions. It documents no broker day-market
+// The live US route is POST /gbstock/quote/v1/period. The NH OpenAPI
+// specification 261015 and the auto_trader capability matrix above document
+// gubun=2 as minutes and market_cls=1 as the regular session. The NH OpenAPI
+// specification defines xtick as a four-digit minute unit. It documents no broker day-market
 // scope, so the source declares us_regular but not us_day.
 //
 // Rather than guess a minute row's time field, the source refuses to read
@@ -176,14 +177,14 @@ func (s *Source) Budget() ratebudget.Provider {
 
 // Key implements sourcepool.Source.
 func (s *Source) Key(item sourcepool.Item) (ratebudget.Key, error) {
-	if !sourcepool.Serves(s, item.Pool) {
+	if s.Live && !sourcepool.Serves(s, item.Pool) {
 		return ratebudget.Key{}, fmt.Errorf("%w: NH does not serve %s", sourcepool.ErrConfig, item.Pool)
 	}
-	return ratebudget.Key{Provider: "nhplug", AccountRef: s.accountRef(), Endpoint: endpointName(periodPath(item.Pool))}, nil
+	return ratebudget.Key{Provider: "nhplug", AccountRef: s.accountRef(), Endpoint: endpointName(s.periodPath(item.Pool))}, nil
 }
 
-func periodPath(pool sourcepool.Pool) string {
-	if pool.Market() == "us" {
+func (s *Source) periodPath(pool sourcepool.Pool) string {
+	if s.Live && pool.Market() == "us" {
 		return USPeriodPath
 	}
 	return KRPeriodPath
@@ -197,6 +198,14 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	if !s.Enabled {
 		return sourcepool.Result{Err: ErrDisabled, Local: true}
 	}
+	path := s.periodPath(item.Pool)
+	timeField := s.MinuteTimeField
+	if path == USPeriodPath {
+		timeField = s.USMinuteTimeField
+	}
+	if timeField == "" {
+		return sourcepool.Result{Err: ErrMinuteShapeUnverified, Local: true}
+	}
 	if s.Tokens == nil {
 		return sourcepool.Result{Err: ErrTokenUnavailable, Local: true}
 	}
@@ -209,28 +218,21 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	if count <= 0 {
 		count = 400
 	}
-	path := periodPath(item.Pool)
 	var input map[string]string
-	timeField, dateField := s.MinuteTimeField, "bsop_date"
+	dateField := "bsop_date"
 	zone := kst.Zone
 	openField, highField, lowField, closeField, volumeField := "stck_oprc", "stck_hgpr", "stck_lwpr", "stck_prpr", "vol"
-	if item.Pool.Market() == "us" {
-		if s.USMinuteTimeField == "" {
-			return sourcepool.Result{Err: ErrMinuteShapeUnverified, Local: true}
-		}
-		timeField, dateField = s.USMinuteTimeField, "trade_date"
+	if path == USPeriodPath {
+		dateField = "trade_date"
 		zone = marketminute.Eastern
 		openField, highField, lowField, closeField, volumeField = "open_prc", "high", "low", "close_prc", "movolume"
 		input = map[string]string{
 			"iem_cd": item.Symbol,
 			"end_dt": item.To.Add(-time.Nanosecond).In(zone).Format("20060102"),
 			"count":  fmt.Sprintf("%04d", min(count, 9999)), "maxavg": "000",
-			"gubun": "2", "xtick": "0001", "today_cls": "0", "market_cls": "0",
+			"gubun": "2", "xtick": "0001", "today_cls": "0", "market_cls": "1",
 		}
 	} else {
-		if s.MinuteTimeField == "" {
-			return sourcepool.Result{Err: ErrMinuteShapeUnverified, Local: true}
-		}
 		market := "KRX"
 		if item.Pool == sourcepool.PoolNXT {
 			market = "NXT"
@@ -260,7 +262,11 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	receivedAt := clock()
 	rows := make([]sourcepool.Row, 0, len(output))
 	for _, raw := range output {
-		at, err := minuteAt(text(raw[dateField]), text(raw[timeField]), zone)
+		date, clockText := text(raw[dateField]), text(raw[timeField])
+		if len(date) != 8 || len(clockText) < 4 {
+			return sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
+		}
+		at, err := time.ParseInLocation("200601021504", date+clockText[:4], zone)
 		if err != nil {
 			return sourcepool.Result{StatusCode: result.StatusCode, Err: sourcepool.ErrMalformed}
 		}
@@ -277,24 +283,6 @@ func (s *Source) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Res
 	}
 	result.Bars = bars
 	return result
-}
-
-func minuteAt(dateText, clockText string, zone *time.Location) (time.Time, error) {
-	if len(dateText) != 8 || len(clockText) < 4 {
-		return time.Time{}, errors.New("invalid minute timestamp")
-	}
-	day, err := time.ParseInLocation("20060102", dateText, zone)
-	if err != nil {
-		return time.Time{}, err
-	}
-	hour, hourErr := strconv.Atoi(clockText[:2])
-	minute, minuteErr := strconv.Atoi(clockText[2:4])
-	// NH documents US extended-session clocks up to 27:59, where 24:00 means
-	// the next civil day while the row carries the prior trade date.
-	if hourErr != nil || minuteErr != nil || hour < 0 || hour > 27 || minute < 0 || minute > 59 {
-		return time.Time{}, errors.New("invalid minute timestamp")
-	}
-	return day.Add(time.Duration(hour)*time.Hour + time.Duration(minute)*time.Minute), nil
 }
 
 func (s *Source) post(ctx context.Context, input map[string]string, path string) ([]map[string]any, sourcepool.Result) {
