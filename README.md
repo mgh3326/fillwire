@@ -1286,7 +1286,7 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 
 직접 발급한 토큰은 프로세스 메모리에만 두며 출력하거나 저장하지 않습니다. 한 번 발급해 다시 쓰고, 만료 1분 전이나 거절 응답(키움 8005, NH·KB HTTP 401) 뒤에 다시 발급합니다. 발급이 실패했거나 토큰이 거절되면 다음 발급은 직전 발급에서 1분이 지날 때까지 기다립니다. KB probe 실패는 JSON 출력의 `failure_stage` 와 `error_class` 로 원인을 구분하며 자격 증명이나 응답 내용은 출력하지 않습니다.
 
-KB `minute-backfill probe` 와 `gate` 에는 항상 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR` 가 필요하며, 직접 토큰을 발급할 때는 `KB_APP_KEY`, `KB_APP_SECRET` 도 필요합니다(공유 캐시 토큰 또는 `KB_ACCESS_TOKEN` 을 쓰는 경우 앱 키는 필요하지 않습니다). IP 와 MAC 값은 KB 요청의 `dataHeader` 에 전달됩니다. 둘 중 하나라도 비어 있으면 명령은 네트워크 요청 전에 환경 변수 이름을 안내하고 중단합니다.
+KB `minute-backfill probe` 와 `gate` 에는 항상 `KB_CHART_IP_ADDR`, `KB_CHART_MAC_ADDR` 가 필요하며, 직접 토큰을 발급할 때는 `KB_APP_KEY`, `KB_APP_SECRET` 도 필요합니다(공유 캐시 토큰 또는 `KB_ACCESS_TOKEN` 을 쓰는 경우 앱 키는 필요하지 않습니다). IP 와 MAC 값은 KB 차트 조회 요청의 `dataHeader` 에 전달됩니다. 둘 중 하나라도 비어 있으면 명령은 네트워크 요청 전에 환경 변수 이름을 안내하고 중단합니다.
 
 | 소스 | 앱 키 환경 변수 | 발급 | 차트 조회 | 새 발급이 기존 토큰을 무효화하는가 |
 |---|---|---|---|---|
@@ -1350,7 +1350,7 @@ scp "$CALENDAR" "$BACKFILL_HOST":minute-backfill/calendar.json
 ```sh
 printf 'RESEARCH_PG_DSN=%s\n' "$RESEARCH_PG_DSN" | ssh "$BACKFILL_HOST" 'umask 077; cat > ~/minute-backfill/db.env'
 infisical run --silent --env="$INFISICAL_ENV" --path="$KB_SECRET_PATH" -- \
-  sh -c ': "${KB_CHART_IP_ADDR:?KB_CHART_IP_ADDR가 필요합니다}"; : "${KB_CHART_MAC_ADDR:?KB_CHART_MAC_ADDR가 필요합니다}"; printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET" KB_CHART_IP_ADDR "$KB_CHART_IP_ADDR" KB_CHART_MAC_ADDR "$KB_CHART_MAC_ADDR"; printf "# kb.env complete\n"' \
+  sh -c ': "${KB_APP_KEY:?KB_APP_KEY가 필요합니다}"; : "${KB_APP_SECRET:?KB_APP_SECRET이 필요합니다}"; : "${KB_CHART_IP_ADDR:?KB_CHART_IP_ADDR가 필요합니다}"; : "${KB_CHART_MAC_ADDR:?KB_CHART_MAC_ADDR가 필요합니다}"; printf "%s=%s\n" KB_APP_KEY "$KB_APP_KEY" KB_APP_SECRET "$KB_APP_SECRET" KB_CHART_IP_ADDR "$KB_CHART_IP_ADDR" KB_CHART_MAC_ADDR "$KB_CHART_MAC_ADDR"; printf "# kb.env complete\n"' \
   | ssh "$BACKFILL_HOST" 'umask 077; d="$HOME/minute-backfill"; t="$d/kb.env.new"; if cat > "$t" && [ "$(tail -n 1 "$t")" = "# kb.env complete" ]; then mv "$t" "$d/kb.env" || { rm -f "$t"; exit 1; }; else rm -f "$t"; exit 1; fi'
 ssh "$BACKFILL_HOST" 'umask 077; echo BACKFILL_TOKEN_REDIS_URL=redis://127.0.0.1:6379/0 > ~/minute-backfill/run.env'
 ```

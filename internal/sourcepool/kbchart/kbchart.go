@@ -117,14 +117,6 @@ func ValidateHeaders(ipAddr, macAddr string) error {
 	return nil
 }
 
-// DataHeader builds the required header shared by KB token and chart requests.
-func DataHeader(ipAddr, macAddr string) (map[string]string, error) {
-	if err := ValidateHeaders(ipAddr, macAddr); err != nil {
-		return nil, err
-	}
-	return map[string]string{"ipAddr": ipAddr, "macAddr": macAddr}, nil
-}
-
 // TokenSource returns a KB access token from a read-only source (gatewayd
 // fetch); Reject reports a token KB refused.
 type TokenSource interface {
@@ -288,10 +280,10 @@ func (s *Source) post(ctx context.Context, body map[string]string) ([]map[string
 	if s.Tokens == nil {
 		return nil, sourcepool.Result{Err: Failure{Stage: StageTokenAcquisition, ErrorClass: ClassTokenUnavailable, cause: ErrTokenUnavailable}, Local: true}
 	}
-	dataHeader, err := DataHeader(s.IPAddr, s.MACAddr)
-	if err != nil {
+	if err := ValidateHeaders(s.IPAddr, s.MACAddr); err != nil {
 		return nil, sourcepool.Result{Err: err, Local: true}
 	}
+	dataHeader := map[string]string{"ipAddr": s.IPAddr, "macAddr": s.MACAddr}
 	encoded, err := json.Marshal(map[string]any{
 		"dataHeader": dataHeader,
 		"dataBody":   body,
