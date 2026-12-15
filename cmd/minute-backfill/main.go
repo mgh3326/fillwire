@@ -37,7 +37,7 @@ type options struct {
 	nhTimeField, nhUSTimeField, kbClass string
 	verified, recheck                   []string
 	crossCheck, top                     int
-	allowDaytime, nhLive                bool
+	allowDaytime, nhLive, skipPresentPi bool
 	rates                               map[string]*float64
 }
 
@@ -67,6 +67,7 @@ func parse(command string, args []string, output io.Writer) (options, error) {
 		fs.StringVar(&o.sources, "sources", "", "comma-separated brokers to probe (kr default: KIS; us default: TOSS)")
 		fs.StringVar(&o.days, "days", "", "comma-separated sample dates (default: 1, 3, 6, 11 months ago, on open days)")
 	case "run":
+		fs.BoolVar(&o.skipPresentPi, "skip-present-in-pi", false, "pi에 해당 날짜의 전체 분봉이 있으면 가져오지 않음 (PI_READ_DSN 필요)")
 		fs.StringVar(&o.from, "from", "", "first trading date, inclusive")
 		fs.StringVar(&o.to, "to", "", "last trading date, inclusive")
 		fs.StringVar(&o.batch, "batch-id", "", "batch identifier containing backfill")
@@ -256,7 +257,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		return err
 	}
 	defer closeStore()
-	summary, err := env.Run(ctx, store, minutebackfill.RunOptions{Jobs: jobs, Sources: sources, Batch: o.batch, CrossCheck: o.crossCheck, Recheck: recheck})
+	var pi minutebackfill.PiReader
+	if o.skipPresentPi {
+		piStore, closePi, openErr := minutebackfill.OpenPiPostgres(ctx, os.Getenv("PI_READ_DSN"))
+		if openErr != nil {
+			return openErr
+		}
+		defer closePi()
+		pi = piStore
+	}
+	summary, err := env.Run(ctx, store, minutebackfill.RunOptions{Jobs: jobs, Sources: sources, Batch: o.batch,
+		CrossCheck: o.crossCheck, Recheck: recheck, SkipPresentInPi: o.skipPresentPi, Pi: pi})
 	lines := make([]string, 0, len(summary.Excluded))
 	for key, why := range summary.Excluded {
 		lines = append(lines, fmt.Sprintf("excluded %s %s/%s (%s)", key.Source, key.Market, key.Venue, why))

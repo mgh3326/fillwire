@@ -23,6 +23,16 @@ type memoryStore struct {
 	attempts []Manifest
 }
 
+type fixedPiReader struct {
+	times []time.Time
+	jobs  []Job
+}
+
+func (p *fixedPiReader) Times(_ context.Context, job Job) ([]time.Time, error) {
+	p.jobs = append(p.jobs, job)
+	return p.times, nil
+}
+
 func (s *memoryStore) Done(_ context.Context, job Job) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -250,6 +260,56 @@ func TestTossProbeReportsRawDepthAndUSSegments(t *testing.T) {
 		sent != "2026-12-01T01:00:00Z" ||
 		!maps.Equal(m.Coverage(), map[string]int{"US_PRE": 1, "US_REGULAR": 1, "US_POST": 1}) {
 		t.Fatalf("probe coverage: %+v, segments=%v, cursor=%q", m, m.Coverage(), sent)
+	}
+}
+
+func TestRunSkipsOnlyCompleteDaysPresentInPi(t *testing.T) {
+	job := Job{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}
+	want, err := expectedSessionMinutes(nil, job)
+	if err != nil || len(want) != 24*60 {
+		t.Fatalf("expected crypto day: %d minutes, %v", len(want), err)
+	}
+	readCalls := 0
+	source := testSource("UPBIT", 2, job.Scope)
+	source.read = func(_ context.Context, job Job) History {
+		readCalls++
+		return History{Bars: []marketminute.Bar{fixtureBar(job, "UPBIT")}}
+	}
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, time.UTC)}}
+	store, pi := &memoryStore{}, &fixedPiReader{times: want}
+	options := RunOptions{Jobs: []Job{job}, Sources: []Source{source}, Batch: "fixture-backfill", CrossCheck: 1,
+		SkipPresentInPi: true, Pi: pi}
+	out, err := e.Run(t.Context(), store, options)
+	if err != nil || out.Skipped != 1 || out.Completed != 0 || readCalls != 0 || len(pi.jobs) != 1 || len(store.attempts) != 1 {
+		t.Fatalf("complete pi day: summary=%+v reads=%d pi=%d manifests=%+v err=%v", out, readCalls, len(pi.jobs), store.attempts, err)
+	}
+	if m := store.attempts[0]; m.Status != "skipped" || m.Reason != "present_in_pi" || m.Source != "PI" {
+		t.Fatalf("pi skip manifest: %+v", m)
+	}
+
+	// One missing session minute makes the unit eligible for the normal fetch.
+	store, pi = &memoryStore{}, &fixedPiReader{times: want[:len(want)-1]}
+	options.Pi = pi
+	out, err = e.Run(t.Context(), store, options)
+	if err != nil || out.Completed != 1 || out.Skipped != 0 || readCalls != 1 || len(store.attempts) != 1 || store.attempts[0].Status != "ok" {
+		t.Fatalf("partial pi day: summary=%+v reads=%d manifests=%+v err=%v", out, readCalls, store.attempts, err)
+	}
+}
+
+func TestExpectedPiMinutesFollowSessionsAndCalendar(t *testing.T) {
+	calendar := testCalendar(t)
+	for _, tc := range []struct {
+		job  Job
+		want int
+	}{
+		{Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}, 630}, // regular plus after
+		{Job{Scope{"kr", "NXT"}, "005930", "2026-11-30"}, 690},
+		{Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}, 960},
+	} {
+		got, err := expectedSessionMinutes(calendar, tc.job)
+		if err != nil || len(got) != tc.want {
+			t.Errorf("%s/%s expected minutes=%d, want %d: %v", tc.job.Market, tc.job.Venue, len(got), tc.want, err)
+		}
 	}
 }
 

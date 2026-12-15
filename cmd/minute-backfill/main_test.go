@@ -85,6 +85,22 @@ func TestPlanDefaultsAndVerification(t *testing.T) {
 	}
 }
 
+func TestSkipPresentInPiIsRunOnlyAndDefaultsOff(t *testing.T) {
+	base := []string{"--calendar", "fixture.json", "--market", "crypto", "--symbols", "KRW-BTC",
+		"--from", "2026-11-30", "--to", "2026-11-30"}
+	defaults, err := parse("run", base, io.Discard)
+	if err != nil || defaults.skipPresentPi {
+		t.Fatalf("default run option: %+v, %v", defaults, err)
+	}
+	optIn, err := parse("run", append(base, "--skip-present-in-pi"), io.Discard)
+	if err != nil || !optIn.skipPresentPi {
+		t.Fatalf("opt-in run option: %+v, %v", optIn, err)
+	}
+	if _, err := parse("probe", append(base, "--skip-present-in-pi"), io.Discard); err == nil {
+		t.Fatal("probe accepted --skip-present-in-pi")
+	}
+}
+
 func TestBinaryLinksNoOrderOrSharedIssuerPackage(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", "{{.ImportPath}}", ".")
 	output, err := cmd.Output()

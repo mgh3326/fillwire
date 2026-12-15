@@ -69,6 +69,12 @@ type Store interface {
 	Save(context.Context, Manifest) error
 }
 
+// PiReader reports the stored minute starts for one job from pi's operational
+// store. Implementations must be read-only.
+type PiReader interface {
+	Times(context.Context, Job) ([]time.Time, error)
+}
+
 type RunOptions struct {
 	Jobs       []Job
 	Sources    []Source
@@ -77,6 +83,10 @@ type RunOptions struct {
 	// Recheck ignores the recorded comparisons of a source and venue and
 	// admits it only if this run's cross-check passes.
 	Recheck []SourceVenue
+	// SkipPresentInPi enables a read-only completeness check against pi before
+	// a job is fetched. Pi is unused when the option is false.
+	SkipPresentInPi bool
+	Pi              PiReader
 }
 
 type Summary struct {
@@ -119,6 +129,23 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 			continue
 		}
 		seen[job] = true
+		if opts.SkipPresentInPi {
+			if opts.Pi == nil {
+				return summary, errors.New("pi reader is required when skipping present days")
+			}
+			present, err := completeInPi(ctx, e.Calendar, opts.Pi, job)
+			if err != nil {
+				return summary, err
+			}
+			if present {
+				if err := store.Save(ctx, Manifest{Job: job, Source: "PI", TR: "READ_ONLY", Adjustment: "UNKNOWN",
+					Batch: opts.Batch, Status: "skipped", Reason: "present_in_pi", FetchedAt: e.clock().Now()}); err != nil {
+					return summary, err
+				}
+				summary.Skipped++
+				continue
+			}
+		}
 		requested = append(requested, job)
 		done, err := store.Done(ctx, job)
 		if err != nil {

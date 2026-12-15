@@ -116,6 +116,20 @@ func TestPostgresManifestAndAtomicWrites(t *testing.T) {
 	}
 }
 
+func TestPostgresPersistsPiSkipEvenWhenResearchDayIsAlreadyDone(t *testing.T) {
+	job := Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}
+	tx := &fakeTx{done: true}
+	manifest := Manifest{Job: job, Source: "PI", TR: "READ_ONLY", Adjustment: "UNKNOWN", Batch: "fixture-backfill",
+		Status: "skipped", Reason: "present_in_pi", FetchedAt: time.Unix(1800000000, 0)}
+	if err := (&Postgres{fakeDB{tx: tx}}).Save(t.Context(), manifest); err != nil || !tx.committed || len(tx.executions) != 2 {
+		t.Fatalf("save pi skip despite completed research day: %v, committed=%t statements=%d", err, tx.committed, len(tx.executions))
+	}
+	row := toMap(manifestInsert.columns, tx.executions[1].args)
+	if row["status"] != "skipped" || row["reason"] != "present_in_pi" || row["rows_inserted"] != int64(0) {
+		t.Fatalf("pi skip manifest row: %v", row)
+	}
+}
+
 type recordRows struct {
 	pgx.Rows
 	records [][4]any
@@ -136,6 +150,67 @@ type recordDB struct {
 	postgres
 	records [][4]any
 	query   *string
+}
+
+type timeRows struct {
+	pgx.Rows
+	times []time.Time
+	index int
+}
+
+func (r *timeRows) Next() bool {
+	if r.index == len(r.times) {
+		return false
+	}
+	r.index++
+	return true
+}
+func (r *timeRows) Err() error { return nil }
+func (r *timeRows) Close()     {}
+func (r *timeRows) Scan(dest ...any) error {
+	*dest[0].(*time.Time) = r.times[r.index-1]
+	return nil
+}
+
+type piRecordDB struct {
+	piQueryer
+	query string
+	args  []any
+	rows  []time.Time
+}
+
+func (d *piRecordDB) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+	d.query, d.args = query, args
+	return &timeRows{times: d.rows}, nil
+}
+
+func TestPiPostgresReadsMarketSpecificCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		job       Job
+		fragments []string
+		args      int
+	}{
+		{Job{Scope{"kr", "NXT"}, "005930", "2026-11-30"}, []string{"public.kr_candles_1m", "venue=$4"}, 4},
+		{Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}, []string{"public.us_candles_1m", "symbol=$1"}, 3},
+		{Job{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}, []string{"public.crypto_candles_1m", "public.crypto_instruments", "venue_symbol=$1"}, 3},
+	} {
+		t.Run(tc.job.Market, func(t *testing.T) {
+			want := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+			db := &piRecordDB{rows: []time.Time{want}}
+			got, err := (&PiPostgres{db: db}).Times(t.Context(), tc.job)
+			if err != nil || len(got) != 1 || !got[0].Equal(want) || len(db.args) != tc.args {
+				t.Fatalf("pi times: %v / %v, query=%s args=%v", got, err, db.query, db.args)
+			}
+			for _, fragment := range tc.fragments {
+				if !strings.Contains(db.query, fragment) {
+					t.Errorf("query lacks %q: %s", fragment, db.query)
+				}
+			}
+			if strings.Contains(strings.ToUpper(db.query), "INSERT ") || strings.Contains(strings.ToUpper(db.query), "UPDATE ") || strings.Contains(strings.ToUpper(db.query), "DELETE ") {
+				t.Fatalf("pi query can write: %s", db.query)
+			}
+		})
+	}
 }
 
 func (d recordDB) Query(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
