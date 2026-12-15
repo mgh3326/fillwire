@@ -283,6 +283,44 @@ func TestUSMidSessionTargetBackfillsWithKeybToSessionOpen(t *testing.T) {
 	}
 }
 
+func TestUSIncompleteBackfillResumesOnTheNextPoll(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
+	sink := &recordSink{}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 3; index++ {
+		report, err := poller.Run(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.BackfillPages != 1 || report.BackfillCompleted != 0 || report.BackfillIncomplete != 1 {
+			t.Fatalf("intermediate report=%+v", report)
+		}
+	}
+	final, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.BackfillPages != 1 || final.BackfillCompleted != 1 || final.BackfillIncomplete != 0 {
+		t.Fatalf("final report=%+v", final)
+	}
+	if len(reader.usKeybs) != 4 {
+		t.Fatalf("keybs=%v, want four resumed pages", reader.usKeybs)
+	}
+	for index := 1; index < len(reader.usKeybs); index++ {
+		if reader.usKeybs[index] >= reader.usKeybs[index-1] {
+			t.Fatalf("keyb cursors did not walk backwards: %v", reader.usKeybs)
+		}
+	}
+	if count, earliest := uniqueMinuteCount(sink.bars); count != 40 || earliest != time.Date(2026, 12, 15, 4, 0, 0, 0, Eastern).UTC() {
+		t.Fatalf("count=%d earliest=%s, want forty unique minutes from 04:00 ET", count, earliest)
+	}
+}
+
 func TestTargetsBackfillPayloadCanTriggerABaselineSymbol(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
 	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
@@ -326,6 +364,19 @@ func TestTargetSnapshotIsReportedAndFallsBackToAHash(t *testing.T) {
 		report.TargetSnapshot.AgeSeconds == nil || *report.TargetSnapshot.AgeSeconds != age {
 		t.Fatalf("report target snapshot = %+v", report.TargetSnapshot)
 	}
+
+	fallbackPoller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{target}, 1, 1)
+	if err := fallbackPoller.SetTargetsWithSnapshot([]Target{target}, fallback, nil); err != nil {
+		t.Fatal(err)
+	}
+	fallbackReport, err := fallbackPoller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fallbackReport.TargetSnapshot == nil || fallbackReport.TargetSnapshot.SymbolsSHA256 != fallback.SymbolsSHA256 ||
+		fallbackReport.TargetSnapshot.FetchedAt == nil || !fallbackReport.TargetSnapshot.FetchedAt.Equal(fetched) {
+		t.Fatalf("report fallback target snapshot = %+v", fallbackReport.TargetSnapshot)
+	}
 }
 
 func TestALiveRereadAfterABackfillIsOfferedOnceForReceiptReplacement(t *testing.T) {
@@ -354,5 +405,44 @@ func TestALiveRereadAfterABackfillIsOfferedOnceForReceiptReplacement(t *testing.
 		if got := poller.unemittedBars(target, []Bar{bar}); len(got) != 0 {
 			t.Fatalf("an unchanged reread was repeated (backfill=%v): %+v", bar.Backfill, got)
 		}
+	}
+}
+
+func TestBackfillPagesUseTheExistingRateLimiter(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	calendar, err := LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller, err := NewPoller(Config{
+		Targets:              []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}},
+		Reader:               reader,
+		Limiter:              testLimiter(t, clock, ratebudget.Limit{Rate: 1, Burst: 2}),
+		Sink:                 &recordSink{},
+		Calendar:             calendar,
+		Provider:             "kis",
+		AccountRef:           "live",
+		Clock:                clock.Now,
+		Workers:              1,
+		KRBackfillPageBudget: 4,
+		USBackfillPageBudget: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackfillPages != 1 || len(reader.krCursors) != 1 || report.BackfillIncomplete != 1 {
+		t.Fatalf("backfill did not stop at the rate limiter: report=%+v cursors=%v", report, reader.krCursors)
+	}
+	if report.Refusals[string(ratebudget.CodeRateLimited)] != 1 {
+		t.Fatalf("the refused page was not counted by the existing limiter: %+v", report.Refusals)
 	}
 }
