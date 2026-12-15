@@ -256,7 +256,7 @@ func toMap(columns []string, args []any) map[string]any {
 }
 
 func TestResearchSchemaCompatibility(t *testing.T) {
-	// Verbatim AT #3109 schema at afe5a091386094f1d08182e2bd4e2cd2b834ea3c.
+	// AT #3109 schema snapshot with this PR's additive skipped-status migration applied.
 	schema, err := os.ReadFile("testdata/schema.sql")
 	if err != nil {
 		t.Fatal(err)
