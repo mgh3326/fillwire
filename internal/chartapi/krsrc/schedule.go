@@ -103,6 +103,31 @@ func (s MinuteSchedule) Slots(r chartapi.Range, max int) ([]time.Time, bool) {
 	return out, true
 }
 
+// Windows returns full trading segments intersecting the range. It uses the
+// minute schedule's calendar and session rules, including late openings.
+func (s MinuteSchedule) Windows(from, until time.Time) [][2]time.Time {
+	local := from.In(kst.Zone)
+	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
+	var out [][2]time.Time
+	for ; day.Before(until); day = day.AddDate(0, 0, 1) {
+		minutes, _ := s.Slots(chartapi.Range{From: day, Until: day.AddDate(0, 0, 1)}, 24*60)
+		for len(minutes) > 0 {
+			start := minutes[0]
+			end := start.Add(time.Minute)
+			i := 1
+			for i < len(minutes) && minutes[i].Equal(end) {
+				end = end.Add(time.Minute)
+				i++
+			}
+			if start.Before(until) && from.Before(end) {
+				out = append(out, [2]time.Time{start, end})
+			}
+			minutes = minutes[i:]
+		}
+	}
+	return out
+}
+
 // FinalAt is the minute's start plus FinalAfterOpen.
 func (MinuteSchedule) FinalAt(open time.Time) time.Time { return open.Add(FinalAfterOpen) }
 

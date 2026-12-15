@@ -139,7 +139,7 @@ type Query struct {
 	Venue    string
 	Symbol   string
 	Interval Interval
-	// Session is the optional session parameter: only market us, interval 1m
+	// Session is the optional session parameter: only market us, a minute-based interval
 	// takes it (SessionRegular, SessionPre or SessionPost).
 	Session string
 	From    time.Time
@@ -147,7 +147,7 @@ type Query struct {
 }
 
 // checkSession refuses a session parameter that is not allowed: any value
-// other than the three, and any value at all outside market us, interval 1m.
+// other than the three, and any value at all outside minute-based US series.
 func checkSession(q Query) error {
 	if q.Session == "" {
 		return nil
@@ -157,8 +157,8 @@ func checkSession(q Query) error {
 	default:
 		return fmt.Errorf("%w: session must be regular, pre or post", ErrInvalid)
 	}
-	if q.Market != "us" || q.Interval != Interval1m {
-		return fmt.Errorf("%w: session applies to market us interval 1m only", ErrInvalid)
+	if q.Market != "us" || (q.Interval != Interval1m && aggregateWidth(q.Interval) == 0) {
+		return fmt.Errorf("%w: session applies to market us intervals 1m, 1h and 4h only", ErrInvalid)
 	}
 	return nil
 }
@@ -171,8 +171,10 @@ type BarStatus struct {
 	Status Status
 	Bar    *Bar
 	// Stored is true when the values come from the database.
-	Stored bool
-	Store  string
+	Stored          bool
+	Store           string
+	MinutesExpected int
+	MinutesPresent  int
 }
 
 // FillState is the closed set of fill outcomes in a response.
@@ -211,6 +213,9 @@ type Response struct {
 	WriteMode WriteMode
 	Fill      FillReport
 	Bars      []BarStatus
+
+	// The optional history tier enables per-minute store provenance on the wire.
+	includeStore bool
 }
 
 type fillResult struct {
@@ -228,7 +233,12 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if err := checkSession(q); err != nil {
 		return nil, err
 	}
-	adapter, err := s.registry.Lookup(q.Market, q.Venue, q.Interval, q.Session)
+	width := aggregateWidth(q.Interval)
+	inputInterval := q.Interval
+	if width != 0 {
+		inputInterval = Interval1m
+	}
+	adapter, err := s.registry.Lookup(q.Market, q.Venue, inputInterval, q.Session)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +253,11 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	sched := adapter.Schedule
 	to := q.To.UTC()
 	// Bars that have not opened yet are not expected.
-	if started := sched.Next(now); to.IsZero() || to.After(started) {
+	started := now.Truncate(time.Minute).Add(time.Minute)
+	if width == 0 {
+		started = sched.Next(now)
+	}
+	if to.IsZero() || to.After(started) {
 		to = started
 	}
 	from := q.From.UTC()
@@ -252,12 +266,33 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	}
 	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval, Session: adapter.Session}
 	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: s.modeFor(series)}
+	resp.Series.Interval = q.Interval
+	resp.includeStore = s.history != nil && q.Interval == Interval1m
 	if !from.Before(to) {
 		resp.To = from
 		resp.Fill.State = FillNone
 		return resp, nil
 	}
 	window := Range{From: from, Until: to}
+	var buckets []Range
+	if width != 0 {
+		buckets, err = aggregateBuckets(adapter, window, width)
+		if err != nil {
+			return nil, err
+		}
+		if len(buckets) == 0 {
+			resp.Fill.State = FillNone
+			return resp, nil
+		}
+		window = Range{From: buckets[0].From, Until: buckets[len(buckets)-1].Until}
+		// The expected count includes the full bucket, while the minute
+		// pipeline can only read minutes that have started.
+		nextMinute := now.Truncate(time.Minute).Add(time.Minute)
+		if window.Until.After(nextMinute) {
+			window.Until = nextMinute
+		}
+	}
+
 	slots, ok := sched.Slots(window, adapter.MaxBars)
 	if !ok {
 		return nil, fmt.Errorf("%w: range holds more than %d %s bars", ErrInvalid, adapter.MaxBars, adapter.Interval)
@@ -321,6 +356,9 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	}
 
 	resp.Bars = s.assemble(adapter, slots, stored, storedAt, historyAt, fill, now)
+	if width != 0 {
+		resp.Bars = aggregateBars(buckets, resp.Bars)
+	}
 	return resp, nil
 }
 
