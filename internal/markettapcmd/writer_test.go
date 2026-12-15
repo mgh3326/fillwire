@@ -61,6 +61,8 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	calendar := filepath.Join(dir, "calendar.json")
 	venues := filepath.Join(dir, "venues.json")
 	shadow := filepath.Join(dir, "us_candles_1m.jsonl")
+	const oldShadow = "{\"time_utc\":\"2001-01-02T00:00:00Z\"}\n"
+	writeFile(t, shadow, oldShadow)
 	writeFile(t, calendar, fmt.Sprintf(`{"us_day_market":[{"start":%q,"end":%q}]}`,
 		time.Now().Add(-time.Hour).Format(time.RFC3339), time.Now().Add(time.Hour).Format(time.RFC3339)))
 	writeFile(t, venues, `{"NVDA":"NASD","BRK.B":"NYSE"}`)
@@ -79,6 +81,7 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr %q", code, stderr.String())
 	}
+	assertRotatedRows(t, shadow, oldShadow)
 	mu.Lock()
 	slices.Sort(reads)
 	if want := []string{"BAQ NVDA", "BAY BRK/B", "NAS NVDA", "NYS BRK/B"}; !slices.Equal(reads, want) {

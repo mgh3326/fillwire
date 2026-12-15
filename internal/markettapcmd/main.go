@@ -225,6 +225,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if code := checkWriterFlags(opts, writerMode, stderr); code != 0 {
 		return code
 	}
+	if err := validateOutputPaths(opts); err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
+	}
 	if opts.interval <= 0 || opts.workers <= 0 {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
 		return 2
@@ -416,14 +420,14 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if err := flush(); err != nil {
-			fmt.Fprintf(stderr, "market-tap: sink flush failed\n")
+			fmt.Fprintf(stderr, "market-tap: sink flush failed: %v\n", err)
 			return 1
 		}
 		encoded, _ := json.Marshal(report)
 		logger.Info("market-tap poll", "report", string(encoded))
 		if kr != nil {
 			if err := kr.flush(); err != nil {
-				fmt.Fprintf(stderr, "market-tap: KR writer flush failed\n")
+				fmt.Fprintf(stderr, "market-tap: KR shadow write failed: %v\n", err)
 				return 1
 			}
 			krReport, _ := json.Marshal(struct {
@@ -517,10 +521,10 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error) {
 	var sinks marketminute.MultiSink
 	var jsonl *marketminute.JSONLSink
-	var file *os.File
+	var file *rotatingShadow
 	var client *redis.Client
 	if opts.out != "" {
-		opened, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		opened, err := openRotatingShadow(opts.out, time.Now)
 		if err != nil {
 			return nil, nil, nil, errors.New("JSONL output is not writable")
 		}

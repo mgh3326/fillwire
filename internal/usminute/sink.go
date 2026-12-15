@@ -1,7 +1,6 @@
 package usminute
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,11 +99,11 @@ type Config struct {
 // transaction per symbol x venue like the Python collector. Bars of another
 // market are counted and dropped.
 type Sink struct {
-	mu      sync.Mutex
-	config  Config
-	shadow  *bufio.Writer
-	batchID string
-	pending []Row
+	mu        sync.Mutex
+	config    Config
+	shadowErr error
+	batchID   string
+	pending   []Row
 	// retry holds rows of groups the store refused. The poller never
 	// re-emits a row below its watermark, so without this a failed insert
 	// would stay missing until a restart, where the Python collector's next
@@ -148,9 +147,6 @@ func NewSink(config Config) (*Sink, error) {
 		config.FlushTimeout = defaultFlushTimeout
 	}
 	sink := &Sink{config: config}
-	if config.Shadow != nil {
-		sink.shadow = bufio.NewWriterSize(config.Shadow, 64*1024)
-	}
 	sink.reset(NewBatchID(config.Clock()))
 	return sink, nil
 }
@@ -224,11 +220,8 @@ func (s *Sink) Flush() error {
 	defer s.mu.Unlock()
 	rows := s.pending
 	s.pending = nil
-	if len(rows) == 0 && len(s.retry) == 0 {
-		if s.shadow != nil {
-			return s.shadow.Flush()
-		}
-		return nil
+	if s.shadowErr != nil || (len(rows) == 0 && len(s.retry) == 0) {
+		return s.shadowErr
 	}
 	switch s.config.Mode {
 	case ModeDry:
@@ -237,7 +230,7 @@ func (s *Sink) Flush() error {
 	case ModeWrite:
 		s.insert(rows)
 	}
-	if s.shadow == nil || len(rows) == 0 {
+	if s.config.Shadow == nil || len(rows) == 0 {
 		return nil
 	}
 	for _, row := range rows {
@@ -245,14 +238,17 @@ func (s *Sink) Flush() error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.shadow.Write(append(line, '\n')); err != nil {
-			return fmt.Errorf("usminute: shadow file write failed")
+		line = append(line, '\n')
+		n, err := s.config.Shadow.Write(line)
+		if err == nil && n != len(line) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			s.shadowErr = fmt.Errorf("usminute: shadow file write failed: %w", err)
+			return s.shadowErr
 		}
 	}
 	s.report.Shadowed += len(rows)
-	if err := s.shadow.Flush(); err != nil {
-		return fmt.Errorf("usminute: shadow file write failed")
-	}
 	return nil
 }
 

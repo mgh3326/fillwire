@@ -98,7 +98,7 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 	if mode != usminute.ModeOff {
 		var shadow io.Writer
 		if opts.dbShadowOut != "" {
-			file, err := os.OpenFile(opts.dbShadowOut, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+			file, err := openRotatingShadow(opts.dbShadowOut, time.Now)
 			if err != nil {
 				return fail(errors.New("writer shadow output is not writable"))
 			}
