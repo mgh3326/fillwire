@@ -261,6 +261,18 @@ func TestResearchSchemaCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	statusConstraint := "CHECK (status IN ('ok', 'empty', 'error', 'skipped'))"
+	if !strings.Contains(string(schema), statusConstraint) {
+		t.Fatalf("research fixture does not admit skipped manifests: missing %q", statusConstraint)
+	}
+	migration, err := os.ReadFile("migrations/20261215000100_backfill_manifest_skipped_status.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(migration), "-- +goose Up") || !strings.Contains(string(migration), statusConstraint) ||
+		!strings.Contains(string(migration), "-- +goose Down") {
+		t.Fatal("goose migration does not widen and reverse the manifest status constraint")
+	}
 	job := Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}
 	m := Manifest{Job: job, Source: "KIS", TR: "fixture", Adjustment: "as_returned", Batch: "fixture-backfill",
 		Status: "ok", FetchedAt: time.Now(), History: History{End: "empty_page"}}
