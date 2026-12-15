@@ -1,0 +1,366 @@
+// Package krmoverscmd wires the KR intraday movers collector command.
+package krmoverscmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/mgh3326/fillwire/internal/gokis/kis"
+	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/tokenfetch"
+)
+
+const (
+	ExitConfiguration = 78
+	defaultDSNEnv     = "FILLWIRE_MARKETDATA_DSN"
+)
+
+type options struct {
+	mode             string
+	calendarPath     string
+	shadowDir        string
+	shadowRetention  time.Duration
+	shadowMaxBytes   int64
+	dsnEnv           string
+	role             string
+	gatewaydURL      string
+	gatewaydTokenEnv string
+	gatewaydProvider string
+	appKeyEnv        string
+	appSecretEnv     string
+	now              string
+	timeout          time.Duration
+}
+
+func collectFlags(args []string, stderr io.Writer) (options, error) {
+	var o options
+	flags := flag.NewFlagSet("kr-movers collect", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&o.mode, "mode", "dry", "dry, shadow or write")
+	flags.StringVar(&o.calendarPath, "calendar", "", "market-minute calendar JSON (required)")
+	flags.StringVar(&o.shadowDir, "shadow-dir", "", "existing/new shadow root (required in shadow mode)")
+	flags.DurationVar(&o.shadowRetention, "shadow-retention", 14*24*time.Hour, "shadow retention")
+	flags.Int64Var(&o.shadowMaxBytes, "shadow-max-bytes", 64<<20, "shadow byte cap")
+	flags.StringVar(&o.dsnEnv, "dsn-env", defaultDSNEnv, "environment variable holding the at_marketdata_writer DSN")
+	flags.StringVar(&o.role, "role", krmovers.DefaultRole, "database writer role")
+	flags.StringVar(&o.gatewaydURL, "gatewayd-url", "", "gatewayd base URL for the optional KIS fallback token")
+	flags.StringVar(&o.gatewaydTokenEnv, "gatewayd-token-env", "", "environment variable holding the gatewayd bearer credential")
+	flags.StringVar(&o.gatewaydProvider, "gatewayd-provider", "kis-live", "gatewayd provider: kis-live or kis-mock")
+	flags.StringVar(&o.appKeyEnv, "kis-app-key-env", "KIS_APP_KEY", "environment variable holding the KIS app key")
+	flags.StringVar(&o.appSecretEnv, "kis-app-secret-env", "KIS_APP_SECRET", "environment variable holding the KIS app secret")
+	flags.StringVar(&o.now, "now", "", "RFC3339 observation time (default: current UTC time)")
+	flags.DurationVar(&o.timeout, "timeout", 60*time.Second, "one collection run timeout")
+	if err := flags.Parse(args); err != nil {
+		return o, err
+	}
+	if flags.NArg() != 0 {
+		return o, errors.New("collect takes no positional arguments")
+	}
+	if _, err := krmovers.ParseMode(o.mode); err != nil || o.mode == string(krmovers.ModeOff) {
+		return o, errors.New("-mode must be dry, shadow or write")
+	}
+	if strings.TrimSpace(o.calendarPath) == "" {
+		return o, errors.New("-calendar is required")
+	}
+	if o.mode == string(krmovers.ModeShadow) && strings.TrimSpace(o.shadowDir) == "" {
+		return o, errors.New("shadow mode needs -shadow-dir")
+	}
+	if o.mode != string(krmovers.ModeShadow) && o.shadowDir != "" {
+		return o, errors.New("-shadow-dir is only for shadow mode")
+	}
+	if o.mode == string(krmovers.ModeWrite) && strings.TrimSpace(o.dsnEnv) == "" {
+		return o, errors.New("write mode needs -dsn-env")
+	}
+	if o.timeout <= 0 || o.shadowRetention <= 0 || o.shadowMaxBytes <= 0 {
+		return o, errors.New("timeout, shadow retention and byte cap must be positive")
+	}
+	if o.gatewaydProvider != "kis-live" && o.gatewaydProvider != "kis-mock" {
+		return o, errors.New("gatewayd provider must be kis-live or kis-mock")
+	}
+	return o, nil
+}
+
+func compareFlags(args []string, stderr io.Writer) (shadow, dsnEnv, role string, err error) {
+	flags := flag.NewFlagSet("kr-movers compare", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&shadow, "shadow", "", "shadow .jsonl or .jsonl.gz file")
+	flags.StringVar(&dsnEnv, "dsn-env", defaultDSNEnv, "environment variable holding the market-data DSN")
+	flags.StringVar(&role, "role", krmovers.DefaultRole, "database reader/writer role")
+	if err = flags.Parse(args); err != nil {
+		return "", "", "", err
+	}
+	if flags.NArg() != 0 || strings.TrimSpace(shadow) == "" {
+		return "", "", "", errors.New("compare needs -shadow and no positional arguments")
+	}
+	return shadow, dsnEnv, role, nil
+}
+
+// Run dispatches fillwire kr-movers collect|compare.
+func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: fillwire kr-movers collect|compare [options]")
+		return 2
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	switch args[0] {
+	case "collect":
+		return runCollectCLI(ctx, args[1:], stdout, stderr)
+	case "compare":
+		return runCompareCLI(ctx, args[1:], stdout, stderr)
+	default:
+		fmt.Fprintln(stderr, "usage: fillwire kr-movers collect|compare [options]")
+		return 2
+	}
+}
+
+func runCollectCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	o, err := collectFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitConfiguration
+	}
+	calendar, err := readCalendar(o.calendarPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitConfiguration
+	}
+	now := time.Now().UTC()
+	if o.now != "" {
+		now, err = time.Parse(time.RFC3339, o.now)
+		if err != nil {
+			fmt.Fprintln(stderr, "-now must be RFC3339")
+			return ExitConfiguration
+		}
+	}
+	var pool *pgxpool.Pool
+	if o.mode == string(krmovers.ModeWrite) {
+		dsn := os.Getenv(o.dsnEnv)
+		if strings.TrimSpace(dsn) == "" {
+			fmt.Fprintf(stderr, "the %s environment variable is unset\n", o.dsnEnv)
+			return ExitConfiguration
+		}
+		pool, err = krmovers.OpenPG(ctx, dsn, o.role)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			if errors.Is(err, krmovers.ErrWrongRole) || errors.Is(err, krmovers.ErrDSN) {
+				return ExitConfiguration
+			}
+			return 1
+		}
+		defer pool.Close()
+	}
+	var shadow *krmovers.ShadowWriter
+	if o.mode == string(krmovers.ModeShadow) {
+		shadow, err = krmovers.NewShadowWriter(o.shadowDir, o.shadowRetention, o.shadowMaxBytes)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return ExitConfiguration
+		}
+		defer shadow.Close()
+	}
+	kisFetcher, err := configuredKIS(o)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitConfiguration
+	}
+	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+	report := krmovers.Collect(runCtx, krmovers.CollectConfig{
+		Naver: &krmovers.NaverHTTPClient{}, KIS: kisFetcher,
+		IsSessionDay: calendar.KRTradingDay,
+	}, now)
+	code := applyMode(runCtx, o.mode, &report, shadow, pool)
+	if err := writePublicReport(stdout, report); err != nil {
+		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
+		return 1
+	}
+	if code != 0 {
+		return code
+	}
+	if report.Failed() {
+		return 1
+	}
+	return 0
+}
+
+func readCalendar(path string) (*marketminute.Calendar, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.New("calendar is not readable")
+	}
+	calendar, err := marketminute.LoadCalendar(data)
+	if err != nil {
+		return nil, err
+	}
+	return calendar, nil
+}
+
+func configuredKIS(o options) (*krmovers.KISRankingClient, error) {
+	if o.gatewaydURL == "" && o.gatewaydTokenEnv == "" {
+		return nil, nil
+	}
+	if o.gatewaydURL == "" || o.gatewaydTokenEnv == "" {
+		return nil, errors.New("the KIS fallback needs both -gatewayd-url and -gatewayd-token-env, or neither")
+	}
+	credential := os.Getenv(o.gatewaydTokenEnv)
+	appKey, appSecret := os.Getenv(o.appKeyEnv), os.Getenv(o.appSecretEnv)
+	if credential == "" || appKey == "" || appSecret == "" {
+		// Keep collection runnable without the fallback configured, exactly like
+		// AT's optional kis_fetcher: a needed fallback is source_unavailable.
+		return nil, nil
+	}
+	fetcher, err := tokenfetch.NewClient(o.gatewaydURL, credential)
+	if err != nil {
+		return nil, errors.New("gatewayd token configuration is invalid")
+	}
+	holder := tokenfetch.NewHolder(fetcher, o.gatewaydProvider, time.Minute, false, time.Now)
+	client, err := kis.NewClient(kis.Config{
+		Host: kis.HostLive, AppKey: appKey, AppSecret: appSecret, RequestTimeout: 10 * time.Second,
+		TokenProvider: kis.TokenProviderFunc(func(ctx context.Context) (string, error) {
+			token, _, err := holder.Current(ctx)
+			if err != nil {
+				return "", err
+			}
+			return token.Value(), nil
+		}),
+	})
+	if err != nil {
+		return nil, errors.New("KIS read client configuration is invalid")
+	}
+	return krmovers.NewKISRankingClient(client), nil
+}
+
+func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, shadow *krmovers.ShadowWriter, pool *pgxpool.Pool) int {
+	mode := krmovers.Mode(rawMode)
+	if report.Status == "outside_session" {
+		report.Status = "outside_session"
+		return 0
+	}
+	if mode == krmovers.ModeWrite {
+		report.Status = "recorded"
+	} else {
+		report.Status = "dry_run"
+	}
+	switch mode {
+	case krmovers.ModeShadow:
+		if err := shadow.AppendRun(*report); err != nil {
+			fmt.Fprintf(os.Stderr, "kr-movers: shadow write failed\n")
+			return 1
+		}
+	case krmovers.ModeWrite:
+		store := krmovers.NewStore(pool)
+		for index := range report.Surfaces {
+			surface := &report.Surfaces[index]
+			inserted, already, err := store.WriteSurface(ctx, report.RunID, report.SnapshotAt, report.TradingDate, *surface)
+			if err != nil {
+				surface.DBError = true
+				surface.InsertedRows = 0
+				continue
+			}
+			surface.AlreadyRecorded = already
+			if !already {
+				surface.Written = true
+				surface.InsertedRows = inserted
+			}
+		}
+	}
+	return 0
+}
+
+type publicSurface struct {
+	Surface         string  `json:"surface"`
+	Status          string  `json:"status"`
+	Reason          *string `json:"reason"`
+	RowCount        int     `json:"row_count"`
+	Written         bool    `json:"written"`
+	InsertedRows    int     `json:"inserted_rows"`
+	AlreadyRecorded bool    `json:"already_recorded"`
+	DBError         bool    `json:"db_error"`
+}
+
+type publicReport struct {
+	Status      string          `json:"status"`
+	SnapshotAt  time.Time       `json:"snapshot_at"`
+	TradingDate string          `json:"trading_date"`
+	RunID       string          `json:"run_id"`
+	Surfaces    []publicSurface `json:"surfaces"`
+}
+
+func writePublicReport(out io.Writer, report krmovers.RunReport) error {
+	public := publicReport{Status: report.Status, SnapshotAt: report.SnapshotAt, TradingDate: report.TradingDate, RunID: report.RunID.String()}
+	for _, surface := range report.Surfaces {
+		public.Surfaces = append(public.Surfaces, publicSurface{
+			Surface: surface.Surface, Status: surface.Status, Reason: surface.Reason, RowCount: surface.RowCount,
+			Written: surface.Written, InsertedRows: surface.InsertedRows,
+			AlreadyRecorded: surface.AlreadyRecorded, DBError: surface.DBError,
+		})
+	}
+	encoded, err := json.Marshal(public)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, string(encoded))
+	return err
+}
+
+func runCompareCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	shadowPath, dsnEnv, role, err := compareFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitConfiguration
+	}
+	dsn := os.Getenv(dsnEnv)
+	if strings.TrimSpace(dsn) == "" {
+		fmt.Fprintf(stderr, "the %s environment variable is unset\n", dsnEnv)
+		return ExitConfiguration
+	}
+	records, err := krmovers.ReadShadow(shadowPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitConfiguration
+	}
+	pool, err := krmovers.OpenPG(ctx, dsn, role)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		if errors.Is(err, krmovers.ErrWrongRole) || errors.Is(err, krmovers.ErrDSN) {
+			return ExitConfiguration
+		}
+		return 1
+	}
+	defer pool.Close()
+	atRows, err := krmovers.LoadAutoTraderRows(ctx, pool, krmovers.SnapshotTimesFromShadow(records))
+	if err != nil {
+		fmt.Fprintln(stderr, "kr-movers: database compare read failed")
+		return 1
+	}
+	report := krmovers.CompareRows(krmovers.RowsFromShadow(records), atRows, 20)
+	report.ShadowFile = shadowPath
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		return 1
+	}
+	fmt.Fprintln(stdout, string(encoded))
+	if !report.OK {
+		return 1
+	}
+	return 0
+}

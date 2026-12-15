@@ -41,6 +41,12 @@ func (e *DecodeError) Error() string {
 func (e *DecodeError) Unwrap() error { return ErrDecodeResponse }
 
 var supportedReads = map[string]map[string]struct{}{
+	"/uapi/domestic-stock/v1/ranking/fluctuation": {
+		"FHPST01700000": {},
+	},
+	"/uapi/domestic-stock/v1/quotations/volume-rank": {
+		"FHPST01710000": {},
+	},
 	"/uapi/domestic-stock/v1/trading/inquire-balance": {
 		"VTTC8434R": {}, "TTTC8434R": {},
 	},
