@@ -3,6 +3,7 @@ package marketminute
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strings"
 	"time"
 )
@@ -18,8 +19,8 @@ type TargetSnapshot struct {
 	FetchedAt     *time.Time `json:"fetched_at,omitempty"`
 }
 
-// NewTargetSnapshot builds the reported snapshot. The symbol hash is over the
-// normalized list in endpoint order, one symbol per line.
+// NewTargetSnapshot builds the reported snapshot. The symbol hash is canonical:
+// the normalized symbols are sorted and joined one per line.
 func NewTargetSnapshot(computedAt *time.Time, ageSeconds *float64, symbols []string, fetchedAt time.Time) *TargetSnapshot {
 	snapshot := &TargetSnapshot{}
 	if computedAt != nil {
@@ -31,7 +32,9 @@ func NewTargetSnapshot(computedAt *time.Time, ageSeconds *float64, symbols []str
 		}
 		return snapshot
 	}
-	sum := sha256.Sum256([]byte(strings.Join(symbols, "\n")))
+	canonical := append([]string(nil), symbols...)
+	sort.Strings(canonical)
+	sum := sha256.Sum256([]byte(strings.Join(canonical, "\n")))
 	snapshot.SymbolsSHA256 = hex.EncodeToString(sum[:])
 	fetched := fetchedAt.UTC()
 	snapshot.FetchedAt = &fetched
