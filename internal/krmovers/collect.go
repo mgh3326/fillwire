@@ -34,9 +34,10 @@ type HTTPError struct{ StatusCode int }
 func (e *HTTPError) Error() string { return fmt.Sprintf("upstream HTTP %d", e.StatusCode) }
 
 var (
-	ErrTimeout    = errors.New("krmovers: upstream timeout")
-	ErrTransport  = errors.New("krmovers: upstream transport failure")
-	ErrBadPayload = errors.New("krmovers: upstream response is not valid JSON")
+	ErrSourceUnavailable = errors.New("krmovers: source unavailable")
+	ErrTimeout           = errors.New("krmovers: upstream timeout")
+	ErrTransport         = errors.New("krmovers: upstream transport failure")
+	ErrBadPayload        = errors.New("krmovers: upstream response is not valid JSON")
 )
 
 // ClassifyError maps a fetch failure to the closed run reason vocabulary.
@@ -56,6 +57,8 @@ func ClassifyError(err error) string {
 		default:
 			return ReasonHTTP4xx
 		}
+	case errors.Is(err, ErrSourceUnavailable):
+		return ReasonSourceUnavailable
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrTimeout):
 		return ReasonTimeout
 	case errors.Is(err, ErrBadPayload):

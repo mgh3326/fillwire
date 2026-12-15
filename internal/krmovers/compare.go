@@ -337,7 +337,7 @@ const selectRowsSQL = `SELECT snapshot_at, trading_date::text, source, surface, 
        trade_value::text, market_cap::text, asset_type, first_received_at,
        field_reasons::text, raw_payload::text
 FROM public.invest_momentum_event_snapshots
-WHERE snapshot_at = ANY($1::timestamptz[])`
+WHERE market = 'kr' AND snapshot_at = ANY($1::timestamptz[])`
 
 func parseJSONMap(raw *string) (map[string]string, error) {
 	if raw == nil || *raw == "" || *raw == "null" {

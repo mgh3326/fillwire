@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
@@ -185,7 +186,7 @@ func runCollectCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 		Naver: &krmovers.NaverHTTPClient{}, KIS: kisFetcher,
 		IsSessionDay: calendar.KRTradingDay,
 	}, now)
-	code := applyMode(runCtx, o.mode, &report, shadow, pool)
+	code := applyMode(runCtx, o.mode, &report, shadow, pool, stderr)
 	if err := writePublicReport(stdout, report); err != nil {
 		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
 		return 1
@@ -230,8 +231,12 @@ func configuredKIS(o options) (*krmovers.KISRankingClient, error) {
 		return nil, errors.New("gatewayd token configuration is invalid")
 	}
 	holder := tokenfetch.NewHolder(fetcher, o.gatewaydProvider, time.Minute, false, time.Now)
+	host := kis.HostLive
+	if o.gatewaydProvider == "kis-mock" {
+		host = kis.HostVTS
+	}
 	client, err := kis.NewClient(kis.Config{
-		Host: kis.HostLive, AppKey: appKey, AppSecret: appSecret, RequestTimeout: 10 * time.Second,
+		Host: host, AppKey: appKey, AppSecret: appSecret, RequestTimeout: 10 * time.Second,
 		TokenProvider: kis.TokenProviderFunc(func(ctx context.Context) (string, error) {
 			token, _, err := holder.Current(ctx)
 			if err != nil {
@@ -246,7 +251,7 @@ func configuredKIS(o options) (*krmovers.KISRankingClient, error) {
 	return krmovers.NewKISRankingClient(client), nil
 }
 
-func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, shadow *krmovers.ShadowWriter, pool *pgxpool.Pool) int {
+func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, shadow *krmovers.ShadowWriter, pool *pgxpool.Pool, stderr io.Writer) int {
 	mode := krmovers.Mode(rawMode)
 	if report.Status == "outside_session" {
 		report.Status = "outside_session"
@@ -260,27 +265,36 @@ func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, 
 	switch mode {
 	case krmovers.ModeShadow:
 		if err := shadow.AppendRun(*report); err != nil {
-			fmt.Fprintf(os.Stderr, "kr-movers: shadow write failed\n")
+			fmt.Fprintln(stderr, "kr-movers: shadow write failed")
 			return 1
 		}
 	case krmovers.ModeWrite:
-		store := krmovers.NewStore(pool)
-		for index := range report.Surfaces {
-			surface := &report.Surfaces[index]
-			inserted, already, err := store.WriteSurface(ctx, report.RunID, report.SnapshotAt, report.TradingDate, *surface)
-			if err != nil {
-				surface.DBError = true
-				surface.InsertedRows = 0
-				continue
-			}
-			surface.AlreadyRecorded = already
-			if !already {
-				surface.Written = true
-				surface.InsertedRows = inserted
-			}
-		}
+		writeReport(ctx, report, krmovers.NewStore(pool))
 	}
 	return 0
+}
+
+type surfaceWriter interface {
+	WriteSurface(ctx context.Context, runID uuid.UUID, snapshotAt time.Time, tradingDate string, surface krmovers.SurfaceReport) (inserted int, already bool, err error)
+}
+
+// writeReport isolates a surface failure: its transaction is rolled back by
+// the store, the surface is marked db_error, and later surfaces still write.
+func writeReport(ctx context.Context, report *krmovers.RunReport, writer surfaceWriter) {
+	for index := range report.Surfaces {
+		surface := &report.Surfaces[index]
+		inserted, already, err := writer.WriteSurface(ctx, report.RunID, report.SnapshotAt, report.TradingDate, *surface)
+		if err != nil {
+			surface.DBError = true
+			surface.InsertedRows = 0
+			continue
+		}
+		surface.AlreadyRecorded = already
+		if !already {
+			surface.Written = true
+			surface.InsertedRows = inserted
+		}
+	}
 }
 
 type publicSurface struct {

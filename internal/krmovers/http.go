@@ -170,7 +170,12 @@ type staticError string
 
 func (e staticError) Error() string { return string(e) }
 
-func errorOutcomeError(reason string) error { return staticError("krmovers: " + reason) }
+func errorOutcomeError(reason string) error {
+	if reason == ReasonSourceUnavailable {
+		return ErrSourceUnavailable
+	}
+	return staticError("krmovers: " + reason)
+}
 
 func (c *KISRankingClient) FluctuationRank(ctx context.Context, market, direction string, limit int) (any, error) {
 	rankSort := "0"
@@ -200,39 +205,61 @@ func (c *KISRankingClient) FluctuationRank(ctx context.Context, market, directio
 	if !ok {
 		return nil, ErrBadPayload
 	}
-	rows = sortFluctuationRows(rows, direction)
+	rows, err = sortFluctuationRows(rows, direction)
+	if err != nil {
+		return nil, err
+	}
 	if len(rows) > limit {
 		rows = rows[:limit]
 	}
 	return rows, nil
 }
 
-func sortFluctuationRows(rows []map[string]any, direction string) []map[string]any {
+func sortFluctuationRows(rows []map[string]any, direction string) ([]map[string]any, error) {
 	out := append([]map[string]any(nil), rows...)
+	rate := func(row map[string]any) (string, error) {
+		value, exists := row["prdy_ctrt"]
+		if !exists {
+			return "0", nil
+		}
+		text, ok := scalarString(value)
+		if !ok {
+			return "", ErrBadPayload
+		}
+		text = strings.ReplaceAll(text, ",", "")
+		if _, ok := parseDecimal(text); !ok {
+			return "", ErrBadPayload
+		}
+		return text, nil
+	}
 	if direction == "down" {
-		negative := out[:0]
+		negative := make([]map[string]any, 0, len(out))
 		for _, row := range out {
-			if raw, ok := scalarString(first(row, "prdy_ctrt")); ok {
-				if strings.HasPrefix(strings.TrimSpace(raw), "-") {
-					negative = append(negative, row)
-				}
+			text, err := rate(row)
+			if err != nil {
+				return nil, err
+			}
+			if strings.HasPrefix(strings.TrimSpace(text), "-") {
+				negative = append(negative, row)
 			}
 		}
 		out = negative
-	}
-	rate := func(row map[string]any) string {
-		value, _ := scalarString(first(row, "prdy_ctrt"))
-		return strings.ReplaceAll(value, ",", "")
+	} else {
+		for _, row := range out {
+			if _, err := rate(row); err != nil {
+				return nil, err
+			}
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		left, okL := parseDecimal(rate(out[i]))
-		right, okR := parseDecimal(rate(out[j]))
-		if !okL || !okR {
+		left, errL := rate(out[i])
+		right, errR := rate(out[j])
+		if errL != nil || errR != nil {
 			return false
 		}
 		return decimalLess(left, right, direction == "up")
 	})
-	return out
+	return out, nil
 }
 
 // decimalLess compares exact decimal text. descending=true is AT's up ordering;

@@ -13,7 +13,7 @@ import (
 // Decimal accepts it and PostgreSQL NUMERIC stores the value, not its scale.
 func parseDecimal(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw == "" || strings.Contains(raw, "/") {
 		return "", false
 	}
 	value, ok := new(big.Rat).SetString(raw)
