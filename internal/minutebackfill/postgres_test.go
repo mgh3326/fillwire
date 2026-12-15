@@ -116,6 +116,20 @@ func TestPostgresManifestAndAtomicWrites(t *testing.T) {
 	}
 }
 
+func TestPostgresPersistsPiSkipEvenWhenResearchDayIsAlreadyDone(t *testing.T) {
+	job := Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}
+	tx := &fakeTx{done: true}
+	manifest := Manifest{Job: job, Source: "PI", TR: "READ_ONLY", Adjustment: "UNKNOWN", Batch: "fixture-backfill",
+		Status: "skipped", Reason: "present_in_pi", FetchedAt: time.Unix(1800000000, 0)}
+	if err := (&Postgres{fakeDB{tx: tx}}).Save(t.Context(), manifest); err != nil || !tx.committed || len(tx.executions) != 2 {
+		t.Fatalf("save pi skip despite completed research day: %v, committed=%t statements=%d", err, tx.committed, len(tx.executions))
+	}
+	row := toMap(manifestInsert.columns, tx.executions[1].args)
+	if row["status"] != "skipped" || row["reason"] != "present_in_pi" || row["rows_inserted"] != int64(0) {
+		t.Fatalf("pi skip manifest row: %v", row)
+	}
+}
+
 type recordRows struct {
 	pgx.Rows
 	records [][4]any
@@ -138,8 +152,236 @@ type recordDB struct {
 	query   *string
 }
 
+type timeRows struct {
+	pgx.Rows
+	times []time.Time
+	index int
+}
+
+func (r *timeRows) Next() bool {
+	if r.index == len(r.times) {
+		return false
+	}
+	r.index++
+	return true
+}
+func (r *timeRows) Err() error { return nil }
+func (r *timeRows) Close()     {}
+func (r *timeRows) Scan(dest ...any) error {
+	*dest[0].(*time.Time) = r.times[r.index-1]
+	return nil
+}
+
+type timeRangeRows struct {
+	pgx.Rows
+	ranges [][2]time.Time
+	index  int
+}
+
+func (r *timeRangeRows) Next() bool {
+	if r.index == len(r.ranges) {
+		return false
+	}
+	r.index++
+	return true
+}
+func (r *timeRangeRows) Err() error { return nil }
+func (r *timeRangeRows) Close()     {}
+func (r *timeRangeRows) Scan(dest ...any) error {
+	*dest[0].(*time.Time), *dest[1].(*time.Time) = r.ranges[r.index-1][0], r.ranges[r.index-1][1]
+	return nil
+}
+
+type piRecordDB struct {
+	piQueryer
+	query string
+	args  []any
+	rows  []time.Time
+	calls []string
+}
+
+func (d *piRecordDB) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+	d.calls = append(d.calls, query)
+	if !strings.Contains(query, "upbit_minute_collection_coverage") {
+		d.query, d.args = query, args
+	}
+	if strings.Contains(query, "upbit_minute_collection_coverage") {
+		return &timeRangeRows{}, nil
+	}
+	return &timeRows{times: d.rows}, nil
+}
+
+func TestPiPostgresReadsMarketSpecificCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		job       Job
+		fragments []string
+		forbidden []string
+		args      int
+	}{
+		{Job{Scope{"kr", "NXT"}, "005930", "2026-11-30"}, []string{"public.kr_candles_1m", "venue=$4"}, nil, 4},
+		{Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}, []string{"public.us_candles_1m", "symbol=$1", "exchange='TOSS_INTEGRATED'"}, []string{"is_closed"}, 3},
+		{Job{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}, []string{"public.crypto_candles_1m", "public.crypto_instruments", "venue_symbol=$1", "is_closed IS TRUE"}, nil, 3},
+	} {
+		t.Run(tc.job.Market, func(t *testing.T) {
+			want := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+			db := &piRecordDB{rows: []time.Time{want}}
+			got, err := (&PiPostgres{db: db}).Times(t.Context(), tc.job)
+			if err != nil || len(got) != 1 || !got[0].Equal(want) || len(db.args) != tc.args {
+				t.Fatalf("pi times: %v / %v, query=%s args=%v", got, err, db.query, db.args)
+			}
+			for _, fragment := range tc.fragments {
+				if !strings.Contains(db.query, fragment) {
+					t.Errorf("query lacks %q: %s", fragment, db.query)
+				}
+			}
+			for _, fragment := range tc.forbidden {
+				if strings.Contains(db.query, fragment) {
+					t.Errorf("query uses unavailable column %q: %s", fragment, db.query)
+				}
+			}
+			for _, query := range db.calls {
+				if strings.Contains(strings.ToUpper(query), "INSERT ") || strings.Contains(strings.ToUpper(query), "UPDATE ") || strings.Contains(strings.ToUpper(query), "DELETE ") {
+					t.Fatalf("pi query can write: %s", query)
+				}
+			}
+		})
+	}
+}
+
+func TestParsePiDSNRequiresTLSForEveryRemoteFallback(t *testing.T) {
+	for _, dsn := range []string{
+		"postgres://reader:fixture-secret@pi.example/research?sslmode=disable",
+		"postgres://reader:fixture-secret@pi.example/research?sslmode=prefer",
+		"postgres://reader:fixture-secret@pi.example/research?sslmode=require",
+		"postgres://reader:fixture-secret@pi.example/research?sslmode=verify-ca",
+	} {
+		if _, err := parsePiDSN(dsn); err == nil || strings.Contains(err.Error(), "fixture-secret") {
+			t.Fatalf("accepted unsafe or leaked PI_READ_DSN: %v", err)
+		}
+	}
+	for _, dsn := range []string{
+		"postgres://reader:fixture-secret@pi.example/research?sslmode=verify-full",
+		"postgres://reader:fixture-secret@127.0.0.1/research?sslmode=disable",
+	} {
+		config, err := parsePiDSN(dsn)
+		if err != nil || config.ConnConfig.RuntimeParams["default_transaction_read_only"] != "on" {
+			t.Fatalf("refused safe read DSN or missed read-only setting: %v", err)
+		}
+	}
+}
+
+type piFixtureCandle struct {
+	time   time.Time
+	symbol string
+	venue  string
+	closed bool
+}
+
+type piFixtureDB struct {
+	piQueryer
+	candles []piFixtureCandle
+	ranges  [][2]time.Time
+}
+
+func (d piFixtureDB) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+	if strings.Contains(query, "upbit_minute_collection_coverage") {
+		return &timeRangeRows{ranges: d.ranges}, nil
+	}
+	start, end := args[1].(time.Time), args[2].(time.Time)
+	symbol := args[0].(string)
+	var times []time.Time
+	for _, candle := range d.candles {
+		if candle.symbol != symbol || candle.time.Before(start) || !candle.time.Before(end) {
+			continue
+		}
+		if strings.Contains(query, "exchange='TOSS_INTEGRATED'") && candle.venue != "TOSS_INTEGRATED" {
+			continue
+		}
+		if strings.Contains(query, "is_closed IS TRUE") && !candle.closed {
+			continue
+		}
+		times = append(times, candle.time)
+	}
+	return &timeRows{times: times}, nil
+}
+
+func TestPiCryptoCoverageCompletesCertifiedQuietMinutes(t *testing.T) {
+	job := Job{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}
+	want, err := expectedSessionMinutes(testCalendar(t), job)
+	if err != nil || len(want) != 24*60 {
+		t.Fatalf("expected crypto UTC day: %d minutes, %v", len(want), err)
+	}
+	coverageEnd := want[len(want)-1].Add(time.Minute)
+	db := piFixtureDB{
+		candles: []piFixtureCandle{{time: want[0], symbol: job.Symbol, venue: "upbit", closed: true}},
+		ranges:  [][2]time.Time{{want[0], coverageEnd}},
+	}
+	pi := &PiPostgres{db: db}
+	complete, err := completeInPi(t.Context(), testCalendar(t), pi, job)
+	if err != nil || !complete {
+		t.Fatalf("certified quiet minutes did not complete crypto day: complete=%t err=%v", complete, err)
+	}
+	db.ranges[0][1] = coverageEnd.Add(-time.Minute)
+	pi.db = db
+	complete, err = completeInPi(t.Context(), testCalendar(t), pi, job)
+	if err != nil || complete {
+		t.Fatalf("uncovered final minute completed crypto day: complete=%t err=%v", complete, err)
+	}
+}
+
+func TestPiDoesNotMergeOtherUSVenuesIntoCombinedCoverage(t *testing.T) {
+	job := Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}
+	want, err := expectedSessionMinutes(testCalendar(t), job)
+	if err != nil || len(want) != 960 {
+		t.Fatalf("expected US session: %d minutes, %v", len(want), err)
+	}
+	missing := want[len(want)-1]
+	candles := make([]piFixtureCandle, 0, len(want)+2)
+	for _, at := range want[:len(want)-1] {
+		candles = append(candles, piFixtureCandle{time: at, symbol: job.Symbol, venue: "TOSS_INTEGRATED", closed: true})
+	}
+	// Listing-exchange and day-market rows at the last timestamp must not
+	// complete the integrated Toss series.
+	candles = append(candles,
+		piFixtureCandle{time: missing, symbol: job.Symbol, venue: "NASD", closed: true},
+		piFixtureCandle{time: missing, symbol: job.Symbol, venue: "KIS_DAY", closed: true})
+	pi := &PiPostgres{db: piFixtureDB{candles: candles}}
+	complete, err := completeInPi(t.Context(), testCalendar(t), pi, job)
+	if err != nil || complete {
+		t.Fatalf("other venue completed COMBINED day: complete=%t err=%v", complete, err)
+	}
+}
+
+func TestPiDoesNotCountFormingLastMinuteAsComplete(t *testing.T) {
+	for _, job := range []Job{{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}} {
+		t.Run(job.Market, func(t *testing.T) {
+			want, err := expectedSessionMinutes(testCalendar(t), job)
+			if err != nil || len(want) == 0 {
+				t.Fatalf("expected session minutes: %d, %v", len(want), err)
+			}
+			venue := "TOSS_INTEGRATED"
+			if job.Market == "crypto" {
+				venue = "upbit"
+			}
+			candles := make([]piFixtureCandle, 0, len(want))
+			for _, at := range want {
+				candles = append(candles, piFixtureCandle{time: at, symbol: job.Symbol, venue: venue, closed: true})
+			}
+			candles[len(candles)-1].closed = false
+			pi := &PiPostgres{db: piFixtureDB{candles: candles}}
+			complete, err := completeInPi(t.Context(), testCalendar(t), pi, job)
+			if err != nil || complete {
+				t.Fatalf("forming last minute completed %s day: complete=%t err=%v", job.Market, complete, err)
+			}
+		})
+	}
+}
+
 func (d recordDB) Query(_ context.Context, query string, _ ...any) (pgx.Rows, error) {
 	*d.query = query
+	if strings.Contains(query, "upbit_minute_collection_coverage") {
+		return &timeRangeRows{}, nil
+	}
 	return &recordRows{records: d.records}, nil
 }
 
@@ -181,10 +423,28 @@ func toMap(columns []string, args []any) map[string]any {
 }
 
 func TestResearchSchemaCompatibility(t *testing.T) {
-	// Verbatim AT #3109 schema at afe5a091386094f1d08182e2bd4e2cd2b834ea3c.
+	// AT #3109 schema snapshot with this PR's additive skipped-status migration applied.
 	schema, err := os.ReadFile("testdata/schema.sql")
 	if err != nil {
 		t.Fatal(err)
+	}
+	statusConstraint := "CHECK (status IN ('ok', 'empty', 'error', 'skipped'))"
+	if !strings.Contains(string(schema), statusConstraint) {
+		t.Fatalf("research fixture does not admit skipped manifests: missing %q", statusConstraint)
+	}
+	migration, err := os.ReadFile("migrations/20261215000100_backfill_manifest_skipped_status.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(migration), "-- +goose Up") || !strings.Contains(string(migration), statusConstraint) ||
+		!strings.Contains(string(migration), "-- +goose Down") {
+		t.Fatal("goose migration does not widen and reverse the manifest status constraint")
+	}
+	down := string(migration[strings.Index(string(migration), "-- +goose Down"):])
+	conversion := strings.Index(down, "UPDATE backfill_manifest\nSET status = 'error'\nWHERE status = 'skipped'")
+	constraint := strings.Index(down, "CHECK (status IN ('ok', 'empty', 'error'))")
+	if conversion < 0 || constraint < 0 || conversion > constraint {
+		t.Fatal("goose downgrade must convert skipped audit rows before restoring the old status constraint")
 	}
 	job := Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}
 	m := Manifest{Job: job, Source: "KIS", TR: "fixture", Adjustment: "as_returned", Batch: "fixture-backfill",

@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS backfill_manifest (
     symbol            text        NOT NULL,
     venue             text        NOT NULL,
     day               date        NOT NULL,
-    status            text        NOT NULL CHECK (status IN ('ok', 'empty', 'error')),
+    status            text        NOT NULL CHECK (status IN ('ok', 'empty', 'error', 'skipped')),
     reason            text,
     rows              integer     NOT NULL,            -- bars in the fetched day
     rows_inserted     integer     NOT NULL,            -- new rows (ON CONFLICT DO NOTHING)

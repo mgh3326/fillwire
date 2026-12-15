@@ -291,7 +291,7 @@ func (p *Postgres) Save(ctx context.Context, m Manifest) error {
 		strings.Join([]string{m.Market, m.Venue, m.Symbol, m.Day}, "|")); err != nil {
 		return errors.New("cannot lock research backfill job")
 	}
-	if m.ComparedWith == "" && m.CrossCheckedWith == "" {
+	if m.Status != "skipped" && m.ComparedWith == "" && m.CrossCheckedWith == "" {
 		done, err := completed(ctx, tx, m.Job)
 		if err != nil || done {
 			return err
