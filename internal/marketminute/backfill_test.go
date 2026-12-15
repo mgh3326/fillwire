@@ -446,3 +446,70 @@ func TestBackfillPagesUseTheExistingRateLimiter(t *testing.T) {
 		t.Fatalf("the refused page was not counted by the existing limiter: %+v", report.Refusals)
 	}
 }
+
+type retryingBackfillReads struct {
+	calls         []readCall
+	backfillCalls int
+	failed        bool
+}
+
+func (r *retryingBackfillReads) WriteRead(_ context.Context, target Target, observedBefore time.Time, bars []Bar) error {
+	if len(bars) > 10 {
+		if !r.failed {
+			r.failed = true
+			return classed{}
+		}
+		r.backfillCalls++
+	}
+	r.calls = append(r.calls, readCall{target, observedBefore, len(bars)})
+	return nil
+}
+
+func TestAFailedBackfillReadWriteIsRetriedWithoutRepeatingOutput(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	sink := &recordSink{}
+	reads := &retryingBackfillReads{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newReadsPoller(t, reader, sink, reads, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}})
+	poller.config.KRBackfillPageBudget = 10
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BackfillCompleted != 0 || first.BackfillIncomplete != 1 || len(reader.krCursors) != 4 {
+		t.Fatalf("a failed backfill write was retired: report=%+v cursors=%v", first, reader.krCursors)
+	}
+	foundWriteError := false
+	for _, targetErr := range first.Errors {
+		if targetErr.Origin == "backfill" && targetErr.Class == "refused" {
+			foundWriteError = true
+		}
+	}
+	if !foundWriteError {
+		t.Fatalf("backfill write failure is missing a closed error class: %+v", first.Errors)
+	}
+	firstRows := len(sink.bars)
+	if firstRows != 41 {
+		// Five live rows, thirty-five older recovered rows, and one corrected
+		// cumulative-value row at the deliberate overlap minute.
+		t.Fatalf("first generic rows=%d, want 41", firstRows)
+	}
+
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.BackfillCompleted != 1 || reads.backfillCalls != 1 {
+		t.Fatalf("the retained frame was not retried: report=%+v reads=%+v", second, reads)
+	}
+	if len(reader.krCursors) != 4 {
+		t.Fatalf("the retry re-read finished pages: cursors=%v", reader.krCursors)
+	}
+	if len(sink.bars) != firstRows {
+		t.Fatalf("the retry repeated generic output rows: first=%d second=%d", firstRows, len(sink.bars))
+	}
+}

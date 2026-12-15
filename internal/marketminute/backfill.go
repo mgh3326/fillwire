@@ -24,6 +24,7 @@ type targetBackfill struct {
 	frames         map[time.Time]FrameRow
 	receipts       map[time.Time]time.Time
 	observedBefore time.Time
+	walkDone       bool
 	complete       bool
 }
 
@@ -148,7 +149,10 @@ func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, ta
 	if state.cursor.IsZero() {
 		state.cursor = now.Add(-closeGrace).Truncate(time.Minute)
 	}
-	if state.cursor.Before(state.floor) {
+	if state.walkDone || state.cursor.Before(state.floor) {
+		if state.cursor.Before(state.floor) {
+			state.walkDone = true
+		}
 		return p.finishBackfill(ctx, target, state, report)
 	}
 	budget := p.config.KRBackfillPageBudget
@@ -161,6 +165,7 @@ func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, ta
 			return err
 		}
 		if complete {
+			state.walkDone = true
 			return p.finishBackfill(ctx, target, state, report)
 		}
 		if stop {
@@ -317,12 +322,18 @@ func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targe
 		frame.Bars[index].ReceivedAt = received
 		frame.Bars[index].Backfill = true
 	}
+	readFailed := false
 	if p.config.Reads != nil && len(frame.Bars) > 0 {
 		if err := p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			report.Errors = append(report.Errors, backfillError(target, readSinkClass(err)))
+			// A failed database write must not retire the recovery: unlike the live
+			// trailing page, these older minutes will never be read again. Keep the
+			// completed walk in memory and offer the whole frame to the read sink on
+			// the next poll; JSONL/Redis output is still protected by fingerprint dedupe.
+			readFailed = true
 		}
 	}
 	fresh := p.unemittedBars(target, frame.Bars)
@@ -332,6 +343,9 @@ func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targe
 	}
 	report.Rows += len(fresh)
 	p.markEmitted(target, fresh)
+	if readFailed {
+		return nil
+	}
 	state.complete = true
 	state.frames = nil
 	state.receipts = nil
