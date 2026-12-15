@@ -122,14 +122,22 @@ type equityKIS struct {
 }
 
 func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.Result {
+	ctx, cancel := sourcepool.RequestContext(ctx)
+	defer cancel()
 	if item.Pool.Market() == "kr" {
-		ctx, cancel := sourcepool.RequestContext(ctx)
-		defer cancel()
 		return minutebackfill.ReadKISWindow(ctx, s.minutes, s.Calendar, item, s.Clock, s.admit)
 	}
-	result := s.Source.Fetch(ctx, item)
-	result.Partial = result.Incomplete && len(result.Bars) > 0
-	return result
+	clock := s.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	latestClosed := clock().Add(-70 * time.Second).Truncate(time.Minute)
+	if item.To.After(latestClosed) {
+		result := s.Source.Fetch(ctx, item)
+		result.Partial = result.Incomplete && len(result.Bars) > 0
+		return result
+	}
+	return minutebackfill.ReadKISOverseasWindow(ctx, s.minutes, s.Calendar, item, s.Clock, s.admit)
 }
 
 type equityDailyReader interface {
