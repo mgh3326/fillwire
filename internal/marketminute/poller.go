@@ -197,7 +197,7 @@ type Poller struct {
 	// watermark) are what keep repeated rows out while still admitting each
 	// corrected value once. Keeping the set—not merely the newest value—also
 	// stops an older uncorrected page from oscillating against a backfill row.
-	emitted map[string]map[time.Time]map[barFingerprint]bool
+	emitted map[string]map[time.Time]map[barFingerprint]uint8
 	// targetSnapshot is the metadata of the targets answer currently planned.
 	targetSnapshot *TargetSnapshot
 	// seenTargets and targetsBaseline tell a mid-session addition from the
@@ -229,6 +229,11 @@ const (
 )
 
 type barFingerprint [16]byte
+
+const (
+	emittedLive uint8 = 1 << iota
+	emittedBackfill
+)
 
 // NewPoller validates the configuration. A nil sink, reader, limiter or
 // calendar is refused rather than silently dropping rows.
@@ -295,7 +300,7 @@ func NewPoller(config Config) (*Poller, error) {
 	return &Poller{
 		config:          config,
 		endpoint:        endpoints,
-		emitted:         make(map[string]map[time.Time]map[barFingerprint]bool),
+		emitted:         make(map[string]map[time.Time]map[barFingerprint]uint8),
 		seenTargets:     seen,
 		targetsBaseline: len(config.Targets) > 0,
 		backfills:       make(map[string]*targetBackfill),
@@ -511,19 +516,30 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 	key := targetKey(target)
 	emitted := p.emitted[key]
 	fresh := make([]Bar, 0, len(bars))
-	seen := make(map[time.Time]map[barFingerprint]bool, len(bars))
+	seen := make(map[time.Time]map[barFingerprint]uint8, len(bars))
 	for _, bar := range bars {
 		fingerprint := fingerprintBar(bar)
+		bit := emittedLive
+		if bar.Backfill {
+			bit = emittedBackfill
+		}
 		minuteSeen := seen[bar.TimeUTC]
 		if minuteSeen == nil {
-			minuteSeen = make(map[barFingerprint]bool, 1)
+			minuteSeen = make(map[barFingerprint]uint8, 1)
 			seen[bar.TimeUTC] = minuteSeen
 		}
-		if minuteSeen[fingerprint] {
+		if minuteSeen[fingerprint]&bit != 0 {
 			continue
 		}
-		minuteSeen[fingerprint] = true
-		if emitted[bar.TimeUTC][fingerprint] {
+		minuteSeen[fingerprint] |= bit
+		mask := emitted[bar.TimeUTC][fingerprint]
+		if mask&bit != 0 {
+			continue
+		}
+		// A row already received live needs no backfill replacement. The
+		// opposite direction is offered once: the live read is the genuine
+		// first-receipt evidence that may replace a backfill batch id.
+		if bar.Backfill && mask&emittedLive != 0 {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -538,16 +554,20 @@ func (p *Poller) markEmitted(target Target, bars []Bar) {
 	key := targetKey(target)
 	emitted := p.emitted[key]
 	if emitted == nil {
-		emitted = make(map[time.Time]map[barFingerprint]bool, len(bars))
+		emitted = make(map[time.Time]map[barFingerprint]uint8, len(bars))
 		p.emitted[key] = emitted
 	}
 	for _, bar := range bars {
 		fingerprints := emitted[bar.TimeUTC]
 		if fingerprints == nil {
-			fingerprints = make(map[barFingerprint]bool, 1)
+			fingerprints = make(map[barFingerprint]uint8, 1)
 			emitted[bar.TimeUTC] = fingerprints
 		}
-		fingerprints[fingerprintBar(bar)] = true
+		bit := emittedLive
+		if bar.Backfill {
+			bit = emittedBackfill
+		}
+		fingerprints[fingerprintBar(bar)] |= bit
 	}
 }
 

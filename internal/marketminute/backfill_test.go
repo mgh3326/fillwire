@@ -327,3 +327,32 @@ func TestTargetSnapshotIsReportedAndFallsBackToAHash(t *testing.T) {
 		t.Fatalf("report target snapshot = %+v", report.TargetSnapshot)
 	}
 }
+
+func TestALiveRereadAfterABackfillIsOfferedOnceForReceiptReplacement(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	target := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, &promotionPageReader{}, &recordSink{}, clock, []Target{target}, 1, 1)
+	rows := krMinuteRows(target, time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC), time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC))
+	frame := BarsFromFrame(rows, target.Market, target.Symbol, target.Venue, clock.now, poller.config.Calendar)
+	if len(frame.Bars) != 1 {
+		t.Fatalf("fixture bars = %+v", frame.Bars)
+	}
+	recovered := frame.Bars[0]
+	recovered.Backfill = true
+	live := recovered
+	live.Backfill = false
+
+	if got := poller.unemittedBars(target, []Bar{recovered}); len(got) != 1 {
+		t.Fatalf("the recovered row was not offered: %+v", got)
+	}
+	poller.markEmitted(target, []Bar{recovered})
+	if got := poller.unemittedBars(target, []Bar{live}); len(got) != 1 {
+		t.Fatalf("the first live reread after the backfill was not offered for receipt replacement: %+v", got)
+	}
+	poller.markEmitted(target, []Bar{live})
+	for _, bar := range []Bar{live, recovered} {
+		if got := poller.unemittedBars(target, []Bar{bar}); len(got) != 0 {
+			t.Fatalf("an unchanged reread was repeated (backfill=%v): %+v", bar.Backfill, got)
+		}
+	}
+}
