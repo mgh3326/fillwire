@@ -70,6 +70,7 @@ func Endpoint(venue string) (string, error) {
 // FetchResult is one minute-chart read. Err is the transport or protocol
 // failure; StatusCode, RetryAfter and RateLimited are what the limiter records.
 type FetchResult struct {
+	HasMore     bool
 	Rows        []FrameRow
 	StatusCode  int
 	RetryAfter  time.Duration
@@ -106,14 +107,17 @@ type TargetError struct {
 
 // Report is the run summary the command prints.
 type Report struct {
-	Targets        int `json:"targets"`
-	Reads          int `json:"reads"`
-	Rows           int `json:"rows"`
-	SkippedForming int `json:"skipped_forming"`
-	SkippedInvalid int `json:"skipped_invalid"`
-	NullValue      int `json:"null_value"`
-	EmptyReads     int `json:"empty_reads"`
-	Duplicates     int `json:"duplicates"`
+	BackfillIncomplete  int `json:"backfill_incomplete,omitempty"`
+	BackfillWriteFailed int `json:"backfill_write_failed,omitempty"`
+	BackfillCompleted   int `json:"backfill_completed,omitempty"`
+	Targets             int `json:"targets"`
+	Reads               int `json:"reads"`
+	Rows                int `json:"rows"`
+	SkippedForming      int `json:"skipped_forming"`
+	SkippedInvalid      int `json:"skipped_invalid"`
+	NullValue           int `json:"null_value"`
+	EmptyReads          int `json:"empty_reads"`
+	Duplicates          int `json:"duplicates"`
 	// TargetSnapshot identifies the targets answer this poll used when the
 	// list came from auto_trader.
 	TargetSnapshot *TargetSnapshot `json:"target_snapshot,omitempty"`
@@ -182,7 +186,10 @@ type Poller struct {
 	// dayProbe indexes the day target that probes the half-open day circuit
 	// on the next day pass. It advances after every day pass that reads, so a
 	// target that always fails cannot hold the probe.
-	dayProbe int
+	dayProbe          int
+	backfillBaseline  bool
+	backfillPending   []backfillEntry
+	backfillCompleted map[backfillEntry]bool
 }
 
 const (
@@ -243,10 +250,12 @@ func NewPoller(config Config) (*Poller, error) {
 		return nil, err
 	}
 	return &Poller{
-		config:     config,
-		endpoint:   endpoints,
-		emitted:    make(map[string]map[time.Time]BarFingerprint),
-		dayTargets: dayTargets,
+		config:            config,
+		endpoint:          endpoints,
+		emitted:           make(map[string]map[time.Time]BarFingerprint),
+		dayTargets:        dayTargets,
+		backfillBaseline:  len(config.Targets) > 0,
+		backfillCompleted: make(map[backfillEntry]bool),
 	}, nil
 }
 
@@ -291,10 +300,16 @@ func (p *Poller) SetTargets(targets []Target) error {
 // SetTargetsWithSnapshot is SetTargets with the target answer's snapshot
 // metadata.
 func (p *Poller) SetTargetsWithSnapshot(targets []Target, snapshot *TargetSnapshot) error {
+	return p.SetTargetPlan(targets, snapshot, nil)
+}
+
+// SetTargetPlan replaces the target list and requests session recovery for the listed symbols.
+func (p *Poller) SetTargetPlan(targets []Target, snapshot *TargetSnapshot, backfill []string) error {
 	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
 	if err != nil {
 		return err
 	}
+	p.queuePromotions(targets, backfill)
 	p.config.Targets = append([]Target(nil), targets...)
 	p.targetSnapshot = cloneTargetSnapshot(snapshot)
 	p.endpoint = endpoints
@@ -313,6 +328,7 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 }
 
 type jobResult struct {
+	page livePage
 	bars []Bar
 	// readErr is the ReadSink's failure for this read. The sink is called
 	// by the worker right after the read, so retrieved_at is that read's
@@ -341,18 +357,33 @@ type jobResult struct {
 // the regular pass wrote are not held in a buffer while the day pass runs or
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
-	defer func() { err = errors.Join(err, p.flushSink()) }()
 	p.pruneEmitted()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
+	selected := p.selectBackfills()
+	seeds := make(map[Target]livePage, len(selected))
+	for _, entry := range selected {
+		seeds[entry.target] = livePage{}
+	}
+	liveFlushed := false
+	defer func() {
+		if len(selected) == 0 || !liveFlushed {
+			err = errors.Join(err, p.flushSink())
+		}
+		if err == nil && len(selected) != 0 {
+			p.runBackfills(ctx, selected, seeds, &report)
+		}
+		report.BackfillIncomplete = len(p.backfillPending)
+	}()
 	if len(p.config.Targets) == 0 {
 		return report, nil
 	}
-	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
+	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report, seeds); err != nil {
 		return report, err
 	}
 	if err := p.flushSink(); err != nil {
 		return report, err
 	}
+	liveFlushed = true
 	if !p.config.USDayMarket {
 		return report, nil
 	}
@@ -363,10 +394,11 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 		return report, nil
 	}
 	day.Read = true
+	liveFlushed = false
 	before := report.Rows
 	probe := p.dayProbe
 	p.dayProbe = (p.dayProbe + 1) % len(p.dayTargets)
-	err = p.pass(ctx, p.dayTargets, probe, at.Add(p.config.DayMarketBudget), &report)
+	err = p.pass(ctx, p.dayTargets, probe, at.Add(p.config.DayMarketBudget), &report, nil)
 	day.Rows = report.Rows - before
 	return report, err
 }
@@ -374,7 +406,7 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 // pass polls one target list and writes its closed bars in list order. When
 // probe is an index, that target is polled alone first and the rest follow.
 // A zero deadline takes no time cap.
-func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline time.Time, report *Report) error {
+func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline time.Time, report *Report, seeds map[Target]livePage) error {
 	results := make([]jobResult, len(targets))
 	if probe >= 0 {
 		results[probe] = p.pollOne(ctx, targets[probe], deadline)
@@ -399,6 +431,9 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
+		if _, selected := seeds[target]; selected {
+			seeds[target] = result.page
+		}
 		if result.readErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -619,11 +654,12 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		result.targetError = &TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: ErrorClass(response.Err)}
 		return result
 	}
+	receivedAt := p.config.Clock()
+	result.page = livePage{response: response, observed: observedBefore, received: receivedAt}
 	if len(response.Rows) == 0 {
 		result.empty = true
 		return result
 	}
-	receivedAt := p.config.Clock()
 	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
 	for index := range frame.Bars {
 		frame.Bars[index].ReceivedAt = receivedAt

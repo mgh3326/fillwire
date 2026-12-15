@@ -1,0 +1,254 @@
+package marketminute
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+)
+
+type recoveryReader struct {
+	scriptedReader
+	page func(Target, string) FetchResult
+}
+
+func (r *recoveryReader) FetchDomesticMinutePage(ctx context.Context, target Target, at time.Time, admit func(context.Context) error) FetchResult {
+	if err := admit(ctx); err != nil {
+		return FetchResult{Err: err}
+	}
+	return r.page(target, at.In(kst.Zone).Format("20060102150405"))
+}
+
+func (r *recoveryReader) FetchOverseasPage(ctx context.Context, target Target, key string, admit func(context.Context) error) FetchResult {
+	if err := admit(ctx); err != nil {
+		return FetchResult{Err: err}
+	}
+	return r.page(target, key)
+}
+
+type recoveryOutput struct {
+	recordSink
+	recovered []Bar
+	err       error
+}
+
+func (s *recoveryOutput) WriteBackfill(_ context.Context, bars, _ []Bar) error {
+	s.recovered = append([]Bar(nil), bars...)
+	return s.err
+}
+
+func recoveryBar(at, value string) FrameRow {
+	return FrameRow{
+		DateTime: "2026-12-16 " + at,
+		Open:     new("100"), High: new("101"), Low: new("99"), Close: new("100"),
+		Volume: new("10"), Value: &value,
+	}
+}
+
+func refreshBackfill(t *testing.T, p *Poller, targets []Target, symbols ...string) {
+	t.Helper()
+	if err := p.SetTargetPlan(targets, nil, symbols); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runRecovery(t *testing.T, p *Poller) Report {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	report, err := p.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func TestBackfillRewalksFromNewestPageAfterReadOrWriteFailure(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, kst.Zone)}
+	target := Target{"kr", "005930", "KRX"}
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		target.Symbol: {Rows: []FrameRow{recoveryBar("09:58", "900")}},
+	}}}
+	var cursors []string
+	reader.page = func(_ Target, cursor string) FetchResult {
+		cursors = append(cursors, cursor)
+		if strings.HasSuffix(cursor, "095800") {
+			return FetchResult{Rows: []FrameRow{recoveryBar("09:58", "901"), recoveryBar("09:30", "15")}}
+		}
+		if len(cursors) == 2 {
+			return FetchResult{Err: errors.New("fixture read failure")}
+		}
+		return FetchResult{Rows: []FrameRow{recoveryBar("09:30", "16"), recoveryBar("09:29", "5"), recoveryBar("09:00", "10")}}
+	}
+	output := &recoveryOutput{err: errors.New("fixture write failure")}
+	p := newTestPoller(t, reader, output, clock, nil, 1)
+	refreshBackfill(t, p, nil)
+	refreshBackfill(t, p, []Target{target})
+	first := runRecovery(t, p)
+	if first.BackfillIncomplete != 1 || first.BackfillWriteFailed != 0 || len(output.recovered) != 0 || len(output.bars) != 1 {
+		t.Fatalf("page failure must keep live tail and leave recovery queued: %+v", first)
+	}
+	clock.advance(time.Minute)
+	second := runRecovery(t, p)
+	if second.BackfillIncomplete != 1 || second.BackfillWriteFailed != 1 || second.BackfillCompleted != 0 {
+		t.Fatalf("unacknowledged recovery = %+v", second)
+	}
+	output.err = nil
+	third := runRecovery(t, p)
+	if third.BackfillIncomplete != 0 || third.BackfillCompleted != 1 {
+		t.Fatalf("recovery = %+v", third)
+	}
+	want := []string{"20261216095800", "20261216093000", "20261216095800", "20261216093000", "20261216095800", "20261216093000"}
+	if !reflect.DeepEqual(want, cursors) {
+		t.Fatalf("walk did not restart from live page: %v", cursors)
+	}
+	bars := output.recovered
+	if len(bars) != 4 || bars[0].Value == nil || *bars[0].Value != "10" ||
+		bars[1].Value != nil || bars[2].Value == nil || *bars[2].Value != "10" || bars[3].Value != nil {
+		t.Fatalf("overlap precedence or KR adjacency: %+v", bars)
+	}
+	refreshBackfill(t, p, []Target{target}, target.Symbol)
+	if report := runRecovery(t, p); report.BackfillIncomplete != 0 || report.BackfillCompleted != 0 || len(cursors) != 6 {
+		t.Fatalf("completed entry queued again: %+v, pages=%v", report, cursors)
+	}
+}
+
+func TestBackfillDropsRemovedVenueAndEntriesFromPreviousSession(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, kst.Zone)}
+	ntx, krx := Target{"kr", "005930", "NTX"}, Target{"kr", "005930", "KRX"}
+	var calls []Target
+	reader := &recoveryReader{page: func(target Target, _ string) FetchResult {
+		calls = append(calls, target)
+		return FetchResult{Err: errors.New("fixture read failure")}
+	}}
+	p := newTestPoller(t, reader, &recordSink{}, clock, nil, 1)
+	refreshBackfill(t, p, []Target{ntx, krx}, krx.Symbol)
+	refreshBackfill(t, p, []Target{krx})
+	if report := runRecovery(t, p); report.BackfillIncomplete != 1 || !reflect.DeepEqual(calls, []Target{krx}) {
+		t.Fatalf("stale eligibility should drop NTX: %+v, %v", report, calls)
+	}
+	clock.advance(24 * time.Hour)
+	if report := runRecovery(t, p); report.BackfillIncomplete != 0 || len(calls) != 1 {
+		t.Fatalf("old date survived: %+v, %v", report, calls)
+	}
+	refreshBackfill(t, p, []Target{krx}, krx.Symbol)
+	if report := runRecovery(t, p); report.BackfillIncomplete != 1 || len(calls) != 2 {
+		t.Fatalf("new date's explicit promotion was lost: %+v, %v", report, calls)
+	}
+}
+
+func TestBackfillCapsPagesAndRotatesPerMarket(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 5, 0, 0, 0, Eastern)}
+	targets := []Target{{"kr", "KR1", "KRX"}, {"kr", "KR2", "NTX"}, {"us", "US1", "NASD"}, {"us", "US2", "NYSE"}, {"us", "US3", "AMEX"}}
+	counts := map[string]int{}
+	results := make(map[string]FetchResult)
+	for _, target := range targets {
+		results[target.Symbol] = FetchResult{HasMore: true}
+	}
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: results}, page: func(target Target, cursor string) FetchResult {
+		counts[target.Symbol]++
+		at, err := time.Parse("20060102150405", cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Every page moves, but the floor is farther away than the cap.
+		return FetchResult{HasMore: true, Rows: []FrameRow{recoveryBar(at.Add(-time.Minute).Format("15:04"), "10")}}
+	}}
+	p := newTestPoller(t, reader, &recordSink{}, clock, nil, 1)
+	refreshBackfill(t, p, nil)
+	refreshBackfill(t, p, targets)
+	first := runRecovery(t, p)
+	if first.BackfillIncomplete != 5 || !reflect.DeepEqual(counts, map[string]int{"KR1": 26, "US1": 8, "US2": 8}) {
+		t.Fatalf("first poll caps: %+v, %v", first, counts)
+	}
+	next := runRecovery(t, p)
+	if next.BackfillIncomplete != 5 || !reflect.DeepEqual(counts, map[string]int{"KR1": 26, "KR2": 26, "US1": 16, "US2": 8, "US3": 8}) {
+		t.Fatalf("queue rotation: %+v, %v", next, counts)
+	}
+}
+
+func TestBackfillFloorFromLiveAndNoMoreHistory(t *testing.T) {
+	for _, tc := range []struct {
+		target   Target
+		location *time.Location
+		minute   string
+	}{
+		{Target{"kr", "005930", "NTX"}, kst.Zone, "08:00"},
+		{Target{"us", "AAA", "NASD"}, Eastern, "04:00"},
+		{Target{"us", "BBB", "NYSE"}, Eastern, "09:25"},
+	} {
+		t.Run(tc.target.Venue, func(t *testing.T) {
+			clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, tc.location)}
+			reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+				tc.target.Symbol: {HasMore: tc.minute != "09:25", Rows: []FrameRow{recoveryBar(tc.minute, "20")}},
+			}}, page: func(Target, string) FetchResult {
+				t.Fatal("unexpected continuation after live page reached its terminal condition")
+				return FetchResult{}
+			}}
+			output := &recoveryOutput{err: errors.New("first durable write refused")}
+			p := newTestPoller(t, reader, output, clock, nil, 1)
+			refreshBackfill(t, p, []Target{tc.target}, tc.target.Symbol)
+			if report := runRecovery(t, p); report.BackfillIncomplete != 1 || report.BackfillWriteFailed != 1 {
+				t.Fatalf("live-seeded terminal walk needs acknowledgement: %+v", report)
+			}
+			output.err = nil
+			if report := runRecovery(t, p); report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 || len(output.recovered) != 1 {
+				t.Fatalf("terminal walk on live page = %+v, output=%v", report, output.recovered)
+			}
+		})
+	}
+}
+
+func TestBackfillWaitsForRateSlotAndUsesUSContinuation(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, Eastern)}
+	target := Target{"us", "AAA", "NASD"}
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		"AAA": {HasMore: true, Rows: []FrameRow{recoveryBar("09:59", "20"), recoveryBar("09:58", "21")}},
+	}}}
+	reader.page = func(_ Target, key string) FetchResult {
+		if key != "20261216095700" {
+			t.Fatalf("US KEYB = %s", key)
+		}
+		return FetchResult{Rows: []FrameRow{recoveryBar("09:58", "99"), recoveryBar("04:01", "10")}}
+	}
+	output := &recoveryOutput{}
+	p := newTestPoller(t, reader, output, clock, nil, 1)
+	p.config.Limiter = testLimiter(t, clock, ratebudget.Limit{Rate: 1, Burst: 1})
+	p.config.Sleep = func(_ context.Context, d time.Duration) error {
+		clock.advance(d)
+		return nil
+	}
+	refreshBackfill(t, p, []Target{target}, target.Symbol)
+	report := runRecovery(t, p)
+	if report.BackfillCompleted != 1 || len(report.Refusals) == 0 || len(report.Errors) != 0 {
+		t.Fatalf("refusal was not retried as admission: %+v", report)
+	}
+	bars := output.recovered
+	if len(bars) != 2 || bars[1].Value == nil || *bars[1].Value != "21" {
+		// The 09:59 row was still forming at the live observation.
+		t.Fatalf("live page must win the US overlap: %+v", bars)
+	}
+}
+
+func TestBackfillAdmissionDeadlineLeavesEntryPendingWithoutFailure(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, Eastern)}
+	target := Target{"us", "AAA", "NASD"}
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		"AAA": {HasMore: true, Rows: []FrameRow{recoveryBar("09:58", "20")}},
+	}}, page: func(Target, string) FetchResult {
+		t.Fatal("a request was sent without an available rate slot")
+		return FetchResult{}
+	}}
+	p := newTestPoller(t, reader, &recordSink{}, clock, nil, 1)
+	p.config.Limiter = testLimiter(t, clock, ratebudget.Limit{Rate: 0.1, Burst: 1})
+	refreshBackfill(t, p, []Target{target}, target.Symbol)
+	report := runRecovery(t, p)
+	if report.BackfillIncomplete != 1 || len(report.Refusals) != 1 || len(report.Errors) != 0 || report.BackfillWriteFailed != 0 {
+		t.Fatalf("admission deadline should defer the walk without a failure: %+v", report)
+	}
+}

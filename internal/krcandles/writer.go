@@ -39,6 +39,7 @@ func ParseMode(raw string) (Mode, error) {
 // websocket flush) and the instant observed BEFORE the request went out. The
 // auction revision rule compares stored receipts with ObservedBefore.
 type Read struct {
+	Backfill       bool
 	ObservedBefore time.Time
 	Bars           []marketminute.Bar
 	// Revise enables the auction revision for this read. The REST minute
@@ -114,7 +115,11 @@ func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, bar := range read.Bars {
-		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: retrieved, BatchID: batchID})
+		receipt := retrieved
+		if read.Backfill && !bar.ReceivedAt.IsZero() {
+			receipt = bar.ReceivedAt.UTC()
+		}
+		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: receipt, BatchID: batchID})
 		if err != nil {
 			return Result{}, err
 		}

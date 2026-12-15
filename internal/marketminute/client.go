@@ -211,6 +211,7 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 		return FetchResult{StatusCode: response.StatusCode, Err: ErrMalformedResponse}, token
 	}
 	envelope := struct {
+		Output1 json.RawMessage  `json:"output1"`
 		RTCD    string           `json:"rt_cd"`
 		MsgCD   string           `json:"msg_cd"`
 		Output  []map[string]any `json:"output"`
@@ -245,6 +246,17 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 	}
 	wanted := len(rows)
 	result := FetchResult{StatusCode: response.StatusCode, Rows: make([]FrameRow, 0, wanted)}
+	if tr == OverseasTR {
+		var pagination map[string]any
+		if json.Unmarshal(envelope.Output1, &pagination) == nil {
+			for _, key := range []string{"next", "more"} {
+				switch strings.ToUpper(strings.TrimSpace(fmt.Sprint(pagination[key]))) {
+				case "Y", "1", "TRUE":
+					result.HasMore = true
+				}
+			}
+		}
+	}
 	for _, row := range rows {
 		frame, ok := frameFromRow(target, row)
 		if !ok {

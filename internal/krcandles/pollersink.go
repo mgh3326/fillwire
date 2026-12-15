@@ -118,6 +118,16 @@ func (s *PollerSink) Failures() int {
 // WriteRead implements marketminute.ReadSink. A non-KR target is refused:
 // this sink feeds public.kr_candles_1m only.
 func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
+	return s.writeRead(ctx, target, observedBefore, bars, false)
+}
+
+// WriteBackfillRead acknowledges recovery only after the shadow buffer, if
+// present, is flushed. Historical pages do not produce auction revisions.
+func (s *PollerSink) WriteBackfillRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
+	return s.writeRead(ctx, target, observedBefore, bars, true)
+}
+
+func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, backfill bool) error {
 	if target.Market != "kr" {
 		s.mu.Lock()
 		s.failed++
@@ -131,11 +141,22 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 	}
 	batch := s.batch
 	s.mu.Unlock()
-	fresh := s.unwrittenBars(bars, observedBefore)
-	if len(fresh) == 0 {
-		return nil
+	dedupeAt := observedBefore
+	if backfill {
+		dedupeAt = time.Time{}
 	}
-	result, err := s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: fresh, Revise: target.Venue == VenueKRX}, batch)
+	fresh := s.unwrittenBars(bars, dedupeAt)
+
+	var result Result
+	var err error
+	if len(fresh) != 0 {
+		result, err = s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: fresh, Revise: !backfill && target.Venue == VenueKRX, Backfill: backfill}, batch)
+	}
+	if err == nil && backfill {
+		if f, ok := s.writer.(interface{ Flush() error }); ok {
+			err = f.Flush()
+		}
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.failed++

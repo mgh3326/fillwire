@@ -131,6 +131,10 @@ func firstMinute(venue string) (int, bool) {
 //
 // US value is per bar and is stored as is.
 func BarsFromFrame(rows []FrameRow, market, symbol, venue string, observedBefore time.Time, calendar *Calendar) FrameResult {
+	return barsFromFrame(rows, market, symbol, venue, observedBefore, calendar, false)
+}
+
+func barsFromFrame(rows []FrameRow, market, symbol, venue string, observedBefore time.Time, calendar *Calendar, requireAdjacent bool) FrameResult {
 	result := FrameResult{}
 	if len(rows) == 0 {
 		return result
@@ -176,6 +180,9 @@ func BarsFromFrame(rows []FrameRow, market, symbol, venue string, observedBefore
 		row := parsedRows[start.UnixNano()]
 		var value *decimal
 		if market == "kr" {
+			if requireAdjacent && start.Sub(previous.start) != time.Minute {
+				havePrevious = false
+			}
 			value = krMinuteValue(row, previous, havePrevious, suspectNext, invalidStarts, venue, &suspectNext)
 			if row.accumulated != nil {
 				previous = row

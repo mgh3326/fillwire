@@ -25,7 +25,7 @@ const DefaultRole = "at_marketdata_writer"
 // auto_trader's hk 8715 bridge: a key holding a legacy, backfill or promotion
 // row takes this receipt once, and a genuine first receipt is never replaced.
 // PostgreSQL refuses the whole statement without column UPDATE on the SET list.
-var insertSQL = `INSERT INTO ` + Table + ` (` + strings.Join(Columns, ", ") + `)
+var insertPrefix = `INSERT INTO ` + Table + ` (` + strings.Join(Columns, ", ") + `)
 SELECT u.time, u.session_date::date, u.symbol, u.exchange, u.session_segment, u.source,
        u.open::numeric, u.high::numeric, u.low::numeric, u.close::numeric,
        u.volume::numeric, u.value::numeric, u.retrieved_at, u.batch_id
@@ -33,7 +33,9 @@ FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $
             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[],
             $13::timestamptz[], $14::text[])
      AS u(` + strings.Join(Columns, ", ") + `)
-ON CONFLICT (` + strings.Join(ConflictKey, ", ") + `) DO UPDATE SET
+ON CONFLICT (` + strings.Join(ConflictKey, ", ") + `)`
+
+var insertSQL = insertPrefix + ` DO UPDATE SET
     session_date = EXCLUDED.session_date, session_segment = EXCLUDED.session_segment,
     source = EXCLUDED.source, retrieved_at = EXCLUDED.retrieved_at,
     batch_id = EXCLUDED.batch_id,
@@ -105,6 +107,15 @@ type PGStore struct {
 // Insert implements Store: one transaction per group, committed or rolled
 // back as a whole, like SqlMinuteWriter.insert.
 func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
+	return s.insert(ctx, rows, insertSQL)
+}
+
+// InsertBackfill adds missing keys without replacing any existing row.
+func (s *PGStore) InsertBackfill(ctx context.Context, rows []Row) (int, error) {
+	return s.insert(ctx, rows, insertPrefix+" DO NOTHING")
+}
+
+func (s *PGStore) insert(ctx context.Context, rows []Row, statement string) (int, error) {
 	if len(rows) == 0 {
 		return 0, nil
 	}
@@ -112,7 +123,7 @@ func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	inserted, err := insertGroup(ctx, tx, rows)
+	inserted, err := execInsert(ctx, tx, rows, statement)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		return 0, err
@@ -124,7 +135,11 @@ func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
 }
 
 func insertGroup(ctx context.Context, db execer, rows []Row) (int, error) {
-	tag, err := db.Exec(ctx, insertSQL, insertArgs(onePerKey(rows))...)
+	return execInsert(ctx, db, rows, insertSQL)
+}
+
+func execInsert(ctx context.Context, db execer, rows []Row, statement string) (int, error) {
+	tag, err := db.Exec(ctx, statement, insertArgs(onePerKey(rows))...)
 	if err != nil {
 		return 0, err
 	}

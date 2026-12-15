@@ -20,14 +20,16 @@ import (
 // trigger decides the chart prices), and a genuine first receipt is never
 // replaced. The writer role needs column UPDATE on the SET list (auto_trader
 // hk 8857); without it PostgreSQL refuses the whole statement, conflict or not.
-const insertSQL = `INSERT INTO public.kr_candles_1m
+const insertPrefix = `INSERT INTO public.kr_candles_1m
     (time, session_date_kst, symbol, venue, session_segment, source,
      open, high, low, close, volume, value, retrieved_at, batch_id)
 VALUES
     ($1::timestamptz, $2::date, $3::text, $4::text, $5::text, $6::text,
      $7::numeric, $8::numeric, $9::numeric, $10::numeric, $11::numeric, $12::numeric,
      $13::timestamptz, $14::text)
-ON CONFLICT (time, symbol, venue) DO UPDATE SET
+ON CONFLICT (time, symbol, venue)`
+
+const insertSQL = insertPrefix + ` DO UPDATE SET
     session_date_kst = EXCLUDED.session_date_kst, session_segment = EXCLUDED.session_segment,
     source = EXCLUDED.source, retrieved_at = EXCLUDED.retrieved_at,
     batch_id = EXCLUDED.batch_id,
@@ -39,6 +41,9 @@ WHERE kr_candles_1m.batch_id IS NULL
    OR ((kr_candles_1m.batch_id ILIKE '%backfill%' OR kr_candles_1m.batch_id ILIKE 'promote-%')
        AND EXCLUDED.batch_id NOT ILIKE '%backfill%'
        AND EXCLUDED.batch_id NOT ILIKE 'promote-%')`
+
+// Recovered bars preserve any existing first receipt.
+const backfillInsertSQL = insertPrefix + " DO NOTHING"
 
 // revisionSQL is auto_trader _KR_AUCTION_REVISION: a revision is added only
 // while the stored first receipt predates the observation and does not come
@@ -137,8 +142,16 @@ func (w *PGWriter) WriteRead(ctx context.Context, read Read, batchID string) (re
 			cancelCleanup()
 		}
 	}()
+	statement := insertSQL
+	if read.Backfill {
+		statement = backfillInsertSQL
+	}
 	for _, bar := range read.Bars {
-		created, err := tx.Exec(ctx, insertSQL, insertArgs(bar, retrieved, batchID)...)
+		receipt := retrieved
+		if read.Backfill && !bar.ReceivedAt.IsZero() {
+			receipt = bar.ReceivedAt.UTC()
+		}
+		created, err := tx.Exec(ctx, statement, insertArgs(bar, receipt, batchID)...)
 		if err != nil {
 			return Result{}, fmt.Errorf("krcandles: insert: %w", err)
 		}

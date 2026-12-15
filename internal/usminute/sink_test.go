@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type fakeStore struct {
@@ -161,5 +162,43 @@ func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	rows, err := ReadRows(&out)
 	if err != nil || len(rows) != 2 || rows[1].TimeUTC != start.Add(time.Minute) || rows[0].BatchID != first {
 		t.Fatalf("rows = %+v err=%v", rows, err)
+	}
+}
+
+func TestBackfillFailureLeavesLiveRetryQueueIntact(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{
+		"IBM": errors.New("fixture failure"), "NVDA": errors.New("fixture failure"),
+	}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBars(t, sink, spec{"IBM", "NYSE", 3})
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	backfill := usBar("NASD", SegmentRegular, start)
+	backfill.Symbol = "NVDA"
+	backfill.ReceivedAt = start.Add(time.Hour)
+	if err := sink.WriteBackfill(ctx, []marketminute.Bar{backfill}, nil); err == nil {
+		t.Fatal("failed historical key was acknowledged")
+	}
+	if len(sink.retry) != 1 || sink.retry[0].Symbol != "IBM" || len(sink.pending) != 0 {
+		t.Fatalf("backfill changed the live queues: retry=%v, pending=%v", sink.retry, sink.pending)
+	}
+	delete(store.fail, "IBM")
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.calls) != 3 || store.calls[2][0].Symbol != "IBM" || sink.Snapshot().RetryPending != 0 {
+		t.Fatalf("only the live row should be retried at flush: %v", store.calls)
+	}
+	delete(store.fail, "NVDA")
+	if err := sink.WriteBackfill(ctx, []marketminute.Bar{backfill}, nil); err != nil {
+		t.Fatalf("full frame must reach the store even without fresh shadow rows: %v", err)
+	}
+	if len(store.calls) != 4 || store.calls[3][0].Symbol != "NVDA" {
+		t.Fatalf("rewalk was not written: %v", store.calls)
 	}
 }
