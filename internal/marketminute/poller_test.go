@@ -274,6 +274,7 @@ func TestPollerKeepsProvenValueAcrossPageEdges(t *testing.T) {
 		{[]FrameRow{open, edge}, 2},
 		{[]FrameRow{edge}, 0},
 		{[]FrameRow{priceCorrection}, 1},
+		{[]FrameRow{open, priceCorrection}, 1},
 		{[]FrameRow{open, priceCorrection}, 0},
 		{[]FrameRow{open, valueCorrection}, 1},
 		{[]FrameRow{open, valueCorrection}, 0},
@@ -283,6 +284,10 @@ func TestPollerKeepsProvenValueAcrossPageEdges(t *testing.T) {
 		if err != nil || report.Rows != step.want {
 			t.Fatalf("poll %d: rows=%d, want %d, err=%v", i+1, report.Rows, step.want, err)
 		}
+	}
+	restored := sink.bars[len(sink.bars)-2]
+	if restored.Close != "101" || restored.Value == nil || *restored.Value != "20" {
+		t.Fatalf("restored bar = %+v, want close 101 and proven value 20", restored)
 	}
 	if last := sink.bars[len(sink.bars)-1]; last.Close != "101" || last.Value == nil || *last.Value != "25" {
 		t.Fatalf("latest correction = %+v, want close 101 and proven value 25", last)

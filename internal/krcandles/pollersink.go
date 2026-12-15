@@ -160,7 +160,7 @@ func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
 		previous, seen := s.written[minute]
-		if seen && previous == bar.FingerprintAfter(previous) && !(inWindow && revisionCandidate(bar, observedBefore, window)) {
+		if seen && bar.Fingerprint().IsRepeat(previous) && !(inWindow && revisionCandidate(bar, observedBefore, window)) {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -173,6 +173,6 @@ func (s *PollerSink) markWritten(bars []marketminute.Bar) {
 	defer s.mu.Unlock()
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
-		s.written[minute] = bar.FingerprintAfter(s.written[minute])
+		s.written[minute] = bar.Fingerprint()
 	}
 }

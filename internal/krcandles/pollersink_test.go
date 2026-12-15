@@ -189,9 +189,10 @@ func TestPollerSinkKeepsProvenValueAcrossPageEdges(t *testing.T) {
 		{proven, 2},
 		{edge, 2},
 		{correctedPrice, 3},
-		{restoredValue, 3},
-		{correctedValue, 4},
-		{correctedValue, 4},
+		{restoredValue, 4},
+		{restoredValue, 4},
+		{correctedValue, 5},
+		{correctedValue, 5},
 	} {
 		if err := sink.WriteRead(context.Background(), target, proven.TimeUTC, []marketminute.Bar{step.bar}); err != nil {
 			t.Fatal(err)
@@ -199,5 +200,9 @@ func TestPollerSinkKeepsProvenValueAcrossPageEdges(t *testing.T) {
 		if len(writer.reads) != step.writes {
 			t.Fatalf("writes after %+v = %d, want %d", step.bar, len(writer.reads), step.writes)
 		}
+	}
+	restored := writer.reads[3].Bars[0]
+	if restored.Close != "101" || restored.Value == nil || *restored.Value != *proven.Value {
+		t.Fatalf("restored bar = %+v, want close 101 and the newly proven value", restored)
 	}
 }

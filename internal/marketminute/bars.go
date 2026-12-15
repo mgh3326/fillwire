@@ -49,27 +49,31 @@ type Bar struct {
 	ReceivedAt time.Time `json:"-"`
 }
 
-// BarFingerprint compares the emitted fields of a bar for the same minute.
-// It carries the most recent proven turnover through unproven rereads.
+// BarFingerprint records the fields of an emitted bar for the same minute.
 type BarFingerprint struct {
 	fields   [sha256.Size]byte
 	value    string
 	hasValue bool
 }
 
-// FingerprintAfter compares the current OHLCV and labels, with the last
-// proven turnover when this page lacks enough context to compute one.
-func (bar Bar) FingerprintAfter(previous BarFingerprint) BarFingerprint {
+// Fingerprint records the bar's actual fields, including an unproven value.
+func (bar Bar) Fingerprint() BarFingerprint {
 	fields := []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume, bar.Source, bar.SessionSegment}
 	fingerprint := BarFingerprint{
 		fields: sha256.Sum256([]byte(strings.Join(fields, "\x1f"))),
-		value:  previous.value, hasValue: previous.hasValue,
 	}
 	if bar.Value != nil {
 		fingerprint.value = *bar.Value
 		fingerprint.hasValue = true
 	}
 	return fingerprint
+}
+
+// IsRepeat ignores missing turnover on an otherwise unchanged reread. Once
+// an OHLCV correction has been emitted with no value, a later proven value
+// can fill it even when its amount equals an older emission's amount.
+func (f BarFingerprint) IsRepeat(previous BarFingerprint) bool {
+	return f.fields == previous.fields && (!f.hasValue || (previous.hasValue && f.value == previous.value))
 }
 
 // FrameResult is what one page produced.

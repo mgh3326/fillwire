@@ -24,24 +24,99 @@ func (f *partialShadowFile) Write(data []byte) (int, error) {
 	return f.File.Write(data)
 }
 
-func TestRotatingShadowDoesNotReplayAPartialWriteOnClose(t *testing.T) {
+func TestRotatingShadowRollsBackAPartialWrite(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shadow.jsonl")
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	const complete = "{\"x\":0}\n"
+	if _, err := file.WriteString(complete); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
 	raw := &partialShadowFile{File: file}
-	writer := &rotatingShadowWriter{file: raw, now: time.Now}
+	writer := &rotatingShadowWriter{file: raw, now: time.Now, size: int64(len(complete))}
 	t.Cleanup(func() { writer.Close() })
 	if _, err := writer.Write([]byte("{\"x\":1}\n")); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("write = %v, want short write", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != complete {
+		t.Errorf("before close: data=%q, err=%v, want only the complete line", data, err)
 	}
 	if err := writer.Close(); !errors.Is(err, io.ErrShortWrite) {
 		t.Errorf("close = %v, want the original write failure", err)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || string(data) != "{\"x" || raw.writes != 1 {
+	if err != nil || string(data) != complete || raw.writes != 1 {
 		t.Fatalf("after close: writes=%d, data=%q, err=%v", raw.writes, data, err)
+	}
+}
+
+func TestRotatingShadowTrimsAPartialTailBeforeAppendingOrRotating(t *testing.T) {
+	const first = "{\"x\":0}\n"
+	const next = "{\"x\":2}\n"
+	at := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name     string
+		prefix   string
+		now      time.Time
+		active   string
+		archived string
+	}{
+		{name: "append", prefix: first, now: at, active: first + next},
+		{name: "rotate", prefix: first, now: at.Add(24 * time.Hour), active: next, archived: first},
+		{name: "no complete lines", now: at, active: next},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "shadow.jsonl")
+			// The incomplete tail crosses the scanner's block boundaries.
+			if err := os.WriteFile(path, []byte(test.prefix+strings.Repeat("x", 8200)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, at, at); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := openRotatingShadow(path, 128<<20, func() time.Time { return test.now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { writer.Close() })
+			if _, err := writer.Write([]byte(next)); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != test.active {
+				t.Errorf("active = %q (%v), want %q", string(got[:min(len(got), 40)]), err, test.active)
+			}
+			if test.archived != "" {
+				got, err := os.ReadFile(path + ".20261215")
+				if err != nil || string(got) != test.archived {
+					t.Errorf("archive = %q (%v), want %q", string(got[:min(len(got), 40)]), err, test.archived)
+				}
+			}
+		})
+	}
+}
+
+func TestRotatingShadowDoesNotPersistAnUnterminatedBuffer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shadow.jsonl")
+	writer, err := openRotatingShadow(path, 128<<20, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { writer.Close() })
+	const complete = "{\"x\":0}\n"
+	if _, err := writer.Write([]byte(complete + "{\"x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("close = %v, want incomplete line error", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != complete {
+		t.Fatalf("file = %q (%v), want %q", got, err, complete)
 	}
 }
 

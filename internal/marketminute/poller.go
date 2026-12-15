@@ -425,7 +425,7 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 	emitted := p.emitted[targetKey(target)]
 	fresh := make([]Bar, 0, len(bars))
 	for _, bar := range bars {
-		if previous, seen := emitted[bar.TimeUTC]; seen && previous == bar.FingerprintAfter(previous) {
+		if previous, seen := emitted[bar.TimeUTC]; seen && bar.Fingerprint().IsRepeat(previous) {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -444,7 +444,7 @@ func (p *Poller) markEmitted(target Target, bars []Bar) {
 		p.emitted[key] = emitted
 	}
 	for _, bar := range bars {
-		emitted[bar.TimeUTC] = bar.FingerprintAfter(emitted[bar.TimeUTC])
+		emitted[bar.TimeUTC] = bar.Fingerprint()
 	}
 }
 

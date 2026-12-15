@@ -17,6 +17,7 @@ const shadowMaxBytes = 128 << 20
 type shadowFile interface {
 	io.WriteCloser
 	Sync() error
+	Truncate(int64) error
 }
 
 // rotatingShadowWriter is the file behind a writer shadow JSONL. It rotates
@@ -40,28 +41,54 @@ func openRotatingShadow(path string, maxBytes int64, now func() time.Time) (*rot
 	if now == nil {
 		now = time.Now
 	}
-	day := utcDay(now())
-	var size int64
-	if info, err := os.Stat(path); err == nil {
-		size = info.Size()
-		modifiedDay := utcDay(info.ModTime())
-		if modifiedDay <= day {
-			day = modifiedDay
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("shadow file stat failed: %w", err)
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("shadow file open failed: %w", err)
 	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("shadow file stat failed: %w", err)
+	}
+	size, err := truncateShadowTail(file, info.Size())
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("shadow file tail repair failed: %w", err)
+	}
+	day := utcDay(now())
+	if size > 0 {
+		day = min(day, utcDay(info.ModTime()))
+	}
 	return &rotatingShadowWriter{path: path, maxBytes: maxBytes, now: now, file: file, size: size, day: day}, nil
+}
+
+// truncateShadowTail finds the last complete JSONL line without reading the
+// whole file into memory. A process can stop between writing bytes of a line.
+func truncateShadowTail(file *os.File, size int64) (int64, error) {
+	var block [4096]byte
+	end := size
+	for end > 0 {
+		start := max(0, end-int64(len(block)))
+		data := block[:end-start]
+		if _, err := file.ReadAt(data, start); err != nil {
+			return 0, err
+		}
+		if index := bytes.LastIndexByte(data, '\n'); index >= 0 {
+			end = start + int64(index) + 1
+			break
+		}
+		end = start
+	}
+	if end != size {
+		return end, file.Truncate(end)
+	}
+	return size, nil
 }
 
 func utcDay(at time.Time) string { return at.UTC().Format("20060102") }
 
 // Write accepts bufio chunks but rotates only at line boundaries. A partial
-// final line is held until more bytes or Close arrive.
+// line is buffered until its newline arrives.
 func (w *rotatingShadowWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -102,12 +129,20 @@ func (w *rotatingShadowWriter) writeLine(line []byte) error {
 		}
 	}
 	n, err := w.file.Write(line)
-	w.size += int64(n)
+	if n == len(line) {
+		w.size += int64(n)
+	} else {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if n > 0 {
+			if rollbackErr := w.file.Truncate(w.size); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("shadow file rollback failed: %w", rollbackErr))
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("shadow file write failed: %w", err)
-	}
-	if n != len(line) {
-		return fmt.Errorf("shadow file write failed: %w", io.ErrShortWrite)
 	}
 	return nil
 }
@@ -163,9 +198,9 @@ func (w *rotatingShadowWriter) Close() error {
 	w.closed = true
 	err := w.writeErr
 	if err == nil && len(w.pending) > 0 {
-		err = w.writeLine(w.pending)
-		w.pending = nil
+		err = io.ErrUnexpectedEOF
 	}
+	w.pending = nil
 	if syncErr := w.file.Sync(); err == nil {
 		err = syncErr
 	}
