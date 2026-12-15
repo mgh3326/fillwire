@@ -389,6 +389,64 @@ func TestValueReturningToAnEarlierFingerprintIsEmittedOnce(t *testing.T) {
 	}
 }
 
+func TestStaleBackfillDoesNotOverrunANewerLiveCorrection(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	value := "210"
+	liveA := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1", Value: &value, ReceivedAt: minute.Add(2 * time.Minute)}
+	liveB := liveA
+	liveB.Close = "2"
+	liveB.ReceivedAt = minute.Add(3 * time.Minute)
+
+	emit := func(bar Bar) []Bar {
+		fresh := poller.unemittedBars(target, []Bar{bar})
+		poller.markEmitted(target, fresh)
+		return fresh
+	}
+	if len(emit(liveA)) != 1 || len(emit(liveB)) != 1 {
+		t.Fatal("the live A -> B setup did not emit both values")
+	}
+	staleA := liveA
+	staleA.Backfill = true
+	staleA.ReceivedAt = minute.Add(time.Minute)
+	if fresh := poller.unemittedBars(target, []Bar{staleA}); len(fresh) != 0 {
+		t.Fatalf("a recovered copy received before live correction B was emitted after it: %+v", fresh)
+	}
+	newerA := staleA
+	newerA.ReceivedAt = minute.Add(4 * time.Minute)
+	if fresh := poller.unemittedBars(target, []Bar{newerA}); len(fresh) != 1 {
+		t.Fatal("a recovered copy received after the live correction must still be able to correct it back")
+	}
+}
+
+func TestStaleKRBackfillMayFillAnUnprovenLiveTurnoverValue(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	live := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1", ReceivedAt: minute.Add(2 * time.Minute)}
+	fresh := poller.unemittedBars(target, []Bar{live})
+	if len(fresh) != 1 {
+		t.Fatal("the unproven live edge did not emit")
+	}
+	poller.markEmitted(target, fresh)
+	proven := "10"
+	backfill := live
+	backfill.Value = &proven
+	backfill.Backfill = true
+	backfill.ReceivedAt = minute.Add(time.Minute)
+	if fresh := poller.unemittedBars(target, []Bar{backfill}); len(fresh) != 1 {
+		t.Fatal("KR recovery did not fill the live edge's unproven turnover value")
+	}
+	stalePrice := backfill
+	stalePrice.Close = "2"
+	if fresh := poller.unemittedBars(target, []Bar{stalePrice}); len(fresh) != 0 {
+		t.Fatal("the unproven-value exception admitted a stale price correction")
+	}
+}
+
 func TestLiveCatchUpToABackfillCorrectionIsReceiptReplacement(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
 	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)

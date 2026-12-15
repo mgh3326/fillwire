@@ -26,6 +26,20 @@ type targetBackfill struct {
 	observedBefore time.Time
 	walkDone       bool
 	complete       bool
+	// bars is the completed walk's output frame. outputOffered records that
+	// the ordinary sink has taken ownership of that frame; readOffered records
+	// the optional ReadSink handoff. While either handoff or durable delivery
+	// is unfinished the walk stays open, but an owned output frame is never
+	// submitted again merely because fingerprint retention pruned its keys.
+	frameBuilt    bool
+	bars          []Bar
+	readOffered   bool
+	outputOffered bool
+}
+
+type backfillDelivery struct {
+	target Target
+	state  *targetBackfill
 }
 
 // noteTargetUpdate records the targets of a successful refresh. The first
@@ -109,25 +123,29 @@ func (p *Poller) backfillFloor(target Target, addedAt time.Time) (time.Time, boo
 // runBackfills advances every incomplete promoted target by its small per-poll
 // budget. A page failure or a ratebudget refusal leaves the walk incomplete;
 // the next poll resumes at the stored cursor instead of starting over.
-func (p *Poller) runBackfills(ctx context.Context, report *Report) error {
+func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDelivery, error) {
 	defer func() { report.BackfillIncomplete = p.incompleteBackfills() }()
 	reader, ok := p.config.Reader.(BackfillPageReader)
 	if !ok {
-		return nil
+		return nil, nil
 	}
+	waiting := make([]backfillDelivery, 0)
 	for _, target := range p.config.Targets {
 		state := p.backfills[targetKey(target)]
 		if state == nil || state.complete {
 			continue
 		}
 		if err := p.walkBackfill(ctx, reader, target, state, report); err != nil {
-			return err
+			return nil, err
+		}
+		if state.walkDone && !state.complete {
+			waiting = append(waiting, backfillDelivery{target: target, state: state})
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
-	return nil
+	return waiting, nil
 }
 
 func (p *Poller) incompleteBackfills() int {
@@ -311,88 +329,110 @@ func (state *targetBackfill) addRows(rows []FrameRow, location *time.Location, c
 	return oldest, false
 }
 
-// finishBackfill emits the recovered frame once. It is intentionally done only
-// when the walk reaches the session floor (or the endpoint says there is no
-// more history): KR minute values are cumulative, and emitting a partial chain
-// would either guess or needlessly null the first minutes.
+// finishBackfill stages the recovered frame once. It is intentionally done
+// only when the walk reaches the session floor (or the endpoint says there is
+// no more history): KR minute values are cumulative, and emitting a partial
+// chain would either guess or needlessly null the first minutes. The handoff
+// flags make the staging idempotent while durable delivery keeps the walk
+// open; retention pruning must never cause the same output frame to be
+// submitted to the sink again.
 func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targetBackfill, report *Report) error {
-	rows := make([]FrameRow, 0, len(state.frames))
-	for _, row := range state.frames {
-		rows = append(rows, row)
-	}
-	observedBefore := state.observedBefore
-	if observedBefore.IsZero() {
-		observedBefore = p.config.Clock()
-	}
-	frame := BarsFromFrame(rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
-	report.SkippedForming += frame.SkippedForming
-	report.SkippedInvalid += frame.SkippedInvalid
-	report.NullValue += frame.NullValue
-	now := p.config.Clock().UTC()
-	for index := range frame.Bars {
-		received := state.receipts[frame.Bars[index].TimeUTC]
-		if received.IsZero() {
-			received = now
+	if !state.frameBuilt {
+		rows := make([]FrameRow, 0, len(state.frames))
+		for _, row := range state.frames {
+			rows = append(rows, row)
 		}
-		frame.Bars[index].ReceivedAt = received
-		frame.Bars[index].Backfill = true
-	}
-	if target.Market == "kr" {
-		// BarsFromFrame differences the accumulated values it is given. In a
-		// sparse recovered frame that difference can span a missing minute, so
-		// the first bar after every non-adjacent gap is unproven. This is the
-		// same guard minutebackfill applies after its KIS walk; the venue-first
-		// minute proof is unaffected because it has no previous bar.
-		for index := 1; index < len(frame.Bars); index++ {
-			if frame.Bars[index].TimeUTC.Sub(frame.Bars[index-1].TimeUTC) != time.Minute && frame.Bars[index].Value != nil {
-				frame.Bars[index].Value = nil
-				report.NullValue++
+		observedBefore := state.observedBefore
+		if observedBefore.IsZero() {
+			observedBefore = p.config.Clock()
+		}
+		frame := BarsFromFrame(rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
+		report.SkippedForming += frame.SkippedForming
+		report.SkippedInvalid += frame.SkippedInvalid
+		report.NullValue += frame.NullValue
+		now := p.config.Clock().UTC()
+		for index := range frame.Bars {
+			received := state.receipts[frame.Bars[index].TimeUTC]
+			if received.IsZero() {
+				received = now
+			}
+			frame.Bars[index].ReceivedAt = received
+			frame.Bars[index].Backfill = true
+		}
+		if target.Market == "kr" {
+			// BarsFromFrame differences the accumulated values it is given. In a
+			// sparse recovered frame that difference can span a missing minute, so
+			// the first bar after every non-adjacent gap is unproven. This is the
+			// same guard minutebackfill applies after its KIS walk; the venue-first
+			// minute proof is unaffected because it has no previous bar.
+			for index := 1; index < len(frame.Bars); index++ {
+				if frame.Bars[index].TimeUTC.Sub(frame.Bars[index-1].TimeUTC) != time.Minute && frame.Bars[index].Value != nil {
+					frame.Bars[index].Value = nil
+					report.NullValue++
+				}
 			}
 		}
+		state.bars = frame.Bars
+		state.frameBuilt = true
 	}
-	readFailed := false
-	if p.config.Reads != nil && len(frame.Bars) > 0 {
-		if err := p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars); err != nil {
+	if p.config.Reads == nil || len(state.bars) == 0 {
+		state.readOffered = true
+	} else if !state.readOffered {
+		observedBefore := state.observedBefore
+		if observedBefore.IsZero() {
+			observedBefore = p.config.Clock()
+		}
+		if err := p.config.Reads.WriteRead(ctx, target, observedBefore, state.bars); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			report.Errors = append(report.Errors, backfillError(target, readSinkClass(err)))
-			// A failed database write must not retire the recovery: unlike the live
-			// trailing page, these older minutes will never be read again. Keep the
-			// completed walk in memory and offer the whole frame to the read sink on
-			// the next poll; JSONL/Redis output is still protected by fingerprint dedupe.
-			readFailed = true
+		} else {
+			state.readOffered = true
 		}
 	}
-	fresh := p.unemittedBars(target, frame.Bars)
-	report.Duplicates += len(frame.Bars) - len(fresh)
+	if state.outputOffered {
+		return nil
+	}
+	fresh := p.unemittedBars(target, state.bars)
+	report.Duplicates += len(state.bars) - len(fresh)
 	if err := p.write(ctx, fresh); err != nil {
 		return err
 	}
 	report.Rows += len(fresh)
 	p.markEmitted(target, fresh)
-	if readFailed {
-		return nil
-	}
-	// Give a batching sink the chance to finish the write it has just accepted
-	// before asking whether the recovered rows are durable. Flush is also the
-	// retry point for a write-mode US store, so this is part of delivery rather
-	// than a cosmetic early flush.
-	if err := p.flushSink(); err != nil {
-		return err
-	}
-	for _, bar := range frame.Bars {
-		if !deliveryAcknowledged(p.config.Sink, bar) {
-			// A write-mode US store can accept a row into memory while its insert
-			// goes to the retry queue. The walk is finished, but completion is a
-			// durable-delivery fact, so leave the state open until the retry has
-			// landed. Sinks without delivery tracking do not hold recovery open.
-			return nil
-		}
-	}
-	state.complete = true
-	state.frames = nil
-	state.receipts = nil
-	report.BackfillCompleted++
+	state.outputOffered = true
 	return nil
+}
+
+// completeBackfills marks staged walks complete after the pass-level sink
+// flush. Delivery is checked together here so twenty waiting recoveries cost
+// one retry pass, not twenty scans of the same failed queue.
+func (p *Poller) completeBackfills(waiting []backfillDelivery, report *Report) {
+	for _, item := range waiting {
+		state := item.state
+		if state.complete || !state.readOffered || !state.outputOffered {
+			continue
+		}
+		delivered := true
+		for _, bar := range state.bars {
+			if !deliveryAcknowledged(p.config.Sink, bar) {
+				// A write-mode US store can accept a row into memory while its insert
+				// goes to the retry queue. The walk is finished, but completion is a
+				// durable-delivery fact, so leave the state open until the retry has
+				// landed. Sinks without delivery tracking do not hold recovery open.
+				delivered = false
+				break
+			}
+		}
+		if !delivered {
+			continue
+		}
+		state.complete = true
+		state.frames = nil
+		state.receipts = nil
+		state.bars = nil
+		report.BackfillCompleted++
+	}
+	report.BackfillIncomplete = p.incompleteBackfills()
 }

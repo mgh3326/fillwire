@@ -216,7 +216,7 @@ func TestBackfillDeliveryIsAcknowledgedOnlyAfterAStoreSuccess(t *testing.T) {
 	}
 }
 
-func TestRetryCapDropsOrdinaryRowsBeforeBackfillRows(t *testing.T) {
+func TestRetryCapPreservesLiveRowsAndEventuallyRedeliversRecoveryOverflow(t *testing.T) {
 	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
 	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
 	if err != nil {
@@ -232,27 +232,26 @@ func TestRetryCapDropsOrdinaryRowsBeforeBackfillRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeOne(0, true)
-	for minute := 1; minute <= maxRetryRows; minute++ {
-		writeOne(minute, false)
+	for minute := 0; minute < maxRetryRows; minute++ {
+		writeOne(minute, true)
 	}
+	writeOne(maxRetryRows, false)
 	if err := sink.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if len(sink.retry) != maxRetryRows {
-		t.Fatalf("retry len=%d, want the cap %d", len(sink.retry), maxRetryRows)
-	}
-	backfillKept := false
-	firstOrdinaryKept := false
-	for _, row := range sink.retry {
-		if row.TimeUTC.Equal(start) && strings.Contains(row.BatchID, "backfill") {
-			backfillKept = true
-		}
-		if row.TimeUTC.Equal(start.Add(time.Minute)) {
-			firstOrdinaryKept = true
+	liveAt := start.Add(time.Duration(maxRetryRows) * time.Minute)
+	liveKey := Key{TimeUTC: liveAt, Symbol: "NVDA", Venue: "NASD"}
+
+	delete(store.fail, "NVDA")
+	for attempt := 0; attempt < 4; attempt++ {
+		if err := sink.Flush(); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if !backfillKept || firstOrdinaryKept {
-		t.Fatalf("backfill kept=%v first ordinary kept=%v; the cap must drop ordinary rows before recovery rows", backfillKept, firstOrdinaryKept)
+	if !store.present[liveKey] {
+		t.Fatal("recovery rows consumed the retry budget and the newest live row was never inserted")
+	}
+	if len(store.present) != maxRetryRows+1 {
+		t.Fatalf("inserted keys=%d, want every recovery row retained in resumable overflow plus the live row (%d)", len(store.present), maxRetryRows+1)
 	}
 }

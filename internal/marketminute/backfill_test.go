@@ -794,3 +794,109 @@ func TestUSBackfillCompletionWaitsForDurableDelivery(t *testing.T) {
 		t.Fatalf("acknowledged recovery did not complete: %+v", second)
 	}
 }
+
+type flushCountingGateSink struct {
+	mu           sync.Mutex
+	bars         []Bar
+	acknowledged bool
+	flushes      int
+}
+
+func (s *flushCountingGateSink) Write(_ context.Context, bar Bar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bars = append(s.bars, bar)
+	return nil
+}
+
+func (s *flushCountingGateSink) Flush() error {
+	s.mu.Lock()
+	s.flushes++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *flushCountingGateSink) DeliveryAcknowledged(Bar) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.acknowledged
+}
+
+func (s *flushCountingGateSink) flushCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushes
+}
+
+func countBackfillBars(bars []Bar) int {
+	count := 0
+	for _, bar := range bars {
+		if bar.Backfill {
+			count++
+		}
+	}
+	return count
+}
+
+func TestFinishedBackfillsFlushTheSinkOncePerPoll(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
+	sink := &flushCountingGateSink{}
+	promoted := []Target{
+		{Market: "us", Symbol: "NVDA", Venue: "NASD"},
+		{Market: "us", Symbol: "AMD", Venue: "NASD"},
+	}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 4)
+	if err := poller.SetTargets(promoted); err != nil {
+		t.Fatal(err)
+	}
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BackfillIncomplete != 2 || first.BackfillCompleted != 0 {
+		t.Fatalf("the gated recoveries did not stay open: %+v", first)
+	}
+	if got := sink.flushCount(); got != 1 {
+		t.Fatalf("two finished recoveries caused %d flushes in one poll, want one pass-level flush", got)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := sink.flushCount(); got != 2 {
+		t.Fatalf("two already-staged recoveries caused %d total flushes after two polls, want one per poll", got)
+	}
+}
+
+func TestUndeliveredBackfillDoesNotResubmitOutputAfterDedupePrunes(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
+	sink := &durableGateSink{}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 4)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	initial := countBackfillBars(sink.bars)
+	if initial == 0 {
+		t.Fatal("the initial recovery produced no backfill rows")
+	}
+
+	// A later live tail makes the retention prune forget the old recovered
+	// minutes. Durability is still pending, but the sink already owns the first
+	// output copy and must not receive it again.
+	clock.advance(49 * time.Hour)
+	reader.latestUS = reader.latestUS.Add(49 * time.Hour)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := countBackfillBars(sink.bars); got != initial {
+		t.Fatalf("an undelivered recovery resubmitted its output after dedupe pruning: before=%d after=%d", initial, got)
+	}
+}

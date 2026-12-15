@@ -237,8 +237,43 @@ type emittedMinuteState struct {
 	latestBackfill      bool
 	hasLive             bool
 	liveFingerprint     barFingerprint
+	liveSince           time.Time
+	liveValueUnproven   bool
 	hasBackfill         bool
 	backfillFingerprint barFingerprint
+}
+
+func noteLiveFingerprint(state emittedMinuteState, fingerprint barFingerprint, bar Bar) emittedMinuteState {
+	if !state.hasLive || state.liveFingerprint != fingerprint {
+		// The first receipt of this live value is its evidence time. Unchanged
+		// rereads must not move it forward, or an honestly newer recovery page
+		// could never correct the live value back.
+		state.liveSince = bar.ReceivedAt
+		state.liveValueUnproven = bar.Value == nil
+	}
+	state.hasLive = true
+	state.liveFingerprint = fingerprint
+	return state
+}
+
+func staleRecoveredCopy(bar Bar, state emittedMinuteState) bool {
+	if !state.hasLive || state.liveSince.IsZero() || bar.ReceivedAt.IsZero() {
+		return false
+	}
+	if !bar.ReceivedAt.Before(state.liveSince) {
+		return false
+	}
+	// KR's chain-edge live bar can carry the right OHLCV with an unproven NULL
+	// turnover. Recovery exists to fill exactly that value, even when the page
+	// that carries the proof was received before the live reread.
+	if state.liveValueUnproven && bar.Value != nil {
+		withoutValue := bar
+		withoutValue.Value = nil
+		if fingerprintBar(withoutValue) == state.liveFingerprint {
+			return false
+		}
+	}
+	return true
 }
 
 // NewPoller validates the configuration. A nil sink, reader, limiter or
@@ -406,7 +441,16 @@ type jobResult struct {
 // the regular pass wrote are not held in a buffer while the day pass runs or
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
-	defer func() { err = errors.Join(err, p.flushSink()) }()
+	// Every run gets at most one pre-day/pass-level flush attempt, even when a
+	// pass fails or the target list is empty. The deferred flush is reserved for
+	// rows written after that point (the day pass), so a full retry queue is not
+	// scanned twice back-to-back in one poll.
+	flushPending := true
+	defer func() {
+		if flushPending {
+			err = errors.Join(err, p.flushSink())
+		}
+	}()
 	p.pruneEmitted()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
 	if len(p.config.Targets) == 0 {
@@ -415,12 +459,16 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
 		return report, err
 	}
-	if err := p.runBackfills(ctx, &report); err != nil {
+	waiting, err := p.runBackfills(ctx, &report)
+	if err != nil {
 		return report, err
 	}
-	if err := p.flushSink(); err != nil {
-		return report, err
+	flushErr := p.flushSink()
+	flushPending = false
+	if flushErr != nil {
+		return report, flushErr
 	}
+	p.completeBackfills(waiting, &report)
 	if !p.config.USDayMarket {
 		return report, nil
 	}
@@ -436,6 +484,9 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	p.dayProbe = (p.dayProbe + 1) % len(p.dayTargets)
 	err = p.pass(ctx, p.dayTargets, probe, at.Add(p.config.DayMarketBudget), &report)
 	day.Rows = report.Rows - before
+	if err != nil || report.Rows > before {
+		flushPending = true
+	}
 	return report, err
 }
 
@@ -537,7 +588,7 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 			// the live page has already corrected the minute.
 			liveSame := state.hasLive && state.liveFingerprint == fingerprint
 			backfillSame := state.hasBackfill && state.backfillFingerprint == fingerprint
-			emit = !liveSame && !backfillSame
+			emit = !liveSame && !backfillSame && !staleRecoveredCopy(bar, state)
 		} else if state.hasLive && state.liveFingerprint == fingerprint {
 			// This exact live value was already emitted. In particular, the
 			// trailing page may keep returning its own unproven chain-edge value
@@ -569,8 +620,7 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 			state.hasBackfill = true
 			state.backfillFingerprint = fingerprint
 		} else {
-			state.hasLive = true
-			state.liveFingerprint = fingerprint
+			state = noteLiveFingerprint(state, fingerprint, bar)
 		}
 		pending[bar.TimeUTC] = state
 	}
@@ -597,8 +647,7 @@ func (p *Poller) markEmitted(target Target, bars []Bar) {
 			state.hasBackfill = true
 			state.backfillFingerprint = fingerprint
 		} else {
-			state.hasLive = true
-			state.liveFingerprint = fingerprint
+			state = noteLiveFingerprint(state, fingerprint, bar)
 		}
 		emitted[bar.TimeUTC] = state
 	}

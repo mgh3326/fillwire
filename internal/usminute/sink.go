@@ -61,12 +61,14 @@ type Report struct {
 	OtherMarket    int            `json:"other_market,omitempty"`
 	ByVenue        map[string]int `json:"by_venue,omitempty"`
 	WriteErrors    []WriteError   `json:"write_errors,omitempty"`
-	// RetryPending is the number of rows of failed groups kept for the next
-	// flush; RetryDropped counts non-backfill rows dropped because the retry
-	// queue was full (oldest first). Recovery rows are retained ahead of newer
-	// ordinary rows so durable backfill completion cannot be erased silently.
-	RetryPending int `json:"retry_pending,omitempty"`
-	RetryDropped int `json:"retry_dropped,omitempty"`
+	// RetryPending is the number of rows of failed groups kept for a future
+	// flush, including recovery overflow. RetryRecoveryOverflow is the part of
+	// that total held outside the bounded active retry queue because live rows
+	// have priority for its capacity. RetryDropped counts ordinary rows dropped
+	// because even the newest ordinary rows exceed the cap (oldest first).
+	RetryPending          int `json:"retry_pending,omitempty"`
+	RetryRecoveryOverflow int `json:"retry_recovery_overflow,omitempty"`
+	RetryDropped          int `json:"retry_dropped,omitempty"`
 }
 
 // WriteError reports one symbol x venue group the store refused. Class is a
@@ -112,8 +114,13 @@ type Sink struct {
 	// so without this queue the row would stay missing until a restart, where the
 	// Python collector's next run would have read it again. Re-inserting is safe:
 	// a genuine first receipt is never replaced.
-	retry  []Row
-	report Report
+	retry []Row
+	// recoveryOverflow holds backfill rows that do not fit in the bounded retry
+	// queue once live rows have priority. They remain resumable delivery state:
+	// they are re-admitted when insertions free capacity and are never dropped
+	// merely for being old recovery evidence.
+	recoveryOverflow []Row
+	report           Report
 	// backfillPending counts rows that Write accepted for the backfill batch
 	// class but whose mode has not yet delivered durably. It is keyed by table
 	// key because the poller asks by original bar, not by row instance.
@@ -336,25 +343,64 @@ func (s *Sink) insert(rows []Row) {
 		s.report.Inserted += inserted
 		s.report.AlreadyPresent += len(group) - inserted
 	}
-	if over := len(s.retry) - maxRetryRows; over > 0 {
-		sort.SliceStable(s.retry, func(i, j int) bool { return s.retry[i].RetrievedAt.Before(s.retry[j].RetrievedAt) })
-		kept := make([]Row, 0, len(s.retry))
-		dropped := 0
-		for _, row := range s.retry {
-			if dropped < over && !isBackfillBatch(row.BatchID) {
-				// Durable recovery completion must not be erased by a full retry
-				// queue. Prefer dropping ordinary rows, which the live stream will
-				// normally read again; if nothing else remains, retain recovery
-				// rows even beyond the cap rather than falsely completing them.
-				dropped++
-				continue
-			}
+	s.rebalanceRetry()
+	s.report.RetryPending = len(s.retry) + len(s.recoveryOverflow)
+	s.report.RetryRecoveryOverflow = len(s.recoveryOverflow)
+}
+
+// rebalanceRetry applies the bounded retry budget. Live rows have priority:
+// the newest ordinary rows may use the whole cap, and recovery rows use only
+// the capacity they leave. Excess recovery rows are not dropped; they stay in
+// recoveryOverflow so durable backfill completion remains truthful while a
+// database outage cannot evict the newest live receipts. If even ordinary rows
+// exceed the cap, the oldest ordinary rows are dropped first.
+func (s *Sink) rebalanceRetry() {
+	if len(s.recoveryOverflow) > 0 {
+		s.retry = append(append([]Row(nil), s.recoveryOverflow...), s.retry...)
+		s.recoveryOverflow = nil
+	}
+	if len(s.retry) == 0 {
+		return
+	}
+	sort.SliceStable(s.retry, func(i, j int) bool { return s.retry[i].RetrievedAt.Before(s.retry[j].RetrievedAt) })
+	ordinary := make([]int, 0, len(s.retry))
+	recovery := make([]int, 0, len(s.retry))
+	for index, row := range s.retry {
+		if isBackfillBatch(row.BatchID) {
+			recovery = append(recovery, index)
+		} else {
+			ordinary = append(ordinary, index)
+		}
+	}
+	ordinaryDrop := 0
+	if len(ordinary) > maxRetryRows {
+		ordinaryDrop = len(ordinary) - maxRetryRows
+	}
+	ordinaryKept := len(ordinary) - ordinaryDrop
+	recoveryAllowance := maxRetryRows - ordinaryKept
+	if recoveryAllowance < 0 {
+		recoveryAllowance = 0
+	}
+	keep := make(map[int]bool, ordinaryKept+recoveryAllowance)
+	for _, index := range ordinary[ordinaryDrop:] {
+		keep[index] = true
+	}
+	for _, index := range recovery[:min(len(recovery), recoveryAllowance)] {
+		keep[index] = true
+	}
+	kept := make([]Row, 0, len(keep))
+	for index, row := range s.retry {
+		if keep[index] {
 			kept = append(kept, row)
 		}
-		s.retry = kept
-		s.report.RetryDropped += dropped
 	}
-	s.report.RetryPending = len(s.retry)
+	overflow := make([]Row, 0, len(recovery)-min(len(recovery), recoveryAllowance))
+	for _, index := range recovery[min(len(recovery), recoveryAllowance):] {
+		overflow = append(overflow, s.retry[index])
+	}
+	s.retry = kept
+	s.recoveryOverflow = overflow
+	s.report.RetryDropped += ordinaryDrop
 }
 
 // groupRows splits rows into symbol x venue groups in first-seen order.
