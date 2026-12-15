@@ -397,8 +397,8 @@ func TestALiveRereadAfterABackfillIsOfferedOnceForReceiptReplacement(t *testing.
 		t.Fatalf("the recovered row was not offered: %+v", got)
 	}
 	poller.markEmitted(target, []Bar{recovered})
-	if got := poller.unemittedBars(target, []Bar{live}); len(got) != 1 {
-		t.Fatalf("the first live reread after the backfill was not offered for receipt replacement: %+v", got)
+	if got := poller.unemittedBars(target, []Bar{live}); len(got) != 1 || !got[0].ReceiptReplacement {
+		t.Fatalf("the first live reread after the backfill was not marked for receipt replacement: %+v", got)
 	}
 	poller.markEmitted(target, []Bar{live})
 	for _, bar := range []Bar{live, recovered} {

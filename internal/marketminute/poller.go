@@ -542,6 +542,9 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 		if bar.Backfill && mask&emittedLive != 0 {
 			continue
 		}
+		if !bar.Backfill && mask&emittedBackfill != 0 && mask&emittedLive == 0 {
+			bar.ReceiptReplacement = true
+		}
 		fresh = append(fresh, bar)
 	}
 	return fresh

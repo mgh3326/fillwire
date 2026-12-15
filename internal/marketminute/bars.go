@@ -49,6 +49,10 @@ type Bar struct {
 	// the live trailing read. Writers stamp it with a non-receipt batch id, so
 	// the first-receipt conflict rule can still replace it with a live receipt.
 	Backfill bool `json:"-"`
+	// ReceiptReplacement marks the one unchanged live reread offered after a
+	// backfill so a database writer can replace the non-genuine batch id. It is
+	// receipt evidence, not new minute data; ordinary JSONL/Redis outputs skip it.
+	ReceiptReplacement bool `json:"-"`
 }
 
 // FrameResult is what one page produced.
