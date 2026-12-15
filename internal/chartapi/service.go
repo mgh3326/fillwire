@@ -29,6 +29,8 @@ type Config struct {
 	Registry *Registry
 	// Store is read first. Nil means nothing is stored (a dry smoke run).
 	Store Store
+	// History provides confirmed 1m bars absent from Store.
+	History Store
 	// Writer records filled bars. Nil writes nothing (dry).
 	Writer Writer
 	// Writes, when set, says which series the Writer may write; the others
@@ -54,6 +56,7 @@ type Config struct {
 type Service struct {
 	registry          *Registry
 	store             Store
+	history           Store
 	writer            Writer
 	writes            func(Series) bool
 	now               func() time.Time
@@ -75,6 +78,7 @@ func New(cfg Config) (*Service, error) {
 	s := &Service{
 		registry:    cfg.Registry,
 		store:       cfg.Store,
+		history:     cfg.History,
 		writer:      cfg.Writer,
 		writes:      cfg.Writes,
 		now:         cfg.Now,
@@ -135,7 +139,7 @@ type Query struct {
 	Venue    string
 	Symbol   string
 	Interval Interval
-	// Session is the optional session parameter: only market us, interval 1m
+	// Session is the optional session parameter: only market us, a minute-based interval
 	// takes it (SessionRegular, SessionPre or SessionPost).
 	Session string
 	From    time.Time
@@ -143,7 +147,7 @@ type Query struct {
 }
 
 // checkSession refuses a session parameter that is not allowed: any value
-// other than the three, and any value at all outside market us, interval 1m.
+// other than the three, and any value at all outside minute-based US series.
 func checkSession(q Query) error {
 	if q.Session == "" {
 		return nil
@@ -153,8 +157,8 @@ func checkSession(q Query) error {
 	default:
 		return fmt.Errorf("%w: session must be regular, pre or post", ErrInvalid)
 	}
-	if q.Market != "us" || q.Interval != Interval1m {
-		return fmt.Errorf("%w: session applies to market us interval 1m only", ErrInvalid)
+	if q.Market != "us" || (q.Interval != Interval1m && aggregateWidth(q.Interval) == 0) {
+		return fmt.Errorf("%w: session applies to market us intervals 1m, 1h and 4h only", ErrInvalid)
 	}
 	return nil
 }
@@ -167,7 +171,10 @@ type BarStatus struct {
 	Status Status
 	Bar    *Bar
 	// Stored is true when the values come from the database.
-	Stored bool
+	Stored          bool
+	Store           string
+	MinutesExpected int
+	MinutesPresent  int
 }
 
 // FillState is the closed set of fill outcomes in a response.
@@ -206,6 +213,9 @@ type Response struct {
 	WriteMode WriteMode
 	Fill      FillReport
 	Bars      []BarStatus
+
+	// The optional history tier enables per-minute store provenance on the wire.
+	includeStore bool
 }
 
 type fillResult struct {
@@ -223,7 +233,12 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if err := checkSession(q); err != nil {
 		return nil, err
 	}
-	adapter, err := s.registry.Lookup(q.Market, q.Venue, q.Interval, q.Session)
+	width := aggregateWidth(q.Interval)
+	inputInterval := q.Interval
+	if width != 0 {
+		inputInterval = Interval1m
+	}
+	adapter, err := s.registry.Lookup(q.Market, q.Venue, inputInterval, q.Session)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +253,11 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	sched := adapter.Schedule
 	to := q.To.UTC()
 	// Bars that have not opened yet are not expected.
-	if started := sched.Next(now); to.IsZero() || to.After(started) {
+	started := now.Truncate(time.Minute).Add(time.Minute)
+	if width == 0 {
+		started = sched.Next(now)
+	}
+	if to.IsZero() || to.After(started) {
 		to = started
 	}
 	from := q.From.UTC()
@@ -247,12 +266,33 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	}
 	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval, Session: adapter.Session}
 	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: s.modeFor(series)}
+	resp.Series.Interval = q.Interval
+	resp.includeStore = s.history != nil && q.Interval == Interval1m
 	if !from.Before(to) {
 		resp.To = from
 		resp.Fill.State = FillNone
 		return resp, nil
 	}
 	window := Range{From: from, Until: to}
+	var buckets []Range
+	if width != 0 {
+		buckets, err = aggregateBuckets(adapter, window, width)
+		if err != nil {
+			return nil, err
+		}
+		if len(buckets) == 0 {
+			resp.Fill.State = FillNone
+			return resp, nil
+		}
+		window = Range{From: buckets[0].From, Until: buckets[len(buckets)-1].Until}
+		// The expected count includes the full bucket, while the minute
+		// pipeline can only read minutes that have started.
+		nextMinute := now.Truncate(time.Minute).Add(time.Minute)
+		if window.Until.After(nextMinute) {
+			window.Until = nextMinute
+		}
+	}
+
 	slots, ok := sched.Slots(window, adapter.MaxBars)
 	if !ok {
 		return nil, fmt.Errorf("%w: range holds more than %d %s bars", ErrInvalid, adapter.MaxBars, adapter.Interval)
@@ -270,12 +310,20 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	}
 	storedAt := indexBars(stored.Bars)
 
+	var historyAt map[int64]Bar
+	if s.history != nil && series.Interval == Interval1m {
+		historyAt, err = s.readHistory(waitCtx, series, slots, storedAt, stored.NoTrade, sched, now)
+		if err != nil {
+			return nil, fmt.Errorf("%w: history: %v", ErrStore, err)
+		}
+	}
+
 	var missing []time.Time
 	for _, slot := range slots {
 		if _, ok := storedAt[slot.UnixNano()]; ok {
 			continue
 		}
-		if inRanges(stored.NoTrade, slot) {
+		if _, ok := historyAt[slot.UnixNano()]; ok || inRanges(stored.NoTrade, slot) {
 			continue
 		}
 		missing = append(missing, slot)
@@ -307,8 +355,44 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 		}
 	}
 
-	resp.Bars = s.assemble(adapter, slots, stored, storedAt, fill, now)
+	resp.Bars = s.assemble(adapter, slots, stored, storedAt, historyAt, fill, now)
+	if width != 0 {
+		resp.Bars = aggregateBars(buckets, resp.Bars)
+	}
 	return resp, nil
+}
+
+// readHistory bounds the study database read to the confirmed operational gaps.
+func (s *Service) readHistory(ctx context.Context, series Series, slots []time.Time, stored map[int64]Bar, noTrade []Range, sched Schedule, now time.Time) (map[int64]Bar, error) {
+	var span Range
+	want := make(map[int64]struct{})
+	for _, slot := range slots {
+		key := slot.UnixNano()
+		if _, ok := stored[key]; ok || inRanges(noTrade, slot) || sched.FinalAt(slot).After(now) {
+			continue
+		}
+		if span.From.IsZero() {
+			span.From = slot
+		}
+		span.Until = slot.Add(time.Minute)
+		want[key] = struct{}{}
+	}
+	if span.Empty() {
+		return nil, nil
+	}
+	read, err := s.history.Read(ctx, series, span)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]Bar, len(read.Bars))
+	for _, bar := range read.Bars {
+		key := bar.Time.UnixNano()
+		if _, ok := want[key]; ok {
+			bar.Closed = true
+			out[key] = bar
+		}
+	}
+	return out, nil
 }
 
 func fillState(r fillResult, span Range) (FillState, string) {
@@ -441,7 +525,7 @@ func errString(err error) string {
 	return err.Error()
 }
 
-func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt map[int64]Bar, fill *fillResult, now time.Time) []BarStatus {
+func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt, historyAt map[int64]Bar, fill *fillResult, now time.Time) []BarStatus {
 	var fetchedAt, rereadAt map[int64]Bar
 	if fill != nil {
 		fetchedAt = indexBars(fill.fetched.Bars)
@@ -454,15 +538,19 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 	for _, slot := range slots {
 		key := slot.UnixNano()
 		if bar, ok := storedAt[key]; ok {
-			out = append(out, storedStatus(slot, bar))
+			out = append(out, storedStatus(slot, bar, "operational"))
 			continue
 		}
 		if inRanges(stored.NoTrade, slot) {
 			out = append(out, BarStatus{Time: slot, Status: StatusNoTrade})
 			continue
 		}
+		if bar, ok := historyAt[key]; ok {
+			out = append(out, storedStatus(slot, bar, "history"))
+			continue
+		}
 		if bar, ok := rereadAt[key]; ok {
-			out = append(out, storedStatus(slot, bar))
+			out = append(out, storedStatus(slot, bar, "operational"))
 			continue
 		}
 		if bar, ok := fetchedAt[key]; ok {
@@ -471,7 +559,7 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 				status = StatusForming
 			}
 			b := bar
-			out = append(out, BarStatus{Time: slot, Status: status, Bar: &b})
+			out = append(out, BarStatus{Time: slot, Status: status, Bar: &b, Store: "rest"})
 			continue
 		}
 		if fill != nil && adapter.OmitsNoTrade && inRanges(fill.fetched.Covered, slot) && !sched.FinalAt(slot).After(fill.fetched.AsOf) {
@@ -487,13 +575,13 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 	return out
 }
 
-func storedStatus(slot time.Time, bar Bar) BarStatus {
+func storedStatus(slot time.Time, bar Bar, store string) BarStatus {
 	status := StatusConfirmed
 	if !bar.Closed {
 		status = StatusForming
 	}
 	b := bar
-	return BarStatus{Time: slot, Status: status, Bar: &b, Stored: true}
+	return BarStatus{Time: slot, Status: status, Bar: &b, Stored: true, Store: store}
 }
 
 func indexBars(bars []Bar) map[int64]Bar {

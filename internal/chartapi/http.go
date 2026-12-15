@@ -106,6 +106,9 @@ type wireBar struct {
 	Source          *string `json:"source"`
 	FirstReceivedAt *string `json:"first_received_at"`
 	Stored          bool    `json:"stored"`
+	Store           *string `json:"store,omitempty"`
+	MinutesExpected int     `json:"minutes_expected,omitempty"`
+	MinutesPresent  *int    `json:"minutes_present,omitempty"`
 }
 
 type wireFill struct {
@@ -167,6 +170,13 @@ func encodeResponse(r *Response) wireResponse {
 	}
 	for _, b := range r.Bars {
 		wb := wireBar{Time: stamp(b.Time), Status: b.Status, Stored: b.Stored}
+		if r.includeStore {
+			wb.Store = optional(b.Store)
+		}
+		if b.MinutesExpected > 0 {
+			wb.MinutesExpected = b.MinutesExpected
+			wb.MinutesPresent = new(b.MinutesPresent)
+		}
 		if b.Bar != nil {
 			wb.Open, wb.High, wb.Low, wb.Close = optional(b.Bar.Open), optional(b.Bar.High), optional(b.Bar.Low), optional(b.Bar.Close)
 			wb.Volume, wb.Value, wb.Source = optional(b.Bar.Volume), optional(b.Bar.Value), optional(b.Bar.Source)

@@ -179,9 +179,13 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 }
 
 func readBars(ctx context.Context, q queryer, t table, symbol string, r chartapi.Range) ([]chartapi.Bar, error) {
-	rows, err := q.Query(ctx, readSQL(t), symbol, r.From, r.Until, t.venue)
+	return readBarRows(ctx, q, t.name, readSQL(t), symbol, r.From, r.Until, t.venue)
+}
+
+func readBarRows(ctx context.Context, q queryer, table, sql string, args ...any) ([]chartapi.Bar, error) {
+	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, fmt.Errorf("chartstore: read %s: %w", t.name, err)
+		return nil, fmt.Errorf("chartstore: read %s: %w", table, err)
 	}
 	defer rows.Close()
 	var out []chartapi.Bar
@@ -192,7 +196,7 @@ func readBars(ctx context.Context, q queryer, t table, symbol string, r chartapi
 			received *time.Time
 		)
 		if err := rows.Scan(&bar.Time, &bar.Open, &bar.High, &bar.Low, &bar.Close, &bar.Volume, &value, &bar.Source, &received, &bar.Closed); err != nil {
-			return nil, fmt.Errorf("chartstore: scan %s: %w", t.name, err)
+			return nil, fmt.Errorf("chartstore: scan %s: %w", table, err)
 		}
 		bar.Time = bar.Time.UTC()
 		if value != nil {
@@ -204,7 +208,7 @@ func readBars(ctx context.Context, q queryer, t table, symbol string, r chartapi
 		out = append(out, bar)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("chartstore: read %s: %w", t.name, err)
+		return nil, fmt.Errorf("chartstore: read %s: %w", table, err)
 	}
 	return out, nil
 }

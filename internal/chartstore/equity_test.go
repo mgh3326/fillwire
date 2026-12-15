@@ -322,3 +322,25 @@ func TestKRMinuteWriteUsesDatedPageReceiptAcrossContinuation(t *testing.T) {
 		}
 	}
 }
+
+func TestKRWriterClassifiesExtendedCloseMinutesAsRegular(t *testing.T) {
+	db := &fakeDB{t: t}
+	insertCapture(t, db, "public.kr_candles_1m", nil)
+	minutes := []chartapi.Bar{
+		krBar(kr0900.Add(6*time.Hour+30*time.Minute), "KIS", 12*time.Second),
+		krBar(kr0900.Add(7*time.Hour+29*time.Minute), "KIS", 12*time.Second),
+	}
+	w := krWriter(t, db, kr0900.Add(8*time.Hour))
+	var err error
+	w.Calendar, err = marketminute.LoadCalendar([]byte(`{"kr_sessions":{"2026-11-30":{"open":"10:00","close":"16:30"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := w.Write(t.Context(), krxMinute, minutes)
+	if err != nil || n != 2 || len(db.calls) != 1 {
+		t.Fatalf("write = %d, %v, SQL calls=%d", n, err, len(db.calls))
+	}
+	if args := db.calls[0].args; args[4] != "KRX_REGULAR" || args[18] != "KRX_REGULAR" {
+		t.Fatalf("written session segments = %v, %v", args[4], args[18])
+	}
+}

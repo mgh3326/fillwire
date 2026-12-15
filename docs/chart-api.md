@@ -21,7 +21,8 @@ fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry
 | `-listen` | `127.0.0.1:8793` | loopback 주소만 허용(그 외 exit 78) |
 | `-token-env` | `FILLWIRE_CHART_API_TOKEN` | bearer 토큰 환경변수. 16자 미만이면 exit 78 |
 | `-dsn-env` | `FILLWIRE_MARKETDATA_DSN` | 시세 DB DSN 환경변수(역할 `at_marketdata_writer`, hk 7488) |
-| `-no-db` | off | DB 없이 실행(dry·shadow 만). 모든 봉을 REST 로 읽음. 점검용 |
+| `-history-dsn-env` | — | 연구 DB의 읽기 전용 DSN을 담은 환경변수 이름. 생략하면 연구 DB 조회를 끔 |
+| `-no-db` | off | 운영 DB 없이 실행(dry·shadow 만). 연구 DB도 생략하면 모든 봉을 REST로 읽음 |
 | `-write-mode` | `dry` | `dry`(쓰지 않음), `shadow`(`-shadow-out` JSONL 추가), `write`(DB INSERT) |
 | `-write-minutes` | off | write 모드에서 Upbit 1분봉도 INSERT. auto_trader Python Upbit 1m 수집기를 끈 뒤에만 켭니다([아래](#upbit-1분봉-쓰기는-전환-뒤에만)). 끄면 write 모드에서도 1분봉은 dry |
 | `-shadow-out` | — | shadow 모드 JSONL 경로 |
@@ -44,6 +45,32 @@ KB 를 `-equity-gate` 소스로 사용할 때는 `KB_CHART_IP_ADDR` 와
 종료 코드: `0` 정상, `1` 실행 실패(DB 연결 포함), `2` 명령줄 오류, `78` 설정 거부.
 `GET /healthz` 는 토큰 없이 `{"state":"ok","write_mode":...}` 를 돌려줍니다.
 
+### 데스크톱에서 과거 분봉 조회
+
+서비스를 실행할 환경에 `FILLWIRE_CHART_API_TOKEN`, pi 운영 DB의 읽기 전용 DSN을 담은
+`FILLWIRE_MARKETDATA_DSN`, 데스크톱 연구 DB의 읽기 전용 DSN을 담은 `RESEARCH_PG_DSN`을
+주입합니다. 연구 DB 역할에는 분봉 writer와 같은 검색 경로(기본 `public`)와 세 분봉 테이블의 조회 권한이 필요합니다.
+
+```sh
+fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry \
+  -dsn-env FILLWIRE_MARKETDATA_DSN -history-dsn-env RESEARCH_PG_DSN
+```
+
+같은 실행 설정을 담은 systemd 사용자 유닛 예시입니다. 데스크톱 사용자 서비스 관리자가
+위 환경변수를 주입하는 구성을 전제로 합니다.
+
+```ini
+[Unit]
+Description=Fillwire chart API
+
+[Service]
+ExecStart=/usr/local/bin/fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry -dsn-env FILLWIRE_MARKETDATA_DSN -history-dsn-env RESEARCH_PG_DSN
+```
+
+주식도 조회하려면 실행 명령에 `-enable-kr` 및/또는 `-enable-us`와
+`-equity-calendar /var/lib/fillwire/market-calendar.json`을 추가하고 주식 어댑터 환경변수를
+주입합니다.
+
 ## 요청과 응답
 
 ```
@@ -53,9 +80,10 @@ Authorization: Bearer <token>
 
 - `from` 필수, `to` 생략 시 지금까지. 둘 다 RFC3339(오프셋 필수), 봉 **시작** 시각 기준
   `[from, to)`. 아직 시작하지 않은 봉은 기대하지 않으므로 `to` 는 현재 봉 다음으로 잘립니다.
-- `session`(선택): `market=us&interval=1m` 에서만 쓰는 세션 선택자입니다(`regular`·`pre`·`post`,
+- `session`(선택): `market=us`의 1m·1h·4h 요청에서만 쓰는 세션 선택자입니다(`regular`·`pre`·`post`,
   [아래](#us-주식-1분봉-프리장애프터장-세션-hk-8994)). 다른 시장·간격에 값이 있으면(`regular` 포함) 400.
-- 한 요청 상한: 1m 1440봉, 1d 1000봉(넘으면 400).
+- 한 요청 상한은 1m 기준 암호화폐·US 1440분, KR 2000분이며 1d는 1000봉입니다.
+  1h·4h도 같은 분 예산을 사용합니다. 예를 들어 암호화폐는 최대 1h 24봉, 4h 6봉입니다.
 - 오류: 400 `invalid_request`, 401 `unauthorized`, 404 `unsupported_series`(시장·venue·간격
   조합 없음), 503 `store_unavailable`(DB 읽기 실패: 호출자는 DB 를 직접 읽고 미수집 표시).
 
@@ -73,6 +101,7 @@ Authorization: Bearer <token>
 
 | `status` | 의미 |
 |---|---|
+| `incomplete` | 1h·4h 집계에서 기대 분봉 중 값이 빠짐 |
 | `confirmed` | 확정 봉. DB 행(`stored: true`) 또는 방금 읽은 확정 봉 |
 | `forming` | 아직 확정 전(1m: 시작 + 62초 전, 1d: 다음 00:00 UTC 전). 거래소에 봉이 있으면 값 포함, 기록하지 않음 |
 | `no_trade` | 확정 시각이 지났고 체결이 없음이 증명됨: Python 수집기의 `upbit_minute_collection_coverage` 구간, 또는 이번 REST 걸음이 빠짐없이 읽은 구간에 봉이 없음(Upbit 는 무체결 분을 보내지 않음) |
@@ -80,6 +109,20 @@ Authorization: Bearer <token>
 
 `fill.state`: `none`(빠진 봉 없음), `ok`, `partial`(페이지 상한 8쪽에서 멈춤), `timeout`
 (요청이 기다리기를 그만둠; 채우기는 계속), `rate_limited`, `busy`, `error`, `unavailable`.
+
+### 연구 저장소와 1h·4h 집계
+
+- 연구 저장소를 켜면 확정 분봉을 운영 DB → 연구 DB → REST 순서로 찾습니다. 연구 행은
+  `confirmed`이며 DB에 저장된 `source`를 그대로 내보냅니다. 값이 있는 1m 항목에
+  `store: "operational"`, `"history"`, `"rest"` 중 하나가 표시됩니다. 연구 DB에는 쓰지
+  않습니다. 연구 DB 조회 실패는 `store_unavailable`입니다.
+- 1h·4h의 `[from, to)`는 집계 봉의 시작 시각으로 적용합니다. 선택한 봉은 그 구간에 속한
+  분봉으로 계산합니다. 암호화폐는 UTC 정시 기준입니다. 주식은 각 세션 시작에 맞추고 마지막
+  봉은 세션 마감에서 자릅니다. US 조기 마감과 NXT 세션 사이의 휴장 구간도 달력에 따릅니다.
+- `minutes_expected`는 세션 경계를 반영한 전체 기대 분 수입니다. `minutes_present`는 가격
+  값이 있는 분 수입니다. 가격이 없는 `no_trade` 분도 이 수에 포함되지 않습니다. 빠진 분이
+  있으면 `incomplete`이며, 가격 값이 있는 분으로 OHLC를 계산합니다. 전부 빠지면 집계 값은
+  `null`입니다. 포함된 분 중 거래대금이 미상인 분이 있으면 집계 거래대금도 `null`입니다.
 
 ## 규칙 (Python 과 동일)
 
@@ -185,7 +228,7 @@ KRX 시리즈에, KRX 봉이 NXT 시리즈에 섞이지 않음). 코드는 6자�
 - **정규장은 그대로**: `session` 을 생략한 요청과 `session=regular` 의 응답은 이전과 바이트 단위로
   같고(응답에 `session` 키도 없음), 저장 행도 바뀌지 않습니다. 응답 본문의 `session` 키는 `pre`·`post`
   일 때만 나옵니다.
-- **400 `invalid_request`**: `regular`·`pre`·`post` 이외의 값, 그리고 `market=us` 1분봉이 아닌 모든
+- **400 `invalid_request`**: `regular`·`pre`·`post` 이외의 값, 그리고 `market=us`의 1m·1h·4h 이외의 모든
   요청(kr·crypto·US 1d)의 비어 있지 않은 `session`. 낮 시장 venue(`BAQ`·`BAY`·`BAA`)와 `session` 을
   함께 쓰면 404 `unsupported_series` 입니다(그 venue 는 세션 파라미터를 받지 않음).
 - **풀**: `internal/sourcepool` 에 `us_pre`·`us_post` 풀을 더했습니다(venue `NASD`·`NYSE`·`AMEX`, 세그먼트

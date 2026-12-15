@@ -71,20 +71,21 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 }
 
 type serveOptions struct {
-	enabled      bool
-	listen       string
-	tokenEnv     string
-	dsnEnv       string
-	noDB         bool
-	writeMode    string
-	writeMinutes bool
-	shadowOut    string
-	maxWait      time.Duration
-	fillTimeout  time.Duration
-	maxFills     int
-	upbitBaseURL string
-	upbitRate    float64
-	upbitBurst   int
+	enabled       bool
+	listen        string
+	tokenEnv      string
+	dsnEnv        string
+	historyDSNEnv string
+	noDB          bool
+	writeMode     string
+	writeMinutes  bool
+	shadowOut     string
+	maxWait       time.Duration
+	fillTimeout   time.Duration
+	maxFills      int
+	upbitBaseURL  string
+	upbitRate     float64
+	upbitBurst    int
 
 	binanceBaseURL string
 	binanceRate    float64
@@ -100,7 +101,8 @@ func parseServe(args []string, stderr io.Writer) (*serveOptions, error) {
 	fs.StringVar(&o.listen, "listen", "127.0.0.1:8793", "loopback listen address")
 	fs.StringVar(&o.tokenEnv, "token-env", defaultTokenEnv, "environment variable holding the bearer token")
 	fs.StringVar(&o.dsnEnv, "dsn-env", defaultDSNEnv, "environment variable holding the market-data Postgres DSN (role at_marketdata_writer)")
-	fs.BoolVar(&o.noDB, "no-db", false, "run without a database (dry or shadow only): every bar is fetched")
+	fs.StringVar(&o.historyDSNEnv, "history-dsn-env", "", "environment variable holding the read-only research Postgres DSN")
+	fs.BoolVar(&o.noDB, "no-db", false, "skip the operational database (dry or shadow only)")
 	fs.StringVar(&o.writeMode, "write-mode", string(chartapi.WriteDry), "dry, shadow (append -shadow-out JSONL) or write (insert)")
 	fs.BoolVar(&o.writeMinutes, "write-minutes", false, "in write mode also insert Upbit 1m bars; only after auto_trader's Python Upbit 1m collector is stopped (its upbit_rest_1m checkpoint stalls behind rows another source holds)")
 	fs.StringVar(&o.shadowOut, "shadow-out", "", "JSONL path for -write-mode shadow")
@@ -231,6 +233,14 @@ func buildWithClock(ctx context.Context, o *serveOptions, getenv func(string) st
 		return nil, nil, configf("need 0 < -max-wait <= -fill-timeout and -max-fills > 0")
 	}
 
+	var historyDSN string
+	if o.historyDSNEnv != "" {
+		historyDSN = getenv(o.historyDSNEnv)
+		if historyDSN == "" {
+			return nil, nil, configf("%s is empty: -history-dsn-env needs a research DSN", o.historyDSNEnv)
+		}
+	}
+
 	limiter, err := ratebudget.New(ratebudget.Config{
 		// This process holds its own fixed share through -upbit-rate; the
 		// research-share scaling is for KIS, so it is not applied twice.
@@ -293,6 +303,23 @@ func buildWithClock(ctx context.Context, o *serveOptions, getenv func(string) st
 			cfg.Writes = dbWrites(o.writeMinutes)
 		}
 	}
+	if historyDSN != "" {
+		history, pool, err := chartstore.OpenHistory(ctx, historyDSN)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		closers = append(closers, pool.Close)
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = pool.Ping(pingCtx)
+		cancel()
+		if err != nil {
+			cleanup()
+			return nil, nil, errors.New("chartstore: history database ping failed")
+		}
+		cfg.History = history
+	}
+
 	if mode == chartapi.WriteShadow {
 		shadow, err := chartstore.OpenShadow(o.shadowOut, nil)
 		if err != nil {

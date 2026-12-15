@@ -167,8 +167,12 @@ type harness struct {
 
 func newHarness(t *testing.T, mutate func(*kisReplay)) *harness {
 	t.Helper()
-	h := &harness{clk: &clock{at: clockAfter}, db: &memDB{}}
-	h.cal = newCalendar(t, `{}`)
+	return newHarnessWithCalendar(t, newCalendar(t, `{}`), mutate)
+}
+
+func newHarnessWithCalendar(t *testing.T, calendar *marketminute.Calendar, mutate func(*kisReplay)) *harness {
+	t.Helper()
+	h := &harness{clk: &clock{at: clockAfter}, db: &memDB{}, cal: calendar}
 	fixture := loadFixture(t)
 	h.kis = &kisReplay{rows: fixture.Frame, calendar: h.cal, clk: h.clk}
 	if mutate != nil {

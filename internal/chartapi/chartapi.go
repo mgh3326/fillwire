@@ -33,6 +33,8 @@ type Interval string
 
 const (
 	Interval1m Interval = "1m"
+	Interval1h Interval = "1h"
+	Interval4h Interval = "4h"
 	Interval1d Interval = "1d"
 )
 
@@ -44,6 +46,7 @@ const (
 	StatusForming      Status = "forming"
 	StatusNoTrade      Status = "no_trade"
 	StatusNotCollected Status = "not_collected"
+	StatusIncomplete   Status = "incomplete"
 )
 
 // The values of the optional session request parameter (US 1m on NASD, NYSE
