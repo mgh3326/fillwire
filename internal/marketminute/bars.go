@@ -53,6 +53,11 @@ type Bar struct {
 	// backfill so a database writer can replace the non-genuine batch id. It is
 	// receipt evidence, not new minute data; ordinary JSONL/Redis outputs skip it.
 	ReceiptReplacement bool `json:"-"`
+	// DeliveryRetry marks a recovered row re-offered only because its earlier
+	// copy has not reached durable delivery. It is not new minute data either;
+	// ordinary JSONL/Redis outputs skip it while database writers apply their
+	// idempotent conflict rule.
+	DeliveryRetry bool `json:"-"`
 }
 
 // FrameResult is what one page produced.

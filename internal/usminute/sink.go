@@ -61,14 +61,13 @@ type Report struct {
 	OtherMarket    int            `json:"other_market,omitempty"`
 	ByVenue        map[string]int `json:"by_venue,omitempty"`
 	WriteErrors    []WriteError   `json:"write_errors,omitempty"`
-	// RetryPending is the number of rows of failed groups kept for a future
-	// flush, including recovery overflow. RetryRecoveryOverflow is the part of
-	// that total held outside the bounded active retry queue because live rows
-	// have priority for its capacity. RetryDropped counts ordinary rows dropped
-	// because even the newest ordinary rows exceed the cap (oldest first).
-	RetryPending          int `json:"retry_pending,omitempty"`
-	RetryRecoveryOverflow int `json:"retry_recovery_overflow,omitempty"`
-	RetryDropped          int `json:"retry_dropped,omitempty"`
+	// RetryPending is the number of live rows of failed groups kept for a
+	// future flush. Backfill rows are never kept here: recovery re-reads KIS
+	// instead of spending the bounded live-row retry budget. RetryDropped counts
+	// live rows dropped because even the newest live rows exceed the cap (oldest
+	// first).
+	RetryPending int `json:"retry_pending,omitempty"`
+	RetryDropped int `json:"retry_dropped,omitempty"`
 }
 
 // WriteError reports one symbol x venue group the store refused. Class is a
@@ -114,17 +113,13 @@ type Sink struct {
 	// so without this queue the row would stay missing until a restart, where the
 	// Python collector's next run would have read it again. Re-inserting is safe:
 	// a genuine first receipt is never replaced.
-	retry []Row
-	// recoveryOverflow holds backfill rows that do not fit in the bounded retry
-	// queue once live rows have priority. They remain resumable delivery state:
-	// they are re-admitted when insertions free capacity and are never dropped
-	// merely for being old recovery evidence.
-	recoveryOverflow []Row
-	report           Report
-	// backfillPending counts rows that Write accepted for the backfill batch
-	// class but whose mode has not yet delivered durably. It is keyed by table
-	// key because the poller asks by original bar, not by row instance.
-	backfillPending map[Key]int
+	retry  []Row
+	report Report
+	// backfillPending marks table keys of rows that Write accepted for the
+	// backfill batch class but whose mode has not yet delivered durably. A
+	// failed backfill row is not retried from memory: the key stays pending
+	// until a later re-walk offers the row again and that copy lands.
+	backfillPending map[Key]bool
 }
 
 // maxRetryRows bounds the retry queue (about two hours of 150 symbols).
@@ -160,7 +155,7 @@ func NewSink(config Config) (*Sink, error) {
 	if config.FlushTimeout <= 0 {
 		config.FlushTimeout = defaultFlushTimeout
 	}
-	sink := &Sink{config: config, backfillPending: make(map[Key]int)}
+	sink := &Sink{config: config, backfillPending: make(map[Key]bool)}
 	if config.Shadow != nil {
 		sink.shadow = bufio.NewWriterSize(config.Shadow, 64*1024)
 	}
@@ -225,7 +220,7 @@ func (s *Sink) Write(_ context.Context, bar marketminute.Bar) error {
 	}
 	s.pending = append(s.pending, row)
 	if bar.Backfill {
-		s.backfillPending[row.Key()]++
+		s.backfillPending[row.Key()] = true
 	}
 	s.report.Rows++
 	s.report.ByVenue[row.Venue]++
@@ -287,15 +282,12 @@ func (s *Sink) Flush() error {
 
 func (s *Sink) acknowledgeRows(rows []Row) {
 	for _, row := range rows {
-		if !isBackfillBatch(row.BatchID) {
-			continue
-		}
-		key := row.Key()
-		if s.backfillPending[key] <= 1 {
-			delete(s.backfillPending, key)
-		} else {
-			s.backfillPending[key]--
-		}
+		// One durable row proves the table key no matter which copy landed:
+		// ON CONFLICT cannot replace a genuine live receipt with a recovered
+		// copy anyway, and a live row that succeeded after a failed recovery is
+		// the newer evidence. Failed copies are never inserted later, so they
+		// must not keep the key open after this success.
+		delete(s.backfillPending, row.Key())
 	}
 }
 
@@ -321,7 +313,7 @@ func (s *Sink) DeliveryAcknowledged(bar marketminute.Bar) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.backfillPending[key] == 0
+	return !s.backfillPending[key]
 }
 
 func (s *Sink) insert(rows []Row) {
@@ -336,7 +328,11 @@ func (s *Sink) insert(rows []Row) {
 			class := ErrorClass(err)
 			s.report.WriteErrors = append(s.report.WriteErrors, WriteError{Symbol: group[0].Symbol, Venue: group[0].Venue, Rows: len(group), Class: class})
 			s.logf("usminute: insert failed symbol=%s venue=%s rows=%d class=%s", group[0].Symbol, group[0].Venue, len(group), class)
-			s.retry = append(s.retry, group...)
+			for _, row := range group {
+				if !isBackfillBatch(row.BatchID) {
+					s.retry = append(s.retry, row)
+				}
+			}
 			continue
 		}
 		s.acknowledgeRows(group)
@@ -344,63 +340,24 @@ func (s *Sink) insert(rows []Row) {
 		s.report.AlreadyPresent += len(group) - inserted
 	}
 	s.rebalanceRetry()
-	s.report.RetryPending = len(s.retry) + len(s.recoveryOverflow)
-	s.report.RetryRecoveryOverflow = len(s.recoveryOverflow)
+	s.report.RetryPending = len(s.retry)
 }
 
-// rebalanceRetry applies the bounded retry budget. Live rows have priority:
-// the newest ordinary rows may use the whole cap, and recovery rows use only
-// the capacity they leave. Excess recovery rows are not dropped; they stay in
-// recoveryOverflow so durable backfill completion remains truthful while a
-// database outage cannot evict the newest live receipts. If even ordinary rows
-// exceed the cap, the oldest ordinary rows are dropped first.
+// rebalanceRetry applies the bounded live-row retry budget. Backfill rows do
+// not enter this queue at all; their retry is the next KIS re-walk. If even
+// live rows exceed the cap, the oldest live rows are dropped first so a
+// database outage cannot evict the newest live receipts.
 func (s *Sink) rebalanceRetry() {
-	if len(s.recoveryOverflow) > 0 {
-		s.retry = append(append([]Row(nil), s.recoveryOverflow...), s.retry...)
-		s.recoveryOverflow = nil
-	}
 	if len(s.retry) == 0 {
 		return
 	}
 	sort.SliceStable(s.retry, func(i, j int) bool { return s.retry[i].RetrievedAt.Before(s.retry[j].RetrievedAt) })
-	ordinary := make([]int, 0, len(s.retry))
-	recovery := make([]int, 0, len(s.retry))
-	for index, row := range s.retry {
-		if isBackfillBatch(row.BatchID) {
-			recovery = append(recovery, index)
-		} else {
-			ordinary = append(ordinary, index)
-		}
+	if len(s.retry) <= maxRetryRows {
+		return
 	}
-	ordinaryDrop := 0
-	if len(ordinary) > maxRetryRows {
-		ordinaryDrop = len(ordinary) - maxRetryRows
-	}
-	ordinaryKept := len(ordinary) - ordinaryDrop
-	recoveryAllowance := maxRetryRows - ordinaryKept
-	if recoveryAllowance < 0 {
-		recoveryAllowance = 0
-	}
-	keep := make(map[int]bool, ordinaryKept+recoveryAllowance)
-	for _, index := range ordinary[ordinaryDrop:] {
-		keep[index] = true
-	}
-	for _, index := range recovery[:min(len(recovery), recoveryAllowance)] {
-		keep[index] = true
-	}
-	kept := make([]Row, 0, len(keep))
-	for index, row := range s.retry {
-		if keep[index] {
-			kept = append(kept, row)
-		}
-	}
-	overflow := make([]Row, 0, len(recovery)-min(len(recovery), recoveryAllowance))
-	for _, index := range recovery[min(len(recovery), recoveryAllowance):] {
-		overflow = append(overflow, s.retry[index])
-	}
-	s.retry = kept
-	s.recoveryOverflow = overflow
-	s.report.RetryDropped += ordinaryDrop
+	dropped := len(s.retry) - maxRetryRows
+	s.retry = append([]Row(nil), s.retry[dropped:]...)
+	s.report.RetryDropped += dropped
 }
 
 // groupRows splits rows into symbol x venue groups in first-seen order.

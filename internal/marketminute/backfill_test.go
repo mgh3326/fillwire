@@ -1,6 +1,7 @@
 package marketminute
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 	"sync"
@@ -18,6 +19,7 @@ type promotionPageReader struct {
 	pageSize  int
 	krCursors []time.Time
 	usKeybs   []string
+	krOrder   []string
 }
 
 func (r *promotionPageReader) pages() int {
@@ -37,6 +39,7 @@ func (r *promotionPageReader) Fetch(_ context.Context, target Target) FetchResul
 func (r *promotionPageReader) FetchDomesticMinutePage(_ context.Context, target Target, cursor time.Time, _ func(context.Context) error) FetchResult {
 	r.mu.Lock()
 	r.krCursors = append(r.krCursors, cursor)
+	r.krOrder = append(r.krOrder, target.Symbol)
 	r.mu.Unlock()
 	end := cursor
 	if end.After(r.latestKR) {
@@ -465,7 +468,7 @@ func (r *retryingBackfillReads) WriteRead(_ context.Context, target Target, obse
 	return nil
 }
 
-func TestAFailedBackfillReadWriteIsRetriedWithoutRepeatingOutput(t *testing.T) {
+func TestAFailedBackfillReadWriteRewalksWithoutRepeatingOutput(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
 	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
 	sink := &recordSink{}
@@ -506,8 +509,8 @@ func TestAFailedBackfillReadWriteIsRetriedWithoutRepeatingOutput(t *testing.T) {
 	if second.BackfillCompleted != 1 || reads.backfillCalls != 1 {
 		t.Fatalf("the retained frame was not retried: report=%+v reads=%+v", second, reads)
 	}
-	if len(reader.krCursors) != 4 {
-		t.Fatalf("the retry re-read finished pages: cursors=%v", reader.krCursors)
+	if len(reader.krCursors) != 8 {
+		t.Fatalf("the retry did not re-read the whole walk: cursors=%v", reader.krCursors)
 	}
 	if len(sink.bars) != firstRows {
 		t.Fatalf("the retry repeated generic output rows: first=%d second=%d", firstRows, len(sink.bars))
@@ -785,13 +788,43 @@ func TestUSBackfillCompletionWaitsForDurableDelivery(t *testing.T) {
 	if first.BackfillCompleted != 0 || first.BackfillIncomplete != 1 {
 		t.Fatalf("undelivered recovery completed: %+v", first)
 	}
+	beforePages := len(reader.usKeybs)
 	sink.acknowledge()
 	second, err := poller.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(reader.usKeybs) == beforePages {
+		t.Fatal("the acknowledged recovery completed without re-reading its failed walk")
+	}
 	if second.BackfillCompleted != 1 || second.BackfillIncomplete != 0 {
 		t.Fatalf("acknowledged recovery did not complete: %+v", second)
+	}
+}
+
+func TestBackfillWalksRotateFirstSymbol(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{{Market: "kr", Symbol: "000020", Venue: "KRX"}}, 1, 1)
+	first := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	secondTarget := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	if err := poller.SetTargets([]Target{first, secondTarget}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"000660", "005930", "005930", "000660"}
+	if len(reader.krOrder) != len(want) {
+		t.Fatalf("KR backfill order = %v, want %v", reader.krOrder, want)
+	}
+	for index := range want {
+		if reader.krOrder[index] != want[index] {
+			t.Fatalf("KR backfill order = %v, want %v", reader.krOrder, want)
+		}
 	}
 }
 
@@ -868,10 +901,13 @@ func TestFinishedBackfillsFlushTheSinkOncePerPoll(t *testing.T) {
 	}
 }
 
-func TestUndeliveredBackfillDoesNotResubmitOutputAfterDedupePrunes(t *testing.T) {
+func TestUndeliveredBackfillReoffersOutputWithoutRepeatingOrdinaryRows(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
 	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
-	sink := &durableGateSink{}
+	gate := &durableGateSink{}
+	var shadow bytes.Buffer
+	jsonl := NewJSONLSink(&shadow)
+	sink := MultiSink{gate, jsonl}
 	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
 	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 4)
 	if err := poller.SetTargets([]Target{promoted}); err != nil {
@@ -880,23 +916,64 @@ func TestUndeliveredBackfillDoesNotResubmitOutputAfterDedupePrunes(t *testing.T)
 	if _, err := poller.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	initial := countBackfillBars(sink.bars)
+	initial := countBackfillBars(gate.bars)
 	if initial == 0 {
 		t.Fatal("the initial recovery produced no backfill rows")
 	}
+	beforePages := len(reader.usKeybs)
+	shadowBefore := shadow.Len()
 
-	// A later live tail makes the retention prune forget the old recovered
-	// minutes. Durability is still pending, but the sink already owns the first
-	// output copy and must not receive it again.
-	clock.advance(49 * time.Hour)
-	reader.latestUS = reader.latestUS.Add(49 * time.Hour)
 	if _, err := poller.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := poller.Run(context.Background()); err != nil {
+	if len(reader.usKeybs) == beforePages {
+		t.Fatal("an undelivered recovery did not re-read KIS on the next poll")
+	}
+	if got := countBackfillBars(gate.bars); got <= initial {
+		t.Fatalf("an undelivered recovery did not re-offer its output: before=%d after=%d", initial, got)
+	}
+	if got := shadow.Len(); got != shadowBefore {
+		t.Fatalf("the delivery re-offer repeated ordinary shadow bytes: before=%d after=%d", shadowBefore, got)
+	}
+}
+
+func TestRepeatedBackfillDeliveryFailuresBackoffExponentially(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
+	sink := &durableGateSink{}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 4)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
 		t.Fatal(err)
 	}
-	if got := countBackfillBars(sink.bars); got != initial {
-		t.Fatalf("an undelivered recovery resubmitted its output after dedupe pruning: before=%d after=%d", initial, got)
+	pages := func() int { return len(reader.usKeybs) }
+	run := func() int {
+		t.Helper()
+		before := pages()
+		if _, err := poller.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return pages() - before
+	}
+	if got := run(); got == 0 {
+		t.Fatal("the initial walk read no pages")
+	}
+	if got := run(); got == 0 {
+		t.Fatal("the first delivery failure did not rewalk on the next poll")
+	}
+	if got := run(); got != 0 {
+		t.Fatalf("the second consecutive delivery failure did not skip one poll: %d pages", got)
+	}
+	if got := run(); got == 0 {
+		t.Fatal("the one-poll backoff did not expire")
+	}
+	if got := run(); got != 0 {
+		t.Fatalf("the third consecutive delivery failure did not start a two-poll backoff: %d pages", got)
+	}
+	if got := run(); got != 0 {
+		t.Fatalf("the two-poll backoff expired after one poll: %d pages", got)
+	}
+	if got := run(); got == 0 {
+		t.Fatal("the two-poll backoff did not expire")
 	}
 }

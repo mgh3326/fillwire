@@ -26,15 +26,60 @@ type targetBackfill struct {
 	observedBefore time.Time
 	walkDone       bool
 	complete       bool
-	// bars is the completed walk's output frame. outputOffered records that
-	// the ordinary sink has taken ownership of that frame; readOffered records
-	// the optional ReadSink handoff. While either handoff or durable delivery
-	// is unfinished the walk stays open, but an owned output frame is never
-	// submitted again merely because fingerprint retention pruned its keys.
+	// bars is the completed walk's output frame. outputOffered and readOffered
+	// are scoped to this walk only: when durable delivery fails, the recovery is
+	// reset and the next walk re-reads KIS and may offer the same rows again.
+	// Duplicate ordinary output is still suppressed by fingerprint dedupe, while
+	// a durable writer may receive the repeated copy as a delivery retry.
 	frameBuilt    bool
 	bars          []Bar
 	readOffered   bool
 	outputOffered bool
+	// deliveryFailures counts consecutive completed walks whose output did not
+	// reach durable delivery. The first retry happens on the next poll; repeated
+	// failures skip one, two, then at most four polls. skipPolls is the number
+	// of future polls this target still sits out.
+	deliveryFailures int
+	skipPolls        int
+}
+
+// maxBackfillFailureSkipPolls caps the per-symbol exponential backoff after
+// repeated delivery failures. The first re-walk is immediate; later attempts
+// skip 1, 2, then 4 polls.
+const maxBackfillFailureSkipPolls = 4
+
+// resetForRewalk discards only the current walk's staged read/output state.
+// The session floor and the delivery backoff survive: a re-walk is the retry,
+// and it must still be bounded when delivery keeps failing.
+func (state *targetBackfill) resetForRewalk() {
+	state.cursor = time.Time{}
+	state.frames = make(map[time.Time]FrameRow)
+	state.receipts = make(map[time.Time]time.Time)
+	state.observedBefore = time.Time{}
+	state.walkDone = false
+	state.complete = false
+	state.frameBuilt = false
+	state.bars = nil
+	state.readOffered = false
+	state.outputOffered = false
+}
+
+// noteDeliveryFailure applies the per-symbol backoff after one completed
+// walk's output failed durable delivery. The first failure retries on the
+// next poll so a one-flush outage does not add latency; repeated failures wait
+// 1, 2, then at most 4 polls.
+func (state *targetBackfill) noteDeliveryFailure() {
+	state.deliveryFailures++
+	switch {
+	case state.deliveryFailures <= 1:
+		state.skipPolls = 0
+	case state.deliveryFailures == 2:
+		state.skipPolls = 1
+	case state.deliveryFailures == 3:
+		state.skipPolls = 2
+	default:
+		state.skipPolls = maxBackfillFailureSkipPolls
+	}
 }
 
 type backfillDelivery struct {
@@ -130,9 +175,24 @@ func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDe
 		return nil, nil
 	}
 	waiting := make([]backfillDelivery, 0)
-	for _, target := range p.config.Targets {
+	targets := p.config.Targets
+	if len(targets) == 0 {
+		return waiting, nil
+	}
+	// Rotate the first incomplete target every poll. Every target still has its
+	// own page budget, but the shared rate limiter can make order decisive when
+	// several recoveries are open; round-robin keeps one early failing symbol
+	// from taking the first slots forever.
+	start := p.backfillOffset % len(targets)
+	p.backfillOffset = (start + 1) % len(targets)
+	for offset := range targets {
+		target := targets[(start+offset)%len(targets)]
 		state := p.backfills[targetKey(target)]
 		if state == nil || state.complete {
+			continue
+		}
+		if state.skipPolls > 0 {
+			state.skipPolls--
 			continue
 		}
 		if err := p.walkBackfill(ctx, reader, target, state, report); err != nil {
@@ -329,13 +389,12 @@ func (state *targetBackfill) addRows(rows []FrameRow, location *time.Location, c
 	return oldest, false
 }
 
-// finishBackfill stages the recovered frame once. It is intentionally done
-// only when the walk reaches the session floor (or the endpoint says there is
-// no more history): KR minute values are cumulative, and emitting a partial
+// finishBackfill stages the recovered frame once per walk. It is intentionally
+// done only when the walk reaches the session floor (or the endpoint says there
+// is no more history): KR minute values are cumulative, and emitting a partial
 // chain would either guess or needlessly null the first minutes. The handoff
-// flags make the staging idempotent while durable delivery keeps the walk
-// open; retention pruning must never cause the same output frame to be
-// submitted to the sink again.
+// flags prevent repetition inside this walk only; when durable delivery fails
+// the walk is reset and a later re-read may offer the same rows again.
 func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targetBackfill, report *Report) error {
 	if !state.frameBuilt {
 		rows := make([]FrameRow, 0, len(state.frames))
@@ -397,6 +456,10 @@ func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targe
 	fresh := p.unemittedBars(target, state.bars)
 	report.Duplicates += len(state.bars) - len(fresh)
 	if err := p.write(ctx, fresh); err != nil {
+		if ctx.Err() == nil {
+			state.noteDeliveryFailure()
+			state.resetForRewalk()
+		}
 		return err
 	}
 	report.Rows += len(fresh)
@@ -411,27 +474,33 @@ func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targe
 func (p *Poller) completeBackfills(waiting []backfillDelivery, report *Report) {
 	for _, item := range waiting {
 		state := item.state
-		if state.complete || !state.readOffered || !state.outputOffered {
+		if state.complete {
 			continue
 		}
-		delivered := true
-		for _, bar := range state.bars {
-			if !deliveryAcknowledged(p.config.Sink, bar) {
-				// A write-mode US store can accept a row into memory while its insert
-				// goes to the retry queue. The walk is finished, but completion is a
-				// durable-delivery fact, so leave the state open until the retry has
-				// landed. Sinks without delivery tracking do not hold recovery open.
-				delivered = false
-				break
+		delivered := state.readOffered && state.outputOffered
+		if delivered {
+			for _, bar := range state.bars {
+				if !deliveryAcknowledged(p.config.Sink, bar) {
+					// A write-mode US store can accept a row into memory while its insert
+					// fails. Backfill rows are not retried from that memory queue, so the
+					// recovery itself must re-read KIS on a later poll. Sinks without
+					// delivery tracking do not hold recovery open.
+					delivered = false
+					break
+				}
 			}
 		}
 		if !delivered {
+			state.noteDeliveryFailure()
+			state.resetForRewalk()
 			continue
 		}
 		state.complete = true
 		state.frames = nil
 		state.receipts = nil
 		state.bars = nil
+		state.deliveryFailures = 0
+		state.skipPolls = 0
 		report.BackfillCompleted++
 	}
 	report.BackfillIncomplete = p.incompleteBackfills()

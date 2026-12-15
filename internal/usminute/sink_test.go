@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type fakeStore struct {
@@ -185,7 +187,7 @@ func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	}
 }
 
-func TestBackfillDeliveryIsAcknowledgedOnlyAfterAStoreSuccess(t *testing.T) {
+func TestBackfillDeliveryNeedsAReofferAfterAStoreFailure(t *testing.T) {
 	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
 	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
 	if err != nil {
@@ -205,18 +207,36 @@ func TestBackfillDeliveryIsAcknowledgedOnlyAfterAStoreSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	if sink.DeliveryAcknowledged(bar) {
-		t.Fatal("a backfill row sitting in the retry queue is acknowledged")
+		t.Fatal("a failed backfill row is acknowledged")
 	}
 	delete(store.fail, "NVDA")
 	if err := sink.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	if store.present[barKey(bar)] {
+		t.Fatal("a failed backfill row was retried from the live-row retry queue")
+	}
+	if sink.DeliveryAcknowledged(bar) {
+		t.Fatal("a dropped backfill row is acknowledged without a re-offer")
+	}
+	// Recovery's retry is the poller's next re-walk, not the sink's bounded
+	// live-row queue. When the re-walk offers the row again it can complete.
+	if err := sink.Write(context.Background(), bar); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if !sink.DeliveryAcknowledged(bar) {
-		t.Fatal("a backfill row is not acknowledged after its retry insert succeeds")
+		t.Fatal("a re-offered backfill row is not acknowledged after its insert succeeds")
 	}
 }
 
-func TestRetryCapPreservesLiveRowsAndEventuallyRedeliversRecoveryOverflow(t *testing.T) {
+func barKey(bar marketminute.Bar) Key {
+	return Key{TimeUTC: bar.TimeUTC.UTC(), Symbol: "NVDA", Venue: "NASD"}
+}
+
+func TestRetryCapIsReservedForLiveRowsAndDropsRecoveryRows(t *testing.T) {
 	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
 	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
 	if err != nil {
@@ -251,7 +271,12 @@ func TestRetryCapPreservesLiveRowsAndEventuallyRedeliversRecoveryOverflow(t *tes
 	if !store.present[liveKey] {
 		t.Fatal("recovery rows consumed the retry budget and the newest live row was never inserted")
 	}
-	if len(store.present) != maxRetryRows+1 {
-		t.Fatalf("inserted keys=%d, want every recovery row retained in resumable overflow plus the live row (%d)", len(store.present), maxRetryRows+1)
+	if len(store.present) != 1 {
+		t.Fatalf("inserted keys=%d, want only the live row: recovery rows are re-read, not retained in retry", len(store.present))
+	}
+	for key := range store.present {
+		if key != liveKey {
+			t.Fatalf("a recovery row was retained in the retry queue: %+v", key)
+		}
 	}
 }

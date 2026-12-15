@@ -207,6 +207,10 @@ type Poller struct {
 	seenTargets     map[string]bool
 	targetsBaseline bool
 	backfills       map[string]*targetBackfill
+	// backfillOffset rotates which incomplete recovery is walked first on each
+	// poll, so a symbol cannot monopolize the shared rate limiter merely by
+	// appearing first in the target list.
+	backfillOffset int
 	// dayTargets are derived from the listed US targets; empty when the
 	// day-market source is off.
 	dayTargets []Target
@@ -585,10 +589,18 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 			// A row already received live needs no backfill replacement, and a
 			// recovered row already emitted is historical evidence rather than a
 			// new correction. Re-emitting it would move consumers backwards when
-			// the live page has already corrected the minute.
+			// the live page has already corrected the minute. The one exception
+			// is durable recovery delivery: when the earlier copy never landed,
+			// the re-walk offers the same values once more as a delivery retry.
+			// Ordinary outputs skip that flag; idempotent database writers absorb
+			// any copy that had in fact landed.
 			liveSame := state.hasLive && state.liveFingerprint == fingerprint
 			backfillSame := state.hasBackfill && state.backfillFingerprint == fingerprint
 			emit = !liveSame && !backfillSame && !staleRecoveredCopy(bar, state)
+			if !emit && backfillSame && !deliveryAcknowledged(p.config.Sink, bar) {
+				bar.DeliveryRetry = true
+				emit = true
+			}
 		} else if state.hasLive && state.liveFingerprint == fingerprint {
 			// This exact live value was already emitted. In particular, the
 			// trailing page may keep returning its own unproven chain-edge value
