@@ -179,6 +179,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "market-tap: disabled (default off); nothing polled")
 		return 0
 	}
+	return runPoll(opts, stderr, time.Now)
+}
+
+func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 	writerMode, err := usminute.ParseMode(opts.dbWriter)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap: %v\n", err)
@@ -304,6 +308,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		AppKey:    os.Getenv(opts.appKeyEnv),
 		AppSecret: os.Getenv(opts.appSecret),
 		Host:      opts.host,
+		Now:       clock,
 	}
 	if client.AppKey == "" || client.AppSecret == "" {
 		fmt.Fprintln(stderr, "market-tap: KIS app key and secret environment variables are unset")
@@ -373,6 +378,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		Provider:   opts.provider,
 		AccountRef: opts.accountRef,
 		Workers:    opts.workers,
+		Clock:      clock,
 
 		USDayMarket: opts.usDay,
 		// A window's last bars need a poll after they close; two intervals
@@ -455,6 +461,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			pending = written.RetryPending
 		}
 		if opts.once {
+			if reason := onceBackfillFailure(report); reason != "" {
+				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				return 1
+			}
 			if reason := onceFailure(refreshFailed, pending); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				return 1
@@ -469,6 +479,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		case <-time.After(opts.interval):
 		}
 	}
+}
+
+func onceBackfillFailure(report marketminute.Report) string {
+	if report.BackfillIncomplete == 0 && report.BackfillWriteFailed == 0 {
+		return ""
+	}
+	return fmt.Sprintf("백필 미완료 %d건, 쓰기 실패 %d건", report.BackfillIncomplete, report.BackfillWriteFailed)
 }
 
 type targetsFile struct {

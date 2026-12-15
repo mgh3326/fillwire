@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,6 +71,7 @@ func Endpoint(venue string) (string, error) {
 // FetchResult is one minute-chart read. Err is the transport or protocol
 // failure; StatusCode, RetryAfter and RateLimited are what the limiter records.
 type FetchResult struct {
+	HasMore     bool
 	Rows        []FrameRow
 	StatusCode  int
 	RetryAfter  time.Duration
@@ -106,14 +108,17 @@ type TargetError struct {
 
 // Report is the run summary the command prints.
 type Report struct {
-	Targets        int `json:"targets"`
-	Reads          int `json:"reads"`
-	Rows           int `json:"rows"`
-	SkippedForming int `json:"skipped_forming"`
-	SkippedInvalid int `json:"skipped_invalid"`
-	NullValue      int `json:"null_value"`
-	EmptyReads     int `json:"empty_reads"`
-	Duplicates     int `json:"duplicates"`
+	BackfillIncomplete  int `json:"backfill_incomplete,omitempty"`
+	BackfillWriteFailed int `json:"backfill_write_failed,omitempty"`
+	BackfillCompleted   int `json:"backfill_completed,omitempty"`
+	Targets             int `json:"targets"`
+	Reads               int `json:"reads"`
+	Rows                int `json:"rows"`
+	SkippedForming      int `json:"skipped_forming"`
+	SkippedInvalid      int `json:"skipped_invalid"`
+	NullValue           int `json:"null_value"`
+	EmptyReads          int `json:"empty_reads"`
+	Duplicates          int `json:"duplicates"`
 	// TargetSnapshot identifies the targets answer this poll used when the
 	// list came from auto_trader.
 	TargetSnapshot *TargetSnapshot `json:"target_snapshot,omitempty"`
@@ -182,7 +187,10 @@ type Poller struct {
 	// dayProbe indexes the day target that probes the half-open day circuit
 	// on the next day pass. It advances after every day pass that reads, so a
 	// target that always fails cannot hold the probe.
-	dayProbe int
+	dayProbe          int
+	backfillBaseline  bool
+	backfillPending   []backfillEntry
+	backfillCompleted map[backfillEntry]bool
 }
 
 const (
@@ -243,10 +251,12 @@ func NewPoller(config Config) (*Poller, error) {
 		return nil, err
 	}
 	return &Poller{
-		config:     config,
-		endpoint:   endpoints,
-		emitted:    make(map[string]map[time.Time]BarFingerprint),
-		dayTargets: dayTargets,
+		config:            config,
+		endpoint:          endpoints,
+		emitted:           make(map[string]map[time.Time]BarFingerprint),
+		dayTargets:        dayTargets,
+		backfillBaseline:  len(config.Targets) > 0,
+		backfillCompleted: make(map[backfillEntry]bool),
 	}, nil
 }
 
@@ -291,10 +301,16 @@ func (p *Poller) SetTargets(targets []Target) error {
 // SetTargetsWithSnapshot is SetTargets with the target answer's snapshot
 // metadata.
 func (p *Poller) SetTargetsWithSnapshot(targets []Target, snapshot *TargetSnapshot) error {
+	return p.SetTargetPlan(targets, snapshot, nil)
+}
+
+// SetTargetPlan replaces the target list and requests session recovery for the listed symbols.
+func (p *Poller) SetTargetPlan(targets []Target, snapshot *TargetSnapshot, backfill []string) error {
 	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
 	if err != nil {
 		return err
 	}
+	p.queuePromotions(targets, backfill)
 	p.config.Targets = append([]Target(nil), targets...)
 	p.targetSnapshot = cloneTargetSnapshot(snapshot)
 	p.endpoint = endpoints
@@ -313,6 +329,7 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 }
 
 type jobResult struct {
+	page livePage
 	bars []Bar
 	// readErr is the ReadSink's failure for this read. The sink is called
 	// by the worker right after the read, so retrieved_at is that read's
@@ -341,18 +358,33 @@ type jobResult struct {
 // the regular pass wrote are not held in a buffer while the day pass runs or
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
-	defer func() { err = errors.Join(err, p.flushSink()) }()
 	p.pruneEmitted()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
+	selected := p.selectBackfills()
+	seeds := make(map[Target]livePage, len(selected))
+	for _, entry := range selected {
+		seeds[entry.target] = livePage{}
+	}
+	liveFlushed := false
+	defer func() {
+		if len(selected) == 0 || !liveFlushed {
+			err = errors.Join(err, p.flushSink())
+		}
+		if err == nil && len(selected) != 0 {
+			p.runBackfills(ctx, selected, seeds, &report)
+		}
+		report.BackfillIncomplete = len(p.backfillPending)
+	}()
 	if len(p.config.Targets) == 0 {
 		return report, nil
 	}
-	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
+	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report, seeds); err != nil {
 		return report, err
 	}
 	if err := p.flushSink(); err != nil {
 		return report, err
 	}
+	liveFlushed = true
 	if !p.config.USDayMarket {
 		return report, nil
 	}
@@ -363,10 +395,11 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 		return report, nil
 	}
 	day.Read = true
+	liveFlushed = false
 	before := report.Rows
 	probe := p.dayProbe
 	p.dayProbe = (p.dayProbe + 1) % len(p.dayTargets)
-	err = p.pass(ctx, p.dayTargets, probe, at.Add(p.config.DayMarketBudget), &report)
+	err = p.pass(ctx, p.dayTargets, probe, at.Add(p.config.DayMarketBudget), &report, nil)
 	day.Rows = report.Rows - before
 	return report, err
 }
@@ -374,12 +407,12 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 // pass polls one target list and writes its closed bars in list order. When
 // probe is an index, that target is polled alone first and the rest follow.
 // A zero deadline takes no time cap.
-func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline time.Time, report *Report) error {
+func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline time.Time, report *Report, seeds map[Target]livePage) error {
 	results := make([]jobResult, len(targets))
 	if probe >= 0 {
-		results[probe] = p.pollOne(ctx, targets[probe], deadline)
+		results[probe] = p.pollOne(ctx, targets[probe], deadline, false)
 	}
-	if err := p.fanOut(ctx, targets, probe, deadline, results); err != nil {
+	if err := p.fanOut(ctx, targets, probe, deadline, results, seeds); err != nil {
 		return err
 	}
 
@@ -399,6 +432,9 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
+		if _, selected := seeds[target]; selected {
+			seeds[target] = result.page
+		}
 		if result.readErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -504,7 +540,7 @@ func (p *Poller) write(ctx context.Context, bars []Bar) error {
 
 // fanOut polls every target except skip with a bounded worker pool, storing
 // each result at the target's own index. A negative skip skips nothing.
-func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadline time.Time, results []jobResult) error {
+func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadline time.Time, results []jobResult, seeds map[Target]livePage) error {
 	workers := min(p.config.Workers, len(targets))
 	jobs := make(chan int)
 	var wait sync.WaitGroup
@@ -513,7 +549,9 @@ func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadlin
 		go func() {
 			defer wait.Done()
 			for index := range jobs {
-				results[index] = p.pollOne(ctx, targets[index], deadline)
+				target := targets[index]
+				_, captureSeed := seeds[target]
+				results[index] = p.pollOne(ctx, target, deadline, captureSeed)
 			}
 		}()
 	}
@@ -552,7 +590,7 @@ func (p *Poller) flushSink() error {
 // target is skipped only when its circuit refuses with a wait; a refusal with
 // no wait means a probe is in flight, so the target waits and tries again.
 // A non-zero deadline stops the waiting once the day pass is over budget.
-func (p *Poller) pollOne(ctx context.Context, target Target, deadline time.Time) jobResult {
+func (p *Poller) pollOne(ctx context.Context, target Target, deadline time.Time, captureSeed bool) jobResult {
 	result := jobResult{}
 	key := p.Key(target)
 	for {
@@ -563,7 +601,7 @@ func (p *Poller) pollOne(ctx context.Context, target Target, deadline time.Time)
 		}
 		err := p.config.Limiter.Acquire(key)
 		if err == nil {
-			return p.fetch(ctx, target, key, observedBefore, result)
+			return p.fetch(ctx, target, key, observedBefore, result, captureSeed)
 		}
 		code := ratebudget.CodeOf(err)
 		if code == "" {
@@ -601,7 +639,7 @@ func localFailure(err error) bool {
 	return errors.Is(err, ErrTokenUnavailable) || errors.Is(err, errTokenExpired) || errors.Is(err, ErrCredentialHost)
 }
 
-func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, observedBefore time.Time, result jobResult) jobResult {
+func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, observedBefore time.Time, result jobResult, captureSeed bool) jobResult {
 	response := p.config.Reader.Fetch(ctx, target)
 	if response.Err != nil && localFailure(response.Err) {
 		// A missing token or a refused credential host is not an upstream
@@ -619,21 +657,51 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		result.targetError = &TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: ErrorClass(response.Err)}
 		return result
 	}
+	receivedAt := p.config.Clock()
+	if captureSeed {
+		result.page = livePage{response: response, observed: observedBefore, received: receivedAt}
+	}
 	if len(response.Rows) == 0 {
 		result.empty = true
 		return result
 	}
-	receivedAt := p.config.Clock()
-	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
+	// A seed reaches the live writer before recovery. Apply the same
+	// adjacency rule so that a gap cannot first be stored as turnover.
+	recovering := captureSeed
+	if target.Market == "kr" && !recovering {
+		recovering = slices.Contains(p.backfillPending, backfillEntry{target, backfillDay(target, observedBefore)})
+	}
+	frame := barsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar, recovering)
 	for index := range frame.Bars {
 		frame.Bars[index].ReceivedAt = receivedAt
 	}
 	result.bars = frame.Bars
 	if p.config.Reads != nil && len(frame.Bars) > 0 {
-		result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars)
+		result.readErr = p.writeLiveRead(ctx, target, observedBefore, frame.Bars, recovering)
 	}
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid
 	result.nullValue = frame.NullValue
 	return result
+}
+
+// writeLiveRead stores an unproven edge provisionally while preserving the
+// normal live write for every other row, even if the historical walk fails.
+func (p *Poller) writeLiveRead(ctx context.Context, target Target, observed time.Time, bars []Bar, recovering bool) error {
+	if writer, ok := p.config.Reads.(interface {
+		WriteBackfillSeed(context.Context, Target, time.Time, Bar) error
+	}); ok && recovering && target.Market == "kr" && bars[0].Value == nil {
+		entry := backfillEntry{target, backfillDay(target, observed)}
+		// At or before the floor, recovery cannot provide a predecessor.
+		// In particular, the pre-open KRX auction is a genuine live receipt.
+		if !bars[0].TimeUTC.After(entry.floor()) {
+			return p.config.Reads.WriteRead(ctx, target, observed, bars)
+		}
+		edgeErr := writer.WriteBackfillSeed(ctx, target, observed, bars[0])
+		if len(bars) == 1 {
+			return edgeErr
+		}
+		return errors.Join(edgeErr, p.config.Reads.WriteRead(ctx, target, observed, bars[1:]))
+	}
+	return p.config.Reads.WriteRead(ctx, target, observed, bars)
 }

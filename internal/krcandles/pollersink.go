@@ -52,10 +52,13 @@ type PollerSink struct {
 	written map[writtenMinuteKey]marketminute.BarFingerprint
 }
 
+// A provisional live write has its own fingerprint so it cannot suppress
+// the first genuine live receipt or the recovery that proves its turnover.
 type writtenMinuteKey struct {
-	Symbol string
-	Venue  string
-	Minute time.Time
+	Provisional bool
+	Symbol      string
+	Venue       string
+	Minute      time.Time
 }
 
 // writtenRetention bounds dedupe memory in a long-lived process. Minute keys
@@ -118,6 +121,24 @@ func (s *PollerSink) Failures() int {
 // WriteRead implements marketminute.ReadSink. A non-KR target is refused:
 // this sink feeds public.kr_candles_1m only.
 func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
+	return s.writeRead(ctx, target, observedBefore, bars, "")
+}
+
+// WriteBackfillRead acknowledges recovery only after the shadow buffer, if
+// present, is flushed. Historical pages do not produce auction revisions.
+func (s *PollerSink) WriteBackfillRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
+	return s.writeRead(ctx, target, observedBefore, bars, "backfill-")
+}
+
+const provisionalBatchPrefix = "backfill-seed-"
+
+// WriteBackfillSeed persists the unproven live page edge, including on an
+// incomplete walk. The recovery can finalize just its turnover and batch.
+func (s *PollerSink) WriteBackfillSeed(ctx context.Context, target marketminute.Target, observedBefore time.Time, bar marketminute.Bar) error {
+	return s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, provisionalBatchPrefix)
+}
+
+func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, batchPrefix string) error {
 	if target.Market != "kr" {
 		s.mu.Lock()
 		s.failed++
@@ -129,20 +150,35 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 		// No StartBatch yet: open one without clearing counters.
 		s.batch = NewBatchID(BatchPrefixREST, time.Now())
 	}
-	batch := s.batch
+	batch := batchPrefix + s.batch
+	backfill := batchPrefix != ""
 	s.mu.Unlock()
-	fresh := s.unwrittenBars(bars, observedBefore)
-	if len(fresh) == 0 {
-		return nil
+	dedupeAt := observedBefore
+	if backfill {
+		dedupeAt = time.Time{}
 	}
-	result, err := s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: fresh, Revise: target.Venue == VenueKRX}, batch)
+	provisional := batchPrefix == provisionalBatchPrefix
+	fresh := s.unwrittenBars(bars, dedupeAt, provisional)
+
+	var result Result
+	var err error
+	if len(fresh) != 0 {
+		result, err = s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: fresh, Revise: !backfill && target.Venue == VenueKRX, Backfill: backfill}, batch)
+	}
+	if err == nil && backfill {
+		if f, ok := s.writer.(interface{ Flush() error }); ok {
+			err = f.Flush()
+		}
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
 		return classify(err)
 	}
-	s.markWritten(fresh)
+	if !backfill || provisional {
+		s.markWritten(fresh, provisional)
+	}
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
@@ -152,7 +188,7 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 // unwrittenBars suppresses unchanged values after a successful write.
 // Every eligible auction reread reaches the writer so its stored receipt
 // and revision rules can decide what needs to change.
-func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.Time) []marketminute.Bar {
+func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.Time, provisional bool) []marketminute.Bar {
 	window, inWindow := AuctionWindowAt(observedBefore, s.calendar)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -163,16 +199,22 @@ func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.
 		if seen && bar.Fingerprint().IsRepeat(previous) && !(inWindow && revisionCandidate(bar, observedBefore, window)) {
 			continue
 		}
+		if provisional {
+			minute.Provisional = true
+			if previous, seen := s.written[minute]; seen && bar.Fingerprint().IsRepeat(previous) {
+				continue
+			}
+		}
 		fresh = append(fresh, bar)
 	}
 	return fresh
 }
 
-func (s *PollerSink) markWritten(bars []marketminute.Bar) {
+func (s *PollerSink) markWritten(bars []marketminute.Bar, provisional bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, bar := range bars {
-		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
+		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC, Provisional: provisional}
 		s.written[minute] = bar.Fingerprint()
 	}
 }
