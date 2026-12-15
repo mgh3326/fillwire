@@ -76,10 +76,7 @@ type FetchResult struct {
 	StatusCode  int
 	RetryAfter  time.Duration
 	RateLimited bool
-	// HasMore is the overseas minute endpoint's output1 next/more flag. It is
-	// false for domestic pages and for responses without pagination metadata.
-	HasMore bool
-	Err     error
+	Err         error
 }
 
 // ReadSink receives every closed bar of one target read, before the
@@ -107,9 +104,6 @@ type TargetError struct {
 	Symbol string `json:"symbol"`
 	Venue  string `json:"venue"`
 	Class  string `json:"class"`
-	// Origin is "backfill" for a promotion-recovery page; empty for the live
-	// trailing read.
-	Origin string `json:"origin,omitempty"`
 }
 
 // Report is the run summary the command prints.
@@ -122,11 +116,6 @@ type Report struct {
 	NullValue      int `json:"null_value"`
 	EmptyReads     int `json:"empty_reads"`
 	Duplicates     int `json:"duplicates"`
-	// BackfillPages counts time-cursor/keyb page reads in this poll. Completed and
-	// Incomplete count promotion backfills, not pages.
-	BackfillPages      int `json:"backfill_pages"`
-	BackfillCompleted  int `json:"backfill_completed"`
-	BackfillIncomplete int `json:"backfill_incomplete"`
 	// TargetSnapshot identifies the targets answer this poll used when the
 	// list came from auto_trader.
 	TargetSnapshot *TargetSnapshot `json:"target_snapshot,omitempty"`
@@ -179,40 +168,16 @@ type Config struct {
 	// source cannot hold the next regular poll. Zero takes
 	// DefaultDayMarketBudget.
 	DayMarketBudget time.Duration
-	// KRBackfillPageBudget and USBackfillPageBudget cap one promoted target's
-	// synchronous recovery walk. Zero takes the auto_trader-shaped defaults
-	// (26 KR time-cursor pages, eight overseas keyb pages); a capped walk is
-	// discarded and starts over on a later turn.
-	KRBackfillPageBudget int
-	USBackfillPageBudget int
 }
 
 // Poller runs one concurrent shadow poll over a target list.
 type Poller struct {
 	config   Config
 	endpoint map[string]string
-	// emitted is the latest value fingerprint and the latest live/backfill
-	// receipt fingerprint of each minute per target. A poll re-reads the same
-	// trailing KIS page, and promotion backfill reads minutes below that page,
-	// so exact fingerprints (not a high watermark) are what keep repeated rows
-	// out while still admitting each corrected value once. The latest
-	// fingerprint is what matters for ordinary output: a correction back to a
-	// value seen before the current one is a change and is emitted once.
-	emitted map[string]map[time.Time]emittedMinuteState
+	// emitted holds the latest written fingerprint per target and minute.
+	emitted map[string]map[time.Time]barFingerprint
 	// targetSnapshot is the metadata of the targets answer currently planned.
 	targetSnapshot *TargetSnapshot
-	// seenTargets and targetsBaseline tell a mid-session addition from the
-	// process's initial target list. A target that leaves and returns is not an
-	// addition again.
-	seenTargets        map[string]bool
-	targetsBaseline    bool
-	backfills          map[string]*targetBackfill
-	completedBackfills map[string]targetBackfill
-	// backfillOrder is the waiting list order. A failed walk moves to its end;
-	// success, plan removal or session expiry removes the entry.
-	// liveBackfillSeeds is reset each poll.
-	backfillOrder     []string
-	liveBackfillSeeds map[string]backfillSeed
 	// dayTargets are derived from the listed US targets; empty when the
 	// day-market source is off.
 	dayTargets []Target
@@ -228,58 +193,9 @@ const (
 	// or US session is far shorter than two days; older minute keys can never
 	// collide with the current session.
 	emittedRetention = 48 * time.Hour
-	// DefaultKRBackfillPageBudget and DefaultUSBackfillPageBudget mirror the
-	// auto_trader collector's full synchronous walk caps.
-	DefaultKRBackfillPageBudget = 26
-	DefaultUSBackfillPageBudget = 8
 )
 
 type barFingerprint [32]byte
-
-type emittedMinuteState struct {
-	hasLatest           bool
-	latestFingerprint   barFingerprint
-	latestBackfill      bool
-	hasLive             bool
-	liveFingerprint     barFingerprint
-	liveSince           time.Time
-	liveValueUnproven   bool
-	hasBackfill         bool
-	backfillFingerprint barFingerprint
-}
-
-func noteLiveFingerprint(state emittedMinuteState, fingerprint barFingerprint, bar Bar) emittedMinuteState {
-	if !state.hasLive || state.liveFingerprint != fingerprint {
-		// The first receipt of this live value is its evidence time. Unchanged
-		// rereads must not move it forward, or an honestly newer recovery page
-		// could never correct the live value back.
-		state.liveSince = bar.ReceivedAt
-		state.liveValueUnproven = bar.Value == nil
-	}
-	state.hasLive = true
-	state.liveFingerprint = fingerprint
-	return state
-}
-
-func staleRecoveredCopy(bar Bar, state emittedMinuteState) bool {
-	if !state.hasLive || state.liveSince.IsZero() || bar.ReceivedAt.IsZero() {
-		return false
-	}
-	if !bar.ReceivedAt.Before(state.liveSince) {
-		return false
-	}
-	// KR's chain-edge live bar can carry the right OHLCV with an unproven NULL
-	// turnover. Recovery exists to fill exactly that value, even when the page
-	// that carries the proof was received before the live reread.
-	if state.liveValueUnproven && bar.Value != nil {
-		withoutValue := bar
-		withoutValue.Value = nil
-		if fingerprintBar(withoutValue) == state.liveFingerprint {
-			return false
-		}
-	}
-	return true
-}
 
 // NewPoller validates the configuration. A nil sink, reader, limiter or
 // calendar is refused rather than silently dropping rows.
@@ -326,32 +242,15 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.DayMarketBudget < 0 {
 		return nil, fmt.Errorf("%w: day-market budget must not be negative", ErrConfig)
 	}
-	if config.KRBackfillPageBudget == 0 {
-		config.KRBackfillPageBudget = DefaultKRBackfillPageBudget
-	}
-	if config.USBackfillPageBudget == 0 {
-		config.USBackfillPageBudget = DefaultUSBackfillPageBudget
-	}
-	if config.KRBackfillPageBudget < 0 || config.USBackfillPageBudget < 0 {
-		return nil, fmt.Errorf("%w: backfill page budgets must not be negative", ErrConfig)
-	}
 	dayTargets, endpoints, err := planTargets(config.Targets, config.USDayMarket)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]bool, len(config.Targets))
-	for _, target := range config.Targets {
-		seen[targetKey(target)] = true
-	}
 	return &Poller{
-		config:             config,
-		endpoint:           endpoints,
-		emitted:            make(map[string]map[time.Time]emittedMinuteState),
-		seenTargets:        seen,
-		targetsBaseline:    len(config.Targets) > 0,
-		backfills:          make(map[string]*targetBackfill),
-		completedBackfills: make(map[string]targetBackfill),
-		dayTargets:         dayTargets,
+		config:     config,
+		endpoint:   endpoints,
+		emitted:    make(map[string]map[time.Time]barFingerprint),
+		dayTargets: dayTargets,
 	}, nil
 }
 
@@ -390,17 +289,16 @@ func planTargets(targets []Target, usDayMarket bool) ([]Target, map[string]strin
 // invalid list is refused and the current one stays. It must not be called
 // while Run is in progress.
 func (p *Poller) SetTargets(targets []Target) error {
-	return p.SetTargetsWithSnapshot(targets, nil, nil)
+	return p.SetTargetsWithSnapshot(targets, nil)
 }
 
 // SetTargetsWithSnapshot is SetTargets with the target answer's snapshot
-// metadata and the symbols auto_trader marked for promotion backfill.
-func (p *Poller) SetTargetsWithSnapshot(targets []Target, snapshot *TargetSnapshot, backfillSymbols []string) error {
+// metadata.
+func (p *Poller) SetTargetsWithSnapshot(targets []Target, snapshot *TargetSnapshot) error {
 	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
 	if err != nil {
 		return err
 	}
-	p.noteTargetUpdate(targets, backfillSymbols)
 	p.config.Targets = append([]Target(nil), targets...)
 	p.targetSnapshot = cloneTargetSnapshot(snapshot)
 	p.endpoint = endpoints
@@ -447,34 +345,17 @@ type jobResult struct {
 // the regular pass wrote are not held in a buffer while the day pass runs or
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
-	// Every run gets at most one pre-day/pass-level flush attempt, even when a
-	// pass fails or the target list is empty. The deferred flush is reserved for
-	// rows written after that point (the day pass), so a full retry queue is not
-	// scanned twice back-to-back in one poll.
-	flushPending := true
-	defer func() {
-		if flushPending {
-			err = errors.Join(err, p.flushSink())
-		}
-	}()
+	defer func() { err = errors.Join(err, p.flushSink()) }()
 	p.pruneEmitted()
-	p.liveBackfillSeeds = make(map[string]backfillSeed)
-	defer func() { p.liveBackfillSeeds = nil }()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
-	if len(p.config.Targets) != 0 {
-		if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
-			return report, err
-		}
+	if len(p.config.Targets) == 0 {
+		return report, nil
 	}
-	waiting, err := p.runBackfills(ctx, &report)
-	if err != nil {
+	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
 		return report, err
 	}
-	flushErr := p.flushSink()
-	flushPending = false
-	p.completeBackfills(waiting, &report, flushErr != nil)
-	if flushErr != nil {
-		return report, flushErr
+	if err := p.flushSink(); err != nil {
+		return report, err
 	}
 	if !p.config.USDayMarket {
 		return report, nil
@@ -491,9 +372,6 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	p.dayProbe = (p.dayProbe + 1) % len(p.dayTargets)
 	err = p.pass(ctx, p.dayTargets, probe, at.Add(p.config.DayMarketBudget), &report)
 	day.Rows = report.Rows - before
-	if err != nil || report.Rows > before {
-		flushPending = true
-	}
 	return report, err
 }
 
@@ -525,7 +403,6 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
-		p.seedBackfillFromLive(target, result.bars, result.readErr != nil)
 		if result.readErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -546,93 +423,17 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 	return nil
 }
 
-// seedBackfillFromLive records the oldest minute the live trailing page
-// proved in this poll. A synchronous recovery walk starts there: the overlap
-// is deliberate for KR because its cumulative-value chain needs the adjacent
-// minute instead of a guessed edge value. This seed is reset every poll and is
-// not recovery state.
-func (p *Poller) seedBackfillFromLive(target Target, bars []Bar, readFailed bool) {
-	key := targetKey(target)
-	pending := p.backfills[key]
-	if pending == nil {
-		return
-	}
-	// BarsFromFrame returns bars in ascending time order.
-	for len(bars) > 0 && bars[0].TimeUTC.Before(pending.floor) {
-		bars = bars[1:]
-	}
-	if len(bars) != 0 {
-		p.liveBackfillSeeds[key] = backfillSeed{bars: bars, readFailed: readFailed}
-	}
-}
-
-// unemittedBars drops minutes whose exact value fingerprint was already
-// emitted for the target. KIS returns the same trailing page every poll and a
-// backfill overlaps it, so a high watermark would either repeat old rows or
-// suppress them forever; exact fingerprints admit a correction once and an
-// unchanged row never.
+// unemittedBars suppresses a reread of the latest value. A correction can
+// return to a value emitted earlier in the session.
 func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
-	key := targetKey(target)
-	emitted := p.emitted[key]
+	emitted := p.emitted[targetKey(target)]
 	fresh := make([]Bar, 0, len(bars))
-	pending := make(map[time.Time]emittedMinuteState, len(bars))
 	for _, bar := range bars {
 		fingerprint := fingerprintBar(bar)
-		state, seen := pending[bar.TimeUTC]
-		if !seen {
-			state = emitted[bar.TimeUTC]
-		}
-		emit := false
-		if bar.Backfill {
-			// A row already received live needs no backfill replacement, and a
-			// recovered row already emitted is historical evidence rather than a
-			// new correction. Re-emitting it would move consumers backwards when
-			// the live page has already corrected the minute. The one exception
-			// is durable recovery delivery: when the earlier copy never landed,
-			// the re-walk offers the same values once more as a delivery retry.
-			// Ordinary outputs skip that flag; idempotent database writers absorb
-			// any copy that had in fact landed.
-			liveSame := state.hasLive && state.liveFingerprint == fingerprint
-			backfillSame := state.hasBackfill && state.backfillFingerprint == fingerprint
-			emit = !liveSame && !backfillSame && !staleRecoveredCopy(bar, state)
-			if !emit && backfillSame && !deliveryAcknowledged(p.config.Sink, bar) {
-				bar.DeliveryRetry = true
-				emit = true
-			}
-		} else if state.hasLive && state.liveFingerprint == fingerprint {
-			// This exact live value was already emitted. In particular, the
-			// trailing page may keep returning its own unproven chain-edge value
-			// after a completed backfill corrected that overlap minute; that is
-			// not a new correction and must not oscillate against the recovery.
-			emit = false
-		} else if !state.hasLatest || state.latestFingerprint != fingerprint {
-			// A value that differs from the minute's latest emitted value is a
-			// correction, even when it equals a value emitted before that latest
-			// one (A -> B -> A).
-			emit = true
-		} else if state.latestBackfill {
-			// The first live reread of the same values after a backfill is not
-			// new minute data, but it is genuine first-receipt evidence. Offer
-			// it once for the writer and keep it out of ordinary outputs.
-			if !state.hasLive || state.liveFingerprint != fingerprint {
-				bar.ReceiptReplacement = true
-				emit = true
-			}
-		}
-		if !emit {
+		if previous, seen := emitted[bar.TimeUTC]; seen && previous == fingerprint {
 			continue
 		}
 		fresh = append(fresh, bar)
-		state.hasLatest = true
-		state.latestFingerprint = fingerprint
-		state.latestBackfill = bar.Backfill
-		if bar.Backfill {
-			state.hasBackfill = true
-			state.backfillFingerprint = fingerprint
-		} else {
-			state = noteLiveFingerprint(state, fingerprint, bar)
-		}
-		pending[bar.TimeUTC] = state
 	}
 	return fresh
 }
@@ -644,22 +445,11 @@ func (p *Poller) markEmitted(target Target, bars []Bar) {
 	key := targetKey(target)
 	emitted := p.emitted[key]
 	if emitted == nil {
-		emitted = make(map[time.Time]emittedMinuteState, len(bars))
+		emitted = make(map[time.Time]barFingerprint, len(bars))
 		p.emitted[key] = emitted
 	}
 	for _, bar := range bars {
-		fingerprint := fingerprintBar(bar)
-		state := emitted[bar.TimeUTC]
-		state.hasLatest = true
-		state.latestFingerprint = fingerprint
-		state.latestBackfill = bar.Backfill
-		if bar.Backfill {
-			state.hasBackfill = true
-			state.backfillFingerprint = fingerprint
-		} else {
-			state = noteLiveFingerprint(state, fingerprint, bar)
-		}
-		emitted[bar.TimeUTC] = state
+		emitted[bar.TimeUTC] = fingerprintBar(bar)
 	}
 }
 
@@ -712,11 +502,6 @@ func readSinkClass(err error) string {
 
 func targetKey(target Target) string {
 	return target.Market + "|" + target.Venue + "|" + target.Symbol
-}
-
-func deliveryAcknowledged(sink Sink, bar Bar) bool {
-	ack, ok := sink.(DeliveryAcknowledger)
-	return !ok || ack.DeliveryAcknowledged(bar)
 }
 
 func (p *Poller) write(ctx context.Context, bars []Bar) error {

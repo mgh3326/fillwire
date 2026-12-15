@@ -45,19 +45,6 @@ type Bar struct {
 	// part of the shadow row; the research writer stores it as the first
 	// receipt (retrieved_at). Zero when the bar did not come from a poll.
 	ReceivedAt time.Time `json:"-"`
-	// Backfill marks a minute recovered through promotion backfill rather than
-	// the live trailing read. Writers stamp it with a non-receipt batch id, so
-	// the first-receipt conflict rule can still replace it with a live receipt.
-	Backfill bool `json:"-"`
-	// ReceiptReplacement marks the one unchanged live reread offered after a
-	// backfill so a database writer can replace the non-genuine batch id. It is
-	// receipt evidence, not new minute data; ordinary JSONL/Redis outputs skip it.
-	ReceiptReplacement bool `json:"-"`
-	// DeliveryRetry marks a recovered row re-offered only because its earlier
-	// copy has not reached durable delivery. It is not new minute data either;
-	// ordinary JSONL/Redis outputs skip it while database writers apply their
-	// idempotent conflict rule.
-	DeliveryRetry bool `json:"-"`
 }
 
 // FrameResult is what one page produced.

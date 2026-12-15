@@ -49,6 +49,9 @@ market-tap \
 `-out`, `-db-shadow-out`, `-kr-writer-out` 의 active 경로는 UTC 날짜가 바뀌거나 128 MiB 를 넘기 직전에
 회전합니다. 닫힌 부분은 `<경로>.<UTC YYYYMMDD>[.<n>]` 이름이고 한 줄은 파일 사이에 나뉘지 않습니다.
 
+AT 대상 응답을 쓴 폴은 `target_snapshot` 에 `computed_at` 과 `age_seconds` 를 기록합니다.
+캐시 시각이 없으면 정렬된 심볼 목록의 `symbols_sha256` 과 `fetched_at` 을 기록합니다.
+
 종료 코드: `0` 정상, `1` 실행 실패, `2` 명령줄 오류, `78` 설정 거부. KIS 자격증명
 환경변수가 비어 있으면 기동을 거부합니다.
 
@@ -220,8 +223,8 @@ at_marketdata_writer` 를 실행해 그 그룹의 권한만으로 동작합니�
 `SET ROLE` 이 거부되어 기동하지 않습니다. `compare` 는 `-db-role ''` 로 이 단계를 건너뛸 수
 있습니다.
 
-`-once` 실행은 targets 읽기가 실패했거나, 마지막 flush 뒤에도 쓰지 못한 행(`retry_pending`)이
-남거나, 복구가 미완료(`backfill_incomplete`)로 남으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
+`-once` 실행은 targets 읽기가 실패했거나 마지막 flush 뒤에도 쓰지 못한 행(`retry_pending`)이
+남으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
 이어야 합니다.
 
 ### 행 규칙 (auto_trader Python writer 와 동일)
@@ -253,22 +256,16 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
 - 종목은 DB 점 표기(`BRK/B`·`brk-b` → `BRK.B`)로 씁니다. 정적 `-targets` 의 표기와 무관하게
   auto_trader 와 같은 키가 됩니다.
 - 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
-  종류만, 메시지 없음)로 보고합니다. 실시간 행만 다음 flush 에 다시 넣습니다(최대 20000행).
-  폴러의 지문 dedupe 는 같은 실시간 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지
-  빠집니다. backfill 행은 이 메모리 재시도 대기열에 넣지 않습니다. poll 사이에는 현재 세션의 대기·완료
-  종목과 venue 를 기록합니다. 현재 대상이나 venue 자격을 잃은 대기 항목은 폐기합니다. 한 poll 에는
-  KR 1개·US 2개까지 골라 세션 시작까지 읽습니다(KR 최대 26페이지, US 최대 8페이지). 기존 rate limiter 의
-  슬롯은 복구 시작 후 최대 30초까지 기다립니다. live 또는 복구 페이지가 floor 에 닿거나
-  endpoint 가 더 없다고 답한 뒤 그 poll 에 모은 전체 frame 의 내구 쓰기가 확인되면 종목을 목록에서 뺍니다.
-  슬롯 대기 만료·페이지 실패·상한 도달·쓰기 실패면 부분 frame 을 버리고 종목을 목록 뒤로 보내며, 다음 차례는 첫 페이지부터
-  다시 시작합니다. DB 는 `INSERT ... ON CONFLICT` 의 멱등 conflict 규칙으로 재전송을 흡수합니다.
-  대기 항목의 세션 날짜가 현재 세션과 다르면 지난 세션 소급은 범위 밖이므로 그 복구는 버리고 끝냅니다.
+  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러의 값 지문 중복 제거로
+  같은 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
 
 폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
 `refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.
 
 Python 수집기와의 차이(비교 도구에 gap 으로 나타남):
 
+- 새로 승격된 mover 의 이전 페이지 backfill(hk 6510 `keyb` 페이징)은 하지 않습니다. 한
+  폴은 대상마다 최신 한 페이지(120개)만 읽습니다.
 - Python 은 `eamt` 를 `int()` 로 읽어 소수가 있는 페이지 전체를 실패로 버립니다. 이
   writer 는 그 값을 그대로 씁니다.
 - Python 의 가격은 float 를 거친 `Decimal` 이라 `231.15`, 이 writer 는 KIS 문자열
@@ -306,8 +303,7 @@ fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 �
 - US `value` 는 분당 값이므로 그대로 기록합니다.
 - 같은 대상·분·값 지문으로 이미 기록한 봉은 다음 폴링에서 다시 쓰지 않고, 값이 바뀐 봉은 한 번 다시 씁니다.
   KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히 커지고 분당 거래대금이
-  두 번 집계됩니다. backfill 로 먼저 들어간 뒤 같은 값을 live 로 다시 읽으면 receipt 근거를 교체할 수 있게
-  한 번만 writer 에 전달합니다.
+  두 번 집계됩니다.
 
 `session_segment` 는 `KRX_REGULAR`, `KRX_AFTER`, `NXT_PRE`, `NXT_OVERLAP`,
   `NXT_POST`, `US_PRE`, `US_REGULAR`, `US_POST`, `US_DAY`(주간거래 원천), 또는 `UNKNOWN` 입니다. 주말·휴장일로 표시된

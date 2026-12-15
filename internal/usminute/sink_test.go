@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-
-	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type fakeStore struct {
@@ -142,27 +140,6 @@ func TestFailedGroupIsReportedAndRetriedWithItsFirstReceipt(t *testing.T) {
 	}
 }
 
-func TestBackfillRowsUseANonReceiptBatchID(t *testing.T) {
-	store := &fakeStore{present: map[Key]bool{}}
-	sink, err := NewSink(Config{Mode: ModeWrite, Store: store, Clock: func() time.Time { return start }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bar := usBar("NASD", SegmentRegular, start)
-	bar.Symbol = "NVDA"
-	bar.ReceivedAt = start.Add(time.Hour)
-	bar.Backfill = true
-	if err := sink.Write(context.Background(), bar); err != nil {
-		t.Fatal(err)
-	}
-	if err := sink.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.calls) != 1 || len(store.calls[0]) != 1 || !strings.Contains(store.calls[0][0].BatchID, "backfill") {
-		t.Fatalf("backfill rows = %+v", store.calls)
-	}
-}
-
 func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	var out bytes.Buffer
 	sink, err := NewSink(Config{Mode: ModeShadow, Shadow: &out})
@@ -184,99 +161,5 @@ func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	rows, err := ReadRows(&out)
 	if err != nil || len(rows) != 2 || rows[1].TimeUTC != start.Add(time.Minute) || rows[0].BatchID != first {
 		t.Fatalf("rows = %+v err=%v", rows, err)
-	}
-}
-
-func TestBackfillDeliveryNeedsAReofferAfterAStoreFailure(t *testing.T) {
-	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
-	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bar := usBar("NASD", SegmentRegular, start)
-	bar.Symbol = "NVDA"
-	bar.ReceivedAt = start.Add(time.Hour)
-	bar.Backfill = true
-	if err := sink.Write(context.Background(), bar); err != nil {
-		t.Fatal(err)
-	}
-	if sink.DeliveryAcknowledged(bar) {
-		t.Fatal("an accepted but unflushed backfill row is already acknowledged")
-	}
-	if err := sink.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if sink.DeliveryAcknowledged(bar) {
-		t.Fatal("a failed backfill row is acknowledged")
-	}
-	delete(store.fail, "NVDA")
-	if err := sink.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if store.present[barKey(bar)] {
-		t.Fatal("a failed backfill row was retried from the live-row retry queue")
-	}
-	if sink.DeliveryAcknowledged(bar) {
-		t.Fatal("a dropped backfill row is acknowledged without a re-offer")
-	}
-	// Recovery's retry is the poller's next re-walk, not the sink's bounded
-	// live-row queue. When the re-walk offers the row again it can complete.
-	if err := sink.Write(context.Background(), bar); err != nil {
-		t.Fatal(err)
-	}
-	if err := sink.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if !sink.DeliveryAcknowledged(bar) {
-		t.Fatal("a re-offered backfill row is not acknowledged after its insert succeeds")
-	}
-}
-
-func barKey(bar marketminute.Bar) Key {
-	return Key{TimeUTC: bar.TimeUTC.UTC(), Symbol: "NVDA", Venue: "NASD"}
-}
-
-func TestRetryCapIsReservedForLiveRowsAndDropsRecoveryRows(t *testing.T) {
-	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
-	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeOne := func(minute int, backfill bool) {
-		at := start.Add(time.Duration(minute) * time.Minute)
-		bar := usBar("NASD", SegmentRegular, at)
-		bar.Symbol = "NVDA"
-		bar.ReceivedAt = at.Add(time.Hour)
-		bar.Backfill = backfill
-		if err := sink.Write(context.Background(), bar); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for minute := 0; minute < maxRetryRows; minute++ {
-		writeOne(minute, true)
-	}
-	writeOne(maxRetryRows, false)
-	if err := sink.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	liveAt := start.Add(time.Duration(maxRetryRows) * time.Minute)
-	liveKey := Key{TimeUTC: liveAt, Symbol: "NVDA", Venue: "NASD"}
-
-	delete(store.fail, "NVDA")
-	for attempt := 0; attempt < 4; attempt++ {
-		if err := sink.Flush(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !store.present[liveKey] {
-		t.Fatal("recovery rows consumed the retry budget and the newest live row was never inserted")
-	}
-	if len(store.present) != 1 {
-		t.Fatalf("inserted keys=%d, want only the live row: recovery rows are re-read, not retained in retry", len(store.present))
-	}
-	for key := range store.present {
-		if key != liveKey {
-			t.Fatalf("a recovery row was retained in the retry queue: %+v", key)
-		}
 	}
 }

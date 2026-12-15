@@ -3,7 +3,6 @@ package krcandles
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -63,32 +62,6 @@ func TestPollerSinkBatchesAndRevisesKRXOnly(t *testing.T) {
 	}
 }
 
-func TestPollerSinkMarksBackfillBatchesAsNonReceiptEvidence(t *testing.T) {
-	w := &captureWriter{}
-	sink := NewPollerSink(w)
-	batch := sink.StartBatch(time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC))
-	krx := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
-	krx.Backfill = true
-	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
-	if err := sink.WriteRead(context.Background(), target, krx.TimeUTC, []marketminute.Bar{krx}); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.batches) != 1 || w.batches[0] == batch || !strings.Contains(w.batches[0], "backfill") {
-		t.Fatalf("backfill batch %v, want a distinct batch containing backfill", w.batches)
-	}
-
-	live := bar(t, VenueKRX, "2026-11-30 10:01:00", marketminute.SegmentKRXRegular, "1")
-	mixed := live
-	mixed.TimeUTC = mixed.TimeUTC.Add(time.Minute)
-	mixed.Backfill = true
-	if err := sink.WriteRead(context.Background(), target, mixed.TimeUTC, []marketminute.Bar{live, mixed}); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.batches) != 2 || !strings.Contains(w.batches[1], "backfill") {
-		t.Fatalf("a mixed read must not make its recovered row genuine: batches=%v", w.batches)
-	}
-}
-
 func TestPollerSinkWithoutStartBatchKeepsCounters(t *testing.T) {
 	w := &captureWriter{}
 	sink := NewPollerSink(w)
@@ -141,31 +114,6 @@ func TestPollerSinkSuppressesRepeatedRowsAndRetriesFailedWrites(t *testing.T) {
 	}
 	if len(failingWriter.attempts) != 2 || len(failingWriter.reads) != 1 || len(failingWriter.reads[0].Bars) != 1 {
 		t.Fatalf("the re-read did not retry the failed write: attempts=%+v reads=%+v", failingWriter.attempts, failingWriter.reads)
-	}
-}
-
-func TestPollerSinkAllowsALiveReceiptAfterTheSameBackfillValues(t *testing.T) {
-	w := &captureWriter{}
-	sink := NewPollerSink(w)
-	recovered := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
-	recovered.Backfill = true
-	live := recovered
-	live.Backfill = false
-	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
-	if err := sink.WriteRead(context.Background(), target, recovered.TimeUTC, []marketminute.Bar{recovered}); err != nil {
-		t.Fatal(err)
-	}
-	if err := sink.WriteRead(context.Background(), target, live.TimeUTC, []marketminute.Bar{live}); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.reads) != 2 || len(w.reads[1].Bars) != 1 || w.reads[1].Bars[0].Backfill {
-		t.Fatalf("the live receipt after a backfill was not written once: %+v", w.reads)
-	}
-	if err := sink.WriteRead(context.Background(), target, live.TimeUTC, []marketminute.Bar{live}); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.reads) != 2 {
-		t.Fatalf("the repeated live receipt reached the writer: %+v", w.reads)
 	}
 }
 

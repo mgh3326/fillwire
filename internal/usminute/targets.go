@@ -31,11 +31,10 @@ const (
 )
 
 // TargetSet is the part of GET /api/research-minutes/targets?market=us this
-// writer reads: the selected symbols, explicit promotion backfills and the
+// writer reads: the selected symbols and the
 // target cache's snapshot metadata.
 type TargetSet struct {
 	Symbols    []string
-	Backfill   []string
 	ComputedAt *time.Time
 	AgeSeconds *float64
 }
@@ -45,7 +44,6 @@ type TargetSet struct {
 type targetsPayload struct {
 	Market          string   `json:"market"`
 	TargetedSymbols []string `json:"targeted_symbols"`
-	Backfill        []string `json:"backfill"`
 	ComputedAt      string   `json:"computed_at"`
 	AgeSeconds      *float64 `json:"age_seconds"`
 }
@@ -69,7 +67,7 @@ func ValidateTargetsURL(raw string) error {
 }
 
 // FetchUSTargets GETs <base>?market=us once and returns the selected symbols
-// in DB form (BRK.B), sorted and de-duplicated, plus optional backfill and
+// in DB form (BRK.B), sorted and de-duplicated, plus optional
 // cache metadata. Redirects are refused. An empty list is an answer, not an error.
 func FetchUSTargets(ctx context.Context, client *http.Client, base, header, token string) (TargetSet, error) {
 	if err := ValidateTargetsURL(base); err != nil {
@@ -124,7 +122,7 @@ func FetchUSTargets(ctx context.Context, client *http.Client, base, header, toke
 	if payload.Market != "" && payload.Market != "us" {
 		return TargetSet{}, fmt.Errorf("usminute: targets response is for market %q", payload.Market)
 	}
-	set := TargetSet{Symbols: NormalizeSymbols(payload.TargetedSymbols), Backfill: NormalizeSymbols(payload.Backfill)}
+	set := TargetSet{Symbols: NormalizeSymbols(payload.TargetedSymbols)}
 	if payload.ComputedAt != "" {
 		if computed, parseErr := time.Parse(time.RFC3339Nano, payload.ComputedAt); parseErr == nil {
 			computed = computed.UTC()

@@ -451,7 +451,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			pending = written.RetryPending
 		}
 		if opts.once {
-			if reason := onceFailure(refreshFailed, pending, report.BackfillIncomplete); reason != "" {
+			if reason := onceFailure(refreshFailed, pending); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				return 1
 			}

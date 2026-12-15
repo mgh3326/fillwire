@@ -66,10 +66,7 @@ type writtenBarFingerprint struct {
 }
 
 type writtenMinuteState struct {
-	hasLive             bool
-	liveFingerprint     writtenBarFingerprint
-	hasBackfill         bool
-	backfillFingerprint writtenBarFingerprint
+	fingerprint writtenBarFingerprint
 	// revisionDone means one successful writer call already gave this minute's
 	// auction-revision path its chance. Ordinary dedupe may not suppress an
 	// eligible reread before that point: an unchanged corrected value first
@@ -150,17 +147,6 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 	}
 	batch := s.batch
 	s.mu.Unlock()
-	backfill := false
-	for _, bar := range bars {
-		backfill = backfill || bar.Backfill
-	}
-	if backfill {
-		// A recovered minute is evidence of a late backfill, not of the live
-		// first receipt. Keep it in the non-receipt batch class the hk 8715
-		// conflict rule can replace once. A mixed read uses the weaker class
-		// rather than letting one recovered row look like genuine live evidence.
-		batch += "-backfill"
-	}
 	fresh := s.unwrittenBars(bars, observedBefore)
 	if len(fresh) == 0 {
 		return nil
@@ -179,13 +165,8 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 	return nil
 }
 
-// unwrittenBars drops a minute whose latest value this process has already
-// written with the same provenance. A live row may follow the same values
-// first written by a promotion backfill once: its batch id is stronger receipt
-// evidence. The reverse order is not written, because live evidence already
-// covers the minute. A changed value is written once even when it returns to a
-// value written before the current one. An unchanged live reread is still
-// forwarded when it is the first eligible auction-revision read.
+// unwrittenBars suppresses unchanged values after a successful write, while
+// still allowing the first eligible auction revision read.
 func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.Time) []marketminute.Bar {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -193,14 +174,7 @@ func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
 		fingerprint := fingerprintWrittenBar(bar)
-		state := s.written[minute]
-		if bar.Backfill {
-			liveSame := state.hasLive && state.liveFingerprint == fingerprint
-			backfillSame := state.hasBackfill && state.backfillFingerprint == fingerprint
-			if liveSame || backfillSame {
-				continue
-			}
-		} else if state.hasLive && state.liveFingerprint == fingerprint && !s.revisionDue(bar, observedBefore, state) {
+		if state, seen := s.written[minute]; seen && state.fingerprint == fingerprint && !s.revisionDue(bar, observedBefore, state) {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -211,7 +185,7 @@ func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.
 // revisionDue reports whether a successful write of this live bar has not yet
 // had a chance to run the KRX auction revision path inside its window.
 func (s *PollerSink) revisionDue(bar marketminute.Bar, observedBefore time.Time, state writtenMinuteState) bool {
-	if state.revisionDone || bar.Backfill || s.calendar == nil {
+	if state.revisionDone || s.calendar == nil {
 		return false
 	}
 	window, ok := AuctionWindowAt(observedBefore, s.calendar)
@@ -225,20 +199,10 @@ func (s *PollerSink) markWritten(bars []marketminute.Bar, observedBefore time.Ti
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
 		fingerprint := fingerprintWrittenBar(bar)
 		state := s.written[minute]
-		if !bar.Backfill && s.calendar != nil {
-			if window, ok := AuctionWindowAt(observedBefore, s.calendar); ok && revisionCandidate(bar, observedBefore, window) {
-				// The write committed, so every already-present candidate in this
-				// read either ran revisionSQL or proved no revision was needed.
-				state.revisionDone = true
-			}
+		if s.revisionDue(bar, observedBefore, state) {
+			state.revisionDone = true
 		}
-		if bar.Backfill {
-			state.hasBackfill = true
-			state.backfillFingerprint = fingerprint
-		} else {
-			state.hasLive = true
-			state.liveFingerprint = fingerprint
-		}
+		state.fingerprint = fingerprint
 		s.written[minute] = state
 	}
 }

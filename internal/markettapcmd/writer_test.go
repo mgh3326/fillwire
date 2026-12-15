@@ -47,7 +47,7 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 		mu.Lock()
 		targetToken, targetMarket = request.Header.Get(usminute.DefaultTargetsTokenHeader), request.URL.Query().Get("market")
 		mu.Unlock()
-		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`))
+		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[],"backfill":["NVDA"],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`))
 	}))
 	t.Cleanup(at.Close)
 
@@ -112,6 +112,9 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), `\"target_snapshot\":{\"computed_at\":\"2026-12-15T00:00:00Z\"`) || !strings.Contains(stderr.String(), `\"age_seconds\":12.5`) {
 		t.Fatalf("the poll report does not carry the targets snapshot: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), `\"backfill_pages\"`) {
+		t.Fatalf("the live poll still reports promotion recovery: %q", stderr.String())
 	}
 }
 
@@ -179,20 +182,11 @@ func TestCompareCommand(t *testing.T) {
 }
 
 func TestOneShotFailsWithUnwrittenRowsOrAFailedRefresh(t *testing.T) {
-	if onceFailure(false, 0, 0) != "" {
+	if onceFailure(false, 0) != "" {
 		t.Fatal("a clean run failed")
 	}
-	if !strings.Contains(onceFailure(false, 3, 0), "3 rows were not written") || onceFailure(true, 0, 0) == "" {
+	if !strings.Contains(onceFailure(false, 3), "3 rows were not written") || onceFailure(true, 0) == "" {
 		t.Fatal("pending rows or a failed refresh exit 0")
-	}
-}
-
-func TestOneShotFailsWhenARecoveryIsIncompleteAfterTheLiveFlush(t *testing.T) {
-	// This is the successful live-only flush after a failed recovery insert:
-	// no rows remain in the retry queue, but the recovered rows still need a
-	// later poll, so the one-shot process must not report success.
-	if reason := onceFailure(false, 0, 1); !strings.Contains(reason, "1 promotion backfills were incomplete") {
-		t.Fatalf("an incomplete recovery exits 0: %q", reason)
 	}
 }
 

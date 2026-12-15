@@ -67,51 +67,12 @@ func TestOverseasFetchUsesThePinnedTransaction(t *testing.T) {
 		seen.URL.Query().Get("EXCD") != "NYS" || seen.URL.Query().Get("SYMB") != "BRK/B" {
 		t.Fatalf("request = %s tr=%s query=%s", seen.URL.Path, seen.Header.Get("tr_id"), seen.URL.RawQuery)
 	}
-	if seen.URL.Query().Get("NEXT") != "" || seen.URL.Query().Get("KEYB") != "" {
-		t.Fatalf("the newest overseas page must not be a keyb continuation: %s", seen.URL.RawQuery)
-	}
 	if len(result.Rows) != 1 || result.Rows[0].DateTime != "2026-12-15 09:30" {
 		t.Fatalf("rows = %+v", result.Rows)
 	}
 	row := result.Rows[0]
 	if *row.Close != "1.75" || *row.Volume != "30" || *row.Value != "52.5" {
 		t.Fatalf("row fields = close %v volume %v value %v", *row.Close, *row.Volume, *row.Value)
-	}
-}
-
-func TestDomesticMinutePageUsesTheTrailingTransactionWithATimeCursor(t *testing.T) {
-	var seen *http.Request
-	client, _ := newClient(t, func(writer http.ResponseWriter, request *http.Request) {
-		seen = request
-		writer.Write([]byte(`{"rt_cd":"0","output2":[{"stck_bsop_date":"20261215","stck_cntg_hour":"093500","stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_prpr":"100","cntg_vol":"10","acml_tr_pbmn":"1000"}]}`))
-	}, fixedToken("fixture-token"))
-	cursor := time.Date(2026, 12, 15, 0, 35, 0, 0, time.UTC) // 09:35 KST
-	result := client.FetchDomesticMinutePage(context.Background(), marketminute.Target{Market: "kr", Symbol: "000660", Venue: "KRX"}, cursor, nil)
-	if result.Err != nil {
-		t.Fatalf("FetchDomesticMinutePage: %v", result.Err)
-	}
-	if seen.URL.Path != marketminute.DomesticPath || seen.Header.Get("tr_id") != marketminute.DomesticTR ||
-		seen.URL.Query().Get("FID_INPUT_HOUR_1") != "093500" || seen.URL.Query().Get("FID_INPUT_DATE_1") != "20261215" ||
-		seen.URL.Query().Get("FID_INPUT_DATE_2") != "20261215" {
-		t.Fatalf("request = %s tr=%s query=%s", seen.URL.Path, seen.Header.Get("tr_id"), seen.URL.RawQuery)
-	}
-}
-
-func TestOverseasPageReadsThePaginationFlagAndSendsKeyb(t *testing.T) {
-	var seen *http.Request
-	client, _ := newClient(t, func(writer http.ResponseWriter, request *http.Request) {
-		seen = request
-		writer.Write([]byte(`{"rt_cd":"0","output1":{"next":"Y","more":"N"},"output2":[{"xymd":"20261215","xhms":"093000","open":"1.50","high":"2.00","low":"1.00","last":"1.75","evol":"30","eamt":"52.5"}]}`))
-	}, fixedToken("fixture-token"))
-	result := client.FetchOverseasPage(context.Background(), marketminute.Target{Market: "us", Symbol: "AAPL", Venue: "NASD"}, "20261215093900", nil)
-	if result.Err != nil {
-		t.Fatalf("FetchOverseasPage: %v", result.Err)
-	}
-	if !result.HasMore {
-		t.Fatalf("output1 pagination flag was not read: %+v", result)
-	}
-	if seen.URL.Query().Get("NEXT") != "1" || seen.URL.Query().Get("KEYB") != "20261215093900" {
-		t.Fatalf("pagination query = %s", seen.URL.RawQuery)
 	}
 }
 

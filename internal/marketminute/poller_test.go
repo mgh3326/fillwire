@@ -389,89 +389,42 @@ func TestValueReturningToAnEarlierFingerprintIsEmittedOnce(t *testing.T) {
 	}
 }
 
-func TestStaleBackfillDoesNotOverrunANewerLiveCorrection(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
-	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
-	target := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
-	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
-	value := "210"
-	liveA := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1", Value: &value, ReceivedAt: minute.Add(2 * time.Minute)}
-	liveB := liveA
-	liveB.Close = "2"
-	liveB.ReceivedAt = minute.Add(3 * time.Minute)
+func TestTargetSnapshotIsReportedAndFallsBackToAHash(t *testing.T) {
+	fetched := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	fallback := NewTargetSnapshot(nil, nil, []string{"005930"}, fetched)
+	if fallback.SymbolsSHA256 == "" || len(fallback.SymbolsSHA256) != 64 || fallback.FetchedAt == nil || !fallback.FetchedAt.Equal(fetched) {
+		t.Fatalf("fallback snapshot = %+v", fallback)
+	}
 
-	emit := func(bar Bar) []Bar {
-		fresh := poller.unemittedBars(target, []Bar{bar})
-		poller.markEmitted(target, fresh)
-		return fresh
-	}
-	if len(emit(liveA)) != 1 || len(emit(liveB)) != 1 {
-		t.Fatal("the live A -> B setup did not emit both values")
-	}
-	staleA := liveA
-	staleA.Backfill = true
-	staleA.ReceivedAt = minute.Add(time.Minute)
-	if fresh := poller.unemittedBars(target, []Bar{staleA}); len(fresh) != 0 {
-		t.Fatalf("a recovered copy received before live correction B was emitted after it: %+v", fresh)
-	}
-	newerA := staleA
-	newerA.ReceivedAt = minute.Add(4 * time.Minute)
-	if fresh := poller.unemittedBars(target, []Bar{newerA}); len(fresh) != 1 {
-		t.Fatal("a recovered copy received after the live correction must still be able to correct it back")
-	}
-}
-
-func TestStaleKRBackfillMayFillAnUnprovenLiveTurnoverValue(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
-	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	computed := time.Date(2026, 12, 15, 0, 59, 30, 0, time.UTC)
+	age := 30.5
+	snapshot := NewTargetSnapshot(&computed, &age, []string{"005930"}, fetched)
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}}}
 	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
-	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
-	live := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1", ReceivedAt: minute.Add(2 * time.Minute)}
-	fresh := poller.unemittedBars(target, []Bar{live})
-	if len(fresh) != 1 {
-		t.Fatal("the unproven live edge did not emit")
+	poller := newTestPoller(t, reader, &recordSink{}, clock, []Target{target}, 1)
+	if err := poller.SetTargetsWithSnapshot([]Target{target}, snapshot); err != nil {
+		t.Fatal(err)
 	}
-	poller.markEmitted(target, fresh)
-	proven := "10"
-	backfill := live
-	backfill.Value = &proven
-	backfill.Backfill = true
-	backfill.ReceivedAt = minute.Add(time.Minute)
-	if fresh := poller.unemittedBars(target, []Bar{backfill}); len(fresh) != 1 {
-		t.Fatal("KR recovery did not fill the live edge's unproven turnover value")
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
-	stalePrice := backfill
-	stalePrice.Close = "2"
-	if fresh := poller.unemittedBars(target, []Bar{stalePrice}); len(fresh) != 0 {
-		t.Fatal("the unproven-value exception admitted a stale price correction")
+	if report.TargetSnapshot == nil || report.TargetSnapshot.ComputedAt == nil || !report.TargetSnapshot.ComputedAt.Equal(computed) ||
+		report.TargetSnapshot.AgeSeconds == nil || *report.TargetSnapshot.AgeSeconds != age {
+		t.Fatalf("report target snapshot = %+v", report.TargetSnapshot)
 	}
-}
 
-func TestLiveCatchUpToABackfillCorrectionIsReceiptReplacement(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
-	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
-	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
-	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
-	liveA := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
-	backfillB := liveA
-	backfillB.Close = "2"
-	backfillB.Backfill = true
-	liveB := backfillB
-	liveB.Backfill = false
-
-	for _, bar := range []Bar{liveA, backfillB} {
-		fresh := poller.unemittedBars(target, []Bar{bar})
-		if len(fresh) != 1 {
-			t.Fatalf("setup emission of %+v was suppressed", bar)
-		}
-		poller.markEmitted(target, fresh)
+	fallbackPoller := newTestPoller(t, reader, &recordSink{}, clock, []Target{target}, 1)
+	if err := fallbackPoller.SetTargetsWithSnapshot([]Target{target}, fallback); err != nil {
+		t.Fatal(err)
 	}
-	fresh := poller.unemittedBars(target, []Bar{liveB})
-	if len(fresh) != 1 || !fresh[0].ReceiptReplacement {
-		t.Fatalf("the first live read of the backfill-corrected value = %+v, want one receipt replacement", fresh)
+	fallbackReport, err := fallbackPoller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
-	poller.markEmitted(target, fresh)
-	if again := poller.unemittedBars(target, []Bar{liveB}); len(again) != 0 {
-		t.Fatalf("the receipt replacement repeated: %+v", again)
+	if fallbackReport.TargetSnapshot == nil || fallbackReport.TargetSnapshot.SymbolsSHA256 != fallback.SymbolsSHA256 ||
+		fallbackReport.TargetSnapshot.FetchedAt == nil || !fallbackReport.TargetSnapshot.FetchedAt.Equal(fetched) {
+		t.Fatalf("report fallback target snapshot = %+v", fallbackReport.TargetSnapshot)
 	}
 }

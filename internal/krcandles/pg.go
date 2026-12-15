@@ -109,9 +109,7 @@ func NewPGWriter(db DB, calendar *marketminute.Calendar, clock func() time.Time)
 }
 
 // WriteRead implements Writer. retrieved_at is read once per read, after the
-// request returned, as auto_trader passes retrieved_at=clock() to insert. A
-// bar that carries the receipt of its own page (a multi-page promotion
-// backfill) keeps that page receipt instead.
+// request returned, as auto_trader passes retrieved_at=clock() to insert.
 func (w *PGWriter) WriteRead(ctx context.Context, read Read, batchID string) (result Result, err error) {
 	if err := ValidateRead(read.Bars); err != nil {
 		return Result{}, err
@@ -140,11 +138,7 @@ func (w *PGWriter) WriteRead(ctx context.Context, read Read, batchID string) (re
 		}
 	}()
 	for _, bar := range read.Bars {
-		barRetrieved := retrieved
-		if !bar.ReceivedAt.IsZero() {
-			barRetrieved = bar.ReceivedAt.UTC()
-		}
-		created, err := tx.Exec(ctx, insertSQL, insertArgs(bar, barRetrieved, batchID)...)
+		created, err := tx.Exec(ctx, insertSQL, insertArgs(bar, retrieved, batchID)...)
 		if err != nil {
 			return Result{}, fmt.Errorf("krcandles: insert: %w", err)
 		}

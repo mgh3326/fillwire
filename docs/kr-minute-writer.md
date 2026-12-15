@@ -79,14 +79,14 @@ market-tap -enabled -kr-writer write \
   (Python `collect` 의 계획과 같음). `nxt_eligible` 은 응답에 키가 있으면 그것을, 없으면 DSN 으로
   `public.kr_symbol_universe` 를 조회합니다(hk 7488 역할에 SELECT 권한, ESC 답변 Q1 A). 둘 다 없으면 NTX 를
   읽지 않고 `nxt_source: unavailable` 로 보고합니다.
-- 응답의 `backfill` 과 목록에 장중 새로 들어온 종목은 KIS 시간 커서로 세션 시작까지 한 poll 안에서 최대 26페이지를 동기적으로 채웁니다. poll 사이에는 해당 세션의 대기·완료 종목과 venue 를 기록합니다. floor 도달과 전체 frame 의 내구 쓰기 확인으로 끝나지 못하면 부분 결과를 버리고 종목을 대기 목록 뒤로 보내 다음 차례 첫 페이지부터 다시 걷습니다. 회수한 봉은 `batch_id` 에 `-backfill` 을 붙여 나중의 live 수신이 receipt 근거를 교체할 수 있게 합니다.
+- 응답의 `backfill`(장중 신규 종목의 이전 페이지) 은 아직 읽지 않고 `backfill_skipped` 로 셉니다.
 - `-kr-discovery`(기본 off)를 켜면 KIS 등락률 순위로 찾은 ±3% 종목을 대상 뒤에 붙입니다
   (`targets.discovered`). [kr-discovery.md](kr-discovery.md)
 - KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-db-writer`(US 기록기)·`-targets-url`(US 대상)·`-us-day-market`
   을 함께 주면 기동을 거부합니다. 한 프로세스는 한 시장만 씁니다.
 - `-targets` 파일의 NTX 대상도 폴마다 `nxt_eligible` 을 DSN 으로 확인해, 해당하지 않으면 NX 를 읽지 않습니다.
   파일에 NTX 대상이 있는데 `-kr-writer-dsn-env` 가 없으면 기동을 거부합니다.
-- 각 live 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음). 여러 페이지에 걸친 promotion backfill 은 봉이 실린 각 페이지의 수신 시각을 씁니다.
+- 각 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음).
 - 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
   `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
 - 대상 GET 이 실패하면 그 폴을 건너뜁니다(`-once` 면 exit 1). 쓰기 실패는 해당 종목×venue 의 오류로만

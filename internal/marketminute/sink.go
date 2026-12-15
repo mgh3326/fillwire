@@ -25,9 +25,6 @@ func NewJSONLSink(w io.Writer) *JSONLSink {
 
 // Write implements Sink.
 func (s *JSONLSink) Write(_ context.Context, bar Bar) error {
-	if bar.ReceiptReplacement || bar.DeliveryRetry {
-		return nil
-	}
 	data, err := MarshalRow(bar)
 	if err != nil {
 		return err
@@ -74,9 +71,6 @@ func NewRedisSink(client redis.UniversalClient, maxLen int64) (*RedisSink, error
 
 // Write implements Sink.
 func (s *RedisSink) Write(ctx context.Context, bar Bar) error {
-	if bar.ReceiptReplacement || bar.DeliveryRetry {
-		return nil
-	}
 	values := []any{"time_utc", bar.TimeUTC.UTC().Format("2006-01-02T15:04:05Z")}
 	values = append(values,
 		"session_date", bar.SessionDate.Format("2006-01-02"),
