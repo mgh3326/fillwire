@@ -2,6 +2,7 @@ package usminute
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -115,12 +116,13 @@ type SymbolGaps struct {
 
 // CompareReport is the compare tool's answer.
 type CompareReport struct {
-	From        string         `json:"from"`
-	To          string         `json:"to"`
-	Symbols     int            `json:"symbols"`
-	Venues      []VenueCompare `json:"venues"`
-	CrossSource CrossSource    `json:"cross_source_day_market"`
-	Gaps        []SymbolGaps   `json:"internal_gaps,omitempty"`
+	From          string         `json:"from"`
+	To            string         `json:"to"`
+	Symbols       int            `json:"symbols"`
+	Venues        []VenueCompare `json:"venues"`
+	CrossSource   CrossSource    `json:"cross_source_day_market"`
+	Gaps          []SymbolGaps   `json:"internal_gaps,omitempty"`
+	TruncatedTail int            `json:"truncated_tail,omitempty"`
 	// OK is true when every matched key is equal (gaps are reported, not
 	// judged: the two writers poll on their own schedules).
 	OK bool `json:"ok"`
@@ -480,6 +482,30 @@ func ReadRows(reader io.Reader) ([]Row, error) {
 		rows = append(rows, row)
 	}
 	return rows, scanner.Err()
+}
+
+// ReadCompareRows reads complete lines in a snapshot of a comparison input.
+// A single final unterminated line is excluded before decoding the JSONL.
+func ReadCompareRows(reader io.ReaderAt, size int64) (rows []Row, truncatedTail int, err error) {
+	var block [4096]byte
+	end := size
+	for end > 0 {
+		start := max(0, end-int64(len(block)))
+		data := block[:end-start]
+		if _, err := reader.ReadAt(data, start); err != nil {
+			return nil, 0, err
+		}
+		if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
+			end = start + int64(i) + 1
+			break
+		}
+		end = start
+	}
+	if end != size {
+		truncatedTail = 1
+	}
+	rows, err = ReadRows(io.NewSectionReader(reader, 0, end))
+	return rows, truncatedTail, err
 }
 
 // selectSQL reads stored rows of some symbols in a time window. NUMERIC

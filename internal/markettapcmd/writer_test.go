@@ -181,6 +181,52 @@ func TestCompareCommand(t *testing.T) {
 	}
 }
 
+func TestUSCompareReadsCompleteRowsFromPartialShadow(t *testing.T) {
+	var complete bytes.Buffer
+	start := time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC)
+	encoder := json.NewEncoder(&complete)
+	for i := range 10000 {
+		at := start.Add(time.Duration(i) * time.Minute)
+		if err := encoder.Encode(usminute.Row{
+			TimeUTC: at, RetrievedAt: at.Add(time.Minute), SessionDate: at.Format(time.DateOnly),
+			Symbol: "AAPL", Venue: "NASD", Source: "KIS", SessionSegment: "US_REGULAR",
+			Open: "100", High: "101", Low: "99", Close: "100", Volume: "1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	shadow := filepath.Join(dir, "shadow.jsonl.20261127.partial")
+	python := filepath.Join(dir, "reference.jsonl")
+	writeFile(t, python, complete.String())
+	args := []string{"compare", "-shadow", shadow, "-python", python}
+	t.Run("unterminated tail", func(t *testing.T) {
+		writeFile(t, shadow, complete.String()+`{"time_utc":`)
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit = %d, stderr = %s", code, &stderr)
+		}
+		var report struct {
+			usminute.CompareReport
+			TruncatedTail int `json:"truncated_tail"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.TruncatedTail != 1 || len(report.Venues) != 1 || report.Venues[0].Fillwire != 10000 || report.Venues[0].Matched != 10000 {
+			t.Fatalf("unexpected compare report: %+v", report)
+		}
+	})
+	t.Run("malformed interior line", func(t *testing.T) {
+		first, rest, _ := strings.Cut(complete.String(), "\n")
+		writeFile(t, shadow, first+"\n{\"time_utc\":\n"+rest)
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "line 2") {
+			t.Fatalf("exit = %d, stderr = %s, want read error at line 2", code, &stderr)
+		}
+	})
+}
+
 func TestOneShotFailsWithUnwrittenRowsOrAFailedRefresh(t *testing.T) {
 	if onceFailure(false, 0) != "" {
 		t.Fatal("a clean run failed")

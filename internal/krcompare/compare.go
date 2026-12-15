@@ -149,9 +149,10 @@ type Session struct {
 
 // Report is the whole comparison.
 type Report struct {
-	Verdict  string    `json:"verdict"`
-	Reasons  []string  `json:"reasons,omitempty"`
-	Sessions []Session `json:"sessions"`
+	Verdict       string    `json:"verdict"`
+	Reasons       []string  `json:"reasons,omitempty"`
+	Sessions      []Session `json:"sessions"`
+	TruncatedTail int       `json:"truncated_tail,omitempty"`
 	// Latency over every row of each side, and over matched minutes only
 	// (fillwire minus python, positive when fillwire was later).
 	FillwireLatency Latency `json:"fillwire_latency"`

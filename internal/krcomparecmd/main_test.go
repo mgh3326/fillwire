@@ -3,10 +3,12 @@ package krcomparecmd
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/krcompare"
 )
@@ -50,6 +52,59 @@ func TestJSONLSides(t *testing.T) {
 			t.Fatalf("report is not JSON: %v", err)
 		}
 	}
+}
+
+func TestKRCompareReadsCompleteRowsFromPartialShadow(t *testing.T) {
+	var complete bytes.Buffer
+	start := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	encoder := json.NewEncoder(&complete)
+	for i := range 10000 {
+		at := start.Add(time.Duration(i%100) * time.Minute)
+		if err := encoder.Encode(krcompare.Row{
+			TimeUTC: at, RetrievedAt: at.Add(time.Minute), SessionDateKST: "2026-11-27",
+			Symbol: fmt.Sprintf("%06d", i/100), Venue: "KRX", Source: "KIS", SessionSegment: "KRX_REGULAR",
+			Open: "100", High: "101", Low: "99", Close: "100", Volume: "1", BatchID: "fillwire-minutes-kr-test",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	shadow := filepath.Join(dir, "shadow.jsonl.20261127.partial")
+	reference := filepath.Join(dir, "reference.jsonl")
+	if err := os.WriteFile(reference, complete.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-from", "2026-11-27", "-fillwire-jsonl", shadow, "-python-jsonl", reference,
+		"-python-batch-prefix", "fillwire-minutes-kr-"}
+	t.Run("unterminated tail", func(t *testing.T) {
+		if err := os.WriteFile(shadow, []byte(complete.String()+`{"time_utc":`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != ExitReported {
+			t.Fatalf("exit = %d, stderr = %s", code, &stderr)
+		}
+		var report struct {
+			krcompare.Report
+			TruncatedTail int `json:"truncated_tail"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.TruncatedTail != 1 || report.Matched != 10000 || report.FillwireLatency.Count != 10000 {
+			t.Fatalf("truncated_tail = %d, matched = %d, fillwire = %d", report.TruncatedTail, report.Matched, report.FillwireLatency.Count)
+		}
+	})
+	t.Run("malformed interior line", func(t *testing.T) {
+		first, rest, _ := strings.Cut(complete.String(), "\n")
+		if err := os.WriteFile(shadow, []byte(first+"\n{\"time_utc\":\n"+rest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != ExitReadFailed || !strings.Contains(stderr.String(), "line 2") {
+			t.Fatalf("exit = %d, stderr = %s, want read error at line 2", code, &stderr)
+		}
+	})
 }
 
 func TestUsage(t *testing.T) {
