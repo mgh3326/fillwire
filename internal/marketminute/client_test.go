@@ -67,6 +67,9 @@ func TestOverseasFetchUsesThePinnedTransaction(t *testing.T) {
 		seen.URL.Query().Get("EXCD") != "NYS" || seen.URL.Query().Get("SYMB") != "BRK/B" {
 		t.Fatalf("request = %s tr=%s query=%s", seen.URL.Path, seen.Header.Get("tr_id"), seen.URL.RawQuery)
 	}
+	if seen.URL.Query().Get("NEXT") != "" || seen.URL.Query().Get("KEYB") != "" {
+		t.Fatalf("the newest overseas page must not be a keyb continuation: %s", seen.URL.RawQuery)
+	}
 	if len(result.Rows) != 1 || result.Rows[0].DateTime != "2026-12-15 09:30" {
 		t.Fatalf("rows = %+v", result.Rows)
 	}
