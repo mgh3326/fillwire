@@ -235,3 +235,162 @@ func kisRetainsDate(day string, now time.Time) bool {
 	earliest := time.Date(local.Year()-1, local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
 	return day >= earliest.Format(DateLayout)
 }
+
+type kisOverseasPages interface {
+	FetchOverseasPage(context.Context, marketminute.Target, string, func(context.Context) error) marketminute.FetchResult
+}
+
+const overseasPageLimit = 30
+
+// ReadKISOverseasWindow reads the closed US slots of one source-pool item
+// through the overseas minute keyb cursor (HHDFS76950200). The walk starts at
+// the item's end cursor (YYYYMMDDHHMMSS in the venue's local clock, capped at
+// the last closed minute) and pages backwards with the oldest row minus one
+// minute until a page reaches item.From. A day whose pages never reach
+// item.From (KIS no longer serves it, or the page limit) stays incomplete, so
+// its missing minutes stay not_collected.
+func ReadKISOverseasWindow(ctx context.Context, client kisOverseasPages, cal *marketminute.Calendar, item sourcepool.Item, now func() time.Time, admit func(context.Context) error) sourcepool.Result {
+	observed := now()
+	local := marketminute.Eastern
+	if item.Pool == sourcepool.PoolUSDay {
+		local = kst.Zone
+	}
+	latestClosed := observed.Add(-70 * time.Second).Truncate(time.Minute)
+	cursor := item.To.Add(-time.Minute)
+	if cursor.After(latestClosed) {
+		cursor = latestClosed
+	}
+	if cursor.Before(item.From) {
+		return sourcepool.Result{Local: true}
+	}
+	target := marketminute.Target{Market: "us", Symbol: item.Symbol, Venue: item.Venue}
+	frames := make(map[time.Time]marketminute.FrameRow)
+	receipts := make(map[time.Time]time.Time)
+	var walkErr error
+	rateLimited := false
+	covered := false
+	for range overseasPageLimit {
+		keyb := cursor.In(local).Format("20060102150405")
+		var admitted bool
+		var refusal error
+		response := client.FetchOverseasPage(ctx, target, keyb, func(ctx context.Context) error {
+			refusal = sourcepool.AcquireRequest(ctx)
+			if refusal == nil && admit != nil {
+				refusal = admit(ctx)
+			}
+			admitted = refusal == nil
+			return refusal
+		})
+		var receivedAt time.Time
+		if response.Err == nil {
+			receivedAt = now().UTC()
+		}
+		if refusal != nil {
+			walkErr = refusal
+			rateLimited = errors.Is(refusal, sourcepool.ErrBudgetWait)
+			break
+		}
+		class := marketminute.ErrorClass(response.Err)
+		if admitted {
+			sourcepool.ObserveRequest(ctx, sourcepool.Result{Err: response.Err, StatusCode: response.StatusCode,
+				RetryAfter: response.RetryAfter, RateLimited: response.RateLimited,
+				Local: class == "token_unavailable" || class == "credential_host" || ctx.Err() != nil})
+		}
+		if response.Err != nil {
+			walkErr = errors.New(class)
+			rateLimited = response.RateLimited
+			if ctx.Err() != nil {
+				walkErr = ctx.Err()
+			}
+			break
+		}
+		if len(response.Rows) == 0 {
+			walkErr = errIncomplete
+			break
+		}
+		var oldest time.Time
+		bad := false
+		for _, row := range response.Rows {
+			at, err := parseOverseasLabel(row.DateTime, local)
+			if err != nil {
+				walkErr = sourcepool.ErrMalformed
+				bad = true
+				break
+			}
+			if oldest.IsZero() || at.Before(oldest) {
+				oldest = at
+			}
+			if at.After(cursor) {
+				if previous, ok := frames[at]; ok && reflect.DeepEqual(previous, row) {
+					continue
+				}
+				walkErr = sourcepool.ErrMalformed
+				bad = true
+				break
+			}
+			if at.Before(item.From) {
+				continue
+			}
+			if previous, ok := frames[at]; ok && !reflect.DeepEqual(previous, row) {
+				walkErr = sourcepool.ErrMalformed
+				bad = true
+				break
+			}
+			frames[at] = row
+			if _, seen := receipts[at]; !seen {
+				receipts[at] = receivedAt
+			}
+		}
+		if bad {
+			break
+		}
+		if oldest.IsZero() {
+			walkErr = sourcepool.ErrMalformed
+			break
+		}
+		if !oldest.After(item.From) {
+			covered = true
+			break
+		}
+		next := oldest.Add(-time.Minute)
+		if !next.Before(cursor) {
+			walkErr = errIncomplete
+			break
+		}
+		cursor = next
+	}
+	if walkErr == nil && !covered {
+		walkErr = errIncomplete
+	}
+	rows := make([]marketminute.FrameRow, 0, len(frames))
+	for _, row := range frames {
+		rows = append(rows, row)
+	}
+	frame := marketminute.BarsFromFrame(rows, "us", item.Symbol, item.Venue, observed, cal)
+	if walkErr == nil && (frame.SkippedInvalid > 0 || frame.SkippedForming > 0) {
+		walkErr = errIncomplete
+	}
+	var bars []marketminute.Bar
+	for _, bar := range frame.Bars {
+		if !bar.TimeUTC.Before(item.From) && bar.TimeUTC.Before(item.To) {
+			bar.ReceivedAt = receipts[bar.TimeUTC]
+			bars = append(bars, bar)
+		}
+	}
+	if walkErr != nil {
+		if errors.Is(walkErr, errIncomplete) {
+			return sourcepool.Result{Bars: bars, Partial: len(bars) > 0, Incomplete: true, RateLimited: rateLimited, Local: true}
+		}
+		return sourcepool.Result{Bars: bars, Partial: len(bars) > 0, Err: walkErr, RateLimited: rateLimited, Local: true}
+	}
+	return sourcepool.Result{Bars: bars}
+}
+
+func parseOverseasLabel(raw string, local *time.Location) (time.Time, error) {
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02 15:04:05"} {
+		if at, err := time.ParseInLocation(layout, raw, local); err == nil {
+			return at.UTC().Truncate(time.Minute), nil
+		}
+	}
+	return time.Time{}, sourcepool.ErrMalformed
+}
