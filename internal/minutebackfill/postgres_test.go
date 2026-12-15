@@ -215,11 +215,12 @@ func TestPiPostgresReadsMarketSpecificCoverage(t *testing.T) {
 	for _, tc := range []struct {
 		job       Job
 		fragments []string
+		forbidden []string
 		args      int
 	}{
-		{Job{Scope{"kr", "NXT"}, "005930", "2026-11-30"}, []string{"public.kr_candles_1m", "venue=$4"}, 4},
-		{Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}, []string{"public.us_candles_1m", "symbol=$1", "exchange='TOSS_INTEGRATED'", "is_closed IS TRUE"}, 3},
-		{Job{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}, []string{"public.crypto_candles_1m", "public.crypto_instruments", "venue_symbol=$1", "is_closed IS TRUE"}, 3},
+		{Job{Scope{"kr", "NXT"}, "005930", "2026-11-30"}, []string{"public.kr_candles_1m", "venue=$4"}, nil, 4},
+		{Job{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"}, []string{"public.us_candles_1m", "symbol=$1", "exchange='TOSS_INTEGRATED'"}, []string{"is_closed"}, 3},
+		{Job{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}, []string{"public.crypto_candles_1m", "public.crypto_instruments", "venue_symbol=$1", "is_closed IS TRUE"}, nil, 3},
 	} {
 		t.Run(tc.job.Market, func(t *testing.T) {
 			want := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -231,6 +232,11 @@ func TestPiPostgresReadsMarketSpecificCoverage(t *testing.T) {
 			for _, fragment := range tc.fragments {
 				if !strings.Contains(db.query, fragment) {
 					t.Errorf("query lacks %q: %s", fragment, db.query)
+				}
+			}
+			for _, fragment := range tc.forbidden {
+				if strings.Contains(db.query, fragment) {
+					t.Errorf("query uses unavailable column %q: %s", fragment, db.query)
 				}
 			}
 			for _, query := range db.calls {
@@ -347,10 +353,7 @@ func TestPiDoesNotMergeOtherUSVenuesIntoCombinedCoverage(t *testing.T) {
 }
 
 func TestPiDoesNotCountFormingLastMinuteAsComplete(t *testing.T) {
-	for _, job := range []Job{
-		{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"},
-		{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"},
-	} {
+	for _, job := range []Job{{Scope{"crypto", "UPBIT"}, "KRW-BTC", "2026-11-30"}} {
 		t.Run(job.Market, func(t *testing.T) {
 			want, err := expectedSessionMinutes(testCalendar(t), job)
 			if err != nil || len(want) == 0 {

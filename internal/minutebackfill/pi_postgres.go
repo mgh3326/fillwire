@@ -83,7 +83,7 @@ func (p *PiPostgres) Times(ctx context.Context, job Job) ([]time.Time, error) {
 		end = time.Date(from.Year(), from.Month(), from.Day(), 20, 0, 0, 0, from.Location())
 		args[1], args[2] = start, end
 		query = `SELECT time FROM public.us_candles_1m
-			WHERE symbol=$1 AND exchange='TOSS_INTEGRATED' AND is_closed IS TRUE
+			WHERE symbol=$1 AND exchange='TOSS_INTEGRATED'
 			AND time >= $2 AND time < $3`
 	case "crypto":
 		query = `SELECT c.time FROM public.crypto_candles_1m AS c
