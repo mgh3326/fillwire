@@ -612,3 +612,32 @@ func TestAFailedBackfillPageKeepsTheLiveRowsAndResumes(t *testing.T) {
 		t.Fatalf("resumed coverage count=%d len=%d earliest=%s", count, len(sink.bars), earliest)
 	}
 }
+
+type noMoreUSReader struct{ *promotionPageReader }
+
+func (r *noMoreUSReader) FetchOverseasPage(ctx context.Context, target Target, keyb string, admit func(context.Context) error) FetchResult {
+	result := r.promotionPageReader.FetchOverseasPage(ctx, target, keyb, admit)
+	result.HasMore = false
+	return result
+}
+
+func TestUSBackfillStopsWhenTheEndpointHasNoMoreHistory(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &noMoreUSReader{promotionPageReader: &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}}
+	sink := &recordSink{}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 8)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackfillPages != 1 || report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 || len(reader.usKeybs) != 1 {
+		t.Fatalf("no-more-history did not finish after one page: report=%+v keybs=%v", report, reader.usKeybs)
+	}
+	if count, earliest := uniqueMinuteCount(sink.bars); count != 15 || earliest != time.Date(2026, 12, 15, 4, 25, 0, 0, Eastern).UTC() {
+		t.Fatalf("partial no-more coverage count=%d earliest=%s, want 04:25-04:39 ET", count, earliest)
+	}
+}

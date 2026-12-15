@@ -351,3 +351,21 @@ func TestBarsCarryTheirReceipt(t *testing.T) {
 		t.Fatalf("bars = %+v", sink.bars)
 	}
 }
+
+func TestPruneEmittedDropsOnlyOldMinutes(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	oldBar := Bar{TimeUTC: clock.Now().Add(-49 * time.Hour), Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+	newBar := oldBar
+	newBar.TimeUTC = clock.Now()
+	poller.markEmitted(target, []Bar{oldBar, newBar})
+	poller.pruneEmitted()
+	minutes := poller.emitted[targetKey(target)]
+	if len(minutes) != 1 {
+		t.Fatalf("emitted minutes after prune = %+v, want only the current minute", minutes)
+	}
+	if _, ok := minutes[newBar.TimeUTC]; !ok {
+		t.Fatalf("current minute was pruned: %+v", minutes)
+	}
+}

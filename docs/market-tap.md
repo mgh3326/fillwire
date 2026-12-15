@@ -46,6 +46,9 @@ market-tap \
 | `-kr-discovery` 외 | off | KR 기록기 전용. 1분마다 KIS 등락률 순위(`FHPST01700000`, KRX·NXT)를 읽어 ±3% 를 넘은 종목을 기록기 대상 뒤에 붙이고, 승격·강등 기록을 `-kr-discovery-dir` 에 시작마다 새 JSONL 로 씀. [kr-discovery.md](kr-discovery.md) |
 | `-kr-writer` 외 | `off` | KR 분봉 DB 기록기. `-kr-writer` 를 켜면 `-out`/`-redis` 없이도 실행되고 `-kr-targets-url` 을 쓸 수 있음. `-db-writer`·`-targets-url`·`-us-day-market` 과 함께 쓰지 않음. [kr-minute-writer.md](kr-minute-writer.md) |
 
+`-out`, `-db-shadow-out`, `-kr-writer-out` 의 active 경로는 UTC 날짜가 바뀌거나 128 MiB 를 넘기 직전에
+회전합니다. 닫힌 부분은 `<경로>.<UTC YYYYMMDD>[.<n>]` 이름이고 한 줄은 파일 사이에 나뉘지 않습니다.
+
 종료 코드: `0` 정상, `1` 실행 실패, `2` 명령줄 오류, `78` 설정 거부. KIS 자격증명
 환경변수가 비어 있으면 기동을 거부합니다.
 

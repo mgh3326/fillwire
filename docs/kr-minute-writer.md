@@ -72,6 +72,9 @@ market-tap -enabled -kr-writer write \
 | `-kr-targets-url` | — | AT `GET …/research-minutes/targets`. 폴마다 `?market=kr` 로 다시 읽음. `-targets` 와 택일 |
 | `-kr-targets-token-env` / `-kr-targets-token-header` | — / `X-Research-Minutes-Ingest-Token` | 대상 토큰 |
 
+`-kr-writer-out` 은 market-tap 의 다른 shadow 경로와 같이 UTC 날짜 경계와 128 MiB 크기 상한에서 회전하며,
+닫힌 부분은 `<경로>.<UTC YYYYMMDD>[.<n>]` 입니다.
+
 - 대상은 AT 응답의 `targeted_symbols` 순서대로 종목마다 KRX, 그리고 `nxt_eligible` 이면 NTX 를 읽습니다
   (Python `collect` 의 계획과 같음). `nxt_eligible` 은 응답에 키가 있으면 그것을, 없으면 DSN 으로
   `public.kr_symbol_universe` 를 조회합니다(hk 7488 역할에 SELECT 권한, ESC 답변 Q1 A). 둘 다 없으면 NTX 를
