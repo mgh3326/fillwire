@@ -204,15 +204,15 @@ type Poller struct {
 	// seenTargets and targetsBaseline tell a mid-session addition from the
 	// process's initial target list. A target that leaves and returns is not an
 	// addition again.
-	seenTargets     map[string]bool
-	targetsBaseline bool
-	backfills       map[string]*targetBackfill
+	seenTargets        map[string]bool
+	targetsBaseline    bool
+	backfills          map[string]*targetBackfill
+	completedBackfills map[string]targetBackfill
 	// backfillOrder is the waiting list order. A failed walk moves to its end;
-	// success or session expiry removes the entry. liveBackfillSeeds is per-poll
-	// working state only: the live pass's oldest bars seed this poll's synchronous
-	// walks and are reset before the next poll.
+	// success, plan removal or session expiry removes the entry.
+	// liveBackfillSeeds is reset each poll.
 	backfillOrder     []string
-	liveBackfillSeeds map[string]time.Time
+	liveBackfillSeeds map[string]backfillSeed
 	// dayTargets are derived from the listed US targets; empty when the
 	// day-market source is off.
 	dayTargets []Target
@@ -344,13 +344,14 @@ func NewPoller(config Config) (*Poller, error) {
 		seen[targetKey(target)] = true
 	}
 	return &Poller{
-		config:          config,
-		endpoint:        endpoints,
-		emitted:         make(map[string]map[time.Time]emittedMinuteState),
-		seenTargets:     seen,
-		targetsBaseline: len(config.Targets) > 0,
-		backfills:       make(map[string]*targetBackfill),
-		dayTargets:      dayTargets,
+		config:             config,
+		endpoint:           endpoints,
+		emitted:            make(map[string]map[time.Time]emittedMinuteState),
+		seenTargets:        seen,
+		targetsBaseline:    len(config.Targets) > 0,
+		backfills:          make(map[string]*targetBackfill),
+		completedBackfills: make(map[string]targetBackfill),
+		dayTargets:         dayTargets,
 	}, nil
 }
 
@@ -457,7 +458,7 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 		}
 	}()
 	p.pruneEmitted()
-	p.liveBackfillSeeds = make(map[string]time.Time)
+	p.liveBackfillSeeds = make(map[string]backfillSeed)
 	defer func() { p.liveBackfillSeeds = nil }()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
 	if len(p.config.Targets) != 0 {
@@ -524,7 +525,7 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
-		p.seedBackfillFromLive(target, result.bars)
+		p.seedBackfillFromLive(target, result.bars, result.readErr != nil)
 		if result.readErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -550,18 +551,19 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 // is deliberate for KR because its cumulative-value chain needs the adjacent
 // minute instead of a guessed edge value. This seed is reset every poll and is
 // not recovery state.
-func (p *Poller) seedBackfillFromLive(target Target, bars []Bar) {
+func (p *Poller) seedBackfillFromLive(target Target, bars []Bar, readFailed bool) {
 	key := targetKey(target)
-	if p.backfills[key] == nil || len(bars) == 0 {
+	pending := p.backfills[key]
+	if pending == nil {
 		return
 	}
-	oldest := bars[0].TimeUTC
-	for _, bar := range bars[1:] {
-		if bar.TimeUTC.Before(oldest) {
-			oldest = bar.TimeUTC
-		}
+	// BarsFromFrame returns bars in ascending time order.
+	for len(bars) > 0 && bars[0].TimeUTC.Before(pending.floor) {
+		bars = bars[1:]
 	}
-	p.liveBackfillSeeds[key] = oldest
+	if len(bars) != 0 {
+		p.liveBackfillSeeds[key] = backfillSeed{bars: bars, readFailed: readFailed}
+	}
 }
 
 // unemittedBars drops minutes whose exact value fingerprint was already

@@ -2,6 +2,7 @@ package marketminute
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -17,13 +18,16 @@ type BackfillPageReader interface {
 	FetchOverseasPage(context.Context, Target, string, func(context.Context) error) FetchResult
 }
 
-// targetBackfill is the only recovery state that survives a poll: membership
-// in the waiting list and the session floor/date that entry belongs to. The
-// cursor, frame, rows and output handoff state are rebuilt inside one walk and
-// discarded when that walk ends.
+// targetBackfill identifies a waiting or completed recovery in one session.
+// Page cursors, rows and delivery state belong to a single poll.
 type targetBackfill struct {
 	target Target
 	floor  time.Time
+}
+
+type backfillSeed struct {
+	bars       []Bar
+	readFailed bool
 }
 
 // backfillWalk is the per-walk working set. It never survives to the next
@@ -38,7 +42,6 @@ type backfillWalk struct {
 
 type backfillDelivery struct {
 	key        string
-	target     Target
 	bars       []Bar
 	readFailed bool
 }
@@ -46,6 +49,7 @@ type backfillDelivery struct {
 const (
 	maxKRBackfillWalksPerPoll = 1
 	maxUSBackfillWalksPerPoll = 2
+	backfillAdmissionBudget   = 30 * time.Second
 )
 
 // noteTargetUpdate records the targets of a successful refresh. The first
@@ -79,7 +83,7 @@ func (p *Poller) startBackfill(target Target, addedAt time.Time) {
 		return
 	}
 	floor, ok := p.backfillFloor(target, addedAt)
-	if !ok {
+	if !ok || p.completedBackfills[key].floor.Equal(floor) {
 		return
 	}
 	p.backfills[key] = &targetBackfill{target: target, floor: floor}
@@ -110,9 +114,7 @@ func (p *Poller) rotateBackfill(key string) {
 	}
 }
 
-// expireBackfills discards entries whose session date is no longer today's
-// session in that market. Retrospective recovery of a past session is outside
-// market-tap's contract.
+// expireBackfills keeps waiting and completed entries for the current session.
 func (p *Poller) expireBackfills(now time.Time) {
 	for _, key := range append([]string(nil), p.backfillOrder...) {
 		state := p.backfills[key]
@@ -122,6 +124,11 @@ func (p *Poller) expireBackfills(now time.Time) {
 		}
 		if backfillSessionExpired(state.target, state.floor, now) {
 			p.removeBackfill(key)
+		}
+	}
+	for key, state := range p.completedBackfills {
+		if backfillSessionExpired(state.target, state.floor, now) {
+			delete(p.completedBackfills, key)
 		}
 	}
 }
@@ -181,11 +188,16 @@ func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDe
 	if len(p.backfillOrder) == 0 {
 		return nil, nil
 	}
+	active := make(map[string]bool, len(p.config.Targets))
+	for _, target := range p.config.Targets {
+		active[targetKey(target)] = true
+	}
 	krLeft, usLeft := maxKRBackfillWalksPerPoll, maxUSBackfillWalksPerPoll
 	selected := make([]string, 0, krLeft+usLeft)
-	for _, key := range p.backfillOrder {
+	for _, key := range append([]string(nil), p.backfillOrder...) {
 		state := p.backfills[key]
-		if state == nil {
+		if state == nil || !active[key] {
+			p.removeBackfill(key)
 			continue
 		}
 		switch state.target.Market {
@@ -204,13 +216,14 @@ func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDe
 		}
 		selected = append(selected, key)
 	}
+	deadline := time.Now().Add(backfillAdmissionBudget)
+	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
+		deadline = parent
+	}
 	waiting := make([]backfillDelivery, 0, len(selected))
 	for _, key := range selected {
 		state := p.backfills[key]
-		if state == nil {
-			continue
-		}
-		delivery, terminal, err := p.walkBackfill(ctx, reader, state, report)
+		delivery, terminal, err := p.walkBackfill(ctx, reader, state, deadline, report)
 		if err != nil {
 			return nil, err
 		}
@@ -244,18 +257,25 @@ func backfillSessionExpired(target Target, floor, now time.Time) bool {
 // endpoint says there is no more history, a page fails, or the page cap is
 // reached. Only the terminal case stages output; partial frames are discarded
 // with the walk.
-func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, pending *targetBackfill, report *Report) (backfillDelivery, bool, error) {
+func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, pending *targetBackfill, deadline time.Time, report *Report) (backfillDelivery, bool, error) {
 	target := pending.target
+	key := targetKey(target)
 	now := p.config.Clock()
 	cursor := now.Add(-closeGrace).Truncate(time.Minute)
-	if seed, ok := p.liveBackfillSeeds[targetKey(target)]; ok {
+	if seed, ok := p.liveBackfillSeeds[key]; ok {
+		oldest := seed.bars[0].TimeUTC
+		if oldest.Equal(pending.floor) {
+			// The live pass already offered these rows. Check their delivery
+			// after the usual pass-level flush without sending a page request.
+			return backfillDelivery{key: key, bars: seed.bars, readFailed: seed.readFailed}, true, nil
+		}
 		if target.Market == "us" {
 			// Overseas KEYB continues before the oldest bar already read.
-			cursor = seed.Add(-time.Minute)
+			cursor = oldest.Add(-time.Minute)
 		} else {
 			// The KR time cursor is the oldest known minute itself (auto_trader's
 			// inclusive overlap, which also proves the cumulative-value chain).
-			cursor = seed
+			cursor = oldest
 		}
 	}
 	walk := &backfillWalk{
@@ -269,7 +289,7 @@ func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, pe
 		budget = p.config.USBackfillPageBudget
 	}
 	for page := 0; page < budget && !walk.cursor.Before(walk.floor); page++ {
-		complete, stop, err := p.readBackfillPage(ctx, reader, target, walk, report)
+		complete, stop, err := p.readBackfillPage(ctx, reader, target, walk, deadline, report)
 		if err != nil {
 			return backfillDelivery{}, false, err
 		}
@@ -284,14 +304,14 @@ func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, pe
 	return backfillDelivery{}, false, nil
 }
 
-func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader, target Target, walk *backfillWalk, report *Report) (complete, stop bool, err error) {
+func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader, target Target, walk *backfillWalk, deadline time.Time, report *Report) (complete, stop bool, err error) {
+	key := p.Key(target)
+	if !p.acquireBackfill(ctx, key, target, deadline, report) {
+		return false, true, nil
+	}
 	observedBefore := p.config.Clock()
 	if walk.observedBefore.IsZero() {
 		walk.observedBefore = observedBefore
-	}
-	key, ok := p.acquireBackfill(target, report)
-	if !ok {
-		return false, true, nil
 	}
 	var response FetchResult
 	if target.Market == "kr" {
@@ -349,22 +369,27 @@ func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader
 	return false, false, nil
 }
 
-func (p *Poller) acquireBackfill(target Target, report *Report) (ratebudget.Key, bool) {
-	endpoint, err := Endpoint(target.Venue)
-	if err != nil {
-		report.Errors = append(report.Errors, backfillError(target, ErrorClass(err)))
-		return ratebudget.Key{}, false
-	}
-	key := ratebudget.Key{Provider: p.config.Provider, AccountRef: p.config.AccountRef, Endpoint: endpoint}
-	if err := p.config.Limiter.Acquire(key); err != nil {
-		if code := ratebudget.CodeOf(err); code != "" {
-			report.Refusals[string(code)]++
-		} else {
-			report.Errors = append(report.Errors, backfillError(target, ErrorClass(err)))
+func (p *Poller) acquireBackfill(ctx context.Context, key ratebudget.Key, target Target, deadline time.Time, report *Report) bool {
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		err := p.config.Limiter.Acquire(key)
+		if err == nil {
+			return true
 		}
-		return key, false
+		var refusal *ratebudget.Refusal
+		if !errors.As(err, &refusal) {
+			report.Errors = append(report.Errors, backfillError(target, ErrorClass(err)))
+			return false
+		}
+		report.Refusals[string(refusal.Code)]++
+		wait := time.Second
+		if refusal.RetryAfter > 0 {
+			wait = max(refusal.RetryAfter, time.Millisecond)
+		}
+		if wait >= time.Until(deadline) || p.config.Sleep(ctx, wait) != nil {
+			return false
+		}
 	}
-	return key, true
+	return false
 }
 
 func backfillError(target Target, class string) TargetError {
@@ -456,7 +481,7 @@ func (p *Poller) buildBackfillBars(target Target, walk *backfillWalk, report *Re
 // only copies whose previous durable write is known not to have landed.
 func (p *Poller) offerBackfill(ctx context.Context, target Target, walk *backfillWalk, report *Report) (backfillDelivery, error) {
 	bars := p.buildBackfillBars(target, walk, report)
-	delivery := backfillDelivery{key: targetKey(target), target: target, bars: bars}
+	delivery := backfillDelivery{key: targetKey(target), bars: bars}
 	if p.config.Reads != nil && len(bars) != 0 {
 		observedBefore := walk.observedBefore
 		if observedBefore.IsZero() {
@@ -496,6 +521,7 @@ func (p *Poller) completeBackfills(waiting []backfillDelivery, report *Report, f
 			}
 		}
 		if delivered {
+			p.completedBackfills[item.key] = *p.backfills[item.key]
 			p.removeBackfill(item.key)
 			report.BackfillCompleted++
 		} else {
