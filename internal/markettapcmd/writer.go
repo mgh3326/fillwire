@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/usminute"
 )
@@ -202,7 +203,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		}
 		*item.target = parsed
 	}
-	fillwire, err := readRowsFile(*shadow)
+	fillwire, shadowTail, err := readRowsFile(*shadow)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 		return 1
@@ -219,8 +220,9 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var python []Row
+	var pythonTail int
 	if *pythonFile != "" {
-		python, err = readRowsFile(*pythonFile)
+		python, pythonTail, err = readRowsFile(*pythonFile)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 			return 1
@@ -251,6 +253,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		python = pythonRows
 	}
 	report := usminute.Compare(fillwire, python, usminute.CompareOptions{From: from, To: to, Examples: *examples})
+	report.TruncatedTail = shadowTail + pythonTail
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
@@ -265,13 +268,17 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 // Row is the writer's row, aliased for the compare helpers.
 type Row = usminute.Row
 
-func readRowsFile(path string) ([]Row, error) {
+func readRowsFile(path string) ([]Row, int, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("%s unreadable", path)
+		return nil, 0, fmt.Errorf("%s unreadable", path)
 	}
 	defer file.Close()
-	return usminute.ReadRows(file)
+	reader, err := jsonl.Snapshot(file)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s unreadable", path)
+	}
+	return usminute.ReadRowsWithTail(reader)
 }
 
 func rowSymbols(rows []Row) []string {
