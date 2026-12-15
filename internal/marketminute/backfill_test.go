@@ -173,9 +173,22 @@ func TestKRMidSessionTargetBackfillsToSessionOpenOnce(t *testing.T) {
 	if count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
 		t.Fatalf("bars count=%d len=%d earliest=%s, want forty unique minutes from 09:00 KST plus one corrected chain-edge row", count, len(sink.bars), earliest)
 	}
+	values := make(map[time.Time]string, len(sink.bars))
 	for _, bar := range sink.bars {
-		if bar.Value == nil && bar.TimeUTC.Before(time.Date(2026, 12, 15, 0, 10, 0, 0, time.UTC)) {
-			t.Fatalf("a complete KR backfill broke the value chain at %s", bar.TimeUTC)
+		if bar.Value != nil {
+			values[bar.TimeUTC] = *bar.Value
+		}
+	}
+	if len(values) != 40 {
+		t.Fatalf("a complete KR backfill left %d minute values, want 40", len(values))
+	}
+	for at := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC); at.Before(time.Date(2026, 12, 15, 0, 40, 0, 0, time.UTC)); at = at.Add(time.Minute) {
+		want := "10"
+		if at.Equal(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)) {
+			want = "5410" // the first minute uses the raw accumulated value
+		}
+		if values[at] != want {
+			t.Fatalf("KR value at %s = %q, want %q (cumulative rows must be differenced exactly once)", at, values[at], want)
 		}
 	}
 
