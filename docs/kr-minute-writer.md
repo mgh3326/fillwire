@@ -133,7 +133,7 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 
 비교 기간에 해당하는 회전 파일(`<경로>.<UTC YYYYMMDD>[.<n>]`)과 active 파일의 해당 부분을
 오래된 순서로 한 JSONL 파일에 이어 붙입니다. `-fillwire-jsonl` 은 지정한 파일 하나만 읽습니다.
-`.partial` 파일을 단독으로 비교할 때는 개행 없는 마지막 줄을 건너뛰며 `truncated_tail` 로 셉니다.
+`.partial` 파일을 단독으로 비교할 때는 개행으로 끝나지 않고 디코드에 실패한 마지막 줄만 건너뛰며 `truncated_tail` 로 셉니다.
 여러 파일을 합칠 때는 각 보관본에서 개행으로 끝난 행만 복사합니다.
 
 ```sh

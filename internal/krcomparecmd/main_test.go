@@ -107,6 +107,40 @@ func TestKRCompareReadsCompleteRowsFromPartialShadow(t *testing.T) {
 	})
 }
 
+func TestKRCompareChecksTheLastRowWithoutANewline(t *testing.T) {
+	data, err := os.ReadFile(fwFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	dir := t.TempDir()
+	shadow := filepath.Join(dir, "shadow.jsonl")
+	reference := filepath.Join(dir, "reference.jsonl")
+	if err := os.WriteFile(shadow, []byte(strings.Join(lines[:2], "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second := strings.Replace(lines[1], `"close":"100.5"`, `"close":"101"`, 1)
+	if second == lines[1] {
+		t.Fatal("fixture did not change the final close")
+	}
+	if err := os.WriteFile(reference, []byte(lines[0]+"\n"+second), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	args := []string{"-from", "2026-11-27", "-fillwire-jsonl", shadow, "-python-jsonl", reference,
+		"-python-batch-prefix", "fillwire-minutes-kr-"}
+	if code := Run(args, &stdout, &stderr); code != ExitReported {
+		t.Fatalf("exit = %d, stderr = %s", code, &stderr)
+	}
+	var report krcompare.Report
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Matched != 2 || report.OHLCVMismatch != 1 || report.TruncatedTail != 0 {
+		t.Fatalf("unexpected report: %s", &stdout)
+	}
+}
+
 func TestUsage(t *testing.T) {
 	t.Setenv("FILLWIRE_TEST_EMPTY_DSN", "")
 	for _, args := range [][]string{

@@ -23,7 +23,6 @@
 package krcomparecmd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -185,14 +184,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return nil, errors.New("kr-minute-compare: JSONL file unreadable")
 		}
-		if end := bytes.LastIndexByte(data, '\n') + 1; end != len(data) {
-			data = data[:end]
-			truncatedTail++
-		}
-		rows, err := krcompare.DecodeJSONL(data)
+		rows, tail, err := krcompare.DecodeCompareJSONL(data)
 		if err != nil {
 			return nil, err
 		}
+		truncatedTail += tail
 		return krcompare.FilterBatch(krcompare.Filter(rows, opts.from, opts.to, symbols, venues), prefix), nil
 	}
 	fillwire, err := load(opts.fillwireJSONL, opts.fillwireDB, opts.fwPrefix)

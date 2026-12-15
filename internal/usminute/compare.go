@@ -462,11 +462,13 @@ func internalGaps(writer string, rows map[Key]Row) []SymbolGaps {
 	return out
 }
 
+const maxJSONLRow = 1 << 20
+
 // ReadRows reads shadow JSONL lines. Blank lines are skipped; a malformed line
 // is an error naming its line number.
 func ReadRows(reader io.Reader) ([]Row, error) {
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 64*1024), maxJSONLRow)
 	var rows []Row
 	line := 0
 	for scanner.Scan() {
@@ -484,8 +486,8 @@ func ReadRows(reader io.Reader) ([]Row, error) {
 	return rows, scanner.Err()
 }
 
-// ReadCompareRows reads complete lines in a snapshot of a comparison input.
-// A single final unterminated line is excluded before decoding the JSONL.
+// ReadCompareRows reads a fixed-size snapshot. A final record without a
+// newline counts as truncated only if its JSON cannot be decoded.
 func ReadCompareRows(reader io.ReaderAt, size int64) (rows []Row, truncatedTail int, err error) {
 	var block [4096]byte
 	end := size
@@ -501,11 +503,25 @@ func ReadCompareRows(reader io.ReaderAt, size int64) (rows []Row, truncatedTail 
 		}
 		end = start
 	}
-	if end != size {
-		truncatedTail = 1
-	}
 	rows, err = ReadRows(io.NewSectionReader(reader, 0, end))
-	return rows, truncatedTail, err
+	if err != nil || end == size {
+		return rows, 0, err
+	}
+	if size-end >= maxJSONLRow {
+		return nil, 0, fmt.Errorf("usminute: final line exceeds the JSONL row size limit")
+	}
+	tail := make([]byte, size-end)
+	if _, err := reader.ReadAt(tail, end); err != nil {
+		return nil, 0, err
+	}
+	if tail = bytes.TrimSpace(tail); len(tail) == 0 {
+		return rows, 0, nil
+	}
+	var row Row
+	if err := json.Unmarshal(tail, &row); err != nil {
+		return rows, 1, nil
+	}
+	return append(rows, row), 0, nil
 }
 
 // selectSQL reads stored rows of some symbols in a time window. NUMERIC

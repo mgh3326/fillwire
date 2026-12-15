@@ -278,6 +278,10 @@ func readRowsFile(path string) ([]Row, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s unreadable", path)
 	}
+	if !info.Mode().IsRegular() {
+		rows, err := usminute.ReadRows(file)
+		return rows, 0, err
+	}
 	return usminute.ReadCompareRows(file, info.Size())
 }
 

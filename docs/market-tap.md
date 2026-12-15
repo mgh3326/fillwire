@@ -50,8 +50,8 @@ market-tap \
 회전합니다. 닫힌 부분은 `<경로>.<UTC YYYYMMDD>[.<n>]` 이름이고 한 줄은 파일 사이에 나뉘지 않습니다.
 시작할 때 미완성 줄로 끝나는 파일은 바이트와 수정 시각을 보존해
 `<경로>.<기존 수정 시각의 UTC YYYYMMDD>.partial[.<n>]` 로 옮기고 새 active 파일을 엽니다.
-US 및 KR 비교 도구의 JSONL 입력에 이 보관본을 직접 지정할 수 있습니다. 개행 없이 끝나는 마지막 줄만
-건너뛰고 `truncated_tail` 로 셉니다. 개행으로 끝나는 잘못된 줄은 읽기 오류입니다.
+US 및 KR 비교 도구의 JSONL 입력에 이 보관본을 직접 지정할 수 있습니다. 개행 없이 끝나고 디코드에
+실패한 마지막 줄만 건너뛰고 `truncated_tail` 로 셉니다. 개행으로 끝나는 잘못된 줄은 읽기 오류입니다.
 
 AT 대상 응답을 쓴 폴은 `target_snapshot` 에 `computed_at` 과 `age_seconds` 를 기록합니다.
 캐시 시각이 없으면 정렬된 심볼 목록의 `symbols_sha256` 과 `fetched_at` 을 기록합니다.
