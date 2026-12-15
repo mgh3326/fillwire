@@ -217,6 +217,10 @@ type Poller struct {
 
 const (
 	defaultWorkers = 4
+	// emittedRetention bounds the dedupe memory of a long-lived process. A KR
+	// or US session is far shorter than two days; older minute keys can never
+	// collide with the current session.
+	emittedRetention = 48 * time.Hour
 	// DefaultKRBackfillPageBudget mirrors auto_trader's one extra KR page per
 	// promoted target and run; DefaultUSBackfillPageBudget mirrors its overseas
 	// keyb walk budget. Both resume on the next poll when the session is longer.
@@ -392,6 +396,7 @@ type jobResult struct {
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	defer func() { err = errors.Join(err, p.flushSink()) }()
+	p.pruneEmitted()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
 	if len(p.config.Targets) == 0 {
 		return report, nil
@@ -487,7 +492,14 @@ func (p *Poller) seedBackfillFromLive(target Target, bars []Bar) {
 			oldest = bar.TimeUTC
 		}
 	}
-	state.cursor = oldest
+	if target.Market == "us" {
+		// Overseas KEYB continues before the oldest bar already read.
+		state.cursor = oldest.Add(-time.Minute)
+	} else {
+		// The KR time cursor is the oldest known minute itself (auto_trader's
+		// inclusive overlap, which also proves the cumulative-value chain).
+		state.cursor = oldest
+	}
 }
 
 // unemittedBars drops minutes whose exact value fingerprint was already
@@ -536,6 +548,31 @@ func (p *Poller) markEmitted(target Target, bars []Bar) {
 			emitted[bar.TimeUTC] = fingerprints
 		}
 		fingerprints[fingerprintBar(bar)] = true
+	}
+}
+
+func (p *Poller) pruneEmitted() {
+	var newest time.Time
+	for _, minutes := range p.emitted {
+		for minute := range minutes {
+			if minute.After(newest) {
+				newest = minute
+			}
+		}
+	}
+	if newest.IsZero() {
+		return
+	}
+	cutoff := newest.Add(-emittedRetention)
+	for key, minutes := range p.emitted {
+		for minute := range minutes {
+			if minute.Before(cutoff) {
+				delete(minutes, minute)
+			}
+		}
+		if len(minutes) == 0 {
+			delete(p.emitted, key)
+		}
 	}
 }
 

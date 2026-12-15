@@ -217,7 +217,16 @@ func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader
 	if target.Market == "us" && !response.HasMore {
 		return true, false, nil
 	}
-	next := oldest.Add(-time.Minute)
+	next := oldest
+	if target.Market == "us" {
+		// Overseas KEYB is the minute BEFORE the oldest bar already read.
+		next = oldest.Add(-time.Minute)
+	} else if !oldest.Before(state.cursor) {
+		// The KR cursor is the oldest known minute itself, as in auto_trader.
+		// When a page cannot move behind that overlap there is no earlier KR
+		// history to merge; auto_trader stops the walk the same way.
+		return true, false, nil
+	}
 	if !next.Before(state.cursor) {
 		report.Errors = append(report.Errors, backfillError(target, classMalformedResponse))
 		return false, true, nil

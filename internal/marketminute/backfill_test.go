@@ -155,8 +155,19 @@ func TestKRMidSessionTargetBackfillsToSessionOpenOnce(t *testing.T) {
 	if report.BackfillPages != 4 || report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 {
 		t.Fatalf("backfill report = %+v", report)
 	}
+	wantCursors := []time.Time{
+		time.Date(2026, 12, 15, 0, 35, 0, 0, time.UTC),
+		time.Date(2026, 12, 15, 0, 26, 0, 0, time.UTC),
+		time.Date(2026, 12, 15, 0, 17, 0, 0, time.UTC),
+		time.Date(2026, 12, 15, 0, 8, 0, 0, time.UTC),
+	}
 	if len(reader.krCursors) != 4 {
 		t.Fatalf("KR page cursors = %v", reader.krCursors)
+	}
+	for index, want := range wantCursors {
+		if !reader.krCursors[index].Equal(want) {
+			t.Fatalf("KR page cursors = %v, want the inclusive oldest-minute cursor sequence %v", reader.krCursors, wantCursors)
+		}
 	}
 	count, earliest := uniqueMinuteCount(sink.bars)
 	if count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
@@ -244,7 +255,7 @@ func TestUSMidSessionTargetBackfillsWithKeybToSessionOpen(t *testing.T) {
 	if report.BackfillPages != 4 || report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 {
 		t.Fatalf("backfill report = %+v", report)
 	}
-	if len(reader.usKeybs) != 4 || reader.usKeybs[0] != "20261215043500" {
+	if len(reader.usKeybs) != 4 || reader.usKeybs[0] != "20261215043400" {
 		t.Fatalf("US keyb cursors = %v", reader.usKeybs)
 	}
 	for index := 1; index < len(reader.usKeybs); index++ {

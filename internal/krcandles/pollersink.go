@@ -69,6 +69,11 @@ type writtenBarState struct {
 	backfill bool
 }
 
+// writtenRetention bounds dedupe memory in a long-lived process. Minute keys
+// of different sessions never share one UTC timestamp, and both KR sessions
+// are far shorter than two days.
+const writtenRetention = 48 * time.Hour
+
 // NewPollerSink wraps writer.
 func NewPollerSink(writer Writer) *PollerSink {
 	return &PollerSink{writer: writer, written: make(map[writtenMinuteKey]map[writtenBarFingerprint]writtenBarState)}
@@ -78,6 +83,20 @@ func NewPollerSink(writer Writer) *PollerSink {
 func (s *PollerSink) StartBatch(now time.Time) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var newest time.Time
+	for minute := range s.written {
+		if minute.Minute.After(newest) {
+			newest = minute.Minute
+		}
+	}
+	if !newest.IsZero() {
+		cutoff := newest.Add(-writtenRetention)
+		for minute, fingerprints := range s.written {
+			if minute.Minute.Before(cutoff) || len(fingerprints) == 0 {
+				delete(s.written, minute)
+			}
+		}
+	}
 	s.batch = NewBatchID(BatchPrefixREST, now)
 	s.result = Result{}
 	s.failed = 0
