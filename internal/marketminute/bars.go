@@ -45,6 +45,10 @@ type Bar struct {
 	// part of the shadow row; the research writer stores it as the first
 	// receipt (retrieved_at). Zero when the bar did not come from a poll.
 	ReceivedAt time.Time `json:"-"`
+	// Backfill marks a minute recovered through promotion backfill rather than
+	// the live trailing read. Writers stamp it with a non-receipt batch id, so
+	// the first-receipt conflict rule can still replace it with a live receipt.
+	Backfill bool `json:"-"`
 }
 
 // FrameResult is what one page produced.

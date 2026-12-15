@@ -517,10 +517,10 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error) {
 	var sinks marketminute.MultiSink
 	var jsonl *marketminute.JSONLSink
-	var file *os.File
+	var file *rotatingShadowWriter
 	var client *redis.Client
 	if opts.out != "" {
-		opened, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		opened, err := openRotatingShadow(opts.out, shadowMaxBytes, time.Now)
 		if err != nil {
 			return nil, nil, nil, errors.New("JSONL output is not writable")
 		}
@@ -556,6 +556,9 @@ func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error
 		return nil
 	}
 	closeAll := func() {
+		if jsonl != nil {
+			jsonl.Flush()
+		}
 		if client != nil {
 			client.Close()
 		}

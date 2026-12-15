@@ -222,6 +222,36 @@ func TestPollerSkipsRowsAlreadyWritten(t *testing.T) {
 	}
 }
 
+func TestPollerEmitsAChangedBarOnce(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}}}
+	sink := &recordSink{}
+	poller := newTestPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	changed := oneBar("005930")
+	*changed[0].Close = "101"
+	reader.results["005930"] = FetchResult{Rows: changed}
+	third, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Rows != 1 || len(sink.bars) != 2 || sink.bars[1].Close != "101" {
+		t.Fatalf("changed bar was not emitted once: report=%+v bars=%+v", third, sink.bars)
+	}
+	fourth, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fourth.Rows != 0 || fourth.Duplicates != 1 || len(sink.bars) != 2 {
+		t.Fatalf("the corrected bar repeated: report=%+v bars=%+v", fourth, sink.bars)
+	}
+}
+
 func TestTokenFailureDoesNotOpenTheEndpointCircuit(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{

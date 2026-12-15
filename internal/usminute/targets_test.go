@@ -17,7 +17,7 @@ import (
 const targetsAnswer = `{"targeted_symbols":["NVDA","brk-b","AAPL","BRK/B"," "],"targets_by_origin":{"fixed_list":2},
 "targets_truncated":{},"targets_truncated_total":0,"targets_tiers":[],"targets_cuts":[],
 "targets_decisions":{"trading_day":"2026-11-30","dollar_volume_floor":"100000","decisions":[]},
-"market":"us","generated_at":"2026-11-30T14:00:00+00:00","errors":[]}`
+"market":"us","generated_at":"2026-11-30T14:00:00+00:00","errors":[],"backfill":["brk-b"],"computed_at":"2026-11-30T14:00:10Z","age_seconds":12.5}`
 
 func TestFetchUSSymbolsReadsTheTargetsAPI(t *testing.T) {
 	var market, token string
@@ -35,6 +35,23 @@ func TestFetchUSSymbolsReadsTheTargetsAPI(t *testing.T) {
 	}
 	if want := []string{"AAPL", "BRK.B", "NVDA"}; !reflect.DeepEqual(symbols, want) {
 		t.Fatalf("symbols %v, want %v", symbols, want)
+	}
+}
+
+func TestFetchUSTargetsReadsBackfillAndSnapshotMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Write([]byte(targetsAnswer))
+	}))
+	defer server.Close()
+	set, err := FetchUSTargets(context.Background(), server.Client(), server.URL, DefaultTargetsTokenHeader, "fixture-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(set.Symbols, []string{"AAPL", "BRK.B", "NVDA"}) || !reflect.DeepEqual(set.Backfill, []string{"BRK.B"}) {
+		t.Fatalf("set %+v", set)
+	}
+	if set.ComputedAt == nil || set.ComputedAt.Format("2006-01-02T15:04:05Z") != "2026-11-30T14:00:10Z" || set.AgeSeconds == nil || *set.AgeSeconds != 12.5 {
+		t.Fatalf("snapshot metadata %+v", set)
 	}
 }
 

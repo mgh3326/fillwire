@@ -213,6 +213,7 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 	envelope := struct {
 		RTCD    string           `json:"rt_cd"`
 		MsgCD   string           `json:"msg_cd"`
+		Output1 map[string]any   `json:"output1"`
 		Output  []map[string]any `json:"output"`
 		Output2 []map[string]any `json:"output2"`
 	}{}
@@ -244,7 +245,7 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 		rows = envelope.Output
 	}
 	wanted := len(rows)
-	result := FetchResult{StatusCode: response.StatusCode, Rows: make([]FrameRow, 0, wanted)}
+	result := FetchResult{StatusCode: response.StatusCode, Rows: make([]FrameRow, 0, wanted), HasMore: overseasPaginationHasMore(envelope.Output1)}
 	for _, row := range rows {
 		frame, ok := frameFromRow(target, row)
 		if !ok {
@@ -261,6 +262,18 @@ func (c *Client) now() time.Time {
 		return c.Now()
 	}
 	return time.Now()
+}
+
+// overseasPaginationHasMore is auto_trader's output1 rule: either next or
+// more may carry the truthy continuation flag.
+func overseasPaginationHasMore(output1 map[string]any) bool {
+	truthy := map[string]bool{"Y": true, "1": true, "TRUE": true}
+	for _, key := range []string{"next", "more"} {
+		if truthy[strings.ToUpper(strings.TrimSpace(fmt.Sprint(output1[key])))] {
+			return true
+		}
+	}
+	return false
 }
 
 func classedTransportError(ctx context.Context, _ error) error {
@@ -288,6 +301,39 @@ func parseRetryAfter(raw string) time.Duration {
 // minuteRequest builds the GET query and transaction for one target. The
 // parameters mirror auto_trader inquire_minute_chart (domestic) and
 // inquire_overseas_minute_chart (overseas).
+// FetchDomesticMinutePage reads one same-day KR minute page ending at cursor,
+// the time-cursor continuation auto_trader uses for a promoted mover. It is
+// the same TR and parameter shape as the trailing read; only FID_INPUT_HOUR_1
+// and the date fields move back. A retry must take a separate rate slot, so
+// this method never retries internally except for the one cached-token refresh
+// every minute read has.
+func (c *Client) FetchDomesticMinutePage(ctx context.Context, target Target, cursor time.Time, admit func(context.Context) error) FetchResult {
+	if target.Market != "kr" || target.validate() != nil || cursor.IsZero() {
+		return FetchResult{Err: ErrMalformedResponse}
+	}
+	if err := ValidateHost(c.host()); err != nil {
+		return FetchResult{Err: err}
+	}
+	local := cursor.In(kst.Zone)
+	for attempt := range 2 {
+		query, path, tr := minuteRequest(target, c.now())
+		query.Set("FID_INPUT_HOUR_1", local.Format("150405"))
+		query.Set("FID_INPUT_DATE_1", local.Format("20060102"))
+		query.Set("FID_INPUT_DATE_2", local.Format("20060102"))
+		result, presented := c.fetchOnce(ctx, target, query, path, tr, admit)
+		if attempt == 0 && errors.Is(result.Err, errTokenExpired) {
+			if c.Reject != nil {
+				if err := c.Reject(ctx, presented); err != nil {
+					return FetchResult{Err: ErrTokenUnavailable}
+				}
+			}
+			continue
+		}
+		return result
+	}
+	return FetchResult{Err: ErrTokenUnavailable}
+}
+
 func minuteRequest(target Target, now time.Time) (url.Values, string, string) {
 	query := url.Values{}
 	switch target.Venue {

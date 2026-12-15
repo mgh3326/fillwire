@@ -43,11 +43,35 @@ type PollerSink struct {
 	batch  string
 	result Result
 	failed int
+	// written is the successful-write evidence behind the hk 9131 dedupe.
+	// REST re-reads the same trailing page every poll; without this the writer
+	// would repeat the same insert/conflict work for every overlapping minute.
+	// State is updated only after a successful WriteRead, so a failed write is
+	// retried from the next re-read instead of being silently dropped.
+	written map[writtenMinuteKey]map[writtenBarFingerprint]writtenBarState
+}
+
+type writtenMinuteKey struct {
+	Symbol string
+	Venue  string
+	Minute time.Time
+}
+
+type writtenBarFingerprint struct {
+	Open, High, Low, Close string
+	Volume, Value          string
+	ValueNull              bool
+	Source, Segment        string
+}
+
+type writtenBarState struct {
+	live     bool
+	backfill bool
 }
 
 // NewPollerSink wraps writer.
 func NewPollerSink(writer Writer) *PollerSink {
-	return &PollerSink{writer: writer}
+	return &PollerSink{writer: writer, written: make(map[writtenMinuteKey]map[writtenBarFingerprint]writtenBarState)}
 }
 
 // StartBatch opens a new batch for the next poll and clears the counters.
@@ -90,15 +114,84 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 	}
 	batch := s.batch
 	s.mu.Unlock()
-	result, err := s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: bars, Revise: target.Venue == VenueKRX}, batch)
+	if len(bars) > 0 && bars[0].Backfill {
+		// A recovered minute is evidence of a late backfill, not of the live
+		// first receipt. Keep it in the non-receipt batch class the hk 8715
+		// conflict rule can replace once.
+		batch += "-backfill"
+	}
+	fresh := s.unwrittenBars(bars)
+	if len(fresh) == 0 {
+		return nil
+	}
+	result, err := s.writer.WriteRead(ctx, Read{ObservedBefore: observedBefore, Bars: fresh, Revise: target.Venue == VenueKRX}, batch)
 	if err != nil {
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
 		return classify(err)
 	}
+	s.markWritten(fresh)
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
 	return nil
+}
+
+// unwrittenBars drops a minute/value pair this process has already written.
+// A live row may follow the same values first written by a promotion backfill
+// once: its batch id is stronger receipt evidence. The reverse order is not
+// written, because live evidence already covers the minute. A changed value is
+// a new fingerprint and is written once, whether the read is live or backfill.
+func (s *PollerSink) unwrittenBars(bars []marketminute.Bar) []marketminute.Bar {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fresh := make([]marketminute.Bar, 0, len(bars))
+	for _, bar := range bars {
+		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
+		fingerprint := fingerprintWrittenBar(bar)
+		state := s.written[minute][fingerprint]
+		if bar.Backfill {
+			if state.live || state.backfill {
+				continue
+			}
+		} else if state.live {
+			continue
+		}
+		fresh = append(fresh, bar)
+	}
+	return fresh
+}
+
+func (s *PollerSink) markWritten(bars []marketminute.Bar) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, bar := range bars {
+		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
+		fingerprints := s.written[minute]
+		if fingerprints == nil {
+			fingerprints = make(map[writtenBarFingerprint]writtenBarState, 1)
+			s.written[minute] = fingerprints
+		}
+		fingerprint := fingerprintWrittenBar(bar)
+		state := fingerprints[fingerprint]
+		if bar.Backfill {
+			state.backfill = true
+		} else {
+			state.live = true
+		}
+		fingerprints[fingerprint] = state
+	}
+}
+
+func fingerprintWrittenBar(bar marketminute.Bar) writtenBarFingerprint {
+	var value string
+	if bar.Value != nil {
+		value = *bar.Value
+	}
+	return writtenBarFingerprint{
+		Open: bar.Open, High: bar.High, Low: bar.Low, Close: bar.Close,
+		Volume: bar.Volume, Value: value, ValueNull: bar.Value == nil,
+		Source: bar.Source, Segment: bar.SessionSegment,
+	}
 }

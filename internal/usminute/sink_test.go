@@ -140,6 +140,27 @@ func TestFailedGroupIsReportedAndRetriedWithItsFirstReceipt(t *testing.T) {
 	}
 }
 
+func TestBackfillRowsUseANonReceiptBatchID(t *testing.T) {
+	store := &fakeStore{present: map[Key]bool{}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store, Clock: func() time.Time { return start }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bar := usBar("NASD", SegmentRegular, start)
+	bar.Symbol = "NVDA"
+	bar.ReceivedAt = start.Add(time.Hour)
+	bar.Backfill = true
+	if err := sink.Write(context.Background(), bar); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.calls) != 1 || len(store.calls[0]) != 1 || !strings.Contains(store.calls[0][0].BatchID, "backfill") {
+		t.Fatalf("backfill rows = %+v", store.calls)
+	}
+}
+
 func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	var out bytes.Buffer
 	sink, err := NewSink(Config{Mode: ModeShadow, Shadow: &out})

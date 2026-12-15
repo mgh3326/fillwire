@@ -2,8 +2,10 @@ package marketminute
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,11 +76,14 @@ type FetchResult struct {
 	StatusCode  int
 	RetryAfter  time.Duration
 	RateLimited bool
-	Err         error
+	// HasMore is the overseas minute endpoint's output1 next/more flag. It is
+	// false for domestic pages and for responses without pagination metadata.
+	HasMore bool
+	Err     error
 }
 
 // ReadSink receives every closed bar of one target read, before the
-// watermark dedup that keeps the JSONL and Redis sinks from repeating rows,
+// fingerprint dedup that keeps the JSONL and Redis sinks from repeating rows,
 // together with the instant observed BEFORE the request went out. It is
 // called from the worker that made the read, as soon as the read returns
 // (concurrently across targets), so it must be safe for concurrent use. A database
@@ -102,20 +107,31 @@ type TargetError struct {
 	Symbol string `json:"symbol"`
 	Venue  string `json:"venue"`
 	Class  string `json:"class"`
+	// Origin is "backfill" for a promotion-recovery page; empty for the live
+	// trailing read.
+	Origin string `json:"origin,omitempty"`
 }
 
 // Report is the run summary the command prints.
 type Report struct {
-	Targets        int            `json:"targets"`
-	Reads          int            `json:"reads"`
-	Rows           int            `json:"rows"`
-	SkippedForming int            `json:"skipped_forming"`
-	SkippedInvalid int            `json:"skipped_invalid"`
-	NullValue      int            `json:"null_value"`
-	EmptyReads     int            `json:"empty_reads"`
-	Duplicates     int            `json:"duplicates"`
-	Refusals       map[string]int `json:"refusals,omitempty"`
-	Errors         []TargetError  `json:"errors,omitempty"`
+	Targets        int `json:"targets"`
+	Reads          int `json:"reads"`
+	Rows           int `json:"rows"`
+	SkippedForming int `json:"skipped_forming"`
+	SkippedInvalid int `json:"skipped_invalid"`
+	NullValue      int `json:"null_value"`
+	EmptyReads     int `json:"empty_reads"`
+	Duplicates     int `json:"duplicates"`
+	// BackfillPages counts dated/keyb page reads in this poll. Completed and
+	// Incomplete count promotion backfills, not pages.
+	BackfillPages      int `json:"backfill_pages"`
+	BackfillCompleted  int `json:"backfill_completed"`
+	BackfillIncomplete int `json:"backfill_incomplete"`
+	// TargetSnapshot identifies the targets answer this poll used when the
+	// list came from auto_trader.
+	TargetSnapshot *TargetSnapshot `json:"target_snapshot,omitempty"`
+	Refusals       map[string]int  `json:"refusals,omitempty"`
+	Errors         []TargetError   `json:"errors,omitempty"`
 	// USDayMarket is absent unless the day-market source is on.
 	USDayMarket *DayMarketReport `json:"us_day_market,omitempty"`
 }
@@ -163,16 +179,33 @@ type Config struct {
 	// source cannot hold the next regular poll. Zero takes
 	// DefaultDayMarketBudget.
 	DayMarketBudget time.Duration
+	// KRBackfillPageBudget and USBackfillPageBudget cap one promoted target's
+	// recovery pages in one poll. Zero takes the auto_trader-shaped defaults
+	// (one dated KR page, eight overseas keyb pages); an incomplete walk resumes
+	// on the next poll.
+	KRBackfillPageBudget int
+	USBackfillPageBudget int
 }
 
 // Poller runs one concurrent shadow poll over a target list.
 type Poller struct {
 	config   Config
 	endpoint map[string]string
-	// written is the newest closed bar already written per target. A poll
-	// re-reads the same trailing KIS page, so rows at or below the watermark
-	// are duplicates and are not emitted again.
-	written map[string]time.Time
+	// emitted is the set of value fingerprints already emitted for each minute
+	// per target. A poll re-reads the same trailing KIS page, and promotion
+	// backfill reads minutes below that page, so exact fingerprints (not a high
+	// watermark) are what keep repeated rows out while still admitting each
+	// corrected value once. Keeping the set—not merely the newest value—also
+	// stops an older uncorrected page from oscillating against a backfill row.
+	emitted map[string]map[time.Time]map[barFingerprint]bool
+	// targetSnapshot is the metadata of the targets answer currently planned.
+	targetSnapshot *TargetSnapshot
+	// seenTargets and targetsBaseline tell a mid-session addition from the
+	// process's initial target list. A target that leaves and returns is not an
+	// addition again.
+	seenTargets     map[string]bool
+	targetsBaseline bool
+	backfills       map[string]*targetBackfill
 	// dayTargets are derived from the listed US targets; empty when the
 	// day-market source is off.
 	dayTargets []Target
@@ -182,7 +215,16 @@ type Poller struct {
 	dayProbe int
 }
 
-const defaultWorkers = 4
+const (
+	defaultWorkers = 4
+	// DefaultKRBackfillPageBudget mirrors auto_trader's one extra KR page per
+	// promoted target and run; DefaultUSBackfillPageBudget mirrors its overseas
+	// keyb walk budget. Both resume on the next poll when the session is longer.
+	DefaultKRBackfillPageBudget = 1
+	DefaultUSBackfillPageBudget = 8
+)
+
+type barFingerprint [16]byte
 
 // NewPoller validates the configuration. A nil sink, reader, limiter or
 // calendar is refused rather than silently dropping rows.
@@ -229,11 +271,32 @@ func NewPoller(config Config) (*Poller, error) {
 	if config.DayMarketBudget < 0 {
 		return nil, fmt.Errorf("%w: day-market budget must not be negative", ErrConfig)
 	}
+	if config.KRBackfillPageBudget == 0 {
+		config.KRBackfillPageBudget = DefaultKRBackfillPageBudget
+	}
+	if config.USBackfillPageBudget == 0 {
+		config.USBackfillPageBudget = DefaultUSBackfillPageBudget
+	}
+	if config.KRBackfillPageBudget < 0 || config.USBackfillPageBudget < 0 {
+		return nil, fmt.Errorf("%w: backfill page budgets must not be negative", ErrConfig)
+	}
 	dayTargets, endpoints, err := planTargets(config.Targets, config.USDayMarket)
 	if err != nil {
 		return nil, err
 	}
-	return &Poller{config: config, endpoint: endpoints, written: make(map[string]time.Time), dayTargets: dayTargets}, nil
+	seen := make(map[string]bool, len(config.Targets))
+	for _, target := range config.Targets {
+		seen[targetKey(target)] = true
+	}
+	return &Poller{
+		config:          config,
+		endpoint:        endpoints,
+		emitted:         make(map[string]map[time.Time]map[barFingerprint]bool),
+		seenTargets:     seen,
+		targetsBaseline: len(config.Targets) > 0,
+		backfills:       make(map[string]*targetBackfill),
+		dayTargets:      dayTargets,
+	}, nil
 }
 
 // planTargets validates a listed target set and derives its day-market
@@ -265,16 +328,25 @@ func planTargets(targets []Target, usDayMarket bool) ([]Target, map[string]strin
 }
 
 // SetTargets replaces the listed targets between runs, for a target list that
-// is re-read every poll (auto_trader's targets API). Every per-target
-// watermark is kept, also for a target that leaves the list and comes back,
-// so the JSONL and Redis sinks never receive a minute twice. An invalid list is refused and the current one stays. It must not be
-// called while Run is in progress.
+// is re-read every poll (auto_trader's targets API). Every per-target emission
+// fingerprint is kept, also for a target that leaves the list and comes back,
+// so the JSONL and Redis sinks never receive an unchanged minute twice. An
+// invalid list is refused and the current one stays. It must not be called
+// while Run is in progress.
 func (p *Poller) SetTargets(targets []Target) error {
+	return p.SetTargetsWithSnapshot(targets, nil, nil)
+}
+
+// SetTargetsWithSnapshot is SetTargets with the target answer's snapshot
+// metadata and the symbols auto_trader marked for promotion backfill.
+func (p *Poller) SetTargetsWithSnapshot(targets []Target, snapshot *TargetSnapshot, backfillSymbols []string) error {
 	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
 	if err != nil {
 		return err
 	}
+	p.noteTargetUpdate(targets, backfillSymbols)
 	p.config.Targets = append([]Target(nil), targets...)
+	p.targetSnapshot = cloneTargetSnapshot(snapshot)
 	p.endpoint = endpoints
 	p.dayTargets = dayTargets
 	if len(dayTargets) == 0 {
@@ -320,11 +392,14 @@ type jobResult struct {
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	defer func() { err = errors.Join(err, p.flushSink()) }()
-	report = Report{Targets: len(p.config.Targets), Refusals: map[string]int{}}
+	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
 	if len(p.config.Targets) == 0 {
 		return report, nil
 	}
 	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
+		return report, err
+	}
+	if err := p.runBackfills(ctx, &report); err != nil {
 		return report, err
 	}
 	if err := p.flushSink(); err != nil {
@@ -376,6 +451,7 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			continue
 		}
 		target := targets[index]
+		p.seedBackfillFromLive(target, result.bars)
 		if result.readErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -385,34 +461,94 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			// JSONL/Redis sink (whose rows a later re-read cannot restore).
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
 		}
-		fresh := p.freshBars(target, result.bars)
+		fresh := p.unemittedBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)
 		if err := p.write(ctx, fresh); err != nil {
 			return err
 		}
 		report.Rows += len(fresh)
-		if len(fresh) > 0 {
-			p.written[targetKey(target)] = fresh[len(fresh)-1].TimeUTC
-		}
+		p.markEmitted(target, fresh)
 	}
 	return nil
 }
 
-// freshBars drops bars at or below the target's watermark. KIS returns the
-// same trailing page every poll; without this the JSONL file would grow
-// without bound and every repeated row would double count its minute.
-func (p *Poller) freshBars(target Target, bars []Bar) []Bar {
-	watermark, seen := p.written[targetKey(target)]
-	if !seen {
-		return bars
+// seedBackfillFromLive starts a recovery walk at the oldest minute the live
+// trailing page already proved, inclusive. That one overlap is deliberate: KR
+// values are cumulative, and the overlap lets the completed chain correct the
+// live frame's unproven edge value instead of guessing it.
+func (p *Poller) seedBackfillFromLive(target Target, bars []Bar) {
+	state := p.backfills[targetKey(target)]
+	if state == nil || !state.cursor.IsZero() || len(bars) == 0 {
+		return
 	}
-	fresh := make([]Bar, 0, len(bars))
-	for _, bar := range bars {
-		if bar.TimeUTC.After(watermark) {
-			fresh = append(fresh, bar)
+	oldest := bars[0].TimeUTC
+	for _, bar := range bars[1:] {
+		if bar.TimeUTC.Before(oldest) {
+			oldest = bar.TimeUTC
 		}
 	}
+	state.cursor = oldest
+}
+
+// unemittedBars drops minutes whose exact value fingerprint was already
+// emitted for the target. KIS returns the same trailing page every poll and a
+// backfill overlaps it, so a high watermark would either repeat old rows or
+// suppress them forever; exact fingerprints admit a correction once and an
+// unchanged row never.
+func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
+	key := targetKey(target)
+	emitted := p.emitted[key]
+	fresh := make([]Bar, 0, len(bars))
+	seen := make(map[time.Time]map[barFingerprint]bool, len(bars))
+	for _, bar := range bars {
+		fingerprint := fingerprintBar(bar)
+		minuteSeen := seen[bar.TimeUTC]
+		if minuteSeen == nil {
+			minuteSeen = make(map[barFingerprint]bool, 1)
+			seen[bar.TimeUTC] = minuteSeen
+		}
+		if minuteSeen[fingerprint] {
+			continue
+		}
+		minuteSeen[fingerprint] = true
+		if emitted[bar.TimeUTC][fingerprint] {
+			continue
+		}
+		fresh = append(fresh, bar)
+	}
 	return fresh
+}
+
+func (p *Poller) markEmitted(target Target, bars []Bar) {
+	if len(bars) == 0 {
+		return
+	}
+	key := targetKey(target)
+	emitted := p.emitted[key]
+	if emitted == nil {
+		emitted = make(map[time.Time]map[barFingerprint]bool, len(bars))
+		p.emitted[key] = emitted
+	}
+	for _, bar := range bars {
+		fingerprints := emitted[bar.TimeUTC]
+		if fingerprints == nil {
+			fingerprints = make(map[barFingerprint]bool, 1)
+			emitted[bar.TimeUTC] = fingerprints
+		}
+		fingerprints[fingerprintBar(bar)] = true
+	}
+}
+
+func fingerprintBar(bar Bar) barFingerprint {
+	value := "<nil>"
+	if bar.Value != nil {
+		value = *bar.Value
+	}
+	parts := []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume, value, bar.Source, bar.SessionSegment}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x1f")))
+	var fingerprint barFingerprint
+	copy(fingerprint[:], sum[:len(fingerprint)])
+	return fingerprint
 }
 
 // readSinkClass names a ReadSink failure by a closed word: the error's own

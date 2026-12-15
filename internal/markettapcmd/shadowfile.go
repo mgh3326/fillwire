@@ -1,0 +1,157 @@
+package markettapcmd
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"time"
+)
+
+// shadowMaxBytes caps one active writer shadow file. Rotation keeps the
+// operator-facing path stable; closed parts are <path>.<UTC date>[.<n>].
+const shadowMaxBytes = 128 << 20
+
+// rotatingShadowWriter is the file behind a writer shadow JSONL. It rotates
+// at the UTC day boundary and before a line would carry a non-empty file past
+// maxBytes. Lines are never split: an oversize line may fill an empty file,
+// but a minute row is orders of magnitude below the configured cap.
+type rotatingShadowWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	now      func() time.Time
+	file     *os.File
+	size     int64
+	day      string
+	pending  []byte
+	closed   bool
+}
+
+func openRotatingShadow(path string, maxBytes int64, now func() time.Time) (*rotatingShadowWriter, error) {
+	if now == nil {
+		now = time.Now
+	}
+	day := utcDay(now())
+	var size int64
+	if info, err := os.Stat(path); err == nil {
+		size = info.Size()
+		modifiedDay := utcDay(info.ModTime())
+		if modifiedDay <= day {
+			day = modifiedDay
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("shadow file stat failed: %w", err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("shadow file open failed: %w", err)
+	}
+	return &rotatingShadowWriter{path: path, maxBytes: maxBytes, now: now, file: file, size: size, day: day}, nil
+}
+
+func utcDay(at time.Time) string { return at.UTC().Format("20060102") }
+
+// Write accepts bufio chunks but rotates only at line boundaries. A partial
+// final line is held until more bytes or Close arrive.
+func (w *rotatingShadowWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, errors.New("shadow file is closed")
+	}
+	w.pending = append(w.pending, p...)
+	for {
+		index := bytes.IndexByte(w.pending, '\n')
+		if index < 0 {
+			break
+		}
+		line := w.pending[:index+1]
+		if err := w.writeLine(line); err != nil {
+			return 0, err
+		}
+		rest := append([]byte(nil), w.pending[index+1:]...)
+		w.pending = rest
+	}
+	return len(p), nil
+}
+
+func (w *rotatingShadowWriter) writeLine(line []byte) error {
+	day := utcDay(w.now())
+	if w.day != "" && day != w.day {
+		if err := w.rotate(day); err != nil {
+			return err
+		}
+	}
+	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(line)) > w.maxBytes {
+		if err := w.rotate(day); err != nil {
+			return err
+		}
+	}
+	n, err := w.file.Write(line)
+	w.size += int64(n)
+	if err != nil {
+		return fmt.Errorf("shadow file write failed: %w", err)
+	}
+	if n != len(line) {
+		return fmt.Errorf("shadow file write failed: %w", io.ErrShortWrite)
+	}
+	return nil
+}
+
+func (w *rotatingShadowWriter) rotate(day string) error {
+	if err := w.file.Sync(); err != nil {
+		return fmt.Errorf("shadow file sync failed: %w", err)
+	}
+	if err := w.file.Close(); err != nil {
+		return fmt.Errorf("shadow file close failed: %w", err)
+	}
+	rotated := w.rotatedPath(w.day)
+	if err := os.Rename(w.path, rotated); err != nil {
+		return fmt.Errorf("shadow file rotation failed: %w", err)
+	}
+	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("shadow file reopen failed: %w", err)
+	}
+	w.file = file
+	w.size = 0
+	w.day = day
+	return nil
+}
+
+// rotatedPath chooses a collision-free closed-part name. Multiple size
+// rotations in one day get .1, .2, ... suffixes.
+func (w *rotatingShadowWriter) rotatedPath(day string) string {
+	candidate := w.path + "." + day
+	for index := 1; ; index++ {
+		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s.%s.%d", w.path, day, index)
+	}
+}
+
+func (w *rotatingShadowWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	var err error
+	if len(w.pending) > 0 {
+		err = w.writeLine(w.pending)
+		w.pending = nil
+	}
+	if syncErr := w.file.Sync(); err == nil {
+		err = syncErr
+	}
+	if closeErr := w.file.Close(); err == nil {
+		err = closeErr
+	}
+	w.file = nil
+	return err
+}

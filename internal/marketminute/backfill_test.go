@@ -1,0 +1,305 @@
+package marketminute
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+)
+
+type promotionPageReader struct {
+	mu        sync.Mutex
+	latestKR  time.Time
+	latestUS  time.Time
+	pageSize  int
+	krCursors []time.Time
+	usKeybs   []string
+}
+
+func (r *promotionPageReader) pages() int {
+	if r.pageSize > 0 {
+		return r.pageSize
+	}
+	return 10
+}
+
+func (r *promotionPageReader) Fetch(_ context.Context, target Target) FetchResult {
+	if target.Market == "kr" {
+		return FetchResult{Rows: krMinuteRows(target, r.latestKR.Add(-4*time.Minute), r.latestKR)}
+	}
+	return FetchResult{Rows: usMinuteRows(target, r.latestUS.Add(-4*time.Minute), r.latestUS)}
+}
+
+func (r *promotionPageReader) FetchDomesticMinutePage(_ context.Context, target Target, cursor time.Time, _ func(context.Context) error) FetchResult {
+	r.mu.Lock()
+	r.krCursors = append(r.krCursors, cursor)
+	r.mu.Unlock()
+	end := cursor
+	if end.After(r.latestKR) {
+		end = r.latestKR
+	}
+	start := end.Add(-time.Duration(r.pages()-1) * time.Minute)
+	return FetchResult{Rows: krMinuteRows(target, start, end)}
+}
+
+func (r *promotionPageReader) FetchOverseasPage(_ context.Context, target Target, keyb string, _ func(context.Context) error) FetchResult {
+	r.mu.Lock()
+	r.usKeybs = append(r.usKeybs, keyb)
+	r.mu.Unlock()
+	cursor, err := time.ParseInLocation("20060102150405", keyb, Eastern)
+	if err != nil {
+		return FetchResult{Err: ErrMalformedResponse}
+	}
+	end := cursor.UTC()
+	if end.After(r.latestUS) {
+		end = r.latestUS
+	}
+	start := end.Add(-time.Duration(r.pages()-1) * time.Minute)
+	return FetchResult{Rows: usMinuteRows(target, start, end), HasMore: true}
+}
+
+func krMinuteRows(target Target, start, end time.Time) []FrameRow {
+	if start.IsZero() || end.Before(start) {
+		return nil
+	}
+	var rows []FrameRow
+	for at := start; !at.After(end); at = at.Add(time.Minute) {
+		local := at.In(kst.Zone)
+		minuteOfDay := local.Hour()*60 + local.Minute()
+		value := strconv.Itoa((minuteOfDay + 1) * 10)
+		open, high, low, closeAt, volume := "100", "101", "99", "100", "10"
+		rows = append(rows, FrameRow{
+			DateTime: local.Format("2006-01-02 15:04"),
+			Open:     &open, High: &high, Low: &low, Close: &closeAt,
+			Volume: &volume, Value: &value,
+		})
+	}
+	_ = target
+	return rows
+}
+
+func usMinuteRows(target Target, start, end time.Time) []FrameRow {
+	if start.IsZero() || end.Before(start) {
+		return nil
+	}
+	var rows []FrameRow
+	for at := start; !at.After(end); at = at.Add(time.Minute) {
+		local := at.In(Eastern)
+		open, high, low, closeAt, volume, value := "10", "11", "9", "10.5", "20", "210"
+		rows = append(rows, FrameRow{
+			DateTime: local.Format("2006-01-02 15:04"),
+			Open:     &open, High: &high, Low: &low, Close: &closeAt,
+			Volume: &volume, Value: &value,
+		})
+	}
+	_ = target
+	return rows
+}
+
+func newPromotionPoller(t *testing.T, reader Reader, sink Sink, clock *testClock, initial []Target, krBudget, usBudget int) *Poller {
+	t.Helper()
+	calendar, err := LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPoller(Config{
+		Targets:              initial,
+		Reader:               reader,
+		Limiter:              testLimiter(t, clock, ratebudget.Limit{Rate: 1000, Burst: 1000}),
+		Sink:                 sink,
+		Calendar:             calendar,
+		Provider:             "kis",
+		AccountRef:           "live",
+		Clock:                clock.Now,
+		Workers:              1,
+		KRBackfillPageBudget: krBudget,
+		USBackfillPageBudget: usBudget,
+	})
+	if err != nil {
+		t.Fatalf("poller: %v", err)
+	}
+	return poller
+}
+
+func uniqueMinuteCount(bars []Bar) (int, time.Time) {
+	seen := map[string]bool{}
+	var earliest time.Time
+	for _, bar := range bars {
+		key := bar.Symbol + "|" + bar.Venue + "|" + bar.TimeUTC.String()
+		seen[key] = true
+		if earliest.IsZero() || bar.TimeUTC.Before(earliest) {
+			earliest = bar.TimeUTC
+		}
+	}
+	return len(seen), earliest
+}
+
+func TestKRMidSessionTargetBackfillsToSessionOpenOnce(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)} // 09:40:30 KST
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	sink := &recordSink{}
+	initial := []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, initial, 4, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackfillPages != 4 || report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 {
+		t.Fatalf("backfill report = %+v", report)
+	}
+	if len(reader.krCursors) != 4 {
+		t.Fatalf("KR page cursors = %v", reader.krCursors)
+	}
+	count, earliest := uniqueMinuteCount(sink.bars)
+	if count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
+		t.Fatalf("bars count=%d len=%d earliest=%s, want forty unique minutes from 09:00 KST plus one corrected chain-edge row", count, len(sink.bars), earliest)
+	}
+	for _, bar := range sink.bars {
+		if bar.Value == nil && bar.TimeUTC.Before(time.Date(2026, 12, 15, 0, 10, 0, 0, time.UTC)) {
+			t.Fatalf("a complete KR backfill broke the value chain at %s", bar.TimeUTC)
+		}
+	}
+
+	calls := len(reader.krCursors)
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) != calls || second.BackfillCompleted != 0 || second.BackfillIncomplete != 0 {
+		t.Fatalf("completed backfill ran again: cursors=%v report=%+v", reader.krCursors, second)
+	}
+	if count, _ := uniqueMinuteCount(sink.bars); count != 40 || len(sink.bars) != 41 {
+		t.Fatalf("the second poll repeated rows: count=%d len=%d", count, len(sink.bars))
+	}
+}
+
+func TestKRIncompleteBackfillResumesOnTheNextPoll(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	sink := &recordSink{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BackfillPages != 1 || first.BackfillCompleted != 0 || first.BackfillIncomplete != 1 || len(sink.bars) != 5 {
+		t.Fatalf("first report=%+v bars=%d", first, len(sink.bars))
+	}
+	for index := 0; index < 2; index++ {
+		report, err := poller.Run(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.BackfillPages != 1 || report.BackfillIncomplete != 1 || len(sink.bars) != 5 {
+			t.Fatalf("intermediate report=%+v bars=%d", report, len(sink.bars))
+		}
+	}
+	final, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.BackfillPages != 1 || final.BackfillCompleted != 1 || final.BackfillIncomplete != 0 {
+		t.Fatalf("final report=%+v", final)
+	}
+	if len(reader.krCursors) != 4 {
+		t.Fatalf("cursors=%v, want four resumed pages", reader.krCursors)
+	}
+	for index := 1; index < len(reader.krCursors); index++ {
+		if !reader.krCursors[index].Before(reader.krCursors[index-1]) {
+			t.Fatalf("cursors did not walk backwards: %v", reader.krCursors)
+		}
+	}
+	if count, earliest := uniqueMinuteCount(sink.bars); count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
+		t.Fatalf("count=%d len=%d earliest=%s", count, len(sink.bars), earliest)
+	}
+}
+
+func TestUSMidSessionTargetBackfillsWithKeybToSessionOpen(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
+	sink := &recordSink{}
+	initial := []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, sink, clock, initial, 1, 4)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackfillPages != 4 || report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 {
+		t.Fatalf("backfill report = %+v", report)
+	}
+	if len(reader.usKeybs) != 4 || reader.usKeybs[0] != "20261215043500" {
+		t.Fatalf("US keyb cursors = %v", reader.usKeybs)
+	}
+	for index := 1; index < len(reader.usKeybs); index++ {
+		if reader.usKeybs[index] >= reader.usKeybs[index-1] {
+			t.Fatalf("keyb cursors did not walk backwards: %v", reader.usKeybs)
+		}
+	}
+	count, earliest := uniqueMinuteCount(sink.bars)
+	wantEarliest := time.Date(2026, 12, 15, 4, 0, 0, 0, Eastern).UTC()
+	if count != 40 || len(sink.bars) != 40 || !earliest.Equal(wantEarliest) {
+		t.Fatalf("bars count=%d len=%d earliest=%s, want forty unique minutes from 04:00 ET", count, len(sink.bars), earliest)
+	}
+}
+
+func TestTargetsBackfillPayloadCanTriggerABaselineSymbol(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	sink := &recordSink{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{promoted}, 4, 1)
+	if err := poller.SetTargetsWithSnapshot([]Target{promoted}, nil, []string{"000660"}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackfillPages == 0 || report.BackfillCompleted != 1 {
+		t.Fatalf("payload backfill did not run: %+v", report)
+	}
+}
+
+func TestTargetSnapshotIsReportedAndFallsBackToAHash(t *testing.T) {
+	fetched := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	fallback := NewTargetSnapshot(nil, nil, []string{"005930"}, fetched)
+	if fallback.SymbolsSHA256 == "" || len(fallback.SymbolsSHA256) != 64 || fallback.FetchedAt == nil || !fallback.FetchedAt.Equal(fetched) {
+		t.Fatalf("fallback snapshot = %+v", fallback)
+	}
+
+	computed := time.Date(2026, 12, 15, 0, 59, 30, 0, time.UTC)
+	age := 30.5
+	snapshot := NewTargetSnapshot(&computed, &age, []string{"005930"}, fetched)
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{target}, 1, 1)
+	if err := poller.SetTargetsWithSnapshot([]Target{target}, snapshot, nil); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TargetSnapshot == nil || report.TargetSnapshot.ComputedAt == nil || !report.TargetSnapshot.ComputedAt.Equal(computed) ||
+		report.TargetSnapshot.AgeSeconds == nil || *report.TargetSnapshot.AgeSeconds != age {
+		t.Fatalf("report target snapshot = %+v", report.TargetSnapshot)
+	}
+}

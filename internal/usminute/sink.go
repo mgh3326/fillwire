@@ -194,7 +194,13 @@ func (s *Sink) Write(_ context.Context, bar marketminute.Bar) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	row, err := FromBar(bar, received, s.batchID)
+	batchID := s.batchID
+	if bar.Backfill {
+		// The hk 8715 bridge treats batch ids containing "backfill" as not
+		// proving a genuine first receipt.
+		batchID += "-backfill"
+	}
+	row, err := FromBar(bar, received, batchID)
 	switch {
 	case errors.Is(err, ErrNotUS):
 		s.report.OtherMarket++
