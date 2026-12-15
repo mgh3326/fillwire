@@ -49,29 +49,13 @@ type PollerSink struct {
 	// would repeat the same insert/conflict work for every overlapping minute.
 	// State is updated only after a successful WriteRead, so a failed write is
 	// retried from the next re-read instead of being silently dropped.
-	written map[writtenMinuteKey]writtenMinuteState
+	written map[writtenMinuteKey]marketminute.BarFingerprint
 }
 
 type writtenMinuteKey struct {
 	Symbol string
 	Venue  string
 	Minute time.Time
-}
-
-type writtenBarFingerprint struct {
-	Open, High, Low, Close string
-	Volume, Value          string
-	ValueNull              bool
-	Source, Segment        string
-}
-
-type writtenMinuteState struct {
-	fingerprint writtenBarFingerprint
-	// revisionDone means one successful writer call already gave this minute's
-	// auction-revision path its chance. Ordinary dedupe may not suppress an
-	// eligible reread before that point: an unchanged corrected value first
-	// seen before the revision window still has to reach revisionSQL inside it.
-	revisionDone bool
 }
 
 // writtenRetention bounds dedupe memory in a long-lived process. Minute keys
@@ -90,7 +74,7 @@ func NewPollerSink(writer Writer) *PollerSink {
 // NewPollerSinkWithCalendar wraps writer with the calendar the auction window
 // needs.
 func NewPollerSinkWithCalendar(writer Writer, calendar *marketminute.Calendar) *PollerSink {
-	return &PollerSink{writer: writer, calendar: calendar, written: make(map[writtenMinuteKey]writtenMinuteState)}
+	return &PollerSink{writer: writer, calendar: calendar, written: make(map[writtenMinuteKey]marketminute.BarFingerprint)}
 }
 
 // StartBatch opens a new batch for the next poll and clears the counters.
@@ -158,23 +142,25 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 		s.mu.Unlock()
 		return classify(err)
 	}
-	s.markWritten(fresh, observedBefore)
+	s.markWritten(fresh)
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
 	return nil
 }
 
-// unwrittenBars suppresses unchanged values after a successful write, while
-// still allowing the first eligible auction revision read.
+// unwrittenBars suppresses unchanged values after a successful write.
+// Every eligible auction reread reaches the writer so its stored receipt
+// and revision rules can decide what needs to change.
 func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.Time) []marketminute.Bar {
+	window, inWindow := AuctionWindowAt(observedBefore, s.calendar)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fresh := make([]marketminute.Bar, 0, len(bars))
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
-		fingerprint := fingerprintWrittenBar(bar)
-		if state, seen := s.written[minute]; seen && state.fingerprint == fingerprint && !s.revisionDue(bar, observedBefore, state) {
+		previous, seen := s.written[minute]
+		if seen && previous == bar.FingerprintAfter(previous) && !(inWindow && revisionCandidate(bar, observedBefore, window)) {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -182,39 +168,11 @@ func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.
 	return fresh
 }
 
-// revisionDue reports whether a successful write of this live bar has not yet
-// had a chance to run the KRX auction revision path inside its window.
-func (s *PollerSink) revisionDue(bar marketminute.Bar, observedBefore time.Time, state writtenMinuteState) bool {
-	if state.revisionDone || s.calendar == nil {
-		return false
-	}
-	window, ok := AuctionWindowAt(observedBefore, s.calendar)
-	return ok && revisionCandidate(bar, observedBefore, window)
-}
-
-func (s *PollerSink) markWritten(bars []marketminute.Bar, observedBefore time.Time) {
+func (s *PollerSink) markWritten(bars []marketminute.Bar) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
-		fingerprint := fingerprintWrittenBar(bar)
-		state := s.written[minute]
-		if s.revisionDue(bar, observedBefore, state) {
-			state.revisionDone = true
-		}
-		state.fingerprint = fingerprint
-		s.written[minute] = state
-	}
-}
-
-func fingerprintWrittenBar(bar marketminute.Bar) writtenBarFingerprint {
-	var value string
-	if bar.Value != nil {
-		value = *bar.Value
-	}
-	return writtenBarFingerprint{
-		Open: bar.Open, High: bar.High, Low: bar.Low, Close: bar.Close,
-		Volume: bar.Volume, Value: value, ValueNull: bar.Value == nil,
-		Source: bar.Source, Segment: bar.SessionSegment,
+		s.written[minute] = bar.FingerprintAfter(s.written[minute])
 	}
 }

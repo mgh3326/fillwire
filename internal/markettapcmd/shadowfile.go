@@ -14,6 +14,11 @@ import (
 // operator-facing path stable; closed parts are <path>.<UTC date>[.<n>].
 const shadowMaxBytes = 128 << 20
 
+type shadowFile interface {
+	io.WriteCloser
+	Sync() error
+}
+
 // rotatingShadowWriter is the file behind a writer shadow JSONL. It rotates
 // at the UTC day boundary and before a line would carry a non-empty file past
 // maxBytes. Lines are never split: an oversize line may fill an empty file,
@@ -23,11 +28,12 @@ type rotatingShadowWriter struct {
 	path     string
 	maxBytes int64
 	now      func() time.Time
-	file     *os.File
+	file     shadowFile
 	size     int64
 	day      string
 	pending  []byte
 	closed   bool
+	writeErr error
 }
 
 func openRotatingShadow(path string, maxBytes int64, now func() time.Time) (*rotatingShadowWriter, error) {
@@ -62,6 +68,9 @@ func (w *rotatingShadowWriter) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, errors.New("shadow file is closed")
 	}
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	w.pending = append(w.pending, p...)
 	for {
 		index := bytes.IndexByte(w.pending, '\n')
@@ -70,6 +79,8 @@ func (w *rotatingShadowWriter) Write(p []byte) (int, error) {
 		}
 		line := w.pending[:index+1]
 		if err := w.writeLine(line); err != nil {
+			w.writeErr = err
+			w.pending = nil
 			return 0, err
 		}
 		rest := append([]byte(nil), w.pending[index+1:]...)
@@ -150,8 +161,8 @@ func (w *rotatingShadowWriter) Close() error {
 		return nil
 	}
 	w.closed = true
-	var err error
-	if len(w.pending) > 0 {
+	err := w.writeErr
+	if err == nil && len(w.pending) > 0 {
 		err = w.writeLine(w.pending)
 		w.pending = nil
 	}

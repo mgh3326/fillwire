@@ -131,9 +131,12 @@ minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 결정 §9: fillwire 는 Python 수집기와 같을 필요가 없습니다. 이 도구는 fillwire 행의 **품질**을 보고하며,
 기준(reference)과 다른 점은 그 자체로 실패가 아닙니다.
 
+비교 기간에 해당하는 회전 파일(`<경로>.<UTC YYYYMMDD>[.<n>]`)과 active 파일의 해당 부분을
+오래된 순서로 한 JSONL 파일에 이어 붙입니다. `-fillwire-jsonl` 은 지정한 파일 하나만 읽습니다.
+
 ```sh
 kr-minute-compare -from 2026-12-01 -calendar /etc/fillwire/market-tap-calendar.json \
-  -fillwire-jsonl /var/lib/fillwire/kr-shadow.jsonl \
+  -fillwire-jsonl /tmp/kr-shadow-combined.jsonl \
   -python-db -dsn-env AT_MARKETDATA_WRITER_DSN
 ```
 
@@ -164,7 +167,7 @@ kr-minute-compare -from 2026-12-01 -calendar /etc/fillwire/market-tap-calendar.j
 
 1. **shadow.** `market-tap -kr-writer shadow -kr-writer-out …` 와 (선택) `minute_bars = "shadow"` 로
    하루 이상 돌리고, Python 수집기는 그대로 둡니다.
-2. **품질 확인.** 거래일마다 `kr-minute-compare -calendar … -fillwire-jsonl <shadow> -python-db` 로
+2. **품질 확인.** 거래일마다 회전본을 포함한 비교용 JSONL을 만든 뒤 `kr-minute-compare -calendar … -fillwire-jsonl <combined-shadow> -python-db` 로
    커버리지·마감 후 지연·REST 확정값 대비 정확성·누락 복구를 봅니다. shadow 를 DSN 없이 돌렸고 대상 응답에
    `nxt_eligible` 이 없으면 `-venues KRX` 를 붙입니다. 전환 기준은 Python 과 같은지가 아니라 이 품질
    수치입니다(결정 §9). 정확성 차이는 원인을 기록합니다.

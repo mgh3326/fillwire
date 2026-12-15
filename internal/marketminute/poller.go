@@ -2,10 +2,8 @@ package marketminute
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -175,7 +173,7 @@ type Poller struct {
 	config   Config
 	endpoint map[string]string
 	// emitted holds the latest written fingerprint per target and minute.
-	emitted map[string]map[time.Time]barFingerprint
+	emitted map[string]map[time.Time]BarFingerprint
 	// targetSnapshot is the metadata of the targets answer currently planned.
 	targetSnapshot *TargetSnapshot
 	// dayTargets are derived from the listed US targets; empty when the
@@ -194,8 +192,6 @@ const (
 	// collide with the current session.
 	emittedRetention = 48 * time.Hour
 )
-
-type barFingerprint [32]byte
 
 // NewPoller validates the configuration. A nil sink, reader, limiter or
 // calendar is refused rather than silently dropping rows.
@@ -249,7 +245,7 @@ func NewPoller(config Config) (*Poller, error) {
 	return &Poller{
 		config:     config,
 		endpoint:   endpoints,
-		emitted:    make(map[string]map[time.Time]barFingerprint),
+		emitted:    make(map[string]map[time.Time]BarFingerprint),
 		dayTargets: dayTargets,
 	}, nil
 }
@@ -429,8 +425,7 @@ func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
 	emitted := p.emitted[targetKey(target)]
 	fresh := make([]Bar, 0, len(bars))
 	for _, bar := range bars {
-		fingerprint := fingerprintBar(bar)
-		if previous, seen := emitted[bar.TimeUTC]; seen && previous == fingerprint {
+		if previous, seen := emitted[bar.TimeUTC]; seen && previous == bar.FingerprintAfter(previous) {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -445,11 +440,11 @@ func (p *Poller) markEmitted(target Target, bars []Bar) {
 	key := targetKey(target)
 	emitted := p.emitted[key]
 	if emitted == nil {
-		emitted = make(map[time.Time]barFingerprint, len(bars))
+		emitted = make(map[time.Time]BarFingerprint, len(bars))
 		p.emitted[key] = emitted
 	}
 	for _, bar := range bars {
-		emitted[bar.TimeUTC] = fingerprintBar(bar)
+		emitted[bar.TimeUTC] = bar.FingerprintAfter(emitted[bar.TimeUTC])
 	}
 }
 
@@ -476,18 +471,6 @@ func (p *Poller) pruneEmitted() {
 			delete(p.emitted, key)
 		}
 	}
-}
-
-func fingerprintBar(bar Bar) barFingerprint {
-	value := "<nil>"
-	if bar.Value != nil {
-		value = *bar.Value
-	}
-	parts := []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume, value, bar.Source, bar.SessionSegment}
-	sum := sha256.Sum256([]byte(strings.Join(parts, "\x1f")))
-	var fingerprint barFingerprint
-	copy(fingerprint[:], sum[:len(fingerprint)])
-	return fingerprint
 }
 
 // readSinkClass names a ReadSink failure by a closed word: the error's own

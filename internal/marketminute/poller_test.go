@@ -252,6 +252,43 @@ func TestPollerEmitsAChangedBarOnce(t *testing.T) {
 	}
 }
 
+func TestPollerKeepsProvenValueAcrossPageEdges(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 24, 0, 10, 0, 0, time.UTC)}
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	reader := &scriptedReader{results: make(map[string]FetchResult)}
+	sink := &recordSink{}
+	poller := newTestPoller(t, reader, sink, clock, []Target{target}, 1)
+	open := oneBar(target.Symbol)[0]
+	edge := open
+	edge.DateTime = "2026-11-24 09:01"
+	edge.Value = new("120")
+	priceCorrection := edge
+	priceCorrection.Close = new("101")
+	valueCorrection := priceCorrection
+	valueCorrection.Value = new("125")
+	for i, step := range []struct {
+		rows []FrameRow
+		want int
+	}{
+		{[]FrameRow{edge}, 1},
+		{[]FrameRow{open, edge}, 2},
+		{[]FrameRow{edge}, 0},
+		{[]FrameRow{priceCorrection}, 1},
+		{[]FrameRow{open, priceCorrection}, 0},
+		{[]FrameRow{open, valueCorrection}, 1},
+		{[]FrameRow{open, valueCorrection}, 0},
+	} {
+		reader.results[target.Symbol] = FetchResult{Rows: step.rows}
+		report, err := poller.Run(context.Background())
+		if err != nil || report.Rows != step.want {
+			t.Fatalf("poll %d: rows=%d, want %d, err=%v", i+1, report.Rows, step.want, err)
+		}
+	}
+	if last := sink.bars[len(sink.bars)-1]; last.Close != "101" || last.Value == nil || *last.Value != "25" {
+		t.Fatalf("latest correction = %+v, want close 101 and proven value 25", last)
+	}
+}
+
 func TestTokenFailureDoesNotOpenTheEndpointCircuit(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{

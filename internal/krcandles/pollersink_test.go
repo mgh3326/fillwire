@@ -137,7 +137,7 @@ func TestPollerSinkWritesAReturnToAnEarlierValueOnce(t *testing.T) {
 	}
 }
 
-func TestPollerSinkForwardsAnAuctionCorrectionRereadInWindow(t *testing.T) {
+func TestPollerSinkForwardsAuctionRereadsUntilWindowCloses(t *testing.T) {
 	w := &captureWriter{}
 	sink := NewPollerSink(w)
 	original := bar(t, VenueKRX, "2026-11-30 15:20:00", marketminute.SegmentKRXRegular, "5")
@@ -155,18 +155,49 @@ func TestPollerSinkForwardsAnAuctionCorrectionRereadInWindow(t *testing.T) {
 		{beforeCorrection, original},
 		{beforeWindow, corrected},
 		{inWindow, corrected},
+		{inWindow.Add(time.Minute), corrected},
+		{kstAt(t, "2026-11-30 15:59:00"), corrected},
+		{kstAt(t, "2026-11-30 16:00:00"), corrected},
 	} {
 		if err := sink.WriteRead(context.Background(), target, step.observed, []marketminute.Bar{step.bar}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(w.reads) != 3 {
-		t.Fatalf("the correction reread inside its revision window reached the writer %d times, want 3 total writes", len(w.reads))
+	if len(w.reads) != 5 || !w.reads[4].ObservedBefore.Equal(kstAt(t, "2026-11-30 15:59:00")) {
+		t.Fatalf("expected three in-window rereads and no write after the window closed: %+v", w.reads)
 	}
-	if err := sink.WriteRead(context.Background(), target, inWindow.Add(time.Minute), []marketminute.Bar{corrected}); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.reads) != 3 {
-		t.Fatalf("the repeated revision reread was not deduped after its successful window write: %+v", w.reads)
+}
+
+func TestPollerSinkKeepsProvenValueAcrossPageEdges(t *testing.T) {
+	writer := &captureWriter{}
+	sink := NewPollerSink(writer)
+	proven := bar(t, VenueKRX, "2026-11-30 10:01:00", marketminute.SegmentKRXRegular, "1")
+	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
+	edge := proven
+	edge.Value = nil
+	correctedPrice := edge
+	correctedPrice.Close = "101"
+	restoredValue := correctedPrice
+	restoredValue.Value = proven.Value
+	correctedValue := correctedPrice
+	correctedValue.Value = strp("1100")
+	for _, step := range []struct {
+		bar    marketminute.Bar
+		writes int
+	}{
+		{edge, 1},
+		{proven, 2},
+		{edge, 2},
+		{correctedPrice, 3},
+		{restoredValue, 3},
+		{correctedValue, 4},
+		{correctedValue, 4},
+	} {
+		if err := sink.WriteRead(context.Background(), target, proven.TimeUTC, []marketminute.Bar{step.bar}); err != nil {
+			t.Fatal(err)
+		}
+		if len(writer.reads) != step.writes {
+			t.Fatalf("writes after %+v = %d, want %d", step.bar, len(writer.reads), step.writes)
+		}
 	}
 }

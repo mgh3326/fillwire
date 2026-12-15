@@ -1,7 +1,9 @@
 package marketminute
 
 import (
+	"crypto/sha256"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -45,6 +47,29 @@ type Bar struct {
 	// part of the shadow row; the research writer stores it as the first
 	// receipt (retrieved_at). Zero when the bar did not come from a poll.
 	ReceivedAt time.Time `json:"-"`
+}
+
+// BarFingerprint compares the emitted fields of a bar for the same minute.
+// It carries the most recent proven turnover through unproven rereads.
+type BarFingerprint struct {
+	fields   [sha256.Size]byte
+	value    string
+	hasValue bool
+}
+
+// FingerprintAfter compares the current OHLCV and labels, with the last
+// proven turnover when this page lacks enough context to compute one.
+func (bar Bar) FingerprintAfter(previous BarFingerprint) BarFingerprint {
+	fields := []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume, bar.Source, bar.SessionSegment}
+	fingerprint := BarFingerprint{
+		fields: sha256.Sum256([]byte(strings.Join(fields, "\x1f"))),
+		value:  previous.value, hasValue: previous.hasValue,
+	}
+	if bar.Value != nil {
+		fingerprint.value = *bar.Value
+		fingerprint.hasValue = true
+	}
+	return fingerprint
 }
 
 // FrameResult is what one page produced.

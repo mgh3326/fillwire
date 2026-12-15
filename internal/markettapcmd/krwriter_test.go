@@ -157,6 +157,20 @@ func TestKRWriterShadowFromTargetsURL(t *testing.T) {
 	}
 }
 
+func TestMarketTapRejectsAnAliasedShadowOutput(t *testing.T) {
+	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"],"nxt_eligible":[]}`)
+	path := filepath.Join(f.dir, "shadow.jsonl")
+	alias := filepath.Join(f.dir, "alias.jsonl")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := f.run(t, "-out", path, "-kr-writer", "shadow", "-kr-writer-out", alias,
+		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
+	if code != ExitConfiguration || !strings.Contains(stderr, "shadow output must be different files") {
+		t.Fatalf("exit = %d, stderr = %q, want aliased-output refusal", code, stderr)
+	}
+}
+
 func TestKRWriterShadowNXTPostStartsAt1540(t *testing.T) {
 	start := time.Date(2026, 11, 24, 15, 40, 0, 0, kst.Zone)
 	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"],"nxt_eligible":["005930"]}`,

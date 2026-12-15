@@ -1,12 +1,49 @@
 package markettapcmd
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+type partialShadowFile struct {
+	*os.File
+	writes int
+}
+
+func (f *partialShadowFile) Write(data []byte) (int, error) {
+	f.writes++
+	if f.writes == 1 {
+		n, err := f.File.Write(data[:3])
+		return n, errors.Join(err, io.ErrShortWrite)
+	}
+	return f.File.Write(data)
+}
+
+func TestRotatingShadowDoesNotReplayAPartialWriteOnClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shadow.jsonl")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := &partialShadowFile{File: file}
+	writer := &rotatingShadowWriter{file: raw, now: time.Now}
+	t.Cleanup(func() { writer.Close() })
+	if _, err := writer.Write([]byte("{\"x\":1}\n")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("write = %v, want short write", err)
+	}
+	if err := writer.Close(); !errors.Is(err, io.ErrShortWrite) {
+		t.Errorf("close = %v, want the original write failure", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "{\"x" || raw.writes != 1 {
+		t.Fatalf("after close: writes=%d, data=%q, err=%v", raw.writes, data, err)
+	}
+}
 
 func TestRotatingShadowCapsTheActiveFileSize(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shadow.jsonl")
