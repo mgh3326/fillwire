@@ -190,8 +190,7 @@ func (c *Calendar) KRTradingDay(at time.Time) bool {
 // KST date of at, and false on a closed day. The bounds are 09:00-15:30
 // KST, except that the first trading day of a year opens an hour late at
 // 10:00 (the exchange's new-year rule, as auto_trader's XKRX calendar has
-// it), and a kr_sessions entry overrides both. Only the auction writer
-// (hk 7544) reads these; Segment keeps the fixed minute-bar windows.
+// it), and a kr_sessions entry overrides both.
 func (c *Calendar) KRRegularBounds(at time.Time) (open, close time.Time, ok bool) {
 	local := at.In(kst.Zone)
 	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
@@ -265,23 +264,22 @@ func (c *Calendar) krSegment(venue string, at time.Time) string {
 	}
 	clock := local.Hour()*60 + local.Minute()
 	const (
-		krxRegularOpen = 9 * 60
-		krxRegularEnd  = 15*60 + 30
-		krxAfterOpen   = 16 * 60
-		krxAfterEnd    = 20 * 60
-		nxtPreOpen     = 8 * 60
-		nxtPreEnd      = 8*60 + 50
-		nxtMainOpen    = 9 * 60
-		nxtMainEnd     = 15*60 + 20
-		nxtPostOpen    = 15*60 + 40
-		nxtPostEnd     = 20 * 60
+		krxAfterOpen = 16 * 60
+		krxAfterEnd  = 20 * 60
+		nxtPreOpen   = 8 * 60
+		nxtPreEnd    = 8*60 + 50
+		nxtMainOpen  = 9 * 60
+		nxtMainEnd   = 15*60 + 20
+		nxtPostOpen  = 15*60 + 40
+		nxtPostEnd   = 20 * 60
 	)
 	switch venue {
 	case "KRX":
+		open, closeAt, _ := c.KRRegularBounds(local)
 		switch {
-		case within(clock, krxRegularOpen, krxRegularEnd):
+		case !at.Before(open) && at.Before(closeAt):
 			return SegmentKRXRegular
-		case within(clock, krxAfterOpen, krxAfterEnd):
+		case !at.Before(closeAt) && within(clock, krxAfterOpen, krxAfterEnd):
 			return SegmentKRXAfter
 		}
 	case "NTX":
