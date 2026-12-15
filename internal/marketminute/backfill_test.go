@@ -20,6 +20,7 @@ type promotionPageReader struct {
 	krCursors []time.Time
 	usKeybs   []string
 	krOrder   []string
+	usOrder   []string
 }
 
 func (r *promotionPageReader) pages() int {
@@ -52,6 +53,7 @@ func (r *promotionPageReader) FetchDomesticMinutePage(_ context.Context, target 
 func (r *promotionPageReader) FetchOverseasPage(_ context.Context, target Target, keyb string, _ func(context.Context) error) FetchResult {
 	r.mu.Lock()
 	r.usKeybs = append(r.usKeybs, keyb)
+	r.usOrder = append(r.usOrder, target.Symbol)
 	r.mu.Unlock()
 	cursor, err := time.ParseInLocation("20060102150405", keyb, Eastern)
 	if err != nil {
@@ -208,7 +210,7 @@ func TestKRMidSessionTargetBackfillsToSessionOpenOnce(t *testing.T) {
 	}
 }
 
-func TestKRIncompleteBackfillResumesOnTheNextPoll(t *testing.T) {
+func TestKRCappedBackfillStartsOverAndLaterCompletes(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
 	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
 	sink := &recordSink{}
@@ -225,29 +227,28 @@ func TestKRIncompleteBackfillResumesOnTheNextPoll(t *testing.T) {
 	if first.BackfillPages != 1 || first.BackfillCompleted != 0 || first.BackfillIncomplete != 1 || len(sink.bars) != 5 {
 		t.Fatalf("first report=%+v bars=%d", first, len(sink.bars))
 	}
-	for index := 0; index < 2; index++ {
-		report, err := poller.Run(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if report.BackfillPages != 1 || report.BackfillIncomplete != 1 || len(sink.bars) != 5 {
-			t.Fatalf("intermediate report=%+v bars=%d", report, len(sink.bars))
-		}
+	firstCursor := reader.krCursors[0]
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
+	if second.BackfillPages != 1 || second.BackfillIncomplete != 1 || len(reader.krCursors) != 2 || !reader.krCursors[1].Equal(firstCursor) {
+		t.Fatalf("the capped retry did not start over: report=%+v cursors=%v", second, reader.krCursors)
+	}
+	if len(sink.bars) != 5 {
+		t.Fatalf("a capped partial walk staged output rows: %d", len(sink.bars))
+	}
+
+	poller.config.KRBackfillPageBudget = 4
 	final, err := poller.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if final.BackfillPages != 1 || final.BackfillCompleted != 1 || final.BackfillIncomplete != 0 {
+	if final.BackfillPages != 4 || final.BackfillCompleted != 1 || final.BackfillIncomplete != 0 {
 		t.Fatalf("final report=%+v", final)
 	}
-	if len(reader.krCursors) != 4 {
-		t.Fatalf("cursors=%v, want four resumed pages", reader.krCursors)
-	}
-	for index := 1; index < len(reader.krCursors); index++ {
-		if !reader.krCursors[index].Before(reader.krCursors[index-1]) {
-			t.Fatalf("cursors did not walk backwards: %v", reader.krCursors)
-		}
+	if len(reader.krCursors) != 6 {
+		t.Fatalf("cursors=%v, want one capped page twice and a four-page complete walk", reader.krCursors)
 	}
 	if count, earliest := uniqueMinuteCount(sink.bars); count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
 		t.Fatalf("count=%d len=%d earliest=%s", count, len(sink.bars), earliest)
@@ -286,7 +287,7 @@ func TestUSMidSessionTargetBackfillsWithKeybToSessionOpen(t *testing.T) {
 	}
 }
 
-func TestUSIncompleteBackfillResumesOnTheNextPoll(t *testing.T) {
+func TestUSCappedBackfillStartsOverAndLaterCompletes(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
 	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
 	sink := &recordSink{}
@@ -295,28 +296,37 @@ func TestUSIncompleteBackfillResumesOnTheNextPoll(t *testing.T) {
 	if err := poller.SetTargets([]Target{promoted}); err != nil {
 		t.Fatal(err)
 	}
-	for index := 0; index < 3; index++ {
-		report, err := poller.Run(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if report.BackfillPages != 1 || report.BackfillCompleted != 0 || report.BackfillIncomplete != 1 {
-			t.Fatalf("intermediate report=%+v", report)
-		}
+
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
+	if first.BackfillPages != 1 || first.BackfillCompleted != 0 || first.BackfillIncomplete != 1 {
+		t.Fatalf("first report=%+v", first)
+	}
+	firstKeyb := reader.usKeybs[0]
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.BackfillPages != 1 || second.BackfillIncomplete != 1 || len(reader.usKeybs) != 2 || reader.usKeybs[1] != firstKeyb {
+		t.Fatalf("the capped retry did not start over: report=%+v keybs=%v", second, reader.usKeybs)
+	}
+
+	poller.config.USBackfillPageBudget = 4
 	final, err := poller.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if final.BackfillPages != 1 || final.BackfillCompleted != 1 || final.BackfillIncomplete != 0 {
+	if final.BackfillPages != 4 || final.BackfillCompleted != 1 || final.BackfillIncomplete != 0 {
 		t.Fatalf("final report=%+v", final)
 	}
-	if len(reader.usKeybs) != 4 {
-		t.Fatalf("keybs=%v, want four resumed pages", reader.usKeybs)
+	if len(reader.usKeybs) != 6 {
+		t.Fatalf("keybs=%v, want one capped page twice and a four-page complete walk", reader.usKeybs)
 	}
-	for index := 1; index < len(reader.usKeybs); index++ {
+	for index := 3; index < len(reader.usKeybs); index++ {
 		if reader.usKeybs[index] >= reader.usKeybs[index-1] {
-			t.Fatalf("keyb cursors did not walk backwards: %v", reader.usKeybs)
+			t.Fatalf("the complete walk did not move backwards after restarting: %v", reader.usKeybs)
 		}
 	}
 	if count, earliest := uniqueMinuteCount(sink.bars); count != 40 || earliest != time.Date(2026, 12, 15, 4, 0, 0, 0, Eastern).UTC() {
@@ -553,6 +563,28 @@ func TestOnlyLaterTargetAdditionsStartBackfill(t *testing.T) {
 	}
 }
 
+func TestAReenteringTargetKeepsItsWaitingBackfillEntry(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, &promotionPageReader{}, &recordSink{}, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	entry := poller.backfills[targetKey(promoted)]
+	if entry == nil || len(poller.backfillOrder) != 1 {
+		t.Fatalf("the promotion did not join the waiting list: %+v order=%v", poller.backfills, poller.backfillOrder)
+	}
+	if err := poller.SetTargets(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if len(poller.backfills) != 1 || poller.backfills[targetKey(promoted)] != entry || len(poller.backfillOrder) != 1 {
+		t.Fatalf("the re-entering target reset or duplicated its waiting entry: %+v order=%v", poller.backfills, poller.backfillOrder)
+	}
+}
+
 func TestKRBackfillFloorUsesTheVenueFirstMinute(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 1, 0, 30, 0, time.UTC)}
 	poller := newPromotionPoller(t, &promotionPageReader{}, &recordSink{}, clock, nil, 1, 1)
@@ -573,18 +605,18 @@ func TestKRBackfillFloorUsesTheVenueFirstMinute(t *testing.T) {
 
 type failOnceBackfillReader struct {
 	*promotionPageReader
-	failed bool
+	calls int
 }
 
 func (r *failOnceBackfillReader) FetchDomesticMinutePage(ctx context.Context, target Target, cursor time.Time, admit func(context.Context) error) FetchResult {
-	if !r.failed {
-		r.failed = true
+	r.calls++
+	if r.calls == 2 {
 		return FetchResult{Err: ErrTokenUnavailable}
 	}
 	return r.promotionPageReader.FetchDomesticMinutePage(ctx, target, cursor, admit)
 }
 
-func TestAFailedBackfillPageKeepsTheLiveRowsAndResumes(t *testing.T) {
+func TestAFailedBackfillPageDiscardsThePartialWalkAndStartsOver(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
 	reader := &failOnceBackfillReader{promotionPageReader: &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}}
 	sink := &recordSink{}
@@ -597,8 +629,8 @@ func TestAFailedBackfillPageKeepsTheLiveRowsAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.BackfillPages != 0 || first.BackfillIncomplete != 1 || len(sink.bars) != 5 {
-		t.Fatalf("the failed page did not keep the newest live rows: report=%+v rows=%d", first, len(sink.bars))
+	if first.BackfillPages != 1 || first.BackfillIncomplete != 1 || len(sink.bars) != 5 {
+		t.Fatalf("the failed page did not discard its partial walk: report=%+v rows=%d", first, len(sink.bars))
 	}
 	if len(first.Errors) != 1 || first.Errors[0].Origin != "backfill" || first.Errors[0].Class == "" {
 		t.Fatalf("the failed page is missing its closed backfill error: %+v", first.Errors)
@@ -608,11 +640,11 @@ func TestAFailedBackfillPageKeepsTheLiveRowsAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.BackfillCompleted != 1 || len(reader.krCursors) != 4 || !reader.krCursors[0].Equal(time.Date(2026, 12, 15, 0, 35, 0, 0, time.UTC)) {
-		t.Fatalf("the walk did not resume at the retained cursor: report=%+v cursors=%v", second, reader.krCursors)
+	if second.BackfillCompleted != 1 || len(reader.krCursors) != 5 || !reader.krCursors[1].Equal(reader.krCursors[0]) {
+		t.Fatalf("the failed walk did not start over at the first cursor: report=%+v cursors=%v", second, reader.krCursors)
 	}
 	if count, earliest := uniqueMinuteCount(sink.bars); count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
-		t.Fatalf("resumed coverage count=%d len=%d earliest=%s", count, len(sink.bars), earliest)
+		t.Fatalf("restart coverage count=%d len=%d earliest=%s", count, len(sink.bars), earliest)
 	}
 }
 
@@ -652,7 +684,7 @@ func TestMalformedBackfillPageDoesNotCommitEarlierRows(t *testing.T) {
 	existingMinute := floor.Add(time.Minute)
 	target := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
 	existing := krMinuteRows(target, existingMinute, existingMinute)[0]
-	state := &targetBackfill{
+	state := &backfillWalk{
 		floor:    floor,
 		frames:   map[time.Time]FrameRow{existingMinute: existing},
 		receipts: map[time.Time]time.Time{},
@@ -679,7 +711,7 @@ func TestSparseKRBackfillNullsTheFirstValueAfterAGap(t *testing.T) {
 	target := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
 	floor := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
 	rows := append(krMinuteRows(target, floor, floor.Add(time.Minute)), krMinuteRows(target, floor.Add(3*time.Minute), floor.Add(3*time.Minute))...)
-	state := &targetBackfill{
+	state := &backfillWalk{
 		frames:         make(map[time.Time]FrameRow, len(rows)),
 		receipts:       make(map[time.Time]time.Time, len(rows)),
 		observedBefore: clock.Now(),
@@ -693,7 +725,7 @@ func TestSparseKRBackfillNullsTheFirstValueAfterAGap(t *testing.T) {
 		state.receipts[at] = clock.Now()
 	}
 	report := &Report{}
-	if err := poller.finishBackfill(context.Background(), target, state, report); err != nil {
+	if _, err := poller.offerBackfill(context.Background(), target, state, report); err != nil {
 		t.Fatal(err)
 	}
 	values := make(map[time.Time]*string, len(sink.bars))
@@ -723,7 +755,7 @@ func TestBackfillBarsKeepTheirPageReceipts(t *testing.T) {
 	rows := krMinuteRows(target, floor, floor.Add(time.Minute))
 	firstReceipt := clock.Now().Add(-10 * time.Minute)
 	secondReceipt := clock.Now().Add(-5 * time.Minute)
-	state := &targetBackfill{
+	state := &backfillWalk{
 		frames:         make(map[time.Time]FrameRow, len(rows)),
 		receipts:       map[time.Time]time.Time{floor: firstReceipt, floor.Add(time.Minute): secondReceipt},
 		observedBefore: clock.Now(),
@@ -733,7 +765,7 @@ func TestBackfillBarsKeepTheirPageReceipts(t *testing.T) {
 		state.frames[at] = row
 	}
 	report := &Report{}
-	if err := poller.finishBackfill(context.Background(), target, state, report); err != nil {
+	if _, err := poller.offerBackfill(context.Background(), target, state, report); err != nil {
 		t.Fatal(err)
 	}
 	got := make(map[time.Time]time.Time, len(sink.bars))
@@ -799,32 +831,6 @@ func TestUSBackfillCompletionWaitsForDurableDelivery(t *testing.T) {
 	}
 	if second.BackfillCompleted != 1 || second.BackfillIncomplete != 0 {
 		t.Fatalf("acknowledged recovery did not complete: %+v", second)
-	}
-}
-
-func TestBackfillWalksRotateFirstSymbol(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
-	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
-	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{{Market: "kr", Symbol: "000020", Venue: "KRX"}}, 1, 1)
-	first := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
-	secondTarget := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
-	if err := poller.SetTargets([]Target{first, secondTarget}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := poller.Run(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := poller.Run(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"000660", "005930", "005930", "000660"}
-	if len(reader.krOrder) != len(want) {
-		t.Fatalf("KR backfill order = %v, want %v", reader.krOrder, want)
-	}
-	for index := range want {
-		if reader.krOrder[index] != want[index] {
-			t.Fatalf("KR backfill order = %v, want %v", reader.krOrder, want)
-		}
 	}
 }
 
@@ -937,78 +943,6 @@ func TestUndeliveredBackfillReoffersOutputWithoutRepeatingOrdinaryRows(t *testin
 	}
 }
 
-func TestRepeatedBackfillDeliveryFailuresBackoffExponentially(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
-	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
-	sink := &durableGateSink{}
-	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
-	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 4)
-	if err := poller.SetTargets([]Target{promoted}); err != nil {
-		t.Fatal(err)
-	}
-	pages := func() int { return len(reader.usKeybs) }
-	run := func() int {
-		t.Helper()
-		before := pages()
-		if _, err := poller.Run(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		return pages() - before
-	}
-	if got := run(); got == 0 {
-		t.Fatal("the initial walk read no pages")
-	}
-	if got := run(); got == 0 {
-		t.Fatal("the first delivery failure did not rewalk on the next poll")
-	}
-	if got := run(); got != 0 {
-		t.Fatalf("the second consecutive delivery failure did not skip one poll: %d pages", got)
-	}
-	if got := run(); got == 0 {
-		t.Fatal("the one-poll backoff did not expire")
-	}
-	if got := run(); got != 0 {
-		t.Fatalf("the third consecutive delivery failure did not start a two-poll backoff: %d pages", got)
-	}
-	if got := run(); got != 0 {
-		t.Fatalf("the two-poll backoff expired after one poll: %d pages", got)
-	}
-	if got := run(); got == 0 {
-		t.Fatal("the two-poll backoff did not expire")
-	}
-}
-
-func TestKRBackfillRewalkPreservesTheOriginalCursor(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 12, 14, 0, 40, 30, 0, time.UTC)}
-	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 14, 0, 39, 0, 0, time.UTC)}
-	sink := &durableGateSink{}
-	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
-	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 4, 1)
-	if err := poller.SetTargets([]Target{promoted}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := poller.Run(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(reader.krCursors) == 0 {
-		t.Fatal("the initial walk read no cursor pages")
-	}
-	original := reader.krCursors[0]
-	before := len(reader.krCursors)
-
-	clock.advance(5 * time.Minute)
-	reader.latestKR = reader.latestKR.Add(5 * time.Minute)
-	if _, err := poller.Run(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(reader.krCursors) <= before {
-		t.Fatal("an undelivered recovery did not re-read KIS on the next poll")
-	}
-	if got := reader.krCursors[before]; !got.Equal(original) {
-		t.Fatalf("the re-walk cursor = %s, want the original recovery cursor %s", got, original)
-	}
-}
-
 func TestKRBackfillStopsWhenTheRewalkReachesAnotherTradingDate(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 14, 0, 40, 30, 0, time.UTC)}
 	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 14, 0, 39, 0, 0, time.UTC)}
@@ -1037,5 +971,196 @@ func TestKRBackfillStopsWhenTheRewalkReachesAnotherTradingDate(t *testing.T) {
 	}
 	if report.BackfillIncomplete != 0 || report.BackfillCompleted != 0 {
 		t.Fatalf("an out-of-scope previous-session recovery remains counted: %+v", report)
+	}
+}
+
+func TestACappedBackfillStartsOverFromTheFirstPageOnItsNextTurn(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) != 1 {
+		t.Fatalf("the capped first walk read %d pages, want one", len(reader.krCursors))
+	}
+	first := reader.krCursors[0]
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) != 2 || !reader.krCursors[1].Equal(first) {
+		t.Fatalf("the retry did not start over at the first cursor: cursors=%v, first=%s", reader.krCursors, first)
+	}
+}
+
+type correctingOverlapReader struct {
+	*promotionPageReader
+	calls int
+}
+
+func (r *correctingOverlapReader) FetchDomesticMinutePage(ctx context.Context, target Target, cursor time.Time, admit func(context.Context) error) FetchResult {
+	r.calls++
+	result := r.promotionPageReader.FetchDomesticMinutePage(ctx, target, cursor, admit)
+	if r.calls != 2 {
+		return result
+	}
+	closeValue := "200"
+	label := cursor.In(kst.Zone).Format("2006-01-02 15:04")
+	for index := range result.Rows {
+		if result.Rows[index].DateTime == label {
+			result.Rows[index].Close = &closeValue
+		}
+	}
+	return result
+}
+
+func TestBackfillOverlapUsesTheLaterPageValue(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &correctingOverlapReader{promotionPageReader: &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}}
+	sink := &recordSink{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 4, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackfillCompleted != 1 || report.BackfillIncomplete != 0 {
+		t.Fatalf("a corrected overlap minute stopped the walk: %+v", report)
+	}
+	overlap := time.Date(2026, 12, 15, 0, 26, 0, 0, time.UTC)
+	for _, bar := range sink.bars {
+		if bar.Backfill && bar.TimeUTC.Equal(overlap) {
+			if bar.Close != "200" {
+				t.Fatalf("the overlap close = %q, want the later page correction 200", bar.Close)
+			}
+			return
+		}
+	}
+	t.Fatalf("the overlap minute %s is missing from %+v", overlap, sink.bars)
+}
+
+func TestBackfillWalkCapsAndFailureRotation(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{
+		latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC),
+		latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern),
+	}
+	targets := []Target{
+		{Market: "kr", Symbol: "000660", Venue: "KRX"},
+		{Market: "kr", Symbol: "000020", Venue: "KRX"},
+		{Market: "us", Symbol: "NVDA", Venue: "NASD"},
+		{Market: "us", Symbol: "AMD", Venue: "NASD"},
+		{Market: "us", Symbol: "AAPL", Venue: "NASD"},
+	}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, targets, 1, 1)
+	symbols := []string{"000660", "000020", "NVDA", "AMD", "AAPL"}
+	if err := poller.SetTargetsWithSnapshot(targets, nil, symbols); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krOrder) != 1 || reader.krOrder[0] != "000660" {
+		t.Fatalf("the first poll did not cap KR walks at the first waiting symbol: %v", reader.krOrder)
+	}
+	if len(reader.usOrder) != 2 || reader.usOrder[0] != "NVDA" || reader.usOrder[1] != "AMD" {
+		t.Fatalf("the first poll did not cap US walks at the first two waiting symbols: %v", reader.usOrder)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krOrder) < 2 || reader.krOrder[1] != "000020" {
+		t.Fatalf("a failed KR walk did not move behind the next waiting symbol: %v", reader.krOrder)
+	}
+	if len(reader.usOrder) < 4 || reader.usOrder[2] != "AAPL" || reader.usOrder[3] != "NVDA" {
+		t.Fatalf("failed US walks did not rotate behind the uncalled symbol: %v", reader.usOrder)
+	}
+}
+
+func TestBackfillExpiresBeforeAnExplicitRequeueOnANewDate(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 14, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 14, 0, 39, 0, 0, time.UTC)}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1, 1)
+	if err := poller.SetTargetsWithSnapshot([]Target{promoted}, nil, []string{"000660"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.SetTargets(nil); err != nil {
+		t.Fatal(err)
+	}
+	before := len(reader.krCursors)
+
+	clock.advance(24 * time.Hour)
+	reader.latestKR = reader.latestKR.Add(24 * time.Hour)
+	if err := poller.SetTargetsWithSnapshot([]Target{promoted}, nil, []string{"000660"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) == before {
+		t.Fatal("the explicit Tuesday request was swallowed by the expired Monday entry")
+	}
+	want := time.Date(2026, 12, 15, 0, 35, 0, 0, time.UTC)
+	if !reader.krCursors[before].Equal(want) {
+		t.Fatalf("the Tuesday requeue cursor = %s, want %s", reader.krCursors[before], want)
+	}
+}
+
+func TestUSBackfillExpiresAtTheSessionRollover(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 19, 30, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 19, 29, 0, 0, Eastern)}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(reader.usKeybs)
+	clock.advance(30 * time.Minute)
+	reader.latestUS = reader.latestUS.Add(30 * time.Minute)
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.usKeybs) != before || report.BackfillIncomplete != 0 || report.BackfillCompleted != 0 {
+		t.Fatalf("the prior session survived the 20:00 ET rollover: pages=%v report=%+v", reader.usKeybs, report)
+	}
+}
+
+func TestBackfillWaitingEntriesExpireWhenTheTargetListIsEmpty(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 14, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 14, 0, 39, 0, 0, time.UTC)}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.SetTargets(nil); err != nil {
+		t.Fatal(err)
+	}
+	before := len(reader.krCursors)
+	clock.advance(24 * time.Hour)
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) != before || report.BackfillIncomplete != 0 || len(poller.backfills) != 0 {
+		t.Fatalf("an empty target list kept the expired waiting entry: pages=%v report=%+v waiting=%+v", reader.krCursors, report, poller.backfills)
 	}
 }

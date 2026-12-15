@@ -2,7 +2,6 @@ package marketminute
 
 import (
 	"context"
-	"reflect"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -18,86 +17,49 @@ type BackfillPageReader interface {
 	FetchOverseasPage(context.Context, Target, string, func(context.Context) error) FetchResult
 }
 
+// targetBackfill is the only recovery state that survives a poll: membership
+// in the waiting list and the session floor/date that entry belongs to. The
+// cursor, frame, rows and output handoff state are rebuilt inside one walk and
+// discarded when that walk ends.
 type targetBackfill struct {
+	target Target
+	floor  time.Time
+}
+
+// backfillWalk is the per-walk working set. It never survives to the next
+// poll: a failed walk is retried from the first page on a later turn.
+type backfillWalk struct {
 	floor          time.Time
 	cursor         time.Time
-	startCursor    time.Time
 	frames         map[time.Time]FrameRow
 	receipts       map[time.Time]time.Time
 	observedBefore time.Time
-	walkDone       bool
-	complete       bool
-	// bars is the completed walk's output frame. outputOffered and readOffered
-	// are scoped to this walk only: when durable delivery fails, the recovery is
-	// reset and the next walk re-reads KIS and may offer the same rows again.
-	// Duplicate ordinary output is still suppressed by fingerprint dedupe, while
-	// a durable writer may receive the repeated copy as a delivery retry.
-	frameBuilt    bool
-	bars          []Bar
-	readOffered   bool
-	outputOffered bool
-	// deliveryFailures counts consecutive completed walks whose output did not
-	// reach durable delivery. The first retry happens on the next poll; repeated
-	// failures skip one, two, then at most four polls. skipPolls is the number
-	// of future polls this target still sits out.
-	deliveryFailures int
-	skipPolls        int
-}
-
-// maxBackfillFailureSkipPolls caps the per-symbol exponential backoff after
-// repeated delivery failures. The first re-walk is immediate; later attempts
-// skip 1, 2, then 4 polls.
-const maxBackfillFailureSkipPolls = 4
-
-// resetForRewalk discards only the current walk's staged read/output state.
-// The original starting cursor, session floor and delivery backoff survive:
-// a re-walk is the retry, it re-reads the same session interval, and it must
-// still be bounded when delivery keeps failing.
-func (state *targetBackfill) resetForRewalk() {
-	state.cursor = state.startCursor
-	state.frames = make(map[time.Time]FrameRow)
-	state.receipts = make(map[time.Time]time.Time)
-	state.observedBefore = time.Time{}
-	state.walkDone = false
-	state.complete = false
-	state.frameBuilt = false
-	state.bars = nil
-	state.readOffered = false
-	state.outputOffered = false
-}
-
-// noteDeliveryFailure applies the per-symbol backoff after one completed
-// walk's output failed durable delivery. The first failure retries on the
-// next poll so a one-flush outage does not add latency; repeated failures wait
-// 1, 2, then at most 4 polls.
-func (state *targetBackfill) noteDeliveryFailure() {
-	state.deliveryFailures++
-	switch {
-	case state.deliveryFailures <= 1:
-		state.skipPolls = 0
-	case state.deliveryFailures == 2:
-		state.skipPolls = 1
-	case state.deliveryFailures == 3:
-		state.skipPolls = 2
-	default:
-		state.skipPolls = maxBackfillFailureSkipPolls
-	}
 }
 
 type backfillDelivery struct {
-	target Target
-	state  *targetBackfill
+	key        string
+	target     Target
+	bars       []Bar
+	readFailed bool
 }
+
+const (
+	maxKRBackfillWalksPerPoll = 1
+	maxUSBackfillWalksPerPoll = 2
+)
 
 // noteTargetUpdate records the targets of a successful refresh. The first
 // list a process sees is its baseline; only later additions, or symbols the
-// payload explicitly marks as backfill, start a recovery walk.
+// payload explicitly marks as backfill, join the recovery waiting list.
 func (p *Poller) noteTargetUpdate(targets []Target, backfillSymbols []string) {
 	explicit := make(map[string]bool, len(backfillSymbols))
 	for _, symbol := range backfillSymbols {
 		explicit[symbol] = true
 	}
 	now := p.config.Clock()
+	// Expiry happens before explicit requeueing: a stale entry from a previous
+	// trading date must not make today's explicit request look already covered.
+	p.expireBackfills(now)
 	for _, target := range targets {
 		key := targetKey(target)
 		added := p.targetsBaseline && !p.seenTargets[key]
@@ -120,10 +82,47 @@ func (p *Poller) startBackfill(target Target, addedAt time.Time) {
 	if !ok {
 		return
 	}
-	p.backfills[key] = &targetBackfill{
-		floor:    floor,
-		frames:   make(map[time.Time]FrameRow),
-		receipts: make(map[time.Time]time.Time),
+	p.backfills[key] = &targetBackfill{target: target, floor: floor}
+	p.backfillOrder = append(p.backfillOrder, key)
+}
+
+func (p *Poller) removeBackfill(key string) {
+	delete(p.backfills, key)
+	for index, waiting := range p.backfillOrder {
+		if waiting == key {
+			p.backfillOrder = append(p.backfillOrder[:index], p.backfillOrder[index+1:]...)
+			return
+		}
+	}
+}
+
+func (p *Poller) rotateBackfill(key string) {
+	for index, waiting := range p.backfillOrder {
+		if waiting != key {
+			continue
+		}
+		rotated := make([]string, 0, len(p.backfillOrder))
+		rotated = append(rotated, p.backfillOrder[:index]...)
+		rotated = append(rotated, p.backfillOrder[index+1:]...)
+		rotated = append(rotated, key)
+		p.backfillOrder = rotated
+		return
+	}
+}
+
+// expireBackfills discards entries whose session date is no longer today's
+// session in that market. Retrospective recovery of a past session is outside
+// market-tap's contract.
+func (p *Poller) expireBackfills(now time.Time) {
+	for _, key := range append([]string(nil), p.backfillOrder...) {
+		state := p.backfills[key]
+		if state == nil {
+			p.removeBackfill(key)
+			continue
+		}
+		if backfillSessionExpired(state.target, state.floor, now) {
+			p.removeBackfill(key)
+		}
 	}
 }
 
@@ -167,50 +166,58 @@ func (p *Poller) backfillFloor(target Target, addedAt time.Time) (time.Time, boo
 	}
 }
 
-// runBackfills advances every incomplete promoted target by its small per-poll
-// budget. A page failure or a ratebudget refusal leaves the walk incomplete;
-// the next poll resumes at the stored cursor instead of starting over.
+// runBackfills synchronously walks the front of the waiting list: at most one
+// KR and two US symbols per poll. Each selected symbol is walked from its
+// first page to the session floor (or the endpoint's no-more-history answer)
+// in this poll. A failed or capped walk goes to the back of the list and starts
+// from the first page again on a later turn.
 func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDelivery, error) {
-	defer func() { report.BackfillIncomplete = p.incompleteBackfills() }()
+	defer func() { report.BackfillIncomplete = len(p.backfillOrder) }()
+	p.expireBackfills(p.config.Clock())
 	reader, ok := p.config.Reader.(BackfillPageReader)
 	if !ok {
 		return nil, nil
 	}
-	waiting := make([]backfillDelivery, 0)
-	targets := p.config.Targets
-	if len(targets) == 0 {
-		return waiting, nil
+	if len(p.backfillOrder) == 0 {
+		return nil, nil
 	}
-	// Rotate the first incomplete target every poll. Every target still has its
-	// own page budget, but the shared rate limiter can make order decisive when
-	// several recoveries are open; round-robin keeps one early failing symbol
-	// from taking the first slots forever.
-	start := p.backfillOffset % len(targets)
-	p.backfillOffset = (start + 1) % len(targets)
-	for offset := range targets {
-		target := targets[(start+offset)%len(targets)]
-		key := targetKey(target)
+	krLeft, usLeft := maxKRBackfillWalksPerPoll, maxUSBackfillWalksPerPoll
+	selected := make([]string, 0, krLeft+usLeft)
+	for _, key := range p.backfillOrder {
 		state := p.backfills[key]
-		if state == nil || state.complete {
+		if state == nil {
 			continue
 		}
-		if backfillSessionExpired(target, state, p.config.Clock()) {
-			// A recovery is scoped to the session in which the promotion was
-			// seen. Once that trading date has passed, re-walking would read a
-			// new session instead of the failed rows; retrospective recovery of
-			// the previous session is outside market-tap's contract.
-			delete(p.backfills, key)
+		switch state.target.Market {
+		case "kr":
+			if krLeft == 0 {
+				continue
+			}
+			krLeft--
+		case "us":
+			if usLeft == 0 {
+				continue
+			}
+			usLeft--
+		default:
 			continue
 		}
-		if state.skipPolls > 0 {
-			state.skipPolls--
+		selected = append(selected, key)
+	}
+	waiting := make([]backfillDelivery, 0, len(selected))
+	for _, key := range selected {
+		state := p.backfills[key]
+		if state == nil {
 			continue
 		}
-		if err := p.walkBackfill(ctx, reader, target, state, report); err != nil {
+		delivery, terminal, err := p.walkBackfill(ctx, reader, state, report)
+		if err != nil {
 			return nil, err
 		}
-		if state.walkDone && !state.complete {
-			waiting = append(waiting, backfillDelivery{target: target, state: state})
+		if terminal {
+			waiting = append(waiting, delivery)
+		} else {
+			p.rotateBackfill(key)
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -219,70 +226,68 @@ func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDe
 	return waiting, nil
 }
 
-func (p *Poller) incompleteBackfills() int {
-	current := make(map[string]bool, len(p.config.Targets))
-	for _, target := range p.config.Targets {
-		current[targetKey(target)] = true
-	}
-	count := 0
-	for key, state := range p.backfills {
-		if current[key] && !state.complete {
-			count++
-		}
-	}
-	return count
-}
-
-// backfillSessionExpired reports whether now belongs to a later trading date
-// than the recovery floor in the market's session timezone.
-func backfillSessionExpired(target Target, state *targetBackfill, now time.Time) bool {
+func backfillSessionExpired(target Target, floor, now time.Time) bool {
 	location := kst.Zone
+	nowSession := now.In(location)
 	if target.Market == "us" {
 		location = Eastern
+		// US session_date rolls over at 20:00 ET, not at midnight. Compare the
+		// recovery floor's session day with that trading-day clock.
+		nowSession = usSessionDate(now)
 	}
-	floorYear, floorMonth, floorDay := state.floor.In(location).Date()
-	nowYear, nowMonth, nowDay := now.In(location).Date()
+	floorYear, floorMonth, floorDay := floor.In(location).Date()
+	nowYear, nowMonth, nowDay := nowSession.In(location).Date()
 	return floorYear != nowYear || floorMonth != nowMonth || floorDay != nowDay
 }
 
-func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, target Target, state *targetBackfill, report *Report) error {
+// walkBackfill reads one target synchronously until the session floor, the
+// endpoint says there is no more history, a page fails, or the page cap is
+// reached. Only the terminal case stages output; partial frames are discarded
+// with the walk.
+func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, pending *targetBackfill, report *Report) (backfillDelivery, bool, error) {
+	target := pending.target
 	now := p.config.Clock()
-	if state.cursor.IsZero() {
-		state.cursor = now.Add(-closeGrace).Truncate(time.Minute)
-		if state.startCursor.IsZero() {
-			state.startCursor = state.cursor
+	cursor := now.Add(-closeGrace).Truncate(time.Minute)
+	if seed, ok := p.liveBackfillSeeds[targetKey(target)]; ok {
+		if target.Market == "us" {
+			// Overseas KEYB continues before the oldest bar already read.
+			cursor = seed.Add(-time.Minute)
+		} else {
+			// The KR time cursor is the oldest known minute itself (auto_trader's
+			// inclusive overlap, which also proves the cumulative-value chain).
+			cursor = seed
 		}
 	}
-	if state.walkDone || state.cursor.Before(state.floor) {
-		if state.cursor.Before(state.floor) {
-			state.walkDone = true
-		}
-		return p.finishBackfill(ctx, target, state, report)
+	walk := &backfillWalk{
+		floor:    pending.floor,
+		cursor:   cursor,
+		frames:   make(map[time.Time]FrameRow),
+		receipts: make(map[time.Time]time.Time),
 	}
 	budget := p.config.KRBackfillPageBudget
 	if target.Market == "us" {
 		budget = p.config.USBackfillPageBudget
 	}
-	for page := 0; page < budget && !state.cursor.Before(state.floor); page++ {
-		complete, stop, err := p.readBackfillPage(ctx, reader, target, state, report)
+	for page := 0; page < budget && !walk.cursor.Before(walk.floor); page++ {
+		complete, stop, err := p.readBackfillPage(ctx, reader, target, walk, report)
 		if err != nil {
-			return err
+			return backfillDelivery{}, false, err
 		}
 		if complete {
-			state.walkDone = true
-			return p.finishBackfill(ctx, target, state, report)
+			delivery, err := p.offerBackfill(ctx, target, walk, report)
+			return delivery, err == nil, err
 		}
 		if stop {
-			return nil
+			return backfillDelivery{}, false, nil
 		}
 	}
-	return nil
+	return backfillDelivery{}, false, nil
 }
 
-func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader, target Target, state *targetBackfill, report *Report) (complete, stop bool, err error) {
+func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader, target Target, walk *backfillWalk, report *Report) (complete, stop bool, err error) {
 	observedBefore := p.config.Clock()
-	if state.observedBefore.IsZero() {
-		state.observedBefore = observedBefore
+	if walk.observedBefore.IsZero() {
+		walk.observedBefore = observedBefore
 	}
 	key, ok := p.acquireBackfill(target, report)
 	if !ok {
@@ -290,9 +295,9 @@ func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader
 	}
 	var response FetchResult
 	if target.Market == "kr" {
-		response = reader.FetchDomesticMinutePage(ctx, target, state.cursor, nil)
+		response = reader.FetchDomesticMinutePage(ctx, target, walk.cursor, nil)
 	} else {
-		keyb := state.cursor.In(Eastern).Format("20060102150405")
+		keyb := walk.cursor.In(Eastern).Format("20060102150405")
 		response = reader.FetchOverseasPage(ctx, target, keyb, nil)
 	}
 	receivedAt := p.config.Clock().UTC()
@@ -315,12 +320,12 @@ func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader
 	if target.Market == "us" {
 		location = Eastern
 	}
-	oldest, malformed := state.addRows(response.Rows, location, state.cursor, state.floor, receivedAt)
+	oldest, malformed := walk.addRows(response.Rows, location, walk.cursor, walk.floor, receivedAt)
 	if malformed || oldest.IsZero() {
 		report.Errors = append(report.Errors, backfillError(target, classMalformedResponse))
 		return false, true, nil
 	}
-	if !oldest.After(state.floor) {
+	if !oldest.After(walk.floor) {
 		return true, false, nil
 	}
 	if target.Market == "us" && !response.HasMore {
@@ -330,17 +335,17 @@ func (p *Poller) readBackfillPage(ctx context.Context, reader BackfillPageReader
 	if target.Market == "us" {
 		// Overseas KEYB is the minute BEFORE the oldest bar already read.
 		next = oldest.Add(-time.Minute)
-	} else if !oldest.Before(state.cursor) {
+	} else if !oldest.Before(walk.cursor) {
 		// The KR cursor is the oldest known minute itself, as in auto_trader.
 		// When a page cannot move behind that overlap there is no earlier KR
 		// history to merge; auto_trader stops the walk the same way.
 		return true, false, nil
 	}
-	if !next.Before(state.cursor) {
+	if !next.Before(walk.cursor) {
 		report.Errors = append(report.Errors, backfillError(target, classMalformedResponse))
 		return false, true, nil
 	}
-	state.cursor = next
+	walk.cursor = next
 	return false, false, nil
 }
 
@@ -366,9 +371,12 @@ func backfillError(target Target, class string) TargetError {
 	return TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: class, Origin: "backfill"}
 }
 
-// addRows merges one page. Rows before the session floor are not stored, but
-// the oldest row of the page still proves that the walk reached the floor.
-func (state *targetBackfill) addRows(rows []FrameRow, location *time.Location, cursor, floor time.Time, receivedAt time.Time) (oldest time.Time, malformed bool) {
+// addRows merges one page transactionally. Rows before the session floor are
+// not stored, but the oldest row still proves that the walk reached the floor.
+// A minute repeated inside one page is malformed. A minute repeated across a
+// page boundary is the overlap minute: the later page may carry a correction,
+// so its row and receipt replace the earlier copy after the whole page validates.
+func (walk *backfillWalk) addRows(rows []FrameRow, location *time.Location, cursor, floor time.Time, receivedAt time.Time) (oldest time.Time, malformed bool) {
 	staged := make(map[time.Time]FrameRow, len(rows))
 	stagedReceipts := make(map[time.Time]time.Time, len(rows))
 	for _, row := range rows {
@@ -380,154 +388,119 @@ func (state *targetBackfill) addRows(rows []FrameRow, location *time.Location, c
 			oldest = at
 		}
 		if at.After(cursor) {
-			if previous, seen := state.frames[at]; !seen || !reflect.DeepEqual(previous, row) {
-				return oldest, true
-			}
-			continue
+			return oldest, true
 		}
 		if at.Before(floor) {
 			continue
 		}
-		previous, seen := staged[at]
-		if !seen {
-			previous, seen = state.frames[at]
-		}
-		if seen {
-			if !reflect.DeepEqual(previous, row) {
-				return oldest, true
-			}
-			continue
+		if _, seen := staged[at]; seen {
+			return oldest, true
 		}
 		staged[at] = row
 		stagedReceipts[at] = receivedAt
 	}
-	// A page is transactional: a malformed later row must not leave earlier
-	// rows behind, because the cursor does not advance and a corrected retry
-	// must be able to carry the same minute with a different value.
 	for at, row := range staged {
-		state.frames[at] = row
+		walk.frames[at] = row
 	}
 	for at, receipt := range stagedReceipts {
-		if _, seen := state.receipts[at]; !seen {
-			state.receipts[at] = receipt
-		}
+		walk.receipts[at] = receipt
 	}
 	return oldest, false
 }
 
-// finishBackfill stages the recovered frame once per walk. It is intentionally
-// done only when the walk reaches the session floor (or the endpoint says there
-// is no more history): KR minute values are cumulative, and emitting a partial
-// chain would either guess or needlessly null the first minutes. The handoff
-// flags prevent repetition inside this walk only; when durable delivery fails
-// the walk is reset and a later re-read may offer the same rows again.
-func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targetBackfill, report *Report) error {
-	if !state.frameBuilt {
-		rows := make([]FrameRow, 0, len(state.frames))
-		for _, row := range state.frames {
-			rows = append(rows, row)
-		}
-		observedBefore := state.observedBefore
-		if observedBefore.IsZero() {
-			observedBefore = p.config.Clock()
-		}
-		frame := BarsFromFrame(rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
-		report.SkippedForming += frame.SkippedForming
-		report.SkippedInvalid += frame.SkippedInvalid
-		report.NullValue += frame.NullValue
-		now := p.config.Clock().UTC()
-		for index := range frame.Bars {
-			received := state.receipts[frame.Bars[index].TimeUTC]
-			if received.IsZero() {
-				received = now
-			}
-			frame.Bars[index].ReceivedAt = received
-			frame.Bars[index].Backfill = true
-		}
-		if target.Market == "kr" {
-			// BarsFromFrame differences the accumulated values it is given. In a
-			// sparse recovered frame that difference can span a missing minute, so
-			// the first bar after every non-adjacent gap is unproven. This is the
-			// same guard minutebackfill applies after its KIS walk; the venue-first
-			// minute proof is unaffected because it has no previous bar.
-			for index := 1; index < len(frame.Bars); index++ {
-				if frame.Bars[index].TimeUTC.Sub(frame.Bars[index-1].TimeUTC) != time.Minute && frame.Bars[index].Value != nil {
-					frame.Bars[index].Value = nil
-					report.NullValue++
-				}
-			}
-		}
-		state.bars = frame.Bars
-		state.frameBuilt = true
+// buildBackfillBars converts the terminal walk's frame once. It is done only
+// when the walk reaches the session floor (or the endpoint says there is no
+// more history): KR minute values are cumulative, and emitting a partial chain
+// would either guess or needlessly null the first minutes.
+func (p *Poller) buildBackfillBars(target Target, walk *backfillWalk, report *Report) []Bar {
+	rows := make([]FrameRow, 0, len(walk.frames))
+	for _, row := range walk.frames {
+		rows = append(rows, row)
 	}
-	if p.config.Reads == nil || len(state.bars) == 0 {
-		state.readOffered = true
-	} else if !state.readOffered {
-		observedBefore := state.observedBefore
+	observedBefore := walk.observedBefore
+	if observedBefore.IsZero() {
+		observedBefore = p.config.Clock()
+	}
+	frame := BarsFromFrame(rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
+	report.SkippedForming += frame.SkippedForming
+	report.SkippedInvalid += frame.SkippedInvalid
+	report.NullValue += frame.NullValue
+	now := p.config.Clock().UTC()
+	for index := range frame.Bars {
+		received := walk.receipts[frame.Bars[index].TimeUTC]
+		if received.IsZero() {
+			received = now
+		}
+		frame.Bars[index].ReceivedAt = received
+		frame.Bars[index].Backfill = true
+	}
+	if target.Market == "kr" {
+		// BarsFromFrame differences the accumulated values it is given. In a
+		// sparse recovered frame that difference can span a missing minute, so
+		// the first bar after every non-adjacent gap is unproven. This is the
+		// same guard minutebackfill applies after its KIS walk; the venue-first
+		// minute proof is unaffected because it has no previous bar.
+		for index := 1; index < len(frame.Bars); index++ {
+			if frame.Bars[index].TimeUTC.Sub(frame.Bars[index-1].TimeUTC) != time.Minute && frame.Bars[index].Value != nil {
+				frame.Bars[index].Value = nil
+				report.NullValue++
+			}
+		}
+	}
+	return frame.Bars
+}
+
+// offerBackfill writes one terminal walk's full frame. The read sink receives
+// the full frame every time because it is the durable writer for KR; ordinary
+// output still goes through fingerprint dedupe, with DeliveryRetry reopening
+// only copies whose previous durable write is known not to have landed.
+func (p *Poller) offerBackfill(ctx context.Context, target Target, walk *backfillWalk, report *Report) (backfillDelivery, error) {
+	bars := p.buildBackfillBars(target, walk, report)
+	delivery := backfillDelivery{key: targetKey(target), target: target, bars: bars}
+	if p.config.Reads != nil && len(bars) != 0 {
+		observedBefore := walk.observedBefore
 		if observedBefore.IsZero() {
 			observedBefore = p.config.Clock()
 		}
-		if err := p.config.Reads.WriteRead(ctx, target, observedBefore, state.bars); err != nil {
+		if err := p.config.Reads.WriteRead(ctx, target, observedBefore, bars); err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return delivery, ctx.Err()
 			}
+			delivery.readFailed = true
 			report.Errors = append(report.Errors, backfillError(target, readSinkClass(err)))
-		} else {
-			state.readOffered = true
 		}
 	}
-	if state.outputOffered {
-		return nil
-	}
-	fresh := p.unemittedBars(target, state.bars)
-	report.Duplicates += len(state.bars) - len(fresh)
+	fresh := p.unemittedBars(target, bars)
+	report.Duplicates += len(bars) - len(fresh)
 	if err := p.write(ctx, fresh); err != nil {
-		if ctx.Err() == nil {
-			state.noteDeliveryFailure()
-			state.resetForRewalk()
-		}
-		return err
+		return delivery, err
 	}
 	report.Rows += len(fresh)
 	p.markEmitted(target, fresh)
-	state.outputOffered = true
-	return nil
+	return delivery, nil
 }
 
-// completeBackfills marks staged walks complete after the pass-level sink
-// flush. Delivery is checked together here so twenty waiting recoveries cost
-// one retry pass, not twenty scans of the same failed queue.
-func (p *Poller) completeBackfills(waiting []backfillDelivery, report *Report) {
+// completeBackfills removes terminal walks only after the pass-level sink
+// flush acknowledges every bar they offered. Any page failure, cap, read
+// failure, flush failure or unacknowledged write sends the waiting entry to the
+// back of the list; its next turn starts from the first page again.
+func (p *Poller) completeBackfills(waiting []backfillDelivery, report *Report, flushFailed bool) {
 	for _, item := range waiting {
-		state := item.state
-		if state.complete {
-			continue
-		}
-		delivered := state.readOffered && state.outputOffered
+		delivered := !item.readFailed && !flushFailed
 		if delivered {
-			for _, bar := range state.bars {
+			for _, bar := range item.bars {
 				if !deliveryAcknowledged(p.config.Sink, bar) {
-					// A write-mode US store can accept a row into memory while its insert
-					// fails. Backfill rows are not retried from that memory queue, so the
-					// recovery itself must re-read KIS on a later poll. Sinks without
-					// delivery tracking do not hold recovery open.
 					delivered = false
 					break
 				}
 			}
 		}
-		if !delivered {
-			state.noteDeliveryFailure()
-			state.resetForRewalk()
-			continue
+		if delivered {
+			p.removeBackfill(item.key)
+			report.BackfillCompleted++
+		} else {
+			p.rotateBackfill(item.key)
 		}
-		state.complete = true
-		state.frames = nil
-		state.receipts = nil
-		state.bars = nil
-		state.deliveryFailures = 0
-		state.skipPolls = 0
-		report.BackfillCompleted++
 	}
-	report.BackfillIncomplete = p.incompleteBackfills()
+	report.BackfillIncomplete = len(p.backfillOrder)
 }

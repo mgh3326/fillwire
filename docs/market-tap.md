@@ -255,11 +255,13 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
 - 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
   종류만, 메시지 없음)로 보고합니다. 실시간 행만 다음 flush 에 다시 넣습니다(최대 20000행).
   폴러의 지문 dedupe 는 같은 실시간 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지
-  빠집니다. backfill 행은 이 메모리 재시도 대기열에 넣지 않습니다. 내구 쓰기가 실패한 복구는
-  incomplete 로 남겨 두고 다음 poll 에서 KIS 를 다시 읽어 원래 세션의 같은 구간을 다시 걷습니다. 거래일이
-  바뀌면 지난 세션 소급은 범위 밖이므로 그 복구는 버리고 끝냅니다. DB 는
-  멱등 conflict 규칙으로 재전송을 흡수하고, 재조회는 기존 rate limiter 와 poll 당 page budget 안에서
-  종목 순환으로 일정합니다. 첫 실패 뒤에는 다음 poll 에 재시도하고, 연속 실패 시 종목별로 1·2·최대 4 poll 지수 대기합니다.
+  빠집니다. backfill 행은 이 메모리 재시도 대기열에 넣지 않습니다. recovery 가 poll 사이에 남기는 상태는
+  대기 종목과 그 세션 날짜뿐입니다. 한 poll 에는 대기 목록 앞쪽에서 KR 1개·US 2개까지 골라, 기존 rate
+  limiter 안에서 세션 시작까지 한 번에 읽습니다(KR 최대 26페이지, US 최대 8페이지). floor 에 닿거나
+  endpoint 가 더 없다고 답한 뒤 그 poll 에 모은 전체 frame 의 내구 쓰기가 확인되면 종목을 목록에서 뺍니다.
+  페이지 실패·상한 도달·쓰기 실패면 부분 frame 을 버리고 종목을 목록 뒤로 보내며, 다음 차례는 첫 페이지부터
+  다시 시작합니다. DB 는 `INSERT ... ON CONFLICT` 의 멱등 conflict 규칙으로 재전송을 흡수합니다.
+  대기 항목의 세션 날짜가 현재 세션과 다르면 지난 세션 소급은 범위 밖이므로 그 복구는 버리고 끝냅니다.
 
 폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
 `refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.

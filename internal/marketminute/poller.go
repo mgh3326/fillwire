@@ -180,9 +180,9 @@ type Config struct {
 	// DefaultDayMarketBudget.
 	DayMarketBudget time.Duration
 	// KRBackfillPageBudget and USBackfillPageBudget cap one promoted target's
-	// recovery pages in one poll. Zero takes the auto_trader-shaped defaults
-	// (one KR time-cursor page, eight overseas keyb pages); an incomplete walk resumes
-	// on the next poll.
+	// synchronous recovery walk. Zero takes the auto_trader-shaped defaults
+	// (26 KR time-cursor pages, eight overseas keyb pages); a capped walk is
+	// discarded and starts over on a later turn.
 	KRBackfillPageBudget int
 	USBackfillPageBudget int
 }
@@ -207,10 +207,12 @@ type Poller struct {
 	seenTargets     map[string]bool
 	targetsBaseline bool
 	backfills       map[string]*targetBackfill
-	// backfillOffset rotates which incomplete recovery is walked first on each
-	// poll, so a symbol cannot monopolize the shared rate limiter merely by
-	// appearing first in the target list.
-	backfillOffset int
+	// backfillOrder is the waiting list order. A failed walk moves to its end;
+	// success or session expiry removes the entry. liveBackfillSeeds is per-poll
+	// working state only: the live pass's oldest bars seed this poll's synchronous
+	// walks and are reset before the next poll.
+	backfillOrder     []string
+	liveBackfillSeeds map[string]time.Time
 	// dayTargets are derived from the listed US targets; empty when the
 	// day-market source is off.
 	dayTargets []Target
@@ -226,10 +228,9 @@ const (
 	// or US session is far shorter than two days; older minute keys can never
 	// collide with the current session.
 	emittedRetention = 48 * time.Hour
-	// DefaultKRBackfillPageBudget mirrors auto_trader's one extra KR page per
-	// promoted target and run; DefaultUSBackfillPageBudget mirrors its overseas
-	// keyb walk budget. Both resume on the next poll when the session is longer.
-	DefaultKRBackfillPageBudget = 1
+	// DefaultKRBackfillPageBudget and DefaultUSBackfillPageBudget mirror the
+	// auto_trader collector's full synchronous walk caps.
+	DefaultKRBackfillPageBudget = 26
 	DefaultUSBackfillPageBudget = 8
 )
 
@@ -456,12 +457,13 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 		}
 	}()
 	p.pruneEmitted()
+	p.liveBackfillSeeds = make(map[string]time.Time)
+	defer func() { p.liveBackfillSeeds = nil }()
 	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
-	if len(p.config.Targets) == 0 {
-		return report, nil
-	}
-	if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
-		return report, err
+	if len(p.config.Targets) != 0 {
+		if err := p.pass(ctx, p.config.Targets, -1, time.Time{}, &report); err != nil {
+			return report, err
+		}
 	}
 	waiting, err := p.runBackfills(ctx, &report)
 	if err != nil {
@@ -469,10 +471,10 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	}
 	flushErr := p.flushSink()
 	flushPending = false
+	p.completeBackfills(waiting, &report, flushErr != nil)
 	if flushErr != nil {
 		return report, flushErr
 	}
-	p.completeBackfills(waiting, &report)
 	if !p.config.USDayMarket {
 		return report, nil
 	}
@@ -543,13 +545,14 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 	return nil
 }
 
-// seedBackfillFromLive starts a recovery walk at the oldest minute the live
-// trailing page already proved, inclusive. That one overlap is deliberate: KR
-// values are cumulative, and the overlap lets the completed chain correct the
-// live frame's unproven edge value instead of guessing it.
+// seedBackfillFromLive records the oldest minute the live trailing page
+// proved in this poll. A synchronous recovery walk starts there: the overlap
+// is deliberate for KR because its cumulative-value chain needs the adjacent
+// minute instead of a guessed edge value. This seed is reset every poll and is
+// not recovery state.
 func (p *Poller) seedBackfillFromLive(target Target, bars []Bar) {
-	state := p.backfills[targetKey(target)]
-	if state == nil || !state.cursor.IsZero() || len(bars) == 0 {
+	key := targetKey(target)
+	if p.backfills[key] == nil || len(bars) == 0 {
 		return
 	}
 	oldest := bars[0].TimeUTC
@@ -558,17 +561,7 @@ func (p *Poller) seedBackfillFromLive(target Target, bars []Bar) {
 			oldest = bar.TimeUTC
 		}
 	}
-	if target.Market == "us" {
-		// Overseas KEYB continues before the oldest bar already read.
-		state.cursor = oldest.Add(-time.Minute)
-	} else {
-		// The KR time cursor is the oldest known minute itself (auto_trader's
-		// inclusive overlap, which also proves the cumulative-value chain).
-		state.cursor = oldest
-	}
-	if state.startCursor.IsZero() {
-		state.startCursor = state.cursor
-	}
+	p.liveBackfillSeeds[key] = oldest
 }
 
 // unemittedBars drops minutes whose exact value fingerprint was already
