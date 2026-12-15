@@ -252,3 +252,20 @@ func TestBackfillAdmissionDeadlineLeavesEntryPendingWithoutFailure(t *testing.T)
 		t.Fatalf("admission deadline should defer the walk without a failure: %+v", report)
 	}
 }
+
+func TestBackfillLiveSeedDoesNotWriteTurnoverAcrossGap(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, kst.Zone)}
+	target := Target{"kr", "005930", "KRX"}
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		target.Symbol: {Rows: []FrameRow{recoveryBar("09:00", "10"), recoveryBar("09:03", "80"), recoveryBar("09:04", "90")}},
+	}}}
+	output := &recoveryOutput{}
+	p := newTestPoller(t, reader, output, clock, nil, 1)
+	refreshBackfill(t, p, []Target{target}, target.Symbol)
+	if report := runRecovery(t, p); report.BackfillCompleted != 1 {
+		t.Fatalf("report = %+v", report)
+	}
+	if len(output.bars) != 3 || output.bars[1].Value != nil || output.bars[2].Value == nil || *output.bars[2].Value != "10" {
+		t.Fatalf("gap turnover reached the live writer before backfill: %+v", output.bars)
+	}
+}

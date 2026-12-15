@@ -409,9 +409,9 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline time.Time, report *Report, seeds map[Target]livePage) error {
 	results := make([]jobResult, len(targets))
 	if probe >= 0 {
-		results[probe] = p.pollOne(ctx, targets[probe], deadline)
+		results[probe] = p.pollOne(ctx, targets[probe], deadline, false)
 	}
-	if err := p.fanOut(ctx, targets, probe, deadline, results); err != nil {
+	if err := p.fanOut(ctx, targets, probe, deadline, results, seeds); err != nil {
 		return err
 	}
 
@@ -539,7 +539,7 @@ func (p *Poller) write(ctx context.Context, bars []Bar) error {
 
 // fanOut polls every target except skip with a bounded worker pool, storing
 // each result at the target's own index. A negative skip skips nothing.
-func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadline time.Time, results []jobResult) error {
+func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadline time.Time, results []jobResult, seeds map[Target]livePage) error {
 	workers := min(p.config.Workers, len(targets))
 	jobs := make(chan int)
 	var wait sync.WaitGroup
@@ -548,7 +548,9 @@ func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadlin
 		go func() {
 			defer wait.Done()
 			for index := range jobs {
-				results[index] = p.pollOne(ctx, targets[index], deadline)
+				target := targets[index]
+				_, captureSeed := seeds[target]
+				results[index] = p.pollOne(ctx, target, deadline, captureSeed)
 			}
 		}()
 	}
@@ -587,7 +589,7 @@ func (p *Poller) flushSink() error {
 // target is skipped only when its circuit refuses with a wait; a refusal with
 // no wait means a probe is in flight, so the target waits and tries again.
 // A non-zero deadline stops the waiting once the day pass is over budget.
-func (p *Poller) pollOne(ctx context.Context, target Target, deadline time.Time) jobResult {
+func (p *Poller) pollOne(ctx context.Context, target Target, deadline time.Time, captureSeed bool) jobResult {
 	result := jobResult{}
 	key := p.Key(target)
 	for {
@@ -598,7 +600,7 @@ func (p *Poller) pollOne(ctx context.Context, target Target, deadline time.Time)
 		}
 		err := p.config.Limiter.Acquire(key)
 		if err == nil {
-			return p.fetch(ctx, target, key, observedBefore, result)
+			return p.fetch(ctx, target, key, observedBefore, result, captureSeed)
 		}
 		code := ratebudget.CodeOf(err)
 		if code == "" {
@@ -636,7 +638,7 @@ func localFailure(err error) bool {
 	return errors.Is(err, ErrTokenUnavailable) || errors.Is(err, errTokenExpired) || errors.Is(err, ErrCredentialHost)
 }
 
-func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, observedBefore time.Time, result jobResult) jobResult {
+func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, observedBefore time.Time, result jobResult, captureSeed bool) jobResult {
 	response := p.config.Reader.Fetch(ctx, target)
 	if response.Err != nil && localFailure(response.Err) {
 		// A missing token or a refused credential host is not an upstream
@@ -655,12 +657,16 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		return result
 	}
 	receivedAt := p.config.Clock()
-	result.page = livePage{response: response, observed: observedBefore, received: receivedAt}
+	if captureSeed {
+		result.page = livePage{response: response, observed: observedBefore, received: receivedAt}
+	}
 	if len(response.Rows) == 0 {
 		result.empty = true
 		return result
 	}
-	frame := BarsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar)
+	// A seed reaches the live writer before recovery. Apply the same
+	// adjacency rule so that a gap cannot first be stored as turnover.
+	frame := barsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar, captureSeed)
 	for index := range frame.Bars {
 		frame.Bars[index].ReceivedAt = receivedAt
 	}
