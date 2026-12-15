@@ -313,7 +313,7 @@ func mustEndpoint(t *testing.T) string {
 	return name
 }
 
-func TestSetTargetsKeepsWatermarksAndRefusesABadList(t *testing.T) {
+func TestSetTargetsKeepsEmissionStateAndRefusesABadList(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 24, 0, 5, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}, "000660": {Rows: oneBar("000660")}}}
 	sink := &recordSink{}

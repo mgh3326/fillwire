@@ -513,3 +513,102 @@ func TestAFailedBackfillReadWriteIsRetriedWithoutRepeatingOutput(t *testing.T) {
 		t.Fatalf("the retry repeated generic output rows: first=%d second=%d", firstRows, len(sink.bars))
 	}
 }
+
+func TestOnlyLaterTargetAdditionsStartBackfill(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+
+	baseline := newPromotionPoller(t, reader, &recordSink{}, clock, []Target{promoted}, 1, 1)
+	if len(baseline.backfills) != 0 {
+		t.Fatalf("the initial target list started a backfill: %+v", baseline.backfills)
+	}
+	if err := baseline.SetTargets(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := baseline.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if len(baseline.backfills) != 0 {
+		t.Fatalf("a target that left and returned started a second backfill: %+v", baseline.backfills)
+	}
+
+	firstRefresh := newPromotionPoller(t, reader, &recordSink{}, clock, nil, 1, 1)
+	if err := firstRefresh.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if len(firstRefresh.backfills) != 0 {
+		t.Fatalf("the first refreshed target list was not the baseline: %+v", firstRefresh.backfills)
+	}
+
+	added := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	if err := firstRefresh.SetTargets([]Target{promoted, added}); err != nil {
+		t.Fatal(err)
+	}
+	if len(firstRefresh.backfills) != 1 || firstRefresh.backfills[targetKey(added)] == nil {
+		t.Fatalf("the later addition did not start exactly one backfill: %+v", firstRefresh.backfills)
+	}
+}
+
+func TestKRBackfillFloorUsesTheVenueFirstMinute(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 1, 0, 30, 0, time.UTC)}
+	poller := newPromotionPoller(t, &promotionPageReader{}, &recordSink{}, clock, nil, 1, 1)
+	addedAt := clock.Now()
+	for _, test := range []struct {
+		venue string
+		want  time.Time
+	}{
+		{"KRX", time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)},  // 09:00 KST
+		{"NTX", time.Date(2026, 12, 14, 23, 0, 0, 0, time.UTC)}, // 08:00 KST
+	} {
+		floor, ok := poller.backfillFloor(Target{Market: "kr", Symbol: "000660", Venue: test.venue}, addedAt)
+		if !ok || !floor.Equal(test.want) {
+			t.Fatalf("%s floor=%s ok=%v, want %s", test.venue, floor, ok, test.want)
+		}
+	}
+}
+
+type failOnceBackfillReader struct {
+	*promotionPageReader
+	failed bool
+}
+
+func (r *failOnceBackfillReader) FetchDomesticMinutePage(ctx context.Context, target Target, cursor time.Time, admit func(context.Context) error) FetchResult {
+	if !r.failed {
+		r.failed = true
+		return FetchResult{Err: ErrTokenUnavailable}
+	}
+	return r.promotionPageReader.FetchDomesticMinutePage(ctx, target, cursor, admit)
+}
+
+func TestAFailedBackfillPageKeepsTheLiveRowsAndResumes(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &failOnceBackfillReader{promotionPageReader: &promotionPageReader{latestKR: time.Date(2026, 12, 15, 0, 39, 0, 0, time.UTC)}}
+	sink := &recordSink{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 4, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BackfillPages != 0 || first.BackfillIncomplete != 1 || len(sink.bars) != 5 {
+		t.Fatalf("the failed page did not keep the newest live rows: report=%+v rows=%d", first, len(sink.bars))
+	}
+	if len(first.Errors) != 1 || first.Errors[0].Origin != "backfill" || first.Errors[0].Class == "" {
+		t.Fatalf("the failed page is missing its closed backfill error: %+v", first.Errors)
+	}
+
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.BackfillCompleted != 1 || len(reader.krCursors) != 4 || !reader.krCursors[0].Equal(time.Date(2026, 12, 15, 0, 35, 0, 0, time.UTC)) {
+		t.Fatalf("the walk did not resume at the retained cursor: report=%+v cursors=%v", second, reader.krCursors)
+	}
+	if count, earliest := uniqueMinuteCount(sink.bars); count != 40 || len(sink.bars) != 41 || earliest != time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) {
+		t.Fatalf("resumed coverage count=%d len=%d earliest=%s", count, len(sink.bars), earliest)
+	}
+}

@@ -64,7 +64,7 @@ func newReadsPoller(t *testing.T, reader Reader, sink Sink, reads ReadSink, cloc
 // The read sink sees every closed bar of every read, re-reads included, with
 // the observation taken before the request; the JSONL sink still sees only
 // fresh bars.
-func TestReadSinkSeesRereadsBeforeWatermark(t *testing.T) {
+func TestReadSinkSeesRereadsBeforeDedupe(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}}}
 	sink := &recordSink{}
