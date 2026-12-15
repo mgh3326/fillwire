@@ -105,11 +105,11 @@ type Sink struct {
 	shadow  *bufio.Writer
 	batchID string
 	pending []Row
-	// retry holds rows of groups the store refused. The poller never
-	// re-emits a row below its watermark, so without this a failed insert
-	// would stay missing until a restart, where the Python collector's next
-	// run would have read it again. Re-inserting is safe: a genuine first receipt
-	// is never replaced.
+	// retry holds rows of groups the store refused. The poller's fingerprint
+	// dedupe does not re-emit an unchanged row merely because its insert failed,
+	// so without this queue the row would stay missing until a restart, where the
+	// Python collector's next run would have read it again. Re-inserting is safe:
+	// a genuine first receipt is never replaced.
 	retry  []Row
 	report Report
 }

@@ -122,7 +122,7 @@ type Report struct {
 	NullValue      int `json:"null_value"`
 	EmptyReads     int `json:"empty_reads"`
 	Duplicates     int `json:"duplicates"`
-	// BackfillPages counts dated/keyb page reads in this poll. Completed and
+	// BackfillPages counts time-cursor/keyb page reads in this poll. Completed and
 	// Incomplete count promotion backfills, not pages.
 	BackfillPages      int `json:"backfill_pages"`
 	BackfillCompleted  int `json:"backfill_completed"`
@@ -181,7 +181,7 @@ type Config struct {
 	DayMarketBudget time.Duration
 	// KRBackfillPageBudget and USBackfillPageBudget cap one promoted target's
 	// recovery pages in one poll. Zero takes the auto_trader-shaped defaults
-	// (one dated KR page, eight overseas keyb pages); an incomplete walk resumes
+	// (one KR time-cursor page, eight overseas keyb pages); an incomplete walk resumes
 	// on the next poll.
 	KRBackfillPageBudget int
 	USBackfillPageBudget int
@@ -228,7 +228,7 @@ const (
 	DefaultUSBackfillPageBudget = 8
 )
 
-type barFingerprint [16]byte
+type barFingerprint [32]byte
 
 const (
 	emittedLive uint8 = 1 << iota

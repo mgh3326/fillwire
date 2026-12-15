@@ -73,7 +73,7 @@ func kisServer(t *testing.T) *httptest.Server {
 
 // fixturePoll runs the real client and poller over the fixtures: one regular
 // poll at the regular receipt, then one at the day receipt, which re-reads
-// the regular page (deduplicated by the watermark) and reads the day page.
+// the regular page (deduplicated by value fingerprint) and reads the day page.
 func fixturePoll(t *testing.T, sink marketminute.Sink) {
 	t.Helper()
 	server := kisServer(t)

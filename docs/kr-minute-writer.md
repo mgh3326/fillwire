@@ -76,7 +76,7 @@ market-tap -enabled -kr-writer write \
   (Python `collect` 의 계획과 같음). `nxt_eligible` 은 응답에 키가 있으면 그것을, 없으면 DSN 으로
   `public.kr_symbol_universe` 를 조회합니다(hk 7488 역할에 SELECT 권한, ESC 답변 Q1 A). 둘 다 없으면 NTX 를
   읽지 않고 `nxt_source: unavailable` 로 보고합니다.
-- 응답의 `backfill`(장중 신규 종목의 이전 페이지) 은 아직 읽지 않고 `backfill_skipped` 로 셉니다.
+- 응답의 `backfill` 과 목록에 장중 새로 들어온 종목은 KIS 시간 커서로 세션 시작까지 폴당 페이지 예산 안에서 채웁니다. 완료하지 못하면 다음 폴에서 이어가고, 회수한 봉은 `batch_id` 에 `-backfill` 을 붙여 나중의 live 수신이 receipt 근거를 교체할 수 있게 합니다.
 - `-kr-discovery`(기본 off)를 켜면 KIS 등락률 순위로 찾은 ±3% 종목을 대상 뒤에 붙입니다
   (`targets.discovered`). [kr-discovery.md](kr-discovery.md)
 - KR 기록기를 켜면 대상 목록에 US 종목이 있거나 `-db-writer`(US 기록기)·`-targets-url`(US 대상)·`-us-day-market`

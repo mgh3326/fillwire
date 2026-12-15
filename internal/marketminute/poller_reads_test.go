@@ -84,7 +84,7 @@ func TestReadSinkSeesRereadsBeforeWatermark(t *testing.T) {
 		t.Fatalf("observed_before %v %v", reads.calls[0].observedBefore, reads.calls[1].observedBefore)
 	}
 	if len(sink.bars) != 1 {
-		t.Fatalf("watermarked sink got %d bars, want 1", len(sink.bars))
+		t.Fatalf("deduplicated sink got %d bars, want 1", len(sink.bars))
 	}
 }
 
@@ -123,7 +123,7 @@ func TestReadSinkFailureIsOneTargetError(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(sink.bars) != 3 {
-		t.Fatalf("watermark not advanced after a read-sink failure: %d bars", len(sink.bars))
+		t.Fatalf("fingerprint state not advanced after a read-sink failure: %d bars", len(sink.bars))
 	}
 }
 
@@ -206,9 +206,9 @@ func TestReadSinkWritesEachReadWhenItReturns(t *testing.T) {
 	}
 }
 
-// A target that leaves the list and comes back keeps its watermark, so the
+// A target that leaves the list and comes back keeps its emission fingerprints, so the
 // JSONL/Redis sink does not receive its minutes twice.
-func TestSetTargetsKeepsWatermarksOfTargetsThatReturn(t *testing.T) {
+func TestSetTargetsKeepsEmissionStateOfTargetsThatReturn(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}, "000660": {Rows: oneBar("000660")}}}
 	sink := &recordSink{}

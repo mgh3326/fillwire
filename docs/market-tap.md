@@ -250,16 +250,14 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
 - 종목은 DB 점 표기(`BRK/B`·`brk-b` → `BRK.B`)로 씁니다. 정적 `-targets` 의 표기와 무관하게
   auto_trader 와 같은 키가 됩니다.
 - 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
-  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러 워터마크
-  때문에 같은 봉을 다시 읽지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
+  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러의 지문 dedupe 는
+  같은 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
 
 폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
 `refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.
 
 Python 수집기와의 차이(비교 도구에 gap 으로 나타남):
 
-- 새로 승격된 mover 의 이전 페이지 backfill(hk 6510 `keyb` 페이징)은 하지 않습니다. 한
-  폴은 대상마다 최신 한 페이지(120개)만 읽습니다.
 - Python 은 `eamt` 를 `int()` 로 읽어 소수가 있는 페이지 전체를 실패로 버립니다. 이
   writer 는 그 값을 그대로 씁니다.
 - Python 의 가격은 float 를 거친 `Decimal` 이라 `231.15`, 이 writer 는 KIS 문자열
@@ -295,9 +293,10 @@ fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 �
   입니다. 누적값이 감소한 행, 그 다음 행, 값을 읽지 못한 행, 버려진 행 다음 행도
   `null` 입니다. 행은 버리지 않습니다.
 - US `value` 는 분당 값이므로 그대로 기록합니다.
-- 이미 기록한 봉(대상별 마지막 `time_utc` 워터마크 이하)은 다음 폴링에서 다시 쓰지
-않습니다. KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히
-커지고 분당 거래대금이 두 번 집계됩니다.
+- 같은 대상·분·값 지문으로 이미 기록한 봉은 다음 폴링에서 다시 쓰지 않고, 값이 바뀐 봉은 한 번 다시 씁니다.
+  KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히 커지고 분당 거래대금이
+  두 번 집계됩니다. backfill 로 먼저 들어간 뒤 같은 값을 live 로 다시 읽으면 receipt 근거를 교체할 수 있게
+  한 번만 writer 에 전달합니다.
 
 `session_segment` 는 `KRX_REGULAR`, `KRX_AFTER`, `NXT_PRE`, `NXT_OVERLAP`,
   `NXT_POST`, `US_PRE`, `US_REGULAR`, `US_POST`, `US_DAY`(주간거래 원천), 또는 `UNKNOWN` 입니다. 주말·휴장일로 표시된
