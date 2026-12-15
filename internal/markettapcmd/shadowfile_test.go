@@ -35,14 +35,26 @@ func TestRotatingShadowRollsBackAPartialWrite(t *testing.T) {
 		file.Close()
 		t.Fatal(err)
 	}
+	mtime := time.Date(2026, 12, 15, 23, 59, 0, 0, time.UTC)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
 	raw := &partialShadowFile{File: file}
-	writer := &rotatingShadowWriter{file: raw, now: time.Now, size: int64(len(complete))}
+	writer := &rotatingShadowWriter{file: raw, path: path, now: time.Now, size: int64(len(complete))}
 	t.Cleanup(func() { writer.Close() })
 	if _, err := writer.Write([]byte("{\"x\":1}\n")); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("write = %v, want short write", err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != complete {
 		t.Errorf("before close: data=%q, err=%v, want only the complete line", data, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(mtime) {
+		t.Errorf("mtime after rollback = %v, want %v", info.ModTime(), mtime)
 	}
 	if err := writer.Close(); !errors.Is(err, io.ErrShortWrite) {
 		t.Errorf("close = %v, want the original write failure", err)
@@ -53,25 +65,25 @@ func TestRotatingShadowRollsBackAPartialWrite(t *testing.T) {
 	}
 }
 
-func TestRotatingShadowTrimsAPartialTailBeforeAppendingOrRotating(t *testing.T) {
-	const first = "{\"x\":0}\n"
+func TestRotatingShadowArchivesPartialFileBeforeOpening(t *testing.T) {
+	const complete = "{\"x\":0}\n"
+	const fragment = "{\"x"
 	const next = "{\"x\":2}\n"
 	at := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
-		name     string
-		prefix   string
-		now      time.Time
-		active   string
-		archived string
+		name string
+		now  time.Time
 	}{
-		{name: "append", prefix: first, now: at, active: first + next},
-		{name: "rotate", prefix: first, now: at.Add(24 * time.Hour), active: next, archived: first},
-		{name: "no complete lines", now: at, active: next},
+		{name: "same day", now: at},
+		{name: "next day", now: at.Add(24 * time.Hour)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "shadow.jsonl")
-			// The incomplete tail crosses the scanner's block boundaries.
-			if err := os.WriteFile(path, []byte(test.prefix+strings.Repeat("x", 8200)), 0o644); err != nil {
+			archiveBase := path + ".20261215.partial"
+			if err := os.WriteFile(archiveBase, []byte("earlier archive"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(complete+fragment), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Chtimes(path, at, at); err != nil {
@@ -82,20 +94,39 @@ func TestRotatingShadowTrimsAPartialTailBeforeAppendingOrRotating(t *testing.T) 
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { writer.Close() })
-			if _, err := writer.Write([]byte(next)); err != nil {
-				t.Fatal(err)
-			}
 			if err := writer.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := os.ReadFile(path); err != nil || string(got) != test.active {
-				t.Errorf("active = %q (%v), want %q", string(got[:min(len(got), 40)]), err, test.active)
+			if got, err := os.ReadFile(path); err != nil || len(got) != 0 {
+				t.Errorf("new active after open and close = %q (%v), want empty", got, err)
 			}
-			if test.archived != "" {
-				got, err := os.ReadFile(path + ".20261215")
-				if err != nil || string(got) != test.archived {
-					t.Errorf("archive = %q (%v), want %q", string(got[:min(len(got), 40)]), err, test.archived)
-				}
+			archive := archiveBase + ".1"
+			if got, err := os.ReadFile(archive); err != nil || string(got) != complete+fragment {
+				t.Fatalf("archive = %q (%v), want original bytes", got, err)
+			}
+			info, err := os.Stat(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.ModTime().Equal(at) {
+				t.Errorf("archive mtime = %v, want %v", info.ModTime(), at)
+			}
+			if got, err := os.ReadFile(archiveBase); err != nil || string(got) != "earlier archive" {
+				t.Errorf("previous archive = %q (%v), want unchanged archive", got, err)
+			}
+			reopened, err := openRotatingShadow(path, 128<<20, func() time.Time { return test.now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { reopened.Close() })
+			if _, err := reopened.Write([]byte(next)); err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != next {
+				t.Errorf("active after reopening = %q (%v), want %q", got, err, next)
 			}
 		})
 	}

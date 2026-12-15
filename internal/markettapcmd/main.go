@@ -229,6 +229,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
 		return 2
 	}
+	if err := checkShadowPaths(opts); err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
+	}
 
 	for _, raw := range []string{opts.redisURL, opts.tokenRedis} {
 		if raw == "" {
@@ -316,23 +320,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 	defer closeSink()
-	var shadowPath string
-	switch {
-	case krMode == krcandles.ModeShadow:
-		shadowPath = opts.krWriterOut
-	case writerMode != usminute.ModeOff:
-		shadowPath = opts.dbShadowOut
-	}
-	if opts.out != "" && shadowPath != "" {
-		// -out is already open, so an alias of a previously missing file
-		// can be identified even through a symlink or a relative path.
-		outInfo, outErr := os.Stat(opts.out)
-		shadowInfo, shadowErr := os.Stat(shadowPath)
-		if outErr == nil && shadowErr == nil && os.SameFile(outInfo, shadowInfo) {
-			fmt.Fprintln(stderr, "market-tap: -out and writer shadow output must be different files")
-			return ExitConfiguration
-		}
-	}
 	writer, closeWriter, err := newWriter(ctx, opts, writerMode, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap: %v\n", err)

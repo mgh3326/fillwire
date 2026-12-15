@@ -55,10 +55,7 @@ func checkRecordIdentity(record *os.File, opts *options) error {
 	if err != nil {
 		return err
 	}
-	for _, other := range []struct{ flag, path string }{
-		{"-out", opts.out}, {"-kr-writer-out", opts.krWriterOut}, {"-db-shadow-out", opts.dbShadowOut},
-		{"-targets", opts.targets}, {"-calendar", opts.calendar}, {"-us-venues", opts.usVenues},
-	} {
+	for _, other := range append(opts.shadowFiles(), opts.inputFiles()...) {
 		if other.path == "" {
 			continue
 		}

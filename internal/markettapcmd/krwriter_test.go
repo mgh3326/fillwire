@@ -160,6 +160,8 @@ func TestKRWriterShadowFromTargetsURL(t *testing.T) {
 func TestMarketTapRejectsAnAliasedShadowOutput(t *testing.T) {
 	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"],"nxt_eligible":[]}`)
 	path := filepath.Join(f.dir, "shadow.jsonl")
+	const partial = "{\"incomplete\""
+	writeFile(t, path, partial)
 	alias := filepath.Join(f.dir, "alias.jsonl")
 	if err := os.Symlink(path, alias); err != nil {
 		t.Fatal(err)
@@ -168,6 +170,57 @@ func TestMarketTapRejectsAnAliasedShadowOutput(t *testing.T) {
 		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
 	if code != ExitConfiguration || !strings.Contains(stderr, "shadow output must be different files") {
 		t.Fatalf("exit = %d, stderr = %q, want aliased-output refusal", code, stderr)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != partial {
+		t.Fatalf("aliased shadow changed before refusal: %q (%v)", got, err)
+	}
+}
+
+func TestMarketTapRejectsOutputAliasingAnInputBeforeOpening(t *testing.T) {
+	f := newKRFixture(t, `{}`)
+	const targetsJSON = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
+	targets := filepath.Join(f.dir, "targets.json")
+	writeFile(t, targets, targetsJSON)
+	for _, test := range []struct {
+		name     string
+		makeLink func(string, string) error
+		flags    []string
+	}{
+		{name: "primary output is a symlink", makeLink: os.Symlink, flags: []string{"-out"}},
+		{name: "KR shadow is a hard link", makeLink: os.Link, flags: []string{"-kr-writer", "shadow", "-kr-writer-out"}},
+		{name: "US shadow is a hard link", makeLink: os.Link, flags: []string{"-db-writer", "shadow", "-db-shadow-out"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			writeFile(t, targets, targetsJSON)
+			alias := filepath.Join(t.TempDir(), "alias.jsonl")
+			if err := test.makeLink(targets, alias); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := f.run(t, append([]string{"-targets", targets}, append(test.flags, alias)...)...)
+			if code != ExitConfiguration || !strings.Contains(stderr, "aliases -targets") {
+				t.Errorf("exit = %d, stderr = %q, want input alias refusal", code, stderr)
+			}
+			if got, err := os.ReadFile(targets); err != nil || string(got) != targetsJSON {
+				t.Fatalf("targets changed before refusal: %q (%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestMarketTapRejectsTheSameMissingOutputThroughLinkedDirectories(t *testing.T) {
+	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"],"nxt_eligible":[]}`)
+	path := filepath.Join(f.dir, "shadow.jsonl")
+	dirAlias := filepath.Join(t.TempDir(), "dir")
+	if err := os.Symlink(f.dir, dirAlias); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := f.run(t, "-out", path, "-kr-writer", "shadow", "-kr-writer-out", filepath.Join(dirAlias, "shadow.jsonl"),
+		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
+	if code != ExitConfiguration || !strings.Contains(stderr, "shadow output must be different files") {
+		t.Errorf("exit = %d, stderr = %q, want aliased-output refusal", code, stderr)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("output was opened before refusal: %v", err)
 	}
 }
 

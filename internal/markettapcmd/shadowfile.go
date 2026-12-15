@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -16,8 +17,87 @@ const shadowMaxBytes = 128 << 20
 
 type shadowFile interface {
 	io.WriteCloser
+	Stat() (os.FileInfo, error)
 	Sync() error
 	Truncate(int64) error
+}
+
+type configuredFile struct{ flag, path string }
+
+func (opts *options) inputFiles() []configuredFile {
+	return []configuredFile{{"-targets", opts.targets}, {"-calendar", opts.calendar}, {"-us-venues", opts.usVenues}}
+}
+
+func (opts *options) shadowFiles() []configuredFile {
+	return []configuredFile{{"-out", opts.out}, {"-kr-writer-out", opts.krWriterOut}, {"-db-shadow-out", opts.dbShadowOut}}
+}
+
+// checkShadowPaths checks every configured output before opening any of
+// them. Stat follows symlinks and SameFile also catches hard links.
+func checkShadowPaths(opts *options) error {
+	type identity struct {
+		flag string
+		info os.FileInfo
+	}
+	var existing []identity
+	for _, input := range opts.inputFiles() {
+		if input.path == "" {
+			continue
+		}
+		info, err := os.Stat(input.path)
+		if err == nil {
+			existing = append(existing, identity{input.flag, info})
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot check the file for %s: %w", input.flag, err)
+		}
+	}
+	missing := make(map[string]string)
+	for _, output := range opts.shadowFiles() {
+		if output.path == "" {
+			continue
+		}
+		info, err := os.Stat(output.path)
+		switch {
+		case err == nil:
+			for _, other := range existing {
+				if os.SameFile(info, other.info) {
+					return fmt.Errorf("shadow output must be different files: %s aliases %s", output.flag, other.flag)
+				}
+			}
+			existing = append(existing, identity{output.flag, info})
+		case errors.Is(err, os.ErrNotExist):
+			path, err := missingShadowPath(output.path)
+			if err != nil {
+				return fmt.Errorf("cannot check the file for %s: %w", output.flag, err)
+			}
+			if other, seen := missing[path]; seen {
+				return fmt.Errorf("shadow output must be different files: %s aliases %s", output.flag, other)
+			}
+			missing[path] = output.flag
+		default:
+			return fmt.Errorf("cannot check the file for %s: %w", output.flag, err)
+		}
+	}
+	return nil
+}
+
+// missingShadowPath resolves the parent before comparing paths that do not
+// have an inode yet. A dangling final symlink cannot be created exclusively.
+func missingShadowPath(path string) (string, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return "", errors.New("output path exists without a reachable file")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	dir, name := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(filepath.Join(realDir, name))
 }
 
 // rotatingShadowWriter is the file behind a writer shadow JSONL. It rotates
@@ -41,48 +121,52 @@ func openRotatingShadow(path string, maxBytes int64, now func() time.Time) (*rot
 	if now == nil {
 		now = time.Now
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
+	writer := &rotatingShadowWriter{path: path, maxBytes: maxBytes, now: now, day: utcDay(now())}
+	flags := os.O_APPEND | os.O_WRONLY
+	info, partial, err := inspectShadowTail(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		flags |= os.O_CREATE | os.O_EXCL
+	case err != nil:
+		return nil, fmt.Errorf("shadow file inspection failed: %w", err)
+	case partial:
+		archive, err := writer.archivePath(utcDay(info.ModTime()) + ".partial")
+		if err != nil {
+			return nil, err
+		}
+		if err := os.Rename(path, archive); err != nil {
+			return nil, fmt.Errorf("shadow file archive failed: %w", err)
+		}
+		flags |= os.O_CREATE | os.O_EXCL
+	default:
+		writer.size = info.Size()
+		if writer.size > 0 {
+			writer.day = min(writer.day, utcDay(info.ModTime()))
+		}
+	}
+	file, err := os.OpenFile(path, flags, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("shadow file open failed: %w", err)
 	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, fmt.Errorf("shadow file stat failed: %w", err)
-	}
-	size, err := truncateShadowTail(file, info.Size())
-	if err != nil {
-		file.Close()
-		return nil, fmt.Errorf("shadow file tail repair failed: %w", err)
-	}
-	day := utcDay(now())
-	if size > 0 {
-		day = min(day, utcDay(info.ModTime()))
-	}
-	return &rotatingShadowWriter{path: path, maxBytes: maxBytes, now: now, file: file, size: size, day: day}, nil
+	writer.file = file
+	return writer, nil
 }
 
-// truncateShadowTail finds the last complete JSONL line without reading the
-// whole file into memory. A process can stop between writing bytes of a line.
-func truncateShadowTail(file *os.File, size int64) (int64, error) {
-	var block [4096]byte
-	end := size
-	for end > 0 {
-		start := max(0, end-int64(len(block)))
-		data := block[:end-start]
-		if _, err := file.ReadAt(data, start); err != nil {
-			return 0, err
-		}
-		if index := bytes.LastIndexByte(data, '\n'); index >= 0 {
-			end = start + int64(index) + 1
-			break
-		}
-		end = start
+// inspectShadowTail reads the existing file without modifying its bytes or
+// mtime. A file without a final newline is archived intact before opening.
+func inspectShadowTail(path string) (os.FileInfo, bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
 	}
-	if end != size {
-		return end, file.Truncate(end)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
+		return info, false, err
 	}
-	return size, nil
+	var last [1]byte
+	_, err = file.ReadAt(last[:], info.Size()-1)
+	return info, last[0] != '\n', err
 }
 
 func utcDay(at time.Time) string { return at.UTC().Format("20060102") }
@@ -128,6 +212,10 @@ func (w *rotatingShadowWriter) writeLine(line []byte) error {
 			return err
 		}
 	}
+	info, err := w.file.Stat()
+	if err != nil {
+		return fmt.Errorf("shadow file stat before write failed: %w", err)
+	}
 	n, err := w.file.Write(line)
 	if n == len(line) {
 		w.size += int64(n)
@@ -138,6 +226,8 @@ func (w *rotatingShadowWriter) writeLine(line []byte) error {
 		if n > 0 {
 			if rollbackErr := w.file.Truncate(w.size); rollbackErr != nil {
 				err = errors.Join(err, fmt.Errorf("shadow file rollback failed: %w", rollbackErr))
+			} else if mtimeErr := os.Chtimes(w.path, time.Time{}, info.ModTime()); mtimeErr != nil {
+				err = errors.Join(err, fmt.Errorf("shadow file mtime restore failed: %w", mtimeErr))
 			}
 		}
 	}
@@ -148,7 +238,7 @@ func (w *rotatingShadowWriter) writeLine(line []byte) error {
 }
 
 func (w *rotatingShadowWriter) rotate(day string) error {
-	rotated, err := w.rotatedPath(w.day)
+	archive, err := w.archivePath(w.day)
 	if err != nil {
 		return err
 	}
@@ -158,10 +248,10 @@ func (w *rotatingShadowWriter) rotate(day string) error {
 	if err := w.file.Close(); err != nil {
 		return fmt.Errorf("shadow file close failed: %w", err)
 	}
-	if err := os.Rename(w.path, rotated); err != nil {
+	if err := os.Rename(w.path, archive); err != nil {
 		return fmt.Errorf("shadow file rotation failed: %w", err)
 	}
-	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("shadow file reopen failed: %w", err)
 	}
@@ -171,21 +261,19 @@ func (w *rotatingShadowWriter) rotate(day string) error {
 	return nil
 }
 
-// rotatedPath chooses a collision-free closed-part name. Multiple size
-// rotations in one day get .1, .2, ... suffixes. Only ErrNotExist advances the
-// suffix: a lookup failure such as ENAMETOOLONG would otherwise loop forever
-// while holding the writer mutex.
-func (w *rotatingShadowWriter) rotatedPath(day string) (string, error) {
-	candidate := w.path + "." + day
+// archivePath keeps previous parts intact, including a dangling archive symlink.
+func (w *rotatingShadowWriter) archivePath(suffix string) (string, error) {
+	base := w.path + "." + suffix
+	candidate := base
 	for index := 1; ; index++ {
-		_, err := os.Stat(candidate)
+		_, err := os.Lstat(candidate)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			return candidate, nil
 		case err != nil:
 			return "", fmt.Errorf("shadow file archive lookup failed: %w", err)
 		}
-		candidate = fmt.Sprintf("%s.%s.%d", w.path, day, index)
+		candidate = fmt.Sprintf("%s.%d", base, index)
 	}
 }
 
