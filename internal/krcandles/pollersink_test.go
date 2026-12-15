@@ -168,3 +168,57 @@ func TestPollerSinkAllowsALiveReceiptAfterTheSameBackfillValues(t *testing.T) {
 		t.Fatalf("the repeated live receipt reached the writer: %+v", w.reads)
 	}
 }
+
+func TestPollerSinkWritesAReturnToAnEarlierValueOnce(t *testing.T) {
+	w := &captureWriter{}
+	sink := NewPollerSink(w)
+	first := bar(t, VenueKRX, "2026-11-30 10:00:00", marketminute.SegmentKRXRegular, "1")
+	changed := first
+	changed.Close = "101"
+	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
+	for _, write := range []marketminute.Bar{first, first, changed, first, first} {
+		if err := sink.WriteRead(context.Background(), target, first.TimeUTC, []marketminute.Bar{write}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(w.reads) != 3 {
+		t.Fatalf("A -> unchanged A -> B -> A reached the writer %d times, want 3", len(w.reads))
+	}
+	if w.reads[2].Bars[0].Close != "100.5" {
+		t.Fatalf("the third written correction = %+v, want the return to A", w.reads[2].Bars)
+	}
+}
+
+func TestPollerSinkForwardsAnAuctionCorrectionRereadInWindow(t *testing.T) {
+	w := &captureWriter{}
+	sink := NewPollerSink(w)
+	original := bar(t, VenueKRX, "2026-11-30 15:20:00", marketminute.SegmentKRXRegular, "5")
+	corrected := original
+	corrected.Close = "101"
+	corrected.Volume = "20"
+	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
+	beforeCorrection := kstAt(t, "2026-11-30 15:20:05")
+	beforeWindow := kstAt(t, "2026-11-30 15:32:00")
+	inWindow := kstAt(t, "2026-11-30 15:37:00")
+	for _, step := range []struct {
+		observed time.Time
+		bar      marketminute.Bar
+	}{
+		{beforeCorrection, original},
+		{beforeWindow, corrected},
+		{inWindow, corrected},
+	} {
+		if err := sink.WriteRead(context.Background(), target, step.observed, []marketminute.Bar{step.bar}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(w.reads) != 3 {
+		t.Fatalf("the correction reread inside its revision window reached the writer %d times, want 3 total writes", len(w.reads))
+	}
+	if err := sink.WriteRead(context.Background(), target, inWindow.Add(time.Minute), []marketminute.Bar{corrected}); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.reads) != 3 {
+		t.Fatalf("the repeated revision reread was not deduped after its successful window write: %+v", w.reads)
+	}
+}

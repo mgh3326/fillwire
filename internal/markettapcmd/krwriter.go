@@ -114,7 +114,7 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 	default:
 		return nil, ExitConfiguration, fmt.Errorf("KR writer mode %q", mode)
 	}
-	w.sink = krcandles.NewPollerSink(writer)
+	w.sink = krcandles.NewPollerSinkWithCalendar(writer, calendar)
 	return w, 0, nil
 }
 

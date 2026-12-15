@@ -37,7 +37,8 @@ func classify(err error) error {
 // REST read of one poll shares one batch id (auto_trader uses one batch per
 // collector run), and KRX reads carry the auction revision.
 type PollerSink struct {
-	writer Writer
+	writer   Writer
+	calendar *marketminute.Calendar
 
 	mu     sync.Mutex
 	batch  string
@@ -48,7 +49,7 @@ type PollerSink struct {
 	// would repeat the same insert/conflict work for every overlapping minute.
 	// State is updated only after a successful WriteRead, so a failed write is
 	// retried from the next re-read instead of being silently dropped.
-	written map[writtenMinuteKey]map[writtenBarFingerprint]writtenBarState
+	written map[writtenMinuteKey]writtenMinuteState
 }
 
 type writtenMinuteKey struct {
@@ -64,9 +65,16 @@ type writtenBarFingerprint struct {
 	Source, Segment        string
 }
 
-type writtenBarState struct {
-	live     bool
-	backfill bool
+type writtenMinuteState struct {
+	hasLive             bool
+	liveFingerprint     writtenBarFingerprint
+	hasBackfill         bool
+	backfillFingerprint writtenBarFingerprint
+	// revisionDone means one successful writer call already gave this minute's
+	// auction-revision path its chance. Ordinary dedupe may not suppress an
+	// eligible reread before that point: an unchanged corrected value first
+	// seen before the revision window still has to reach revisionSQL inside it.
+	revisionDone bool
 }
 
 // writtenRetention bounds dedupe memory in a long-lived process. Minute keys
@@ -74,9 +82,18 @@ type writtenBarState struct {
 // are far shorter than two days.
 const writtenRetention = 48 * time.Hour
 
-// NewPollerSink wraps writer.
+// NewPollerSink wraps writer with an empty holiday calendar (weekdays are
+// trading days). Production uses NewPollerSinkWithCalendar with the process
+// calendar so holidays stay closed.
 func NewPollerSink(writer Writer) *PollerSink {
-	return &PollerSink{writer: writer, written: make(map[writtenMinuteKey]map[writtenBarFingerprint]writtenBarState)}
+	calendar, _ := marketminute.LoadCalendar([]byte(`{}`)) // the static empty calendar cannot be malformed
+	return NewPollerSinkWithCalendar(writer, calendar)
+}
+
+// NewPollerSinkWithCalendar wraps writer with the calendar the auction window
+// needs.
+func NewPollerSinkWithCalendar(writer Writer, calendar *marketminute.Calendar) *PollerSink {
+	return &PollerSink{writer: writer, calendar: calendar, written: make(map[writtenMinuteKey]writtenMinuteState)}
 }
 
 // StartBatch opens a new batch for the next poll and clears the counters.
@@ -91,8 +108,8 @@ func (s *PollerSink) StartBatch(now time.Time) string {
 	}
 	if !newest.IsZero() {
 		cutoff := newest.Add(-writtenRetention)
-		for minute, fingerprints := range s.written {
-			if minute.Minute.Before(cutoff) || len(fingerprints) == 0 {
+		for minute := range s.written {
+			if minute.Minute.Before(cutoff) {
 				delete(s.written, minute)
 			}
 		}
@@ -144,7 +161,7 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 		// rather than letting one recovered row look like genuine live evidence.
 		batch += "-backfill"
 	}
-	fresh := s.unwrittenBars(bars)
+	fresh := s.unwrittenBars(bars, observedBefore)
 	if len(fresh) == 0 {
 		return nil
 	}
@@ -155,31 +172,35 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 		s.mu.Unlock()
 		return classify(err)
 	}
-	s.markWritten(fresh)
+	s.markWritten(fresh, observedBefore)
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
 	return nil
 }
 
-// unwrittenBars drops a minute/value pair this process has already written.
-// A live row may follow the same values first written by a promotion backfill
-// once: its batch id is stronger receipt evidence. The reverse order is not
-// written, because live evidence already covers the minute. A changed value is
-// a new fingerprint and is written once, whether the read is live or backfill.
-func (s *PollerSink) unwrittenBars(bars []marketminute.Bar) []marketminute.Bar {
+// unwrittenBars drops a minute whose latest value this process has already
+// written with the same provenance. A live row may follow the same values
+// first written by a promotion backfill once: its batch id is stronger receipt
+// evidence. The reverse order is not written, because live evidence already
+// covers the minute. A changed value is written once even when it returns to a
+// value written before the current one. An unchanged live reread is still
+// forwarded when it is the first eligible auction-revision read.
+func (s *PollerSink) unwrittenBars(bars []marketminute.Bar, observedBefore time.Time) []marketminute.Bar {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fresh := make([]marketminute.Bar, 0, len(bars))
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
 		fingerprint := fingerprintWrittenBar(bar)
-		state := s.written[minute][fingerprint]
+		state := s.written[minute]
 		if bar.Backfill {
-			if state.live || state.backfill {
+			liveSame := state.hasLive && state.liveFingerprint == fingerprint
+			backfillSame := state.hasBackfill && state.backfillFingerprint == fingerprint
+			if liveSame || backfillSame {
 				continue
 			}
-		} else if state.live {
+		} else if state.hasLive && state.liveFingerprint == fingerprint && !s.revisionDue(bar, observedBefore, state) {
 			continue
 		}
 		fresh = append(fresh, bar)
@@ -187,24 +208,38 @@ func (s *PollerSink) unwrittenBars(bars []marketminute.Bar) []marketminute.Bar {
 	return fresh
 }
 
-func (s *PollerSink) markWritten(bars []marketminute.Bar) {
+// revisionDue reports whether a successful write of this live bar has not yet
+// had a chance to run the KRX auction revision path inside its window.
+func (s *PollerSink) revisionDue(bar marketminute.Bar, observedBefore time.Time, state writtenMinuteState) bool {
+	if state.revisionDone || bar.Backfill || s.calendar == nil {
+		return false
+	}
+	window, ok := AuctionWindowAt(observedBefore, s.calendar)
+	return ok && revisionCandidate(bar, observedBefore, window)
+}
+
+func (s *PollerSink) markWritten(bars []marketminute.Bar, observedBefore time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, bar := range bars {
 		minute := writtenMinuteKey{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC}
-		fingerprints := s.written[minute]
-		if fingerprints == nil {
-			fingerprints = make(map[writtenBarFingerprint]writtenBarState, 1)
-			s.written[minute] = fingerprints
-		}
 		fingerprint := fingerprintWrittenBar(bar)
-		state := fingerprints[fingerprint]
-		if bar.Backfill {
-			state.backfill = true
-		} else {
-			state.live = true
+		state := s.written[minute]
+		if !bar.Backfill && s.calendar != nil {
+			if window, ok := AuctionWindowAt(observedBefore, s.calendar); ok && revisionCandidate(bar, observedBefore, window) {
+				// The write committed, so every already-present candidate in this
+				// read either ran revisionSQL or proved no revision was needed.
+				state.revisionDone = true
+			}
 		}
-		fingerprints[fingerprint] = state
+		if bar.Backfill {
+			state.hasBackfill = true
+			state.backfillFingerprint = fingerprint
+		} else {
+			state.hasLive = true
+			state.liveFingerprint = fingerprint
+		}
+		s.written[minute] = state
 	}
 }
 

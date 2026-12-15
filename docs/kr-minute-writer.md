@@ -86,7 +86,7 @@ market-tap -enabled -kr-writer write \
   을 함께 주면 기동을 거부합니다. 한 프로세스는 한 시장만 씁니다.
 - `-targets` 파일의 NTX 대상도 폴마다 `nxt_eligible` 을 DSN 으로 확인해, 해당하지 않으면 NX 를 읽지 않습니다.
   파일에 NTX 대상이 있는데 `-kr-writer-dsn-env` 가 없으면 기동을 거부합니다.
-- 각 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음).
+- 각 live 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음). 여러 페이지에 걸친 promotion backfill 은 봉이 실린 각 페이지의 수신 시각을 씁니다.
 - 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
   `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
 - 대상 GET 이 실패하면 그 폴을 건너뜁니다(`-once` 면 exit 1). 쓰기 실패는 해당 종목×venue 의 오류로만

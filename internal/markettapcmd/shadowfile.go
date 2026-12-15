@@ -102,13 +102,16 @@ func (w *rotatingShadowWriter) writeLine(line []byte) error {
 }
 
 func (w *rotatingShadowWriter) rotate(day string) error {
+	rotated, err := w.rotatedPath(w.day)
+	if err != nil {
+		return err
+	}
 	if err := w.file.Sync(); err != nil {
 		return fmt.Errorf("shadow file sync failed: %w", err)
 	}
 	if err := w.file.Close(); err != nil {
 		return fmt.Errorf("shadow file close failed: %w", err)
 	}
-	rotated := w.rotatedPath(w.day)
 	if err := os.Rename(w.path, rotated); err != nil {
 		return fmt.Errorf("shadow file rotation failed: %w", err)
 	}
@@ -123,12 +126,18 @@ func (w *rotatingShadowWriter) rotate(day string) error {
 }
 
 // rotatedPath chooses a collision-free closed-part name. Multiple size
-// rotations in one day get .1, .2, ... suffixes.
-func (w *rotatingShadowWriter) rotatedPath(day string) string {
+// rotations in one day get .1, .2, ... suffixes. Only ErrNotExist advances the
+// suffix: a lookup failure such as ENAMETOOLONG would otherwise loop forever
+// while holding the writer mutex.
+func (w *rotatingShadowWriter) rotatedPath(day string) (string, error) {
 	candidate := w.path + "." + day
 	for index := 1; ; index++ {
-		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate
+		_, err := os.Stat(candidate)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return candidate, nil
+		case err != nil:
+			return "", fmt.Errorf("shadow file archive lookup failed: %w", err)
 		}
 		candidate = fmt.Sprintf("%s.%s.%d", w.path, day, index)
 	}

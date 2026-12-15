@@ -641,3 +641,156 @@ func TestUSBackfillStopsWhenTheEndpointHasNoMoreHistory(t *testing.T) {
 		t.Fatalf("partial no-more coverage count=%d earliest=%s, want 04:25-04:39 ET", count, earliest)
 	}
 }
+
+func TestMalformedBackfillPageDoesNotCommitEarlierRows(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	newPromotionPoller(t, &promotionPageReader{}, &recordSink{}, clock, nil, 1, 1)
+	floor := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	existingMinute := floor.Add(time.Minute)
+	target := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	existing := krMinuteRows(target, existingMinute, existingMinute)[0]
+	state := &targetBackfill{
+		floor:    floor,
+		frames:   map[time.Time]FrameRow{existingMinute: existing},
+		receipts: map[time.Time]time.Time{},
+	}
+	newer := krMinuteRows(target, floor, floor)[0]
+	invalid := newer
+	invalid.DateTime = "2026-13-15 09:20"
+	oldest, malformed := state.addRows([]FrameRow{newer, invalid}, kst.Zone, floor.Add(2*time.Minute), floor, clock.Now())
+	if !malformed || oldest.IsZero() {
+		t.Fatalf("addRows malformed=%v oldest=%s", malformed, oldest)
+	}
+	if len(state.frames) != 1 {
+		t.Fatalf("a malformed page committed its earlier rows: %+v", state.frames)
+	}
+	if got := *state.frames[existingMinute].Close; got != "100" {
+		t.Fatalf("the stored overlap row changed to close %q", got)
+	}
+}
+
+func TestSparseKRBackfillNullsTheFirstValueAfterAGap(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	sink := &recordSink{}
+	poller := newPromotionPoller(t, &promotionPageReader{}, sink, clock, nil, 1, 1)
+	target := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	floor := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	rows := append(krMinuteRows(target, floor, floor.Add(time.Minute)), krMinuteRows(target, floor.Add(3*time.Minute), floor.Add(3*time.Minute))...)
+	state := &targetBackfill{
+		frames:         make(map[time.Time]FrameRow, len(rows)),
+		receipts:       make(map[time.Time]time.Time, len(rows)),
+		observedBefore: clock.Now(),
+	}
+	for _, row := range rows {
+		at, ok := parseBarLabel(row.DateTime, kst.Zone)
+		if !ok {
+			t.Fatalf("bad fixture minute %q", row.DateTime)
+		}
+		state.frames[at] = row
+		state.receipts[at] = clock.Now()
+	}
+	report := &Report{}
+	if err := poller.finishBackfill(context.Background(), target, state, report); err != nil {
+		t.Fatal(err)
+	}
+	values := make(map[time.Time]*string, len(sink.bars))
+	for _, bar := range sink.bars {
+		if bar.Backfill {
+			values[bar.TimeUTC] = bar.Value
+		}
+	}
+	if values[floor.Add(3*time.Minute)] != nil {
+		got := "<nil>"
+		if values[floor.Add(3*time.Minute)] != nil {
+			got = *values[floor.Add(3*time.Minute)]
+		}
+		t.Fatalf("the first bar after the missing minute kept value %q", got)
+	}
+	if values[floor.Add(time.Minute)] == nil || *values[floor.Add(time.Minute)] != "10" {
+		t.Fatalf("a contiguous minute lost its differenced value: %+v", values)
+	}
+}
+
+func TestBackfillBarsKeepTheirPageReceipts(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	sink := &recordSink{}
+	poller := newPromotionPoller(t, &promotionPageReader{}, sink, clock, nil, 1, 1)
+	target := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	floor := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	rows := krMinuteRows(target, floor, floor.Add(time.Minute))
+	firstReceipt := clock.Now().Add(-10 * time.Minute)
+	secondReceipt := clock.Now().Add(-5 * time.Minute)
+	state := &targetBackfill{
+		frames:         make(map[time.Time]FrameRow, len(rows)),
+		receipts:       map[time.Time]time.Time{floor: firstReceipt, floor.Add(time.Minute): secondReceipt},
+		observedBefore: clock.Now(),
+	}
+	for _, row := range rows {
+		at, _ := parseBarLabel(row.DateTime, kst.Zone)
+		state.frames[at] = row
+	}
+	report := &Report{}
+	if err := poller.finishBackfill(context.Background(), target, state, report); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[time.Time]time.Time, len(sink.bars))
+	for _, bar := range sink.bars {
+		if bar.Backfill {
+			got[bar.TimeUTC] = bar.ReceivedAt
+		}
+	}
+	if !got[floor].Equal(firstReceipt) || !got[floor.Add(time.Minute)].Equal(secondReceipt) {
+		t.Fatalf("page receipts = %+v, want %s and %s", got, firstReceipt, secondReceipt)
+	}
+}
+
+type durableGateSink struct {
+	mu           sync.Mutex
+	bars         []Bar
+	acknowledged bool
+}
+
+func (s *durableGateSink) Write(_ context.Context, bar Bar) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bars = append(s.bars, bar)
+	return nil
+}
+
+func (s *durableGateSink) DeliveryAcknowledged(Bar) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.acknowledged
+}
+
+func (s *durableGateSink) acknowledge() {
+	s.mu.Lock()
+	s.acknowledged = true
+	s.mu.Unlock()
+}
+
+func TestUSBackfillCompletionWaitsForDurableDelivery(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 15, 4, 40, 30, 0, Eastern)}
+	reader := &promotionPageReader{latestUS: time.Date(2026, 12, 15, 4, 39, 0, 0, Eastern)}
+	sink := &durableGateSink{}
+	promoted := Target{Market: "us", Symbol: "NVDA", Venue: "NASD"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "us", Symbol: "MSFT", Venue: "NASD"}}, 1, 4)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BackfillCompleted != 0 || first.BackfillIncomplete != 1 {
+		t.Fatalf("undelivered recovery completed: %+v", first)
+	}
+	sink.acknowledge()
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.BackfillCompleted != 1 || second.BackfillIncomplete != 0 {
+		t.Fatalf("acknowledged recovery did not complete: %+v", second)
+	}
+}

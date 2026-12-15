@@ -54,6 +54,14 @@ type Sink interface {
 	Write(context.Context, Bar) error
 }
 
+// DeliveryAcknowledger is implemented by a sink that can say whether a bar it
+// accepted has reached the durable destination its mode promises. Promotion
+// recovery uses it only for backfill rows; sinks without durable delivery
+// semantics (JSONL/Redis) do not implement it and do not hold recovery open.
+type DeliveryAcknowledger interface {
+	DeliveryAcknowledged(Bar) bool
+}
+
 // MultiSink writes each bar to every sink in order and returns the first error.
 type MultiSink []Sink
 
@@ -79,6 +87,18 @@ func (s MultiSink) Flush() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// DeliveryAcknowledged reports false when any member that tracks durable
+// delivery has not yet durably written the bar. Members without delivery
+// tracking do not participate; with no such member the answer is true.
+func (s MultiSink) DeliveryAcknowledged(bar Bar) bool {
+	for _, sink := range s {
+		if ack, ok := sink.(DeliveryAcknowledger); ok && !ack.DeliveryAcknowledged(bar) {
+			return false
+		}
+	}
+	return true
 }
 
 // ErrNoSink reports a poller with nowhere to write.

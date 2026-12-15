@@ -183,6 +183,27 @@ func TestInsertStatementTargetsThePublicStore(t *testing.T) {
 	}
 }
 
+func TestPGWriterKeepsPerBarPageReceipts(t *testing.T) {
+	table := newFakeTable()
+	observed := kstAt(t, "2026-11-30 10:06:00")
+	w, err := NewPGWriter(table, calendar(t), clockAt(observed.Add(time.Second)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := bar(t, VenueKRX, "2026-11-30 10:03:00", marketminute.SegmentKRXRegular, "10")
+	second := bar(t, VenueKRX, "2026-11-30 10:04:00", marketminute.SegmentKRXRegular, "10")
+	first.ReceivedAt = observed.Add(-4 * time.Minute)
+	second.ReceivedAt = observed.Add(-time.Minute)
+	if _, err := w.WriteRead(context.Background(), Read{ObservedBefore: observed, Bars: []marketminute.Bar{first, second}}, "fillwire-minutes-kr-a"); err != nil {
+		t.Fatal(err)
+	}
+	firstStored := table.rows[key(first.TimeUTC, "005930", "KRX")]
+	secondStored := table.rows[key(second.TimeUTC, "005930", "KRX")]
+	if !firstStored.retrieved.Equal(first.ReceivedAt) || !secondStored.retrieved.Equal(second.ReceivedAt) {
+		t.Fatalf("stored retrieved_at values %s/%s, want per-page receipts %s/%s", firstStored.retrieved, secondStored.retrieved, first.ReceivedAt, second.ReceivedAt)
+	}
+}
+
 func TestInsertIsFirstReceiptOnly(t *testing.T) {
 	table := newFakeTable()
 	first := kstAt(t, "2026-11-30 10:06:00")
@@ -384,6 +405,27 @@ func TestShadowLineIsTheInsertRow(t *testing.T) {
 `
 	if out.String() != want {
 		t.Fatalf("shadow lines\n got %s\nwant %s", out.String(), want)
+	}
+}
+
+func TestShadowWriterKeepsPerBarPageReceipts(t *testing.T) {
+	var out bytes.Buffer
+	retrieved := kstAt(t, "2026-11-30 10:06:00")
+	s := NewShadowWriter(&out, clockAt(retrieved))
+	first := bar(t, VenueKRX, "2026-11-30 10:03:00", marketminute.SegmentKRXRegular, "10")
+	second := bar(t, VenueKRX, "2026-11-30 10:04:00", marketminute.SegmentKRXRegular, "10")
+	first.ReceivedAt = retrieved.Add(-4 * time.Minute)
+	second.ReceivedAt = retrieved.Add(-time.Minute)
+	if _, err := s.WriteRead(context.Background(), Read{ObservedBefore: retrieved, Bars: []marketminute.Bar{first, second}}, "fillwire-minutes-kr-z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for _, receipt := range []time.Time{first.ReceivedAt, second.ReceivedAt} {
+		if !strings.Contains(out.String(), `"retrieved_at":"`+receipt.UTC().Format(time.RFC3339)+`"`) {
+			t.Fatalf("shadow output lacks per-page receipt %s:\n%s", receipt, out.String())
+		}
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,8 +62,9 @@ type Report struct {
 	ByVenue        map[string]int `json:"by_venue,omitempty"`
 	WriteErrors    []WriteError   `json:"write_errors,omitempty"`
 	// RetryPending is the number of rows of failed groups kept for the next
-	// flush; RetryDropped counts rows dropped because the retry queue was
-	// full (oldest first).
+	// flush; RetryDropped counts non-backfill rows dropped because the retry
+	// queue was full (oldest first). Recovery rows are retained ahead of newer
+	// ordinary rows so durable backfill completion cannot be erased silently.
 	RetryPending int `json:"retry_pending,omitempty"`
 	RetryDropped int `json:"retry_dropped,omitempty"`
 }
@@ -112,6 +114,10 @@ type Sink struct {
 	// a genuine first receipt is never replaced.
 	retry  []Row
 	report Report
+	// backfillPending counts rows that Write accepted for the backfill batch
+	// class but whose mode has not yet delivered durably. It is keyed by table
+	// key because the poller asks by original bar, not by row instance.
+	backfillPending map[Key]int
 }
 
 // maxRetryRows bounds the retry queue (about two hours of 150 symbols).
@@ -147,7 +153,7 @@ func NewSink(config Config) (*Sink, error) {
 	if config.FlushTimeout <= 0 {
 		config.FlushTimeout = defaultFlushTimeout
 	}
-	sink := &Sink{config: config}
+	sink := &Sink{config: config, backfillPending: make(map[Key]int)}
 	if config.Shadow != nil {
 		sink.shadow = bufio.NewWriterSize(config.Shadow, 64*1024)
 	}
@@ -211,6 +217,9 @@ func (s *Sink) Write(_ context.Context, bar marketminute.Bar) error {
 		return nil
 	}
 	s.pending = append(s.pending, row)
+	if bar.Backfill {
+		s.backfillPending[row.Key()]++
+	}
 	s.report.Rows++
 	s.report.ByVenue[row.Venue]++
 	return nil
@@ -239,6 +248,7 @@ func (s *Sink) Flush() error {
 	switch s.config.Mode {
 	case ModeDry:
 		s.report.WouldWrite += len(rows)
+		s.acknowledgeRows(rows)
 		return nil
 	case ModeWrite:
 		s.insert(rows)
@@ -259,7 +269,52 @@ func (s *Sink) Flush() error {
 	if err := s.shadow.Flush(); err != nil {
 		return fmt.Errorf("usminute: shadow file write failed")
 	}
+	if s.config.Mode == ModeShadow {
+		// Shadow mode's durable destination is the file itself; acknowledge only
+		// after its flush succeeded. In write mode the database transaction, not
+		// the diagnostic shadow line, is the durable delivery being tracked.
+		s.acknowledgeRows(rows)
+	}
 	return nil
+}
+
+func (s *Sink) acknowledgeRows(rows []Row) {
+	for _, row := range rows {
+		if !isBackfillBatch(row.BatchID) {
+			continue
+		}
+		key := row.Key()
+		if s.backfillPending[key] <= 1 {
+			delete(s.backfillPending, key)
+		} else {
+			s.backfillPending[key]--
+		}
+	}
+}
+
+func isBackfillBatch(batchID string) bool {
+	return strings.Contains(batchID, "backfill")
+}
+
+// DeliveryAcknowledged implements marketminute.DeliveryAcknowledger for a
+// recovered row. The row is acknowledged only when no copy of its table key is
+// still waiting for this process to deliver it durably.
+func (s *Sink) DeliveryAcknowledged(bar marketminute.Bar) bool {
+	venue, ok := TableVenue(bar.Venue)
+	if !ok {
+		// A bar outside this writer's market was never accepted into its durable
+		// retry state, so it does not block recovery of another market sharing a
+		// composite sink.
+		return true
+	}
+	key := Key{
+		TimeUTC: bar.TimeUTC.UTC(),
+		Symbol:  DBSymbol(strings.ToUpper(strings.TrimSpace(bar.Symbol))),
+		Venue:   venue,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.backfillPending[key] == 0
 }
 
 func (s *Sink) insert(rows []Row) {
@@ -277,13 +332,27 @@ func (s *Sink) insert(rows []Row) {
 			s.retry = append(s.retry, group...)
 			continue
 		}
+		s.acknowledgeRows(group)
 		s.report.Inserted += inserted
 		s.report.AlreadyPresent += len(group) - inserted
 	}
 	if over := len(s.retry) - maxRetryRows; over > 0 {
 		sort.SliceStable(s.retry, func(i, j int) bool { return s.retry[i].RetrievedAt.Before(s.retry[j].RetrievedAt) })
-		s.retry = append([]Row(nil), s.retry[over:]...)
-		s.report.RetryDropped += over
+		kept := make([]Row, 0, len(s.retry))
+		dropped := 0
+		for _, row := range s.retry {
+			if dropped < over && !isBackfillBatch(row.BatchID) {
+				// Durable recovery completion must not be erased by a full retry
+				// queue. Prefer dropping ordinary rows, which the live stream will
+				// normally read again; if nothing else remains, retain recovery
+				// rows even beyond the cap rather than falsely completing them.
+				dropped++
+				continue
+			}
+			kept = append(kept, row)
+		}
+		s.retry = kept
+		s.report.RetryDropped += dropped
 	}
 	s.report.RetryPending = len(s.retry)
 }

@@ -265,6 +265,8 @@ func backfillError(target Target, class string) TargetError {
 // addRows merges one page. Rows before the session floor are not stored, but
 // the oldest row of the page still proves that the walk reached the floor.
 func (state *targetBackfill) addRows(rows []FrameRow, location *time.Location, cursor, floor time.Time, receivedAt time.Time) (oldest time.Time, malformed bool) {
+	staged := make(map[time.Time]FrameRow, len(rows))
+	stagedReceipts := make(map[time.Time]time.Time, len(rows))
 	for _, row := range rows {
 		at, ok := parseBarLabel(row.DateTime, location)
 		if !ok {
@@ -282,15 +284,28 @@ func (state *targetBackfill) addRows(rows []FrameRow, location *time.Location, c
 		if at.Before(floor) {
 			continue
 		}
-		if previous, seen := state.frames[at]; seen {
+		previous, seen := staged[at]
+		if !seen {
+			previous, seen = state.frames[at]
+		}
+		if seen {
 			if !reflect.DeepEqual(previous, row) {
 				return oldest, true
 			}
 			continue
 		}
+		staged[at] = row
+		stagedReceipts[at] = receivedAt
+	}
+	// A page is transactional: a malformed later row must not leave earlier
+	// rows behind, because the cursor does not advance and a corrected retry
+	// must be able to carry the same minute with a different value.
+	for at, row := range staged {
 		state.frames[at] = row
+	}
+	for at, receipt := range stagedReceipts {
 		if _, seen := state.receipts[at]; !seen {
-			state.receipts[at] = receivedAt
+			state.receipts[at] = receipt
 		}
 	}
 	return oldest, false
@@ -322,6 +337,19 @@ func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targe
 		frame.Bars[index].ReceivedAt = received
 		frame.Bars[index].Backfill = true
 	}
+	if target.Market == "kr" {
+		// BarsFromFrame differences the accumulated values it is given. In a
+		// sparse recovered frame that difference can span a missing minute, so
+		// the first bar after every non-adjacent gap is unproven. This is the
+		// same guard minutebackfill applies after its KIS walk; the venue-first
+		// minute proof is unaffected because it has no previous bar.
+		for index := 1; index < len(frame.Bars); index++ {
+			if frame.Bars[index].TimeUTC.Sub(frame.Bars[index-1].TimeUTC) != time.Minute && frame.Bars[index].Value != nil {
+				frame.Bars[index].Value = nil
+				report.NullValue++
+			}
+		}
+	}
 	readFailed := false
 	if p.config.Reads != nil && len(frame.Bars) > 0 {
 		if err := p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars); err != nil {
@@ -345,6 +373,22 @@ func (p *Poller) finishBackfill(ctx context.Context, target Target, state *targe
 	p.markEmitted(target, fresh)
 	if readFailed {
 		return nil
+	}
+	// Give a batching sink the chance to finish the write it has just accepted
+	// before asking whether the recovered rows are durable. Flush is also the
+	// retry point for a write-mode US store, so this is part of delivery rather
+	// than a cosmetic early flush.
+	if err := p.flushSink(); err != nil {
+		return err
+	}
+	for _, bar := range frame.Bars {
+		if !deliveryAcknowledged(p.config.Sink, bar) {
+			// A write-mode US store can accept a row into memory while its insert
+			// goes to the retry queue. The walk is finished, but completion is a
+			// durable-delivery fact, so leave the state open until the retry has
+			// landed. Sinks without delivery tracking do not hold recovery open.
+			return nil
+		}
 	}
 	state.complete = true
 	state.frames = nil

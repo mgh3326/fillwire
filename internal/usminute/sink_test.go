@@ -184,3 +184,75 @@ func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 		t.Fatalf("rows = %+v err=%v", rows, err)
 	}
 }
+
+func TestBackfillDeliveryIsAcknowledgedOnlyAfterAStoreSuccess(t *testing.T) {
+	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bar := usBar("NASD", SegmentRegular, start)
+	bar.Symbol = "NVDA"
+	bar.ReceivedAt = start.Add(time.Hour)
+	bar.Backfill = true
+	if err := sink.Write(context.Background(), bar); err != nil {
+		t.Fatal(err)
+	}
+	if sink.DeliveryAcknowledged(bar) {
+		t.Fatal("an accepted but unflushed backfill row is already acknowledged")
+	}
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if sink.DeliveryAcknowledged(bar) {
+		t.Fatal("a backfill row sitting in the retry queue is acknowledged")
+	}
+	delete(store.fail, "NVDA")
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !sink.DeliveryAcknowledged(bar) {
+		t.Fatal("a backfill row is not acknowledged after its retry insert succeeds")
+	}
+}
+
+func TestRetryCapDropsOrdinaryRowsBeforeBackfillRows(t *testing.T) {
+	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("insert failed")}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOne := func(minute int, backfill bool) {
+		at := start.Add(time.Duration(minute) * time.Minute)
+		bar := usBar("NASD", SegmentRegular, at)
+		bar.Symbol = "NVDA"
+		bar.ReceivedAt = at.Add(time.Hour)
+		bar.Backfill = backfill
+		if err := sink.Write(context.Background(), bar); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeOne(0, true)
+	for minute := 1; minute <= maxRetryRows; minute++ {
+		writeOne(minute, false)
+	}
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.retry) != maxRetryRows {
+		t.Fatalf("retry len=%d, want the cap %d", len(sink.retry), maxRetryRows)
+	}
+	backfillKept := false
+	firstOrdinaryKept := false
+	for _, row := range sink.retry {
+		if row.TimeUTC.Equal(start) && strings.Contains(row.BatchID, "backfill") {
+			backfillKept = true
+		}
+		if row.TimeUTC.Equal(start.Add(time.Minute)) {
+			firstOrdinaryKept = true
+		}
+	}
+	if !backfillKept || firstOrdinaryKept {
+		t.Fatalf("backfill kept=%v first ordinary kept=%v; the cap must drop ordinary rows before recovery rows", backfillKept, firstOrdinaryKept)
+	}
+}

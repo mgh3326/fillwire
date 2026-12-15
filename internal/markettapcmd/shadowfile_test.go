@@ -71,3 +71,29 @@ func TestRotatingShadowRotatesAtTheUTCDayBoundary(t *testing.T) {
 		t.Fatalf("active content %q err %v", active, err)
 	}
 }
+
+func TestRotatingShadowReturnsAStatErrorInsteadOfLooping(t *testing.T) {
+	component := strings.Repeat("a", 248) + ".jsonl" // valid itself; adding the date suffix exceeds the Linux filename limit
+	path := filepath.Join(t.TempDir(), component)
+	now := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	writer, err := openRotatingShadow(path, 1, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("x\n")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := writer.Write([]byte("y\n"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "archive lookup failed") {
+			t.Fatalf("rotation error = %v, want the archive lookup failure", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("rotation did not return after the archive lookup failed; it is still scanning suffixes")
+	}
+}

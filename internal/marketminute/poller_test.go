@@ -369,3 +369,51 @@ func TestPruneEmittedDropsOnlyOldMinutes(t *testing.T) {
 		t.Fatalf("current minute was pruned: %+v", minutes)
 	}
 }
+
+func TestValueReturningToAnEarlierFingerprintIsEmittedOnce(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	barA := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+	barB := barA
+	barB.Close = "2"
+
+	emit := func(bar Bar) int {
+		fresh := poller.unemittedBars(target, []Bar{bar})
+		poller.markEmitted(target, fresh)
+		return len(fresh)
+	}
+	if emit(barA) != 1 || emit(barA) != 0 || emit(barB) != 1 || emit(barA) != 1 || emit(barA) != 0 {
+		t.Fatal("an A -> unchanged A -> B -> A correction sequence must emit A, suppress the repeat, emit B, emit the return to A once, then suppress it")
+	}
+}
+
+func TestLiveCatchUpToABackfillCorrectionIsReceiptReplacement(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	liveA := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+	backfillB := liveA
+	backfillB.Close = "2"
+	backfillB.Backfill = true
+	liveB := backfillB
+	liveB.Backfill = false
+
+	for _, bar := range []Bar{liveA, backfillB} {
+		fresh := poller.unemittedBars(target, []Bar{bar})
+		if len(fresh) != 1 {
+			t.Fatalf("setup emission of %+v was suppressed", bar)
+		}
+		poller.markEmitted(target, fresh)
+	}
+	fresh := poller.unemittedBars(target, []Bar{liveB})
+	if len(fresh) != 1 || !fresh[0].ReceiptReplacement {
+		t.Fatalf("the first live read of the backfill-corrected value = %+v, want one receipt replacement", fresh)
+	}
+	poller.markEmitted(target, fresh)
+	if again := poller.unemittedBars(target, []Bar{liveB}); len(again) != 0 {
+		t.Fatalf("the receipt replacement repeated: %+v", again)
+	}
+}

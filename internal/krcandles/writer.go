@@ -88,7 +88,9 @@ func (DryWriter) WriteRead(_ context.Context, read Read, _ string) (Result, erro
 }
 
 // ShadowWriter appends the exact rows write mode would insert, one JSON line
-// each, with the retrieved_at it would store. Whether a row would hit ON
+// each, with the retrieved_at it would store. A bar that carries the receipt
+// of its own page (a multi-page promotion backfill) keeps that page receipt.
+// Whether a row would hit ON
 // CONFLICT, and so whether an auction revision would be offered, needs the
 // table and is not known here.
 type ShadowWriter struct {
@@ -114,7 +116,11 @@ func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, bar := range read.Bars {
-		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: retrieved, BatchID: batchID})
+		barRetrieved := retrieved
+		if !bar.ReceivedAt.IsZero() {
+			barRetrieved = bar.ReceivedAt.UTC()
+		}
+		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: barRetrieved, BatchID: batchID})
 		if err != nil {
 			return Result{}, err
 		}
