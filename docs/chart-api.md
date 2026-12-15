@@ -49,7 +49,7 @@ KB 를 `-equity-gate` 소스로 사용할 때는 `KB_CHART_IP_ADDR` 와
 
 서비스를 실행할 환경에 `FILLWIRE_CHART_API_TOKEN`, pi 운영 DB의 읽기 전용 DSN을 담은
 `FILLWIRE_MARKETDATA_DSN`, 데스크톱 연구 DB의 읽기 전용 DSN을 담은 `RESEARCH_PG_DSN`을
-주입합니다. 연구 DB 역할에는 `research` 스키마와 세 분봉 테이블의 조회 권한이 필요합니다.
+주입합니다. 연구 DB 역할에는 분봉 writer와 같은 검색 경로(기본 `public`)와 세 분봉 테이블의 조회 권한이 필요합니다.
 
 ```sh
 fillwire chart-api serve -enabled -listen 127.0.0.1:8793 -write-mode dry \

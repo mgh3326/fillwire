@@ -312,7 +312,7 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 
 	var historyAt map[int64]Bar
 	if s.history != nil && series.Interval == Interval1m {
-		historyAt, err = s.readHistory(waitCtx, series, slots, storedAt, sched, now)
+		historyAt, err = s.readHistory(waitCtx, series, slots, storedAt, stored.NoTrade, sched, now)
 		if err != nil {
 			return nil, fmt.Errorf("%w: history: %v", ErrStore, err)
 		}
@@ -363,12 +363,12 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 }
 
 // readHistory bounds the study database read to the confirmed operational gaps.
-func (s *Service) readHistory(ctx context.Context, series Series, slots []time.Time, stored map[int64]Bar, sched Schedule, now time.Time) (map[int64]Bar, error) {
+func (s *Service) readHistory(ctx context.Context, series Series, slots []time.Time, stored map[int64]Bar, noTrade []Range, sched Schedule, now time.Time) (map[int64]Bar, error) {
 	var span Range
 	want := make(map[int64]struct{})
 	for _, slot := range slots {
 		key := slot.UnixNano()
-		if _, ok := stored[key]; ok || sched.FinalAt(slot).After(now) {
+		if _, ok := stored[key]; ok || inRanges(noTrade, slot) || sched.FinalAt(slot).After(now) {
 			continue
 		}
 		if span.From.IsZero() {
@@ -541,12 +541,12 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 			out = append(out, storedStatus(slot, bar, "operational"))
 			continue
 		}
-		if bar, ok := historyAt[key]; ok {
-			out = append(out, storedStatus(slot, bar, "history"))
-			continue
-		}
 		if inRanges(stored.NoTrade, slot) {
 			out = append(out, BarStatus{Time: slot, Status: StatusNoTrade})
+			continue
+		}
+		if bar, ok := historyAt[key]; ok {
+			out = append(out, storedStatus(slot, bar, "history"))
 			continue
 		}
 		if bar, ok := rereadAt[key]; ok {

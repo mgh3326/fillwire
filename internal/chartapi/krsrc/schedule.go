@@ -52,17 +52,14 @@ type MinuteSchedule struct {
 	Calendar *marketminute.Calendar
 }
 
-// expected reports whether the minute starting at t is a slot.
+// expected applies the same session limits when validating a fetched minute.
 func (s MinuteSchedule) expected(t time.Time) bool {
-	pool, ok := poolOf(s.Venue)
-	if !ok || !pool.AcceptsSegment(s.Calendar.Segment("kr", s.Venue, t)) {
-		return false
-	}
 	if s.Venue == "KRX" {
 		open, closeAt, ok := s.Calendar.KRRegularBounds(t)
 		return ok && !t.Before(open) && t.Before(closeAt)
 	}
-	return true
+	pool, ok := poolOf(s.Venue)
+	return ok && pool.AcceptsSegment(s.Calendar.Segment("kr", s.Venue, t))
 }
 
 // Slots returns the expected minute starts in r, ascending, and false when r
@@ -79,19 +76,30 @@ func (s MinuteSchedule) Slots(r chartapi.Range, max int) ([]time.Time, bool) {
 	if first.Before(r.From) {
 		first = first.Add(time.Minute)
 	}
-	// Walk KST days; every segment of both venues lies between 08:00 and
-	// 20:00 KST, so only that window of each trading day is scanned.
-	day := time.Date(first.In(kst.Zone).Year(), first.In(kst.Zone).Month(), first.In(kst.Zone).Day(), 0, 0, 0, 0, kst.Zone)
+	pool, ok := poolOf(s.Venue)
+	if !ok {
+		return nil, true
+	}
+	// Walk KST days. KRX uses the calendar's full regular session, while
+	// NTX uses the fixed day envelope and accepts only its own segments.
+	local := first.In(kst.Zone)
+	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
 	for ; day.Before(r.Until); day = day.AddDate(0, 0, 1) {
-		if !s.Calendar.KRTradingDay(day) {
+		from, until := day.Add(8*time.Hour), day.Add(20*time.Hour)
+		if s.Venue == "KRX" {
+			var open bool
+			from, until, open = s.Calendar.KRRegularBounds(day)
+			if !open {
+				continue
+			}
+		} else if !s.Calendar.KRTradingDay(day) {
 			continue
 		}
-		from, until := day.Add(8*time.Hour), day.Add(20*time.Hour)
 		if from.Before(first) {
 			from = first
 		}
 		for t := from; t.Before(until) && t.Before(r.Until); t = t.Add(time.Minute) {
-			if !s.expected(t) {
+			if s.Venue != "KRX" && !pool.AcceptsSegment(s.Calendar.Segment("kr", s.Venue, t)) {
 				continue
 			}
 			if len(out) == max {

@@ -471,7 +471,7 @@ func TestUnknownVenueOrIntervalIsRefused(t *testing.T) {
 		"usdm futures venue": {Market: "crypto", Venue: "binance_usdm", Symbol: "BTCUSDT", Interval: chartapi.Interval1m},
 		"unknown venue":      {Market: "crypto", Venue: "bybit", Symbol: "BTCUSDT", Interval: chartapi.Interval1m},
 		"5m interval":        {Market: "crypto", Venue: "binance", Symbol: "BTCUSDT", Interval: "5m"},
-		"1h interval":        {Market: "crypto", Venue: "binance", Symbol: "BTCUSDT", Interval: "1h"},
+		"15m interval":       {Market: "crypto", Venue: "binance", Symbol: "BTCUSDT", Interval: "15m"},
 		"other market":       {Market: "kr", Venue: "binance", Symbol: "BTCUSDT", Interval: chartapi.Interval1m},
 	} {
 		q.From, q.To = btcWindow.From, btcWindow.Until
@@ -570,5 +570,26 @@ func TestDefaultPageAndBudget(t *testing.T) {
 	f.client.PageSize = 5000
 	if f.pageSize() != 1000 {
 		t.Fatalf("an oversized page is capped, got %d", f.pageSize())
+	}
+}
+
+func TestServiceAggregatesBinanceMinutesIntoHour(t *testing.T) {
+	now := utc("2026-12-12T01:10:00Z")
+	c, srv := newClient(t, minutePages, now)
+	svc := newService(t, c, nil, now)
+	q := btcQuery()
+	q.Interval = chartapi.Interval1h
+	resp, err := svc.Bars(t.Context(), q)
+	if err != nil || len(resp.Bars) != 1 {
+		t.Fatalf("got %+v, %v", resp, err)
+	}
+	b := resp.Bars[0]
+	if !b.Time.Equal(btcWindow.From) || b.MinutesExpected != 60 || b.MinutesPresent != 10 || b.Status != chartapi.StatusIncomplete {
+		t.Fatalf("unexpected aggregate: %+v", b)
+	}
+	for _, req := range srv.requests() {
+		if !strings.Contains(req, "interval=1m") {
+			t.Errorf("unexpected Binance request %s", req)
+		}
 	}
 }

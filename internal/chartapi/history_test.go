@@ -66,3 +66,16 @@ func TestHistoryFailureDoesNotStartREST(t *testing.T) {
 		t.Fatalf("got %v and %d REST calls", err, fetch.calls.Load())
 	}
 }
+
+func TestOperationalNoTradeDoesNotDependOnHistory(t *testing.T) {
+	now := minute(10)
+	history := &fakeStore{err: ErrStore}
+	fetch := &fakeFetcher{}
+	op := &fakeStore{read: StoredRead{NoTrade: []Range{{From: minute(0), Until: minute(1)}}}}
+	svc := newService(t, Config{Store: op, History: history, Now: func() time.Time { return now }}, testAdapter(fetch))
+	resp, err := svc.Bars(t.Context(), query(minute(0), minute(1)))
+	if err != nil || len(resp.Bars) != 1 || resp.Bars[0].Status != StatusNoTrade ||
+		history.reads != 0 || fetch.calls.Load() != 0 {
+		t.Fatalf("got %+v, %v, history calls=%d REST calls=%d", resp, err, history.reads, fetch.calls.Load())
+	}
+}

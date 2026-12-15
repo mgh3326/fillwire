@@ -54,14 +54,32 @@ func aggregateBuckets(adapter Adapter, window Range, width time.Duration) ([]Ran
 			if end.Before(until) {
 				until = end
 			}
-			budget -= int(until.Sub(start) / time.Minute)
+			bucket := Range{From: start, Until: until}
+			expected := minuteStarts(bucket)
+			if expected == 0 {
+				continue
+			}
+			budget -= expected
 			if budget < 0 {
 				return nil, limitError
 			}
-			out = append(out, Range{From: start, Until: until})
+			out = append(out, bucket)
 		}
 	}
 	return out, nil
+}
+
+// minuteStarts counts minute-grid timestamps in [From, Until), including a
+// minute at the start of a short tail such as [11:00:00, 11:00:30).
+func minuteStarts(bucket Range) int {
+	ceilMinute := func(t time.Time) time.Time {
+		minute := t.Truncate(time.Minute)
+		if minute.Before(t) {
+			return minute.Add(time.Minute)
+		}
+		return minute
+	}
+	return int(ceilMinute(bucket.Until).Sub(ceilMinute(bucket.From)) / time.Minute)
 }
 
 func aggregateBars(buckets []Range, minutes []BarStatus) []BarStatus {
@@ -81,7 +99,7 @@ func aggregateBars(buckets []Range, minutes []BarStatus) []BarStatus {
 }
 
 func aggregateBar(bucket Range, minutes []BarStatus) BarStatus {
-	out := BarStatus{Time: bucket.From, MinutesExpected: int(bucket.Until.Sub(bucket.From) / time.Minute)}
+	out := BarStatus{Time: bucket.From, MinutesExpected: minuteStarts(bucket)}
 	bar := Bar{Time: bucket.From}
 	var volume, value big.Rat
 	var maxHigh, minLow *big.Rat

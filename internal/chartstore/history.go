@@ -33,12 +33,13 @@ func (h *History) Read(ctx context.Context, s chartapi.Series, r chartapi.Range)
 	if s.Interval != chartapi.Interval1m {
 		return chartapi.StoredRead{}, nil
 	}
+	// Match the unqualified writer tables on the research DSN search path.
 	table, value, receipt := "", "NULL::text", "NULL::timestamptz"
 	args := []any{s.Symbol, r.From, r.Until}
 	filter, order := "", "time_utc"
 	switch s.Market {
 	case "crypto":
-		table, value, receipt = "research.crypto_minute_bars", "quote_volume::text", "first_received_at"
+		table, value, receipt = "crypto_minute_bars", "quote_volume::text", "first_received_at"
 		switch s.Venue {
 		case "upbit":
 			market, _, _ := strings.Cut(s.Symbol, "-")
@@ -52,7 +53,7 @@ func (h *History) Read(ctx context.Context, s chartapi.Series, r chartapi.Range)
 			return chartapi.StoredRead{}, nil
 		}
 	case "kr":
-		table, value = "research.kr_minute_bars", "value::text"
+		table, value = "kr_minute_bars", "value::text"
 		venue := s.Venue
 		switch venue {
 		case "NTX":
@@ -67,7 +68,7 @@ func (h *History) Read(ctx context.Context, s chartapi.Series, r chartapi.Range)
 		order += ", (source = 'KIS') DESC, source"
 		args = append(args, venue)
 	case "us":
-		table = "research.us_minute_bars"
+		table = "us_minute_bars"
 		switch s.Venue {
 		case "NASD", "NYSE", "AMEX":
 			segment := marketminute.SegmentUSRegular

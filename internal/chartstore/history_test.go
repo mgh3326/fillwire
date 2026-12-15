@@ -26,7 +26,7 @@ func TestHistoryQueriesResearchRoutes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := &fakeDB{t: t}
-			db.on("FROM research."+tc.table+"_minute_bars", func(args []any, _ int) ([][]any, error) {
+			db.on("FROM "+tc.table+"_minute_bars", func(args []any, _ int) ([][]any, error) {
 				want := append([]any{tc.symbol, r.From, r.Until}, tc.args...)
 				if !reflect.DeepEqual(args, want) {
 					t.Fatalf("args = %v, want %v", args, want)
