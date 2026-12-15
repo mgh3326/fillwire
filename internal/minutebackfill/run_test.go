@@ -313,6 +313,73 @@ func TestExpectedPiMinutesFollowSessionsAndCalendar(t *testing.T) {
 	}
 }
 
+func TestExpectedPiMinutesUseConfiguredSessionBounds(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{
+		"kr_sessions":{"2026-01-02":{"open":"10:00","close":"16:30"}},
+		"us_early_close":{"2026-12-24":"13:00"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(times []time.Time, wanted time.Time) bool {
+		for _, at := range times {
+			if at.Equal(wanted.UTC()) {
+				return true
+			}
+		}
+		return false
+	}
+	krJob := Job{Scope{"kr", "KRX"}, "005930", "2026-01-02"}
+	kr, err := expectedSessionMinutes(calendar, krJob)
+	if err != nil || len(kr) != 600 || !has(kr, time.Date(2026, 1, 2, 10, 0, 0, 0, kst.Zone)) ||
+		has(kr, time.Date(2026, 1, 2, 9, 59, 0, 0, kst.Zone)) || !has(kr, time.Date(2026, 1, 2, 16, 29, 0, 0, kst.Zone)) {
+		t.Errorf("KR custom regular window: %d minutes, %v", len(kr), err)
+	}
+	usJob := Job{Scope{"us", "COMBINED"}, "AAPL", "2026-12-24"}
+	us, err := expectedSessionMinutes(calendar, usJob)
+	if err != nil || len(us) != 780 || !has(us, time.Date(2026, 12, 24, 16, 59, 0, 0, marketminute.Eastern)) ||
+		has(us, time.Date(2026, 12, 24, 17, 0, 0, 0, marketminute.Eastern)) {
+		t.Errorf("US early-close window: %d minutes, %v", len(us), err)
+	}
+}
+
+func TestExpectedPiMinutesHonorNewYearDelayedKRXOpen(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := Job{Scope{"kr", "KRX"}, "005930", "2027-01-01"}
+	want, err := expectedSessionMinutes(calendar, job)
+	if err != nil || len(want) != 570 || !want[0].Equal(time.Date(2027, 1, 1, 10, 0, 0, 0, kst.Zone).UTC()) {
+		t.Fatalf("new-year delayed opening day: %d minutes, %v", len(want), err)
+	}
+}
+
+func TestRunKeepsPiCompleteDaysForExplicitRecheck(t *testing.T) {
+	krx := Scope{"kr", "KRX"}
+	job := Job{Scope: krx, Symbol: "005930", Day: "2026-11-30"}
+	kis, nh := testSource("KIS", 4, krx), testSource("NH", 1, krx)
+	reads := map[string]int{}
+	for _, source := range []*Source{&kis, &nh} {
+		source.read = func(_ context.Context, job Job) History {
+			reads[source.Name]++
+			return History{Bars: []marketminute.Bar{fixtureBar(job, source.Name)}}
+		}
+	}
+	want, err := expectedSessionMinutes(testCalendar(t), job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memoryStore{}
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	out, err := e.Run(t.Context(), store, RunOptions{Jobs: []Job{job}, Sources: []Source{kis, nh}, Batch: "fixture-backfill",
+		CrossCheck: 1, Recheck: []SourceVenue{{Source: "NH", Scope: krx}}, SkipPresentInPi: true,
+		Pi: &fixedPiReader{times: want}})
+	if err != nil || out.Skipped != 1 || len(out.Excluded) != 0 || reads["KIS"] != 1 || reads["NH"] != 1 || len(store.attempts) != 2 {
+		t.Fatalf("explicit recheck for pi-complete day: %+v, reads=%v manifests=%+v err=%v", out, reads, store.attempts, err)
+	}
+}
+
 func TestRoutingSamplesOverlappingRetention(t *testing.T) {
 	krx := Scope{"kr", "KRX"}
 	kis, nh := testSource("KIS", 4, krx), testSource("NH", 1, krx)

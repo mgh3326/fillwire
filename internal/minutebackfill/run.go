@@ -138,6 +138,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 				return summary, err
 			}
 			if present {
+				requested = append(requested, job)
 				if err := store.Save(ctx, Manifest{Job: job, Source: "PI", TR: "READ_ONLY", Adjustment: "UNKNOWN",
 					Batch: opts.Batch, Status: "skipped", Reason: "present_in_pi", FetchedAt: e.clock().Now()}); err != nil {
 					return summary, err
