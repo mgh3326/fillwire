@@ -218,3 +218,45 @@ func TestRecoveryBatchCannotMasqueradeAsALiveReceipt(t *testing.T) {
 		t.Fatalf("historical receipt has live batch ID %q", store.calls[0][0].BatchID)
 	}
 }
+
+type shadowWriteCalls [][]byte
+
+func (calls *shadowWriteCalls) Write(data []byte) (int, error) {
+	*calls = append(*calls, bytes.Clone(data))
+	return len(data), nil
+}
+
+func TestShadowWritesOneLinePerCallForLiveAndBackfill(t *testing.T) {
+	var calls shadowWriteCalls
+	sink, err := NewSink(Config{Mode: ModeShadow, Shadow: &calls})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBars(t, sink, spec{"NVDA", "NASD", 2}, spec{"NVDA", "NASD", 3})
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	backfill := []marketminute.Bar{
+		usBar("NASD", SegmentRegular, start),
+		usBar("NASD", SegmentRegular, start.Add(time.Minute)),
+	}
+	for i := range backfill {
+		backfill[i].ReceivedAt = start.Add(time.Hour)
+	}
+	if err := sink.WriteBackfill(t.Context(), backfill, backfill); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(calls) != 4 {
+		t.Fatalf("got %d writes for 4 rows", len(calls))
+	}
+	for i, line := range calls {
+		rows, err := ReadRows(bytes.NewReader(line))
+		if err != nil || !bytes.HasSuffix(line, []byte("\n")) || len(rows) != 1 {
+			t.Fatalf("write %d: %q, err %v", i, line, err)
+		}
+		if strings.HasPrefix(rows[0].BatchID, "backfill-") != (i >= 2) {
+			t.Fatalf("write %d: unexpected batch ID %q", i, rows[0].BatchID)
+		}
+	}
+}

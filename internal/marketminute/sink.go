@@ -1,7 +1,6 @@
 package marketminute
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -15,12 +14,13 @@ import (
 // against the Python goldens.
 type JSONLSink struct {
 	mu     sync.Mutex
-	buffer *bufio.Writer
+	writer io.Writer
+	err    error
 }
 
-// NewJSONLSink wraps w. Flush must be called before the process exits.
+// NewJSONLSink wraps w. Each line is written in a single call.
 func NewJSONLSink(w io.Writer) *JSONLSink {
-	return &JSONLSink{buffer: bufio.NewWriterSize(w, 64*1024)}
+	return &JSONLSink{writer: w}
 }
 
 // Write implements Sink.
@@ -31,17 +31,22 @@ func (s *JSONLSink) Write(_ context.Context, bar Bar) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.buffer.Write(data); err != nil {
-		return err
+	if s.err == nil {
+		line := append(data, '\n')
+		n, err := s.writer.Write(line)
+		s.err = err
+		if err == nil && n != len(line) {
+			s.err = io.ErrShortWrite
+		}
 	}
-	return s.buffer.WriteByte('\n')
+	return s.err
 }
 
-// Flush writes buffered rows to the underlying writer.
+// Flush reports a terminal JSONL write error.
 func (s *JSONLSink) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.buffer.Flush()
+	return s.err
 }
 
 // RedisSink appends rows to Redis Streams named minute:kis:<venue>:<symbol>

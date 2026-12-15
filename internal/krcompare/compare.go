@@ -14,14 +14,19 @@
 package krcompare
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"math/big"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
@@ -149,9 +154,10 @@ type Session struct {
 
 // Report is the whole comparison.
 type Report struct {
-	Verdict  string    `json:"verdict"`
-	Reasons  []string  `json:"reasons,omitempty"`
-	Sessions []Session `json:"sessions"`
+	TruncatedTail int       `json:"truncated_tail,omitempty"`
+	Verdict       string    `json:"verdict"`
+	Reasons       []string  `json:"reasons,omitempty"`
+	Sessions      []Session `json:"sessions"`
 	// Latency over every row of each side, and over matched minutes only
 	// (fillwire minus python, positive when fillwire was later).
 	FillwireLatency Latency `json:"fillwire_latency"`
@@ -576,22 +582,21 @@ func summarize(values []float64) Latency {
 
 // DecodeJSONL reads rows, one JSON object per line; blank lines are skipped.
 func DecodeJSONL(data []byte) ([]Row, error) {
-	var rows []Row
-	for number, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var row Row
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			return nil, fmt.Errorf("krcompare: line %d is not a row", number+1)
+	rows, _, err := ReadRows(bytes.NewReader(data))
+	return rows, err
+}
+
+// ReadRows streams JSONL and counts an incomplete unterminated final value.
+func ReadRows(reader io.Reader) ([]Row, int, error) {
+	return jsonl.Read(reader, math.MaxInt, "krcompare", func(line []byte, row *Row) error {
+		if err := json.Unmarshal(line, row); err != nil {
+			return errors.New("not a row")
 		}
 		if row.TimeUTC.IsZero() || row.RetrievedAt.IsZero() || row.Symbol == "" || row.Venue == "" || row.SessionDateKST == "" {
-			return nil, fmt.Errorf("krcompare: line %d lacks time_utc, retrieved_at, symbol, venue or session_date_kst", number+1)
+			return errors.New("lacks time_utc, retrieved_at, symbol, venue or session_date_kst")
 		}
-		rows = append(rows, row)
-	}
-	return rows, nil
+		return nil
+	})
 }
 
 // Filter keeps rows of the given KST dates (inclusive range) and, when

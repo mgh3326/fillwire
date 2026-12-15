@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/mgh3326/fillwire/internal/krcompare"
@@ -125,5 +126,71 @@ func TestSelectReadsThePublicStore(t *testing.T) {
 	}
 	if strings.Contains(got, "research.") || strings.Contains(got, "time_utc") {
 		t.Fatalf("select SQL still reads research: %s", selectSQL)
+	}
+}
+
+func TestCompareFinalJSONLRow(t *testing.T) {
+	data, err := os.ReadFile(pyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+
+	prefix := lines[0] + "\n"
+	// Replace the close without changing the key or the batch.
+	changed := strings.Replace(lines[1], `"close":"`, `"close":"9`, 1)
+	closeValue := strings.Split(strings.Split(lines[1], `"close":"`)[1], `"`)[0]
+	badType := strings.Replace(lines[1], `"close":"`+closeValue+`"`, `"close":0`, 1)
+	for _, tc := range []struct {
+		name, suffix   string
+		code, tails    int
+		mismatch, fifo bool
+	}{
+		{"complete", changed, ExitReported, 0, true, false},
+		{"torn", `{"close":`, ExitReported, 1, false, false},
+		{"invalid schema", badType, 1, 0, false, false},
+		{"invalid syntax", `{"close":]`, 1, 0, false, false},
+		{"terminated corruption", "{\n", 1, 0, false, false},
+		{"interior corruption", "{\n" + changed, 1, 0, false, false},
+		{"fifo", changed + "\n", ExitReported, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "reference")
+			payload := []byte(prefix + tc.suffix)
+			var sent chan error
+			if tc.fifo {
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sent = make(chan error, 1)
+				go func() {
+					f, err := os.OpenFile(path, os.O_WRONLY, 0)
+					if err == nil {
+						_, err = f.Write(payload)
+						f.Close()
+					}
+					sent <- err
+				}()
+			} else if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			got := Run([]string{"-from", "2026-11-27", "-fillwire-jsonl", pyFile, "-fillwire-batch-prefix", PythonBatchPrefix, "-python-jsonl", path}, &stdout, &stderr)
+			if sent != nil {
+				if err := <-sent; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got != tc.code {
+				t.Fatalf("exit %d, want %d: %s\n%s", got, tc.code, &stderr, &stdout)
+			}
+			if got == 1 {
+				return
+			}
+			var report krcompare.Report
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || report.TruncatedTail != tc.tails || report.Verdict != krcompare.Reported || (report.OHLCVMismatch != 0) != tc.mismatch {
+				t.Fatalf("report: %s, decode: %v", &stdout, err)
+			}
+		})
 	}
 }
