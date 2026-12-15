@@ -128,6 +128,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runCollectCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runCollectWithDeps(ctx, args, stdout, stderr, collectDeps{})
+}
+
+type collectDeps struct{ naver krmovers.NaverFetcher }
+
+func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Writer, deps collectDeps) int {
 	o, err := collectFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -182,8 +188,12 @@ func runCollectCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
+	naver := deps.naver
+	if naver == nil {
+		naver = &krmovers.NaverHTTPClient{}
+	}
 	report := krmovers.Collect(runCtx, krmovers.CollectConfig{
-		Naver: &krmovers.NaverHTTPClient{}, KIS: kisFetcher,
+		Naver: naver, KIS: kisFetcher,
 		IsSessionDay: calendar.KRTradingDay,
 	}, now)
 	code := applyMode(runCtx, o.mode, &report, shadow, pool, stderr)

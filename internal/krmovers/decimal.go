@@ -153,7 +153,11 @@ func integerPtr(value any, kis bool) *int64 {
 }
 
 func integerTruncPtr(value any) *int64 {
-	decimal, ok := parseProviderDecimal(value)
+	text, ok := scalarString(value)
+	if !ok {
+		return nil
+	}
+	decimal, ok := parseDecimal(strings.ReplaceAll(text, ",", ""))
 	if !ok {
 		return nil
 	}

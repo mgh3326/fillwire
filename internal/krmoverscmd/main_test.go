@@ -15,6 +15,12 @@ import (
 	"github.com/mgh3326/fillwire/internal/krmovers"
 )
 
+type commandFakeNaver struct{ payloads map[string]any }
+
+func (f commandFakeNaver) FetchDomesticStockDefault(_ context.Context, request krmovers.NaverRequest) (any, error) {
+	return f.payloads[request.OrderType], nil
+}
+
 func TestCollectOutsideSessionWritesNothingAndPrintsATShape(t *testing.T) {
 	dir := t.TempDir()
 	calendar := filepath.Join(dir, "calendar.json")
@@ -38,6 +44,53 @@ func TestCollectOutsideSessionWritesNothingAndPrintsATShape(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), `"rows"`) {
 		t.Fatalf("public report leaks provider rows: %s", stdout.String())
+	}
+}
+
+func TestCollectShadowWritesExactlyTheOfferedRowsWithoutADB(t *testing.T) {
+	dir := t.TempDir()
+	calendar := filepath.Join(dir, "calendar.json")
+	if err := os.WriteFile(calendar, []byte(`{"kr_closed":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fetcher := commandFakeNaver{payloads: map[string]any{
+		"up":       []any{map[string]any{"itemcode": "005930", "itemname": "삼성전자", "nowPrice": "78500"}},
+		"down":     []any{},
+		"priceTop": []any{map[string]any{"itemcode": "000660", "itemname": "SK하이닉스", "nowPrice": "120000"}},
+	}}
+	day := time.Now().UTC()
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+		day = day.AddDate(0, 0, -1)
+	}
+	now := time.Date(day.Year(), day.Month(), day.Day(), 1, 0, 0, 123456789, time.UTC) // 10:00 KST
+	var stdout, stderr bytes.Buffer
+	code := runCollectWithDeps(context.Background(), []string{
+		"-mode", "shadow", "-calendar", calendar, "-shadow-dir", filepath.Join(dir, "shadow"),
+		"-now", now.Format(time.RFC3339Nano),
+	}, &stdout, &stderr, collectDeps{naver: fetcher})
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var report publicReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "dry_run" || report.SnapshotAt.Format(time.RFC3339) != now.Truncate(time.Second).Format(time.RFC3339) || len(report.Surfaces) != 3 {
+		t.Fatalf("report=%+v", report)
+	}
+	records, err := krmovers.ReadShadow(filepath.Join(dir, "shadow", krmovers.ShadowStream, now.Format("2006-01-02"), "surfaces.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 3 {
+		t.Fatalf("shadow records=%d", len(records))
+	}
+	if records[0].Surface != "stock:KRX:ALL:up" || len(records[0].Rows) != 1 || records[0].Rows[0].Surface != "domestic_market_stock_default" ||
+		records[0].Rows[0].SnapshotAt.Format(time.RFC3339) != now.Truncate(time.Second).Format(time.RFC3339) || records[0].Rows[0].FirstReceivedAt == nil {
+		t.Fatalf("first shadow record=%+v", records[0])
+	}
+	if records[1].Status != krmovers.StatusEmpty || len(records[1].Rows) != 0 || records[2].Rows[0].Symbol != "000660" {
+		t.Fatalf("shadow records=%+v", records)
 	}
 }
 

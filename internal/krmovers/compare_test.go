@@ -33,6 +33,12 @@ func TestCompareRowsUsesExactDecimalsAndIgnoresIndependentReceiptTime(t *testing
 	if report.OK || report.Mismatched != 1 || len(report.MismatchSamples) != 1 || report.MismatchSamples[0].Fields[0] != "price" {
 		t.Fatalf("mismatch report = %+v", report)
 	}
+	theirs.Price = mine.Price
+	theirs.FirstReceivedAt = nil
+	report = CompareRows([]Row{mine}, []Row{theirs}, 5)
+	if report.OK || report.MismatchSamples[0].Fields[0] != "first_received_at" {
+		t.Fatalf("first_received presence report = %+v", report)
+	}
 }
 
 func TestCompareRowsReportsOneSidedRowsAsDifferences(t *testing.T) {

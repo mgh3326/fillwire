@@ -89,6 +89,11 @@ func TestWriteSurfaceUsesOneTransactionAndOneBatchedRowInsert(t *testing.T) {
 	if strings.Count(tx.execs[1].sql, "), (") != 49 {
 		t.Fatalf("batched insert does not carry 50 tuples: %s", tx.execs[1].sql[:200])
 	}
+	for _, cast := range []string{"$1::timestamptz", "$2::date", "$12::numeric", "$15::bigint", "$20::jsonb", "$21::jsonb"} {
+		if !strings.Contains(tx.execs[1].sql, cast) {
+			t.Errorf("rows SQL lacks explicit cast %s", cast)
+		}
+	}
 	if len(tx.execs[1].args) != 50*21 {
 		t.Fatalf("row args = %d, want %d", len(tx.execs[1].args), 50*21)
 	}

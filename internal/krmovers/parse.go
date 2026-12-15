@@ -138,7 +138,7 @@ func parseNaverStockRows(payload any) []RankingRow {
 		}
 		rank := integerTruncPtr(rowRankValue(row))
 		rankValue := index + 1
-		if rank != nil {
+		if rank != nil && *rank != 0 {
 			rankValue = int(*rank)
 		}
 		parsed = append(parsed, RankingRow{

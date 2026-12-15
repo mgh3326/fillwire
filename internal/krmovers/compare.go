@@ -152,8 +152,8 @@ func jsonMapSame(a, b map[string]string) bool {
 }
 
 // differingFields compares stored observation values. first_received_at is
-// intentionally excluded: two independent collectors receive at their own
-// times, while the key's snapshot_at is the comparable observation time.
+// intentionally compared by presence, not instant: two independent collectors
+// receive at their own times, while snapshot_at is the comparable observation time.
 func differingFields(a, b Row) []string {
 	var fields []string
 	if !a.SnapshotAt.Equal(b.SnapshotAt) {
@@ -209,6 +209,9 @@ func differingFields(a, b Row) []string {
 	}
 	if !stringPtrSame(a.AssetType, b.AssetType) {
 		fields = append(fields, "asset_type")
+	}
+	if (a.FirstReceivedAt == nil) != (b.FirstReceivedAt == nil) {
+		fields = append(fields, "first_received_at")
 	}
 	if !jsonMapSame(a.FieldReasons, b.FieldReasons) {
 		fields = append(fields, "field_reasons")
@@ -267,6 +270,11 @@ func fieldValue(row Row, field string) string {
 		return decimalText(row.MarketCap)
 	case "asset_type":
 		return nullString(row.AssetType)
+	case "first_received_at":
+		if row.FirstReceivedAt == nil {
+			return "NULL"
+		}
+		return row.FirstReceivedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
 	case "field_reasons":
 		return canonicalJSON(row.FieldReasons)
 	case "raw_payload":

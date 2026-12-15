@@ -33,6 +33,13 @@ var snapshotColumns = []string{
 	"asset_type", "first_received_at", "field_reasons", "raw_payload",
 }
 
+var snapshotColumnTypes = []string{
+	"timestamptz", "date", "text", "text", "text",
+	"text", "text", "text", "integer", "text", "text",
+	"numeric", "numeric", "numeric", "bigint", "numeric", "numeric",
+	"text", "timestamptz", "jsonb", "jsonb",
+}
+
 // InsertRowsSQL is the one multi-row INSERT for a surface. Rows never travel
 // one by one: 50 provider rows become 50 VALUES tuples in this single statement.
 func InsertRowsSQL(count int) string {
@@ -47,7 +54,7 @@ func InsertRowsSQL(count int) string {
 			if column > 0 {
 				values.WriteString(", ")
 			}
-			fmt.Fprintf(&values, "$%d", arg)
+			fmt.Fprintf(&values, "$%d::%s", arg, snapshotColumnTypes[column])
 			arg++
 		}
 		values.WriteString(")")

@@ -303,3 +303,13 @@ func TestSlimRawPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestNaverZeroOrMissingRankFallsBackToProviderOrder(t *testing.T) {
+	outcome := ClassifyNaverPayload([]any{
+		map[string]any{"itemcode": "005930", "rank": "0"},
+		map[string]any{"itemcode": "000660", "rank": "7"},
+	})
+	if outcome.Status != StatusOK || outcome.Rows[0].Rank != 1 || outcome.Rows[1].Rank != 7 {
+		t.Fatalf("rows = %+v", outcome.Rows)
+	}
+}
