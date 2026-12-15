@@ -49,3 +49,16 @@ func (c *Client) FetchDomesticDatedPage(ctx context.Context, target Target, curs
 	result, _ := c.fetchOnce(ctx, target, query, domesticDatedPath, DomesticDatedTR, admit)
 	return result
 }
+
+// FetchDomesticMinutePage reads the same-day chart with an inclusive cursor.
+func (c *Client) FetchDomesticMinutePage(ctx context.Context, target Target, cursor time.Time, admit func(context.Context) error) FetchResult {
+	if target.Market != "kr" || target.validate() != nil || cursor.IsZero() {
+		return FetchResult{Err: ErrMalformedResponse}
+	}
+	if err := ValidateHost(c.host()); err != nil {
+		return FetchResult{Err: err}
+	}
+	query, path, tr := minuteRequest(target, cursor)
+	result, _ := c.fetchOnce(ctx, target, query, path, tr, admit)
+	return result
+}

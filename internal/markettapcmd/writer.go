@@ -164,7 +164,7 @@ func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute
 		w.logger.Warn("market-tap US symbols without a venue are skipped", "count", len(plan.Unresolved), "symbols", plan.Unresolved)
 	}
 	snapshot := marketminute.NewTargetSnapshot(set.ComputedAt, set.AgeSeconds, set.Symbols, fetchedAt)
-	return poller.SetTargetsWithSnapshot(plan.Targets, snapshot)
+	return poller.SetTargetPlan(plan.Targets, snapshot, set.Backfill)
 }
 
 // runCompare is "market-tap compare": fillwire rows (the shadow JSONL, plus

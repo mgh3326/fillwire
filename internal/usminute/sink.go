@@ -237,6 +237,56 @@ func (s *Sink) Flush() error {
 	case ModeWrite:
 		s.insert(rows)
 	}
+	return s.writeShadow(rows)
+}
+
+// WriteBackfill commits recovered rows directly. The live queue never owns
+// these rows. Even when a live fingerprint repeats, the store must confirm
+// the key because its earlier live insert may have failed.
+func (s *Sink) WriteBackfill(ctx context.Context, bars, fresh []marketminute.Bar) error {
+	if len(bars) == 0 || bars[0].Venue == "KRX" || bars[0].Venue == "NTX" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	encode := func(bars []marketminute.Bar) ([]Row, error) {
+		rows := make([]Row, 0, len(bars))
+		for _, bar := range bars {
+			row, err := FromBar(bar, bar.ReceivedAt, "backfill-"+s.batchID)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, row)
+		}
+		return rows, nil
+	}
+	rows, err := encode(fresh)
+	if err != nil {
+		return err
+	}
+	if s.config.Mode == ModeWrite {
+		all, err := encode(bars)
+		if err != nil {
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, s.config.FlushTimeout)
+		defer cancel()
+		if err := s.insertGroup(writeCtx, all, true); err != nil {
+			return err
+		}
+	}
+	s.report.Rows += len(rows)
+	for _, row := range rows {
+		s.report.ByVenue[row.Venue]++
+	}
+	if s.config.Mode == ModeDry {
+		s.report.WouldWrite += len(rows)
+		return nil
+	}
+	return s.writeShadow(rows)
+}
+
+func (s *Sink) writeShadow(rows []Row) error {
 	if s.shadow == nil || len(rows) == 0 {
 		return nil
 	}
@@ -263,16 +313,9 @@ func (s *Sink) insert(rows []Row) {
 	all := append(s.retry, rows...)
 	s.retry = nil
 	for _, group := range groupRows(all) {
-		inserted, err := s.config.Store.Insert(ctx, group)
-		if err != nil {
-			class := ErrorClass(err)
-			s.report.WriteErrors = append(s.report.WriteErrors, WriteError{Symbol: group[0].Symbol, Venue: group[0].Venue, Rows: len(group), Class: class})
-			s.logf("usminute: insert failed symbol=%s venue=%s rows=%d class=%s", group[0].Symbol, group[0].Venue, len(group), class)
+		if err := s.insertGroup(ctx, group, false); err != nil {
 			s.retry = append(s.retry, group...)
-			continue
 		}
-		s.report.Inserted += inserted
-		s.report.AlreadyPresent += len(group) - inserted
 	}
 	if over := len(s.retry) - maxRetryRows; over > 0 {
 		sort.SliceStable(s.retry, func(i, j int) bool { return s.retry[i].RetrievedAt.Before(s.retry[j].RetrievedAt) })
@@ -280,6 +323,25 @@ func (s *Sink) insert(rows []Row) {
 		s.report.RetryDropped += over
 	}
 	s.report.RetryPending = len(s.retry)
+}
+
+func (s *Sink) insertGroup(ctx context.Context, group []Row, backfill bool) error {
+	insert := s.config.Store.Insert
+	if store, ok := s.config.Store.(interface {
+		InsertBackfill(context.Context, []Row) (int, error)
+	}); backfill && ok {
+		insert = store.InsertBackfill
+	}
+	inserted, err := insert(ctx, group)
+	if err != nil {
+		class := ErrorClass(err)
+		s.report.WriteErrors = append(s.report.WriteErrors, WriteError{Symbol: group[0].Symbol, Venue: group[0].Venue, Rows: len(group), Class: class})
+		s.logf("usminute: insert failed symbol=%s venue=%s rows=%d class=%s", group[0].Symbol, group[0].Venue, len(group), class)
+		return err
+	}
+	s.report.Inserted += inserted
+	s.report.AlreadyPresent += len(group) - inserted
+	return nil
 }
 
 // groupRows splits rows into symbol x venue groups in first-seen order.

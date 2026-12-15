@@ -220,3 +220,39 @@ func TestOverseasRowPadsTheTimeAndFallsBack(t *testing.T) {
 		t.Fatalf("second = %+v", second)
 	}
 }
+
+func TestBackfillPageRequestsUseKISCursors(t *testing.T) {
+	seen := make(chan *http.Request, 2)
+	client, _ := newClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		seen <- request
+		writer.Write([]byte(`{"rt_cd":"0","output1":{"more":"Y"},"output2":[]}`))
+	}, fixedToken("fixture-token"))
+	ctx := context.Background()
+	admissions := 0
+	admit := func(context.Context) error {
+		admissions++
+		return nil
+	}
+	kr := client.FetchDomesticMinutePage(ctx, marketminute.Target{Market: "kr", Symbol: "005930", Venue: "NTX"},
+		time.Date(2026, 12, 16, 0, 41, 0, 0, time.UTC), admit)
+	if kr.Err != nil {
+		t.Fatal(kr.Err)
+	}
+	request := <-seen
+	query := request.URL.Query()
+	if request.Header.Get("tr_id") != marketminute.DomesticTR || query.Get("FID_INPUT_HOUR_1") != "094100" ||
+		query.Get("FID_INPUT_DATE_1") != "20261216" || query.Get("FID_INPUT_DATE_2") != "20261216" ||
+		query.Get("FID_COND_MRKT_DIV_CODE") != "NX" {
+		t.Fatalf("KR backfill request: %v", query)
+	}
+	us := client.FetchOverseasPage(ctx, marketminute.Target{Market: "us", Symbol: "AAA", Venue: "NASD"}, "20261216095800", admit)
+	if us.Err != nil || !us.HasMore {
+		t.Fatalf("US continuation response: %+v", us)
+	}
+	request = <-seen
+	query = request.URL.Query()
+	if request.Header.Get("tr_id") != marketminute.OverseasTR || query.Get("NEXT") != "1" ||
+		query.Get("PINC") != "1" || query.Get("KEYB") != "20261216095800" || admissions != 2 {
+		t.Fatalf("US backfill request: %v, admissions=%d", query, admissions)
+	}
+}

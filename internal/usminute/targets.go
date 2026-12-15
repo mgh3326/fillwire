@@ -34,6 +34,7 @@ const (
 // writer reads: the selected symbols and the
 // target cache's snapshot metadata.
 type TargetSet struct {
+	Backfill   []string
 	Symbols    []string
 	ComputedAt *time.Time
 	AgeSeconds *float64
@@ -43,6 +44,7 @@ type TargetSet struct {
 // errors are not read.
 type targetsPayload struct {
 	Market          string   `json:"market"`
+	Backfill        []string `json:"backfill"`
 	TargetedSymbols []string `json:"targeted_symbols"`
 	ComputedAt      string   `json:"computed_at"`
 	AgeSeconds      *float64 `json:"age_seconds"`
@@ -122,7 +124,7 @@ func FetchUSTargets(ctx context.Context, client *http.Client, base, header, toke
 	if payload.Market != "" && payload.Market != "us" {
 		return TargetSet{}, fmt.Errorf("usminute: targets response is for market %q", payload.Market)
 	}
-	set := TargetSet{Symbols: NormalizeSymbols(payload.TargetedSymbols)}
+	set := TargetSet{Symbols: NormalizeSymbols(payload.TargetedSymbols), Backfill: NormalizeSymbols(payload.Backfill)}
 	if payload.ComputedAt != "" {
 		if computed, parseErr := time.Parse(time.RFC3339Nano, payload.ComputedAt); parseErr == nil {
 			computed = computed.UTC()

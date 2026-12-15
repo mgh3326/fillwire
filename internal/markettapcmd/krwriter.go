@@ -40,9 +40,6 @@ type krTargetsReport struct {
 	// NXTSource is payload, database, or unavailable (NTX not read).
 	NXTSource string `json:"nxt_source"`
 	NXT       int    `json:"nxt_eligible"`
-	// BackfillSkipped counts movers the payload asked to page back for; the
-	// earlier-page read is not implemented here (hk 7492 ESC answer Q1 A).
-	BackfillSkipped int `json:"backfill_skipped,omitempty"`
 	// Discovered counts promoted symbols (hk 7713) appended after the list;
 	// a promoted symbol already on the list is not counted again.
 	Discovered        int `json:"discovered,omitempty"`
@@ -125,6 +122,7 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 	var report *krTargetsReport
 	var plan []marketminute.Target
 	var snapshot *marketminute.TargetSnapshot
+	var backfill []string
 	if w.targetsURL != "" {
 		set, err := krcandles.FetchTargets(ctx, nil, w.targetsURL, w.targetsHeader, w.targetsToken)
 		if err != nil {
@@ -132,7 +130,8 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 		}
 		fetchedAt := time.Now().UTC()
 		snapshot = marketminute.NewTargetSnapshot(set.ComputedAt, set.AgeSeconds, set.Symbols, fetchedAt)
-		report = &krTargetsReport{Symbols: len(set.Symbols), BackfillSkipped: len(set.Backfill)}
+		report = &krTargetsReport{Symbols: len(set.Symbols)}
+		backfill = set.Backfill
 		nxt := map[string]bool{}
 		switch {
 		case set.NXTEligible != nil:
@@ -171,10 +170,8 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 		}
 		plan = w.appendDiscovered(ctx, plan, report)
 	}
-	if plan != nil {
-		if err := poller.SetTargetsWithSnapshot(plan, snapshot); err != nil {
-			return report, err
-		}
+	if err := poller.SetTargetPlan(plan, snapshot, backfill); err != nil {
+		return report, err
 	}
 	w.sink.StartBatch(now)
 	return report, nil
