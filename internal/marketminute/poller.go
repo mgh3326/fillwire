@@ -691,6 +691,12 @@ func (p *Poller) writeLiveRead(ctx context.Context, target Target, observed time
 	if writer, ok := p.config.Reads.(interface {
 		WriteBackfillSeed(context.Context, Target, time.Time, Bar) error
 	}); ok && recovering && target.Market == "kr" && bars[0].Value == nil {
+		entry := backfillEntry{target, backfillDay(target, observed)}
+		// At or before the floor, recovery cannot provide a predecessor.
+		// In particular, the pre-open KRX auction is a genuine live receipt.
+		if !bars[0].TimeUTC.After(entry.floor()) {
+			return p.config.Reads.WriteRead(ctx, target, observed, bars)
+		}
 		edgeErr := writer.WriteBackfillSeed(ctx, target, observed, bars[0])
 		if len(bars) == 1 {
 			return edgeErr

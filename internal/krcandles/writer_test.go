@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 func calendar(t *testing.T) *marketminute.Calendar {
@@ -582,5 +587,69 @@ func TestRecoveryFinalizesOnlyProvisionalPageEdgeTurnover(t *testing.T) {
 	}
 	if got := db.rows[rowKey]; got.args[11] != "50" || !got.retrieved.Equal(first) {
 		t.Fatalf("repeat recovery replaced proven evidence: %+v", got)
+	}
+}
+
+func TestPromotedKRXKeepsFirstPreFloorAuctionReceipt(t *testing.T) {
+	ctx := context.Background()
+	now := kstAt(t, "2026-12-16 09:03:00")
+	cal := calendar(t)
+	db := newFakeTable()
+	writer, err := NewPGWriter(db, cal, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := NewPollerSinkWithCalendar(writer, cal)
+	var open atomic.Int64
+	open.Store(100)
+	kis := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"rt_cd":"0","output2":[
+			{"stck_bsop_date":"20261216","stck_cntg_hour":"085900","stck_oprc":%q,"stck_hgpr":"109","stck_lwpr":"99","stck_prpr":"100","cntg_vol":"10","acml_tr_pbmn":"1000"},
+			{"stck_bsop_date":"20261216","stck_cntg_hour":"090000","stck_oprc":"100","stck_hgpr":"109","stck_lwpr":"99","stck_prpr":"100","cntg_vol":"10","acml_tr_pbmn":"2000"}
+		 ]}`, fmt.Sprint(open.Load()))
+	}))
+	defer kis.Close()
+	reader := &marketminute.Client{Host: kis.URL, AppKey: "fixture", AppSecret: "fixture",
+		Token: func(context.Context) (string, error) { return "fixture", nil }}
+	endpoint, err := marketminute.Endpoint(VenueKRX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := ratebudget.Limit{Rate: 100, Burst: 10}
+	limiter, err := ratebudget.New(ratebudget.Config{ResearchShare: 1, Providers: []ratebudget.Provider{
+		{Name: "kis", AccountRef: "test", Limit: limit, Endpoints: []ratebudget.Endpoint{{Name: endpoint, Limit: limit}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := marketminute.NewPoller(marketminute.Config{
+		Reader: reader, Reads: sink, Calendar: cal, Limiter: limiter, Provider: "kis", AccountRef: "test",
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := marketminute.Target{Market: "kr", Symbol: "005930", Venue: VenueKRX}
+	if err := poller.SetTargetPlan([]marketminute.Target{target}, nil, []string{target.Symbol}); err != nil {
+		t.Fatal(err)
+	}
+	initial := now
+	batch := sink.StartBatch(now)
+	if report, err := poller.Run(ctx); err != nil || report.BackfillCompleted != 1 {
+		t.Fatalf("first poll: %+v, %v", report, err)
+	}
+	open.Store(104)
+	now = kstAt(t, "2026-12-16 09:06:00")
+	sink.StartBatch(now)
+	if _, err := poller.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rowKey := key(kstAt(t, "2026-12-16 08:59:00"), target.Symbol, target.Venue)
+	row := db.rows[rowKey]
+	if row.batch != batch || !row.retrieved.Equal(initial) || row.args[6] != "100" {
+		t.Fatalf("08:59 first receipt must stay live and unchanged: %+v", row)
+	}
+	if revised := db.revisions[rowKey]; len(revised) == 0 || revised[3] != "104" {
+		t.Fatalf("in-window correction must be a revision: %v", revised)
 	}
 }

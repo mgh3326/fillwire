@@ -227,3 +227,39 @@ func TestHistoricalBatchDoesNotSuppressFirstKRLiveRead(t *testing.T) {
 		t.Fatalf("historical and live receipts must be distinct: reads=%+v batches=%v", writer.reads, writer.batches)
 	}
 }
+
+func TestProvisionalSeedDedupeDoesNotSuppressEnrichmentOrLive(t *testing.T) {
+	ctx := context.Background()
+	writer := &captureWriter{}
+	sink := NewPollerSink(writer)
+	now := kstAt(t, "2026-12-16 10:00:00")
+	edge := bar(t, VenueKRX, "2026-12-16 09:58:00", marketminute.SegmentKRXRegular, "10")
+	edge.Value = nil
+	target := marketminute.Target{Market: "kr", Symbol: edge.Symbol, Venue: VenueKRX}
+	writer.err = errors.New("fixture write failure")
+	if err := sink.WriteBackfillSeed(ctx, target, now, edge); err == nil {
+		t.Fatal("fixture failure was not returned")
+	}
+	writer.err = nil
+	for i := range 2 {
+		observed := now.Add(time.Duration(i) * time.Minute)
+		sink.StartBatch(observed)
+		if err := sink.WriteBackfillSeed(ctx, target, observed, edge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(writer.reads) != 1 {
+		t.Fatalf("successful provisional writes = %d, want 1", len(writer.reads))
+	}
+	enriched := edge
+	enriched.Value = strp("50")
+	if err := sink.WriteBackfillRead(ctx, target, now, []marketminute.Bar{enriched}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.WriteRead(ctx, target, now, []marketminute.Bar{edge}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.reads) != 3 || writer.reads[1].Bars[0].Value == nil || writer.reads[2].Backfill {
+		t.Fatalf("expected provisional, enriched, and genuine writes: %+v", writer.reads)
+	}
+}
