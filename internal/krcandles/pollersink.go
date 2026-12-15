@@ -133,10 +133,15 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 	}
 	batch := s.batch
 	s.mu.Unlock()
-	if len(bars) > 0 && bars[0].Backfill {
+	backfill := false
+	for _, bar := range bars {
+		backfill = backfill || bar.Backfill
+	}
+	if backfill {
 		// A recovered minute is evidence of a late backfill, not of the live
 		// first receipt. Keep it in the non-receipt batch class the hk 8715
-		// conflict rule can replace once.
+		// conflict rule can replace once. A mixed read uses the weaker class
+		// rather than letting one recovered row look like genuine live evidence.
 		batch += "-backfill"
 	}
 	fresh := s.unwrittenBars(bars)

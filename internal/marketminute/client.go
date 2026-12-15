@@ -298,9 +298,6 @@ func parseRetryAfter(raw string) time.Duration {
 	return 0
 }
 
-// minuteRequest builds the GET query and transaction for one target. The
-// parameters mirror auto_trader inquire_minute_chart (domestic) and
-// inquire_overseas_minute_chart (overseas).
 // FetchDomesticMinutePage reads one same-day KR minute page ending at cursor,
 // the time-cursor continuation auto_trader uses for a promoted mover. It is
 // the same TR and parameter shape as the trailing read; only FID_INPUT_HOUR_1
@@ -334,6 +331,9 @@ func (c *Client) FetchDomesticMinutePage(ctx context.Context, target Target, cur
 	return FetchResult{Err: ErrTokenUnavailable}
 }
 
+// minuteRequest builds the GET query and transaction for one target. The
+// parameters mirror auto_trader inquire_minute_chart (domestic) and
+// inquire_overseas_minute_chart (overseas).
 func minuteRequest(target Target, now time.Time) (url.Values, string, string) {
 	query := url.Values{}
 	switch target.Venue {

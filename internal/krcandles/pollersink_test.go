@@ -76,6 +76,17 @@ func TestPollerSinkMarksBackfillBatchesAsNonReceiptEvidence(t *testing.T) {
 	if len(w.batches) != 1 || w.batches[0] == batch || !strings.Contains(w.batches[0], "backfill") {
 		t.Fatalf("backfill batch %v, want a distinct batch containing backfill", w.batches)
 	}
+
+	live := bar(t, VenueKRX, "2026-11-30 10:01:00", marketminute.SegmentKRXRegular, "1")
+	mixed := live
+	mixed.TimeUTC = mixed.TimeUTC.Add(time.Minute)
+	mixed.Backfill = true
+	if err := sink.WriteRead(context.Background(), target, mixed.TimeUTC, []marketminute.Bar{live, mixed}); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.batches) != 2 || !strings.Contains(w.batches[1], "backfill") {
+		t.Fatalf("a mixed read must not make its recovered row genuine: batches=%v", w.batches)
+	}
 }
 
 func TestPollerSinkWithoutStartBatchKeepsCounters(t *testing.T) {
