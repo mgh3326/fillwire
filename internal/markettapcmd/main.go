@@ -229,10 +229,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
 		return 2
 	}
-	if err := checkShadowPaths(opts); err != nil {
-		fmt.Fprintf(stderr, "market-tap: %v\n", err)
-		return ExitConfiguration
-	}
 
 	for _, raw := range []string{opts.redisURL, opts.tokenRedis} {
 		if raw == "" {
@@ -521,10 +517,10 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error) {
 	var sinks marketminute.MultiSink
 	var jsonl *marketminute.JSONLSink
-	var file *rotatingShadowWriter
+	var file *os.File
 	var client *redis.Client
 	if opts.out != "" {
-		opened, err := openRotatingShadow(opts.out, shadowMaxBytes, time.Now)
+		opened, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			return nil, nil, nil, errors.New("JSONL output is not writable")
 		}
@@ -560,9 +556,6 @@ func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error
 		return nil
 	}
 	closeAll := func() {
-		if jsonl != nil {
-			jsonl.Flush()
-		}
 		if client != nil {
 			client.Close()
 		}

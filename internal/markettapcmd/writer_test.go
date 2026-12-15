@@ -3,7 +3,6 @@ package markettapcmd
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -49,7 +47,7 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 		mu.Lock()
 		targetToken, targetMarket = request.Header.Get(usminute.DefaultTargetsTokenHeader), request.URL.Query().Get("market")
 		mu.Unlock()
-		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[],"backfill":["NVDA"],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`))
+		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`))
 	}))
 	t.Cleanup(at.Close)
 
@@ -115,9 +113,6 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	if !strings.Contains(stderr.String(), `\"target_snapshot\":{\"computed_at\":\"2026-12-15T00:00:00Z\"`) || !strings.Contains(stderr.String(), `\"age_seconds\":12.5`) {
 		t.Fatalf("the poll report does not carry the targets snapshot: %q", stderr.String())
 	}
-	if strings.Contains(stderr.String(), `\"backfill_pages\"`) {
-		t.Fatalf("the live poll still reports promotion recovery: %q", stderr.String())
-	}
 }
 
 func TestWriterFlagRefusals(t *testing.T) {
@@ -180,137 +175,6 @@ func TestCompareCommand(t *testing.T) {
 	}
 	if code := Run([]string{"compare", "-shadow", same}, &stdout, &stderr); code != 2 {
 		t.Fatalf("compare without a Python side: exit %d", code)
-	}
-}
-
-func TestUSCompareReadsCompleteRowsFromPartialShadow(t *testing.T) {
-	var complete bytes.Buffer
-	start := time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC)
-	encoder := json.NewEncoder(&complete)
-	for i := range 10000 {
-		at := start.Add(time.Duration(i) * time.Minute)
-		if err := encoder.Encode(usminute.Row{
-			TimeUTC: at, RetrievedAt: at.Add(time.Minute), SessionDate: at.Format(time.DateOnly),
-			Symbol: "AAPL", Venue: "NASD", Source: "KIS", SessionSegment: "US_REGULAR",
-			Open: "100", High: "101", Low: "99", Close: "100", Volume: "1",
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dir := t.TempDir()
-	shadow := filepath.Join(dir, "shadow.jsonl.20261127.partial")
-	python := filepath.Join(dir, "reference.jsonl")
-	writeFile(t, python, complete.String())
-	args := []string{"compare", "-shadow", shadow, "-python", python}
-	t.Run("unterminated tail", func(t *testing.T) {
-		writeFile(t, shadow, complete.String()+`{"time_utc":`)
-		var stdout, stderr bytes.Buffer
-		if code := Run(args, &stdout, &stderr); code != 0 {
-			t.Fatalf("exit = %d, stderr = %s", code, &stderr)
-		}
-		var report struct {
-			usminute.CompareReport
-			TruncatedTail int `json:"truncated_tail"`
-		}
-		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
-			t.Fatal(err)
-		}
-		if report.TruncatedTail != 1 || len(report.Venues) != 1 || report.Venues[0].Fillwire != 10000 || report.Venues[0].Matched != 10000 {
-			t.Fatalf("unexpected compare report: %+v", report)
-		}
-	})
-	t.Run("malformed interior line", func(t *testing.T) {
-		first, rest, _ := strings.Cut(complete.String(), "\n")
-		writeFile(t, shadow, first+"\n{\"time_utc\":\n"+rest)
-		var stdout, stderr bytes.Buffer
-		if code := Run(args, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "line 2") {
-			t.Fatalf("exit = %d, stderr = %s, want read error at line 2", code, &stderr)
-		}
-	})
-}
-
-func TestUSCompareChecksTheLastRowWithoutANewline(t *testing.T) {
-	shadow, python := usCompareMismatchRows(t)
-	dir := t.TempDir()
-	shadowPath := filepath.Join(dir, "shadow.jsonl")
-	pythonPath := filepath.Join(dir, "reference.jsonl")
-	writeFile(t, shadowPath, shadow)
-	writeFile(t, pythonPath, strings.TrimSuffix(python, "\n"))
-	var stdout, stderr bytes.Buffer
-	code := Run([]string{"compare", "-shadow", shadowPath, "-python", pythonPath}, &stdout, &stderr)
-	checkUSLastRowMismatch(t, code, &stdout, &stderr)
-}
-
-func TestUSCompareReadsReferenceFromFIFO(t *testing.T) {
-	shadow, python := usCompareMismatchRows(t)
-	dir := t.TempDir()
-	shadowPath := filepath.Join(dir, "shadow.jsonl")
-	pythonPath := filepath.Join(dir, "reference.fifo")
-	writeFile(t, shadowPath, shadow)
-	if err := syscall.Mkfifo(pythonPath, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stop := make(chan struct{})
-	producer := make(chan error, 1)
-	go func() {
-		for {
-			file, err := os.OpenFile(pythonPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-			if err == nil {
-				_, err = file.WriteString(python)
-				producer <- errors.Join(err, file.Close())
-				return
-			}
-			if !errors.Is(err, syscall.ENXIO) {
-				producer <- err
-				return
-			}
-			select {
-			case <-stop:
-				producer <- err
-				return
-			case <-time.After(time.Millisecond):
-			}
-		}
-	}()
-	var stdout, stderr bytes.Buffer
-	code := Run([]string{"compare", "-shadow", shadowPath, "-python", pythonPath}, &stdout, &stderr)
-	close(stop)
-	producerErr := <-producer
-	checkUSLastRowMismatch(t, code, &stdout, &stderr)
-	if producerErr != nil {
-		t.Fatal(producerErr)
-	}
-}
-
-func usCompareMismatchRows(t *testing.T) (shadow, python string) {
-	t.Helper()
-	fixture := filepath.Join("..", "usminute", "testdata", "python_rows.jsonl")
-	data, err := os.ReadFile(fixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(string(data), "\n")
-	shadow = strings.Join(lines[:2], "\n") + "\n"
-	second := strings.Replace(lines[1], `"close":"229.5"`, `"close":"229.6"`, 1)
-	if second == lines[1] {
-		t.Fatal("fixture did not change the final close")
-	}
-	python = lines[0] + "\n" + second + "\n"
-	return shadow, python
-}
-
-func checkUSLastRowMismatch(t *testing.T, code int, stdout, stderr *bytes.Buffer) {
-	t.Helper()
-	if code != 3 {
-		t.Fatalf("exit = %d, want 3, stdout=%s stderr=%s", code, stdout, stderr)
-	}
-	var report usminute.CompareReport
-	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.OK || len(report.Venues) != 1 || report.Venues[0].Matched != 2 ||
-		report.Venues[0].Mismatched != 1 || report.TruncatedTail != 0 {
-		t.Fatalf("unexpected report: %s", stdout)
 	}
 }
 

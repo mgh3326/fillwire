@@ -97,7 +97,7 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 	if mode != usminute.ModeOff {
 		var shadow io.Writer
 		if opts.dbShadowOut != "" {
-			file, err := openRotatingShadow(opts.dbShadowOut, shadowMaxBytes, time.Now)
+			file, err := os.OpenFile(opts.dbShadowOut, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 			if err != nil {
 				return fail(errors.New("writer shadow output is not writable"))
 			}
@@ -202,7 +202,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		}
 		*item.target = parsed
 	}
-	fillwire, truncatedTail, err := readRowsFile(*shadow)
+	fillwire, err := readRowsFile(*shadow)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 		return 1
@@ -220,13 +220,11 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 	}
 	var python []Row
 	if *pythonFile != "" {
-		var pythonTail int
-		python, pythonTail, err = readRowsFile(*pythonFile)
+		python, err = readRowsFile(*pythonFile)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 			return 1
 		}
-		truncatedTail += pythonTail
 	} else {
 		dsn := os.Getenv(*dsnEnv)
 		if dsn == "" {
@@ -253,7 +251,6 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		python = pythonRows
 	}
 	report := usminute.Compare(fillwire, python, usminute.CompareOptions{From: from, To: to, Examples: *examples})
-	report.TruncatedTail = truncatedTail
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
@@ -268,21 +265,13 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 // Row is the writer's row, aliased for the compare helpers.
 type Row = usminute.Row
 
-func readRowsFile(path string) ([]Row, int, error) {
+func readRowsFile(path string) ([]Row, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%s unreadable", path)
+		return nil, fmt.Errorf("%s unreadable", path)
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, 0, fmt.Errorf("%s unreadable", path)
-	}
-	if !info.Mode().IsRegular() {
-		rows, err := usminute.ReadRows(file)
-		return rows, 0, err
-	}
-	return usminute.ReadCompareRows(file, info.Size())
+	return usminute.ReadRows(file)
 }
 
 func rowSymbols(rows []Row) []string {

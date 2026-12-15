@@ -149,10 +149,9 @@ type Session struct {
 
 // Report is the whole comparison.
 type Report struct {
-	Verdict       string    `json:"verdict"`
-	Reasons       []string  `json:"reasons,omitempty"`
-	Sessions      []Session `json:"sessions"`
-	TruncatedTail int       `json:"truncated_tail,omitempty"`
+	Verdict  string    `json:"verdict"`
+	Reasons  []string  `json:"reasons,omitempty"`
+	Sessions []Session `json:"sessions"`
 	// Latency over every row of each side, and over matched minutes only
 	// (fillwire minus python, positive when fillwire was later).
 	FillwireLatency Latency `json:"fillwire_latency"`
@@ -577,37 +576,22 @@ func summarize(values []float64) Latency {
 
 // DecodeJSONL reads rows, one JSON object per line; blank lines are skipped.
 func DecodeJSONL(data []byte) ([]Row, error) {
-	rows, _, err := decodeJSONL(data, false)
-	return rows, err
-}
-
-// DecodeCompareJSONL accepts an unterminated last record if it decodes and
-// counts it as truncated only when decoding fails.
-func DecodeCompareJSONL(data []byte) ([]Row, int, error) {
-	return decodeJSONL(data, true)
-}
-
-func decodeJSONL(data []byte, allowTruncatedTail bool) ([]Row, int, error) {
 	var rows []Row
-	lines := strings.Split(string(data), "\n")
-	for number, line := range lines {
+	for number, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		var row Row
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			if allowTruncatedTail && number == len(lines)-1 {
-				return rows, 1, nil
-			}
-			return nil, 0, fmt.Errorf("krcompare: line %d is not a row", number+1)
+			return nil, fmt.Errorf("krcompare: line %d is not a row", number+1)
 		}
 		if row.TimeUTC.IsZero() || row.RetrievedAt.IsZero() || row.Symbol == "" || row.Venue == "" || row.SessionDateKST == "" {
-			return nil, 0, fmt.Errorf("krcompare: line %d lacks time_utc, retrieved_at, symbol, venue or session_date_kst", number+1)
+			return nil, fmt.Errorf("krcompare: line %d lacks time_utc, retrieved_at, symbol, venue or session_date_kst", number+1)
 		}
 		rows = append(rows, row)
 	}
-	return rows, 0, nil
+	return rows, nil
 }
 
 // Filter keeps rows of the given KST dates (inclusive range) and, when

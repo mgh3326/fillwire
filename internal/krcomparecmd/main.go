@@ -171,7 +171,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 		defer conn.Close(context.WithoutCancel(ctx))
 	}
-	var truncatedTail int
 	load := func(path string, fromDB bool, prefix string) ([]krcompare.Row, error) {
 		if fromDB {
 			rows, err := readDB(ctx, conn, opts.from, opts.to, prefix, symbolList)
@@ -184,11 +183,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return nil, errors.New("kr-minute-compare: JSONL file unreadable")
 		}
-		rows, tail, err := krcompare.DecodeCompareJSONL(data)
+		rows, err := krcompare.DecodeJSONL(data)
 		if err != nil {
 			return nil, err
 		}
-		truncatedTail += tail
 		return krcompare.FilterBatch(krcompare.Filter(rows, opts.from, opts.to, symbols, venues), prefix), nil
 	}
 	fillwire, err := load(opts.fillwireJSONL, opts.fillwireDB, opts.fwPrefix)
@@ -202,7 +200,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitReadFailed
 	}
 	report := krcompare.Compare(fillwire, python, compareOptions)
-	report.TruncatedTail = truncatedTail
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {

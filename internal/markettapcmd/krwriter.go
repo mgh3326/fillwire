@@ -19,7 +19,7 @@ type krWriter struct {
 	mode   krcandles.Mode
 	sink   *krcandles.PollerSink
 	shadow *krcandles.ShadowWriter
-	file   *rotatingShadowWriter
+	file   *os.File
 	pool   *krcandles.Pool
 
 	targetsURL    string
@@ -97,7 +97,7 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 	case krcandles.ModeDry:
 		writer = krcandles.DryWriter{}
 	case krcandles.ModeShadow:
-		file, err := openRotatingShadow(opts.krWriterOut, shadowMaxBytes, time.Now)
+		file, err := os.OpenFile(opts.krWriterOut, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			w.close()
 			return nil, ExitConfiguration, errors.New("KR writer shadow output is not writable")

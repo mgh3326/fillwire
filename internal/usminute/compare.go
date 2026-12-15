@@ -2,7 +2,6 @@ package usminute
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -116,13 +115,12 @@ type SymbolGaps struct {
 
 // CompareReport is the compare tool's answer.
 type CompareReport struct {
-	From          string         `json:"from"`
-	To            string         `json:"to"`
-	Symbols       int            `json:"symbols"`
-	Venues        []VenueCompare `json:"venues"`
-	CrossSource   CrossSource    `json:"cross_source_day_market"`
-	Gaps          []SymbolGaps   `json:"internal_gaps,omitempty"`
-	TruncatedTail int            `json:"truncated_tail,omitempty"`
+	From        string         `json:"from"`
+	To          string         `json:"to"`
+	Symbols     int            `json:"symbols"`
+	Venues      []VenueCompare `json:"venues"`
+	CrossSource CrossSource    `json:"cross_source_day_market"`
+	Gaps        []SymbolGaps   `json:"internal_gaps,omitempty"`
 	// OK is true when every matched key is equal (gaps are reported, not
 	// judged: the two writers poll on their own schedules).
 	OK bool `json:"ok"`
@@ -462,13 +460,11 @@ func internalGaps(writer string, rows map[Key]Row) []SymbolGaps {
 	return out
 }
 
-const maxJSONLRow = 1 << 20
-
 // ReadRows reads shadow JSONL lines. Blank lines are skipped; a malformed line
 // is an error naming its line number.
 func ReadRows(reader io.Reader) ([]Row, error) {
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), maxJSONLRow)
+	scanner.Buffer(make([]byte, 64*1024), 1<<20)
 	var rows []Row
 	line := 0
 	for scanner.Scan() {
@@ -484,44 +480,6 @@ func ReadRows(reader io.Reader) ([]Row, error) {
 		rows = append(rows, row)
 	}
 	return rows, scanner.Err()
-}
-
-// ReadCompareRows reads a fixed-size snapshot. A final record without a
-// newline counts as truncated only if its JSON cannot be decoded.
-func ReadCompareRows(reader io.ReaderAt, size int64) (rows []Row, truncatedTail int, err error) {
-	var block [4096]byte
-	end := size
-	for end > 0 {
-		start := max(0, end-int64(len(block)))
-		data := block[:end-start]
-		if _, err := reader.ReadAt(data, start); err != nil {
-			return nil, 0, err
-		}
-		if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
-			end = start + int64(i) + 1
-			break
-		}
-		end = start
-	}
-	rows, err = ReadRows(io.NewSectionReader(reader, 0, end))
-	if err != nil || end == size {
-		return rows, 0, err
-	}
-	if size-end >= maxJSONLRow {
-		return nil, 0, fmt.Errorf("usminute: final line exceeds the JSONL row size limit")
-	}
-	tail := make([]byte, size-end)
-	if _, err := reader.ReadAt(tail, end); err != nil {
-		return nil, 0, err
-	}
-	if tail = bytes.TrimSpace(tail); len(tail) == 0 {
-		return rows, 0, nil
-	}
-	var row Row
-	if err := json.Unmarshal(tail, &row); err != nil {
-		return rows, 1, nil
-	}
-	return append(rows, row), 0, nil
 }
 
 // selectSQL reads stored rows of some symbols in a time window. NUMERIC
