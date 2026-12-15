@@ -300,12 +300,14 @@ func (p *Poller) writeBackfill(ctx context.Context, target Target, observed time
 			readErr = p.config.Reads.WriteRead(ctx, target, observed, bars)
 		}
 	}
+	if readErr != nil {
+		return readErr
+	}
 	fresh := p.unemittedBars(target, bars)
 	err := writeBackfillSink(ctx, p.config.Sink, bars, fresh)
 	if err == nil {
 		report.Duplicates += len(bars) - len(fresh)
 		report.Rows += len(fresh)
-		p.markEmitted(target, fresh)
 	}
-	return errors.Join(readErr, err)
+	return err
 }

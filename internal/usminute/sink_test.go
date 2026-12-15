@@ -202,3 +202,19 @@ func TestBackfillFailureLeavesLiveRetryQueueIntact(t *testing.T) {
 		t.Fatalf("rewalk was not written: %v", store.calls)
 	}
 }
+
+func TestRecoveryBatchCannotMasqueradeAsALiveReceipt(t *testing.T) {
+	store := &fakeStore{present: map[Key]bool{}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bar := usBar("NASD", SegmentRegular, start)
+	bar.ReceivedAt = start.Add(time.Hour)
+	if err := sink.WriteBackfill(context.Background(), []marketminute.Bar{bar}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(store.calls[0][0].BatchID, "backfill") {
+		t.Fatalf("historical receipt has live batch ID %q", store.calls[0][0].BatchID)
+	}
+}

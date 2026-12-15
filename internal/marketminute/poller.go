@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -666,16 +667,35 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 	}
 	// A seed reaches the live writer before recovery. Apply the same
 	// adjacency rule so that a gap cannot first be stored as turnover.
-	frame := barsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar, captureSeed)
+	recovering := captureSeed
+	if target.Market == "kr" && !recovering {
+		recovering = slices.Contains(p.backfillPending, backfillEntry{target, backfillDay(target, observedBefore)})
+	}
+	frame := barsFromFrame(response.Rows, target.Market, target.Symbol, target.Venue, observedBefore, p.config.Calendar, recovering)
 	for index := range frame.Bars {
 		frame.Bars[index].ReceivedAt = receivedAt
 	}
 	result.bars = frame.Bars
 	if p.config.Reads != nil && len(frame.Bars) > 0 {
-		result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, frame.Bars)
+		result.readErr = p.writeLiveRead(ctx, target, observedBefore, frame.Bars, recovering)
 	}
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid
 	result.nullValue = frame.NullValue
 	return result
+}
+
+// writeLiveRead stores an unproven edge provisionally while preserving the
+// normal live write for every other row, even if the historical walk fails.
+func (p *Poller) writeLiveRead(ctx context.Context, target Target, observed time.Time, bars []Bar, recovering bool) error {
+	if writer, ok := p.config.Reads.(interface {
+		WriteBackfillSeed(context.Context, Target, time.Time, Bar) error
+	}); ok && recovering && target.Market == "kr" && bars[0].Value == nil {
+		edgeErr := writer.WriteBackfillSeed(ctx, target, observed, bars[0])
+		if len(bars) == 1 {
+			return edgeErr
+		}
+		return errors.Join(edgeErr, p.config.Reads.WriteRead(ctx, target, observed, bars[1:]))
+	}
+	return p.config.Reads.WriteRead(ctx, target, observed, bars)
 }

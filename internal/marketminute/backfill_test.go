@@ -3,6 +3,8 @@ package marketminute
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -267,5 +269,78 @@ func TestBackfillLiveSeedDoesNotWriteTurnoverAcrossGap(t *testing.T) {
 	}
 	if len(output.bars) != 3 || output.bars[1].Value != nil || output.bars[2].Value == nil || *output.bars[2].Value != "10" {
 		t.Fatalf("gap turnover reached the live writer before backfill: %+v", output.bars)
+	}
+}
+
+func TestBackfillFollowsUSContinuationHeaderToFloor(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, Eastern)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		at := ""
+		if r.URL.Query().Get("KEYB") != "" && r.Header.Get("tr_cont") != "N" {
+			http.Error(w, "missing continuation request header", http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Query().Get("KEYB") {
+		case "":
+			at = "095800"
+			w.Header().Set("tr_cont", "M")
+		case "20261216095700":
+			at = "065000"
+			w.Header().Set("tr_cont", "F")
+		case "20261216064900":
+			at = "040000"
+		default:
+			http.Error(w, "unexpected cursor", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"rt_cd":"0","output2":[{"xymd":"20261216","xhms":"` + at + `","open":"1","high":"2","low":"1","last":"1","evol":"10","eamt":"10"}]}`))
+	}))
+	defer server.Close()
+	client := &Client{Host: server.URL, HTTP: server.Client(), AppKey: "fixture", AppSecret: "fixture",
+		Token: func(context.Context) (string, error) { return "fixture", nil }}
+	output := &recoveryOutput{}
+	p := newTestPoller(t, client, output, clock, nil, 1)
+	refreshBackfill(t, p, []Target{{"us", "AAA", "NASD"}}, "AAA")
+	report := runRecovery(t, p)
+	if report.BackfillCompleted != 1 || len(output.recovered) != 3 || output.recovered[0].TimeUTC.In(Eastern).Hour() != 4 {
+		t.Fatalf("expected a complete frame through 04:00: %+v, %v", report, output.recovered)
+	}
+}
+
+func TestBackfillDoesNotSuppressMatchingFirstLiveBar(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, Eastern)}
+	older := recoveryBar("04:00", "10")
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		"AAA": {HasMore: true, Rows: []FrameRow{recoveryBar("09:58", "20")}},
+	}}, page: func(Target, string) FetchResult { return FetchResult{Rows: []FrameRow{older}} }}
+	var appended recordSink
+	p := newTestPoller(t, reader, &appended, clock, nil, 1)
+	refreshBackfill(t, p, []Target{{"us", "AAA", "NASD"}}, "AAA")
+	if report := runRecovery(t, p); report.BackfillCompleted != 1 || len(appended.bars) != 2 {
+		t.Fatalf("first poll = %+v; rows %v", report, appended.bars)
+	}
+	reader.results["AAA"] = FetchResult{Rows: []FrameRow{older}}
+	if report := runRecovery(t, p); report.Rows != 1 || len(appended.bars) != 3 {
+		t.Fatalf("identical first live bar should reach the writer: %+v; rows %v", report, appended.bars)
+	}
+}
+
+func TestBackfillDoesNotAppendBeforeDurableWriterAcknowledges(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, Eastern)}
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		"AAA": {HasMore: true, Rows: []FrameRow{recoveryBar("09:58", "20")}},
+	}}, page: func(Target, string) FetchResult { return FetchResult{Rows: []FrameRow{recoveryBar("04:00", "10")}} }}
+	var appended recordSink
+	durable := &recoveryOutput{err: errors.New("DB refused recovery")}
+	p := newTestPoller(t, reader, MultiSink{&appended, durable}, clock, nil, 1)
+	refreshBackfill(t, p, []Target{{"us", "AAA", "NASD"}}, "AAA")
+	for range 2 {
+		if report := runRecovery(t, p); report.BackfillWriteFailed != 1 || len(appended.bars) != 1 {
+			t.Fatalf("failed recovery must only leave live output: %+v; rows %v", report, appended.bars)
+		}
+	}
+	durable.err = nil
+	if report := runRecovery(t, p); report.BackfillCompleted != 1 || len(appended.bars) != 2 {
+		t.Fatalf("acknowledged recovery should append once: %+v; rows %v", report, appended.bars)
 	}
 }

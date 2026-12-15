@@ -252,7 +252,7 @@ func (s *Sink) WriteBackfill(ctx context.Context, bars, fresh []marketminute.Bar
 	encode := func(bars []marketminute.Bar) ([]Row, error) {
 		rows := make([]Row, 0, len(bars))
 		for _, bar := range bars {
-			row, err := FromBar(bar, bar.ReceivedAt, s.batchID)
+			row, err := FromBar(bar, bar.ReceivedAt, "backfill-"+s.batchID)
 			if err != nil {
 				return nil, err
 			}

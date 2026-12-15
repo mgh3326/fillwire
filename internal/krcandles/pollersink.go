@@ -118,16 +118,22 @@ func (s *PollerSink) Failures() int {
 // WriteRead implements marketminute.ReadSink. A non-KR target is refused:
 // this sink feeds public.kr_candles_1m only.
 func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
-	return s.writeRead(ctx, target, observedBefore, bars, false)
+	return s.writeRead(ctx, target, observedBefore, bars, "")
 }
 
 // WriteBackfillRead acknowledges recovery only after the shadow buffer, if
 // present, is flushed. Historical pages do not produce auction revisions.
 func (s *PollerSink) WriteBackfillRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
-	return s.writeRead(ctx, target, observedBefore, bars, true)
+	return s.writeRead(ctx, target, observedBefore, bars, "backfill-")
 }
 
-func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, backfill bool) error {
+// WriteBackfillSeed persists the unproven live page edge, including on an
+// incomplete walk. The recovery can finalize just its turnover and batch.
+func (s *PollerSink) WriteBackfillSeed(ctx context.Context, target marketminute.Target, observedBefore time.Time, bar marketminute.Bar) error {
+	return s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, "backfill-seed-")
+}
+
+func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, batchPrefix string) error {
 	if target.Market != "kr" {
 		s.mu.Lock()
 		s.failed++
@@ -139,7 +145,8 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 		// No StartBatch yet: open one without clearing counters.
 		s.batch = NewBatchID(BatchPrefixREST, time.Now())
 	}
-	batch := s.batch
+	batch := batchPrefix + s.batch
+	backfill := batchPrefix != ""
 	s.mu.Unlock()
 	dedupeAt := observedBefore
 	if backfill {
@@ -163,7 +170,9 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 		s.mu.Unlock()
 		return classify(err)
 	}
-	s.markWritten(fresh)
+	if !backfill {
+		s.markWritten(fresh)
+	}
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()

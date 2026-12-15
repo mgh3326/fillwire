@@ -42,8 +42,22 @@ WHERE kr_candles_1m.batch_id IS NULL
        AND EXCLUDED.batch_id NOT ILIKE '%backfill%'
        AND EXCLUDED.batch_id NOT ILIKE 'promote-%')`
 
-// Recovered bars preserve any existing first receipt.
-const backfillInsertSQL = insertPrefix + " DO NOTHING"
+// Only a provisional live seed can take proven turnover from a recovery.
+// The bridge trigger accepts its transition to the original REST batch and
+// projects receipt_ohlcv to the recent chart bar. RetrievedAt stays intact.
+const backfillInsertSQL = insertPrefix + ` DO UPDATE SET
+    batch_id = substr(kr_candles_1m.batch_id, length('backfill-seed-') + 1),
+    receipt_ohlcv = jsonb_build_array(
+        kr_candles_1m.open, kr_candles_1m.high, kr_candles_1m.low,
+        kr_candles_1m.close, kr_candles_1m.volume, EXCLUDED.value
+    )
+WHERE left(kr_candles_1m.batch_id, length('backfill-seed-')) = 'backfill-seed-'
+  AND kr_candles_1m.retrieved_at IS NOT NULL
+  AND kr_candles_1m.value IS NULL
+  AND EXCLUDED.value IS NOT NULL
+  AND (kr_candles_1m.open, kr_candles_1m.high, kr_candles_1m.low,
+       kr_candles_1m.close, kr_candles_1m.volume) IS NOT DISTINCT FROM
+      (EXCLUDED.open, EXCLUDED.high, EXCLUDED.low, EXCLUDED.close, EXCLUDED.volume)`
 
 // revisionSQL is auto_trader _KR_AUCTION_REVISION: a revision is added only
 // while the stored first receipt predates the observation and does not come

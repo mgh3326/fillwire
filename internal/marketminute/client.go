@@ -172,6 +172,9 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 	request.Header.Set("appkey", c.AppKey)
 	request.Header.Set("appsecret", c.AppSecret)
 	request.Header.Set("tr_id", tr)
+	if tr == OverseasTR && query.Get("NEXT") == "1" {
+		request.Header.Set("tr_cont", "N")
+	}
 	request.Header.Set("custtype", "P")
 
 	client := http.Client{Timeout: 10 * time.Second}
@@ -247,6 +250,10 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 	wanted := len(rows)
 	result := FetchResult{StatusCode: response.StatusCode, Rows: make([]FrameRow, 0, wanted)}
 	if tr == OverseasTR {
+		switch strings.ToUpper(strings.TrimSpace(response.Header.Get("tr_cont"))) {
+		case "M", "F":
+			result.HasMore = true
+		}
 		var pagination map[string]any
 		if json.Unmarshal(envelope.Output1, &pagination) == nil {
 			for _, key := range []string{"next", "more"} {

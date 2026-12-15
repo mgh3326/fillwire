@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -95,9 +97,19 @@ func (tx *fakeTx) Exec(_ context.Context, sql string, args ...any) (int64, error
 		return 0, errors.New("boom")
 	}
 	switch sql {
-	case insertSQL:
+	case insertSQL, backfillInsertSQL:
 		k := key(args[0].(time.Time), args[2].(string), args[3].(string))
-		if _, ok := tx.table.rows[k]; ok {
+		if row, ok := tx.table.rows[k]; ok {
+			if sql == backfillInsertSQL && strings.Contains(sql, "receipt_ohlcv = jsonb_build_array") &&
+				strings.HasPrefix(row.batch, "backfill-seed-") && row.args[11] == nil && args[11] != nil &&
+				reflect.DeepEqual(row.args[6:11], args[6:11]) {
+				row.args = slices.Clone(row.args)
+				row.args[11] = args[11]
+				row.batch = strings.TrimPrefix(row.batch, "backfill-seed-")
+				row.args[13] = row.batch
+				tx.pendingRows[k] = row
+				return 1, nil
+			}
 			return 0, nil
 		}
 		if _, ok := tx.pendingRows[k]; ok {
@@ -537,5 +549,38 @@ func TestStalledConnectionIsBoundedByAClientDeadline(t *testing.T) {
 	defer db.mu.Unlock()
 	if !db.rolledBack || !db.rollbackHasTime {
 		t.Fatalf("rollback %v with live bounded deadline %v", db.rolledBack, db.rollbackHasTime)
+	}
+}
+
+func TestRecoveryFinalizesOnlyProvisionalPageEdgeTurnover(t *testing.T) {
+	ctx := context.Background()
+	first := kstAt(t, "2026-12-16 10:00:00")
+	db := newFakeTable()
+	writer, err := NewPGWriter(db, calendar(t), clockAt(first.Add(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := bar(t, VenueKRX, "2026-12-16 09:58:00", marketminute.SegmentKRXRegular, "10")
+	edge.Value = nil
+	edge.ReceivedAt = first
+	if _, err := writer.WriteRead(ctx, Read{Backfill: true, Bars: []marketminute.Bar{edge}}, "backfill-seed-first-live"); err != nil {
+		t.Fatal(err)
+	}
+	recovered := edge
+	recovered.Value, recovered.ReceivedAt = strp("50"), first.Add(5*time.Minute)
+	if _, err := writer.WriteRead(ctx, Read{Backfill: true, Bars: []marketminute.Bar{recovered}}, "backfill-recovered"); err != nil {
+		t.Fatal(err)
+	}
+	rowKey := key(edge.TimeUTC, edge.Symbol, edge.Venue)
+	got := db.rows[rowKey]
+	if got.args[11] != "50" || got.batch != "first-live" || !got.retrieved.Equal(first) {
+		t.Fatalf("recovery must fill the missing value with the original receipt: %+v", got)
+	}
+	recovered.Value = strp("999")
+	if _, err := writer.WriteRead(ctx, Read{Backfill: true, Bars: []marketminute.Bar{recovered}}, "backfill-retry"); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.rows[rowKey]; got.args[11] != "50" || !got.retrieved.Equal(first) {
+		t.Fatalf("repeat recovery replaced proven evidence: %+v", got)
 	}
 }
