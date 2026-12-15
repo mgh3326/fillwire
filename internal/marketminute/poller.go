@@ -566,6 +566,9 @@ func (p *Poller) seedBackfillFromLive(target Target, bars []Bar) {
 		// inclusive overlap, which also proves the cumulative-value chain).
 		state.cursor = oldest
 	}
+	if state.startCursor.IsZero() {
+		state.startCursor = state.cursor
+	}
 }
 
 // unemittedBars drops minutes whose exact value fingerprint was already

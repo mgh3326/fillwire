@@ -977,3 +977,65 @@ func TestRepeatedBackfillDeliveryFailuresBackoffExponentially(t *testing.T) {
 		t.Fatal("the two-poll backoff did not expire")
 	}
 }
+
+func TestKRBackfillRewalkPreservesTheOriginalCursor(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 14, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 14, 0, 39, 0, 0, time.UTC)}
+	sink := &durableGateSink{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 4, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) == 0 {
+		t.Fatal("the initial walk read no cursor pages")
+	}
+	original := reader.krCursors[0]
+	before := len(reader.krCursors)
+
+	clock.advance(5 * time.Minute)
+	reader.latestKR = reader.latestKR.Add(5 * time.Minute)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) <= before {
+		t.Fatal("an undelivered recovery did not re-read KIS on the next poll")
+	}
+	if got := reader.krCursors[before]; !got.Equal(original) {
+		t.Fatalf("the re-walk cursor = %s, want the original recovery cursor %s", got, original)
+	}
+}
+
+func TestKRBackfillStopsWhenTheRewalkReachesAnotherTradingDate(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 14, 0, 40, 30, 0, time.UTC)}
+	reader := &promotionPageReader{latestKR: time.Date(2026, 12, 14, 0, 39, 0, 0, time.UTC)}
+	sink := &durableGateSink{}
+	promoted := Target{Market: "kr", Symbol: "000660", Venue: "KRX"}
+	poller := newPromotionPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 4, 1)
+	if err := poller.SetTargets([]Target{promoted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(reader.krCursors)
+	if before == 0 {
+		t.Fatal("the initial walk read no cursor pages")
+	}
+
+	clock.advance(24 * time.Hour)
+	reader.latestKR = reader.latestKR.Add(24 * time.Hour)
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.krCursors) != before {
+		t.Fatalf("a next-day retry read Tuesday instead of abandoning Monday's recovery: before=%d after=%d", before, len(reader.krCursors))
+	}
+	if report.BackfillIncomplete != 0 || report.BackfillCompleted != 0 {
+		t.Fatalf("an out-of-scope previous-session recovery remains counted: %+v", report)
+	}
+}

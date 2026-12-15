@@ -220,8 +220,8 @@ at_marketdata_writer` 를 실행해 그 그룹의 권한만으로 동작합니�
 `SET ROLE` 이 거부되어 기동하지 않습니다. `compare` 는 `-db-role ''` 로 이 단계를 건너뛸 수
 있습니다.
 
-`-once` 실행은 targets 읽기가 실패했거나 마지막 flush 뒤에도 쓰지 못한 행(`retry_pending`)이
-남으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
+`-once` 실행은 targets 읽기가 실패했거나, 마지막 flush 뒤에도 쓰지 못한 행(`retry_pending`)이
+남거나, 복구가 미완료(`backfill_incomplete`)로 남으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
 이어야 합니다.
 
 ### 행 규칙 (auto_trader Python writer 와 동일)
@@ -256,7 +256,8 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
   종류만, 메시지 없음)로 보고합니다. 실시간 행만 다음 flush 에 다시 넣습니다(최대 20000행).
   폴러의 지문 dedupe 는 같은 실시간 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지
   빠집니다. backfill 행은 이 메모리 재시도 대기열에 넣지 않습니다. 내구 쓰기가 실패한 복구는
-  incomplete 로 남겨 두고 다음 poll 에서 KIS 를 다시 읽어 같은 구간을 다시 걷습니다. DB 는
+  incomplete 로 남겨 두고 다음 poll 에서 KIS 를 다시 읽어 원래 세션의 같은 구간을 다시 걷습니다. 거래일이
+  바뀌면 지난 세션 소급은 범위 밖이므로 그 복구는 버리고 끝냅니다. DB 는
   멱등 conflict 규칙으로 재전송을 흡수하고, 재조회는 기존 rate limiter 와 poll 당 page budget 안에서
   종목 순환으로 일정합니다. 첫 실패 뒤에는 다음 poll 에 재시도하고, 연속 실패 시 종목별로 1·2·최대 4 poll 지수 대기합니다.
 

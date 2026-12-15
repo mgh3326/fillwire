@@ -179,11 +179,20 @@ func TestCompareCommand(t *testing.T) {
 }
 
 func TestOneShotFailsWithUnwrittenRowsOrAFailedRefresh(t *testing.T) {
-	if onceFailure(false, 0) != "" {
+	if onceFailure(false, 0, 0) != "" {
 		t.Fatal("a clean run failed")
 	}
-	if !strings.Contains(onceFailure(false, 3), "3 rows were not written") || onceFailure(true, 0) == "" {
+	if !strings.Contains(onceFailure(false, 3, 0), "3 rows were not written") || onceFailure(true, 0, 0) == "" {
 		t.Fatal("pending rows or a failed refresh exit 0")
+	}
+}
+
+func TestOneShotFailsWhenARecoveryIsIncompleteAfterTheLiveFlush(t *testing.T) {
+	// This is the successful live-only flush after a failed recovery insert:
+	// no rows remain in the retry queue, but the recovered rows still need a
+	// later poll, so the one-shot process must not report success.
+	if reason := onceFailure(false, 0, 1); !strings.Contains(reason, "1 promotion backfills were incomplete") {
+		t.Fatalf("an incomplete recovery exits 0: %q", reason)
 	}
 }
 

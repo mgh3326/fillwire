@@ -131,10 +131,13 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 
 // onceFailure is why a one-shot run must not exit 0, or "". The writer's
 // retry queue lives in memory, so rows still pending when the process exits
-// were never committed; a failed targets refresh means the poll did not cover
-// the target list. A continuous run keeps both for its next poll instead.
-func onceFailure(refreshFailed bool, pending int) string {
+// were never committed; an incomplete recovery is likewise delivered only by a
+// later poll, and a failed targets refresh means the poll did not cover the
+// target list. A continuous run keeps all three for its next poll instead.
+func onceFailure(refreshFailed bool, pending, backfillIncomplete int) string {
 	switch {
+	case backfillIncomplete > 0:
+		return fmt.Sprintf("%d promotion backfills were incomplete when the one-shot poll ended", backfillIncomplete)
 	case pending > 0:
 		return fmt.Sprintf("%d rows were not written to %s", pending, usminute.Table)
 	case refreshFailed:

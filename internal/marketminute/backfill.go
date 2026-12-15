@@ -21,6 +21,7 @@ type BackfillPageReader interface {
 type targetBackfill struct {
 	floor          time.Time
 	cursor         time.Time
+	startCursor    time.Time
 	frames         map[time.Time]FrameRow
 	receipts       map[time.Time]time.Time
 	observedBefore time.Time
@@ -49,10 +50,11 @@ type targetBackfill struct {
 const maxBackfillFailureSkipPolls = 4
 
 // resetForRewalk discards only the current walk's staged read/output state.
-// The session floor and the delivery backoff survive: a re-walk is the retry,
-// and it must still be bounded when delivery keeps failing.
+// The original starting cursor, session floor and delivery backoff survive:
+// a re-walk is the retry, it re-reads the same session interval, and it must
+// still be bounded when delivery keeps failing.
 func (state *targetBackfill) resetForRewalk() {
-	state.cursor = time.Time{}
+	state.cursor = state.startCursor
 	state.frames = make(map[time.Time]FrameRow)
 	state.receipts = make(map[time.Time]time.Time)
 	state.observedBefore = time.Time{}
@@ -187,8 +189,17 @@ func (p *Poller) runBackfills(ctx context.Context, report *Report) ([]backfillDe
 	p.backfillOffset = (start + 1) % len(targets)
 	for offset := range targets {
 		target := targets[(start+offset)%len(targets)]
-		state := p.backfills[targetKey(target)]
+		key := targetKey(target)
+		state := p.backfills[key]
 		if state == nil || state.complete {
+			continue
+		}
+		if backfillSessionExpired(target, state, p.config.Clock()) {
+			// A recovery is scoped to the session in which the promotion was
+			// seen. Once that trading date has passed, re-walking would read a
+			// new session instead of the failed rows; retrospective recovery of
+			// the previous session is outside market-tap's contract.
+			delete(p.backfills, key)
 			continue
 		}
 		if state.skipPolls > 0 {
@@ -222,10 +233,25 @@ func (p *Poller) incompleteBackfills() int {
 	return count
 }
 
+// backfillSessionExpired reports whether now belongs to a later trading date
+// than the recovery floor in the market's session timezone.
+func backfillSessionExpired(target Target, state *targetBackfill, now time.Time) bool {
+	location := kst.Zone
+	if target.Market == "us" {
+		location = Eastern
+	}
+	floorYear, floorMonth, floorDay := state.floor.In(location).Date()
+	nowYear, nowMonth, nowDay := now.In(location).Date()
+	return floorYear != nowYear || floorMonth != nowMonth || floorDay != nowDay
+}
+
 func (p *Poller) walkBackfill(ctx context.Context, reader BackfillPageReader, target Target, state *targetBackfill, report *Report) error {
 	now := p.config.Clock()
 	if state.cursor.IsZero() {
 		state.cursor = now.Add(-closeGrace).Truncate(time.Minute)
+		if state.startCursor.IsZero() {
+			state.startCursor = state.cursor
+		}
 	}
 	if state.walkDone || state.cursor.Before(state.floor) {
 		if state.cursor.Before(state.floor) {
