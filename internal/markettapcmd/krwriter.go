@@ -115,7 +115,7 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 	default:
 		return nil, ExitConfiguration, fmt.Errorf("KR writer mode %q", mode)
 	}
-	w.sink = krcandles.NewPollerSink(writer)
+	w.sink = krcandles.NewPollerSinkWithCalendar(writer, calendar)
 	return w, 0, nil
 }
 
@@ -124,11 +124,14 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now time.Time) (*krTargetsReport, error) {
 	var report *krTargetsReport
 	var plan []marketminute.Target
+	var snapshot *marketminute.TargetSnapshot
 	if w.targetsURL != "" {
 		set, err := krcandles.FetchTargets(ctx, nil, w.targetsURL, w.targetsHeader, w.targetsToken)
 		if err != nil {
 			return nil, err
 		}
+		fetchedAt := time.Now().UTC()
+		snapshot = marketminute.NewTargetSnapshot(set.ComputedAt, set.AgeSeconds, set.Symbols, fetchedAt)
 		report = &krTargetsReport{Symbols: len(set.Symbols), BackfillSkipped: len(set.Backfill)}
 		nxt := map[string]bool{}
 		switch {
@@ -169,7 +172,7 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 		plan = w.appendDiscovered(ctx, plan, report)
 	}
 	if plan != nil {
-		if err := poller.SetTargets(plan); err != nil {
+		if err := poller.SetTargetsWithSnapshot(plan, snapshot); err != nil {
 			return report, err
 		}
 	}

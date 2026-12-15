@@ -47,7 +47,7 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 		mu.Lock()
 		targetToken, targetMarket = request.Header.Get(usminute.DefaultTargetsTokenHeader), request.URL.Query().Get("market")
 		mu.Unlock()
-		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[]}`))
+		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`))
 	}))
 	t.Cleanup(at.Close)
 
@@ -109,6 +109,9 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "market-tap us_candles_1m") || !strings.Contains(stderr.String(), `\"shadowed\":4`) {
 		t.Fatalf("no writer report: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `\"target_snapshot\":{\"computed_at\":\"2026-12-15T00:00:00Z\"`) || !strings.Contains(stderr.String(), `\"age_seconds\":12.5`) {
+		t.Fatalf("the poll report does not carry the targets snapshot: %q", stderr.String())
 	}
 }
 

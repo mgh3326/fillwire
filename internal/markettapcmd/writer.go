@@ -147,12 +147,13 @@ func onceFailure(refreshFailed bool, pending int) string {
 // refreshTargets reads auto_trader's US targets and replaces the poller's
 // list. A failure keeps the previous list.
 func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute.Poller) error {
-	symbols, err := usminute.FetchUSSymbols(ctx, w.http, w.opts.targetsURL, w.opts.targetsHdr, os.Getenv(w.opts.targetsToken))
+	set, err := usminute.FetchUSTargets(ctx, w.http, w.opts.targetsURL, w.opts.targetsHdr, os.Getenv(w.opts.targetsToken))
 	if err != nil {
 		return err
 	}
+	fetchedAt := time.Now().UTC()
 	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	plan, err := usminute.PlanTargets(resolveCtx, symbols, w.resolver)
+	plan, err := usminute.PlanTargets(resolveCtx, set.Symbols, w.resolver)
 	cancel()
 	if err != nil {
 		return err
@@ -162,7 +163,8 @@ func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute
 		// never put on a guessed venue.
 		w.logger.Warn("market-tap US symbols without a venue are skipped", "count", len(plan.Unresolved), "symbols", plan.Unresolved)
 	}
-	return poller.SetTargets(plan.Targets)
+	snapshot := marketminute.NewTargetSnapshot(set.ComputedAt, set.AgeSeconds, set.Symbols, fetchedAt)
+	return poller.SetTargetsWithSnapshot(plan.Targets, snapshot)
 }
 
 // runCompare is "market-tap compare": fillwire rows (the shadow JSONL, plus

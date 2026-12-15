@@ -46,6 +46,9 @@ market-tap \
 | `-kr-discovery` 외 | off | KR 기록기 전용. 1분마다 KIS 등락률 순위(`FHPST01700000`, KRX·NXT)를 읽어 ±3% 를 넘은 종목을 기록기 대상 뒤에 붙이고, 승격·강등 기록을 `-kr-discovery-dir` 에 시작마다 새 JSONL 로 씀. [kr-discovery.md](kr-discovery.md) |
 | `-kr-writer` 외 | `off` | KR 분봉 DB 기록기. `-kr-writer` 를 켜면 `-out`/`-redis` 없이도 실행되고 `-kr-targets-url` 을 쓸 수 있음. `-db-writer`·`-targets-url`·`-us-day-market` 과 함께 쓰지 않음. [kr-minute-writer.md](kr-minute-writer.md) |
 
+AT 대상 응답을 쓴 폴은 `target_snapshot` 에 `computed_at` 과 `age_seconds` 를 기록합니다.
+캐시 시각이 없으면 정렬된 심볼 목록의 `symbols_sha256` 과 `fetched_at` 을 기록합니다.
+
 종료 코드: `0` 정상, `1` 실행 실패, `2` 명령줄 오류, `78` 설정 거부. KIS 자격증명
 환경변수가 비어 있으면 기동을 거부합니다.
 
@@ -250,8 +253,8 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
 - 종목은 DB 점 표기(`BRK/B`·`brk-b` → `BRK.B`)로 씁니다. 정적 `-targets` 의 표기와 무관하게
   auto_trader 와 같은 키가 됩니다.
 - 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
-  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러 워터마크
-  때문에 같은 봉을 다시 읽지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
+  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러의 값 지문 중복 제거로
+  같은 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
 
 폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
 `refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.
@@ -295,9 +298,9 @@ fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 �
   입니다. 누적값이 감소한 행, 그 다음 행, 값을 읽지 못한 행, 버려진 행 다음 행도
   `null` 입니다. 행은 버리지 않습니다.
 - US `value` 는 분당 값이므로 그대로 기록합니다.
-- 이미 기록한 봉(대상별 마지막 `time_utc` 워터마크 이하)은 다음 폴링에서 다시 쓰지
-않습니다. KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히
-커지고 분당 거래대금이 두 번 집계됩니다.
+- 같은 대상·분·값 지문으로 이미 기록한 봉은 다음 폴링에서 다시 쓰지 않고, 값이 바뀐 봉은 한 번 다시 씁니다.
+  KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히 커지고 분당 거래대금이
+  두 번 집계됩니다.
 
 `session_segment` 는 `KRX_REGULAR`, `KRX_AFTER`, `NXT_PRE`, `NXT_OVERLAP`,
   `NXT_POST`, `US_PRE`, `US_REGULAR`, `US_POST`, `US_DAY`(주간거래 원천), 또는 `UNKNOWN` 입니다. 주말·휴장일로 표시된

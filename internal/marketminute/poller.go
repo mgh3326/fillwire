@@ -78,7 +78,7 @@ type FetchResult struct {
 }
 
 // ReadSink receives every closed bar of one target read, before the
-// watermark dedup that keeps the JSONL and Redis sinks from repeating rows,
+// fingerprint dedup that keeps the JSONL and Redis sinks from repeating rows,
 // together with the instant observed BEFORE the request went out. It is
 // called from the worker that made the read, as soon as the read returns
 // (concurrently across targets), so it must be safe for concurrent use. A database
@@ -106,16 +106,19 @@ type TargetError struct {
 
 // Report is the run summary the command prints.
 type Report struct {
-	Targets        int            `json:"targets"`
-	Reads          int            `json:"reads"`
-	Rows           int            `json:"rows"`
-	SkippedForming int            `json:"skipped_forming"`
-	SkippedInvalid int            `json:"skipped_invalid"`
-	NullValue      int            `json:"null_value"`
-	EmptyReads     int            `json:"empty_reads"`
-	Duplicates     int            `json:"duplicates"`
-	Refusals       map[string]int `json:"refusals,omitempty"`
-	Errors         []TargetError  `json:"errors,omitempty"`
+	Targets        int `json:"targets"`
+	Reads          int `json:"reads"`
+	Rows           int `json:"rows"`
+	SkippedForming int `json:"skipped_forming"`
+	SkippedInvalid int `json:"skipped_invalid"`
+	NullValue      int `json:"null_value"`
+	EmptyReads     int `json:"empty_reads"`
+	Duplicates     int `json:"duplicates"`
+	// TargetSnapshot identifies the targets answer this poll used when the
+	// list came from auto_trader.
+	TargetSnapshot *TargetSnapshot `json:"target_snapshot,omitempty"`
+	Refusals       map[string]int  `json:"refusals,omitempty"`
+	Errors         []TargetError   `json:"errors,omitempty"`
 	// USDayMarket is absent unless the day-market source is on.
 	USDayMarket *DayMarketReport `json:"us_day_market,omitempty"`
 }
@@ -169,10 +172,10 @@ type Config struct {
 type Poller struct {
 	config   Config
 	endpoint map[string]string
-	// written is the newest closed bar already written per target. A poll
-	// re-reads the same trailing KIS page, so rows at or below the watermark
-	// are duplicates and are not emitted again.
-	written map[string]time.Time
+	// emitted holds the latest written fingerprint per target and minute.
+	emitted map[string]map[time.Time]BarFingerprint
+	// targetSnapshot is the metadata of the targets answer currently planned.
+	targetSnapshot *TargetSnapshot
 	// dayTargets are derived from the listed US targets; empty when the
 	// day-market source is off.
 	dayTargets []Target
@@ -182,7 +185,13 @@ type Poller struct {
 	dayProbe int
 }
 
-const defaultWorkers = 4
+const (
+	defaultWorkers = 4
+	// emittedRetention bounds the dedupe memory of a long-lived process. A KR
+	// or US session is far shorter than two days; older minute keys can never
+	// collide with the current session.
+	emittedRetention = 48 * time.Hour
+)
 
 // NewPoller validates the configuration. A nil sink, reader, limiter or
 // calendar is refused rather than silently dropping rows.
@@ -233,7 +242,12 @@ func NewPoller(config Config) (*Poller, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Poller{config: config, endpoint: endpoints, written: make(map[string]time.Time), dayTargets: dayTargets}, nil
+	return &Poller{
+		config:     config,
+		endpoint:   endpoints,
+		emitted:    make(map[string]map[time.Time]BarFingerprint),
+		dayTargets: dayTargets,
+	}, nil
 }
 
 // planTargets validates a listed target set and derives its day-market
@@ -265,16 +279,24 @@ func planTargets(targets []Target, usDayMarket bool) ([]Target, map[string]strin
 }
 
 // SetTargets replaces the listed targets between runs, for a target list that
-// is re-read every poll (auto_trader's targets API). Every per-target
-// watermark is kept, also for a target that leaves the list and comes back,
-// so the JSONL and Redis sinks never receive a minute twice. An invalid list is refused and the current one stays. It must not be
-// called while Run is in progress.
+// is re-read every poll (auto_trader's targets API). Every per-target emission
+// fingerprint is kept, also for a target that leaves the list and comes back,
+// so the JSONL and Redis sinks never receive an unchanged minute twice. An
+// invalid list is refused and the current one stays. It must not be called
+// while Run is in progress.
 func (p *Poller) SetTargets(targets []Target) error {
+	return p.SetTargetsWithSnapshot(targets, nil)
+}
+
+// SetTargetsWithSnapshot is SetTargets with the target answer's snapshot
+// metadata.
+func (p *Poller) SetTargetsWithSnapshot(targets []Target, snapshot *TargetSnapshot) error {
 	dayTargets, endpoints, err := planTargets(targets, p.config.USDayMarket)
 	if err != nil {
 		return err
 	}
 	p.config.Targets = append([]Target(nil), targets...)
+	p.targetSnapshot = cloneTargetSnapshot(snapshot)
 	p.endpoint = endpoints
 	p.dayTargets = dayTargets
 	if len(dayTargets) == 0 {
@@ -320,7 +342,8 @@ type jobResult struct {
 // when it fails.
 func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 	defer func() { err = errors.Join(err, p.flushSink()) }()
-	report = Report{Targets: len(p.config.Targets), Refusals: map[string]int{}}
+	p.pruneEmitted()
+	report = Report{Targets: len(p.config.Targets), TargetSnapshot: cloneTargetSnapshot(p.targetSnapshot), Refusals: map[string]int{}}
 	if len(p.config.Targets) == 0 {
 		return report, nil
 	}
@@ -385,34 +408,69 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			// JSONL/Redis sink (whose rows a later re-read cannot restore).
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
 		}
-		fresh := p.freshBars(target, result.bars)
+		fresh := p.unemittedBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)
 		if err := p.write(ctx, fresh); err != nil {
 			return err
 		}
 		report.Rows += len(fresh)
-		if len(fresh) > 0 {
-			p.written[targetKey(target)] = fresh[len(fresh)-1].TimeUTC
-		}
+		p.markEmitted(target, fresh)
 	}
 	return nil
 }
 
-// freshBars drops bars at or below the target's watermark. KIS returns the
-// same trailing page every poll; without this the JSONL file would grow
-// without bound and every repeated row would double count its minute.
-func (p *Poller) freshBars(target Target, bars []Bar) []Bar {
-	watermark, seen := p.written[targetKey(target)]
-	if !seen {
-		return bars
-	}
+// unemittedBars suppresses a reread of the latest value. A correction can
+// return to a value emitted earlier in the session.
+func (p *Poller) unemittedBars(target Target, bars []Bar) []Bar {
+	emitted := p.emitted[targetKey(target)]
 	fresh := make([]Bar, 0, len(bars))
 	for _, bar := range bars {
-		if bar.TimeUTC.After(watermark) {
-			fresh = append(fresh, bar)
+		if previous, seen := emitted[bar.TimeUTC]; seen && bar.Fingerprint().IsRepeat(previous) {
+			continue
 		}
+		fresh = append(fresh, bar)
 	}
 	return fresh
+}
+
+func (p *Poller) markEmitted(target Target, bars []Bar) {
+	if len(bars) == 0 {
+		return
+	}
+	key := targetKey(target)
+	emitted := p.emitted[key]
+	if emitted == nil {
+		emitted = make(map[time.Time]BarFingerprint, len(bars))
+		p.emitted[key] = emitted
+	}
+	for _, bar := range bars {
+		emitted[bar.TimeUTC] = bar.Fingerprint()
+	}
+}
+
+func (p *Poller) pruneEmitted() {
+	var newest time.Time
+	for _, minutes := range p.emitted {
+		for minute := range minutes {
+			if minute.After(newest) {
+				newest = minute
+			}
+		}
+	}
+	if newest.IsZero() {
+		return
+	}
+	cutoff := newest.Add(-emittedRetention)
+	for key, minutes := range p.emitted {
+		for minute := range minutes {
+			if minute.Before(cutoff) {
+				delete(minutes, minute)
+			}
+		}
+		if len(minutes) == 0 {
+			delete(p.emitted, key)
+		}
+	}
 }
 
 // readSinkClass names a ReadSink failure by a closed word: the error's own

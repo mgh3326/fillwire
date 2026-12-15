@@ -26,13 +26,14 @@ const (
 )
 
 // TargetSet is auto_trader's KR target answer: build_targets' symbols in
-// priority order. NXTEligible and Backfill are nil when the payload does not
-// carry them (auto_trader@e6f8cd27b does not yet; hk 7492 ESC answer: read
-// them when present).
+// priority order. NXTEligible, Backfill and the cache metadata are nil when
+// the payload does not carry them.
 type TargetSet struct {
 	Symbols     []string
 	NXTEligible []string
 	Backfill    []string
+	ComputedAt  *time.Time
+	AgeSeconds  *float64
 }
 
 type targetsPayload struct {
@@ -40,6 +41,8 @@ type targetsPayload struct {
 	TargetedSymbols *[]string `json:"targeted_symbols"`
 	NXTEligible     *[]string `json:"nxt_eligible"`
 	Backfill        *[]string `json:"backfill"`
+	ComputedAt      string    `json:"computed_at"`
+	AgeSeconds      *float64  `json:"age_seconds"`
 }
 
 // ValidateTargetsURL allows https, or http to a loopback host, without user
@@ -128,6 +131,16 @@ func DecodeTargets(data []byte) (TargetSet, error) {
 		if set.Backfill, err = symbolList(*payload.Backfill); err != nil {
 			return TargetSet{}, err
 		}
+	}
+	if payload.ComputedAt != "" {
+		if computed, parseErr := time.Parse(time.RFC3339Nano, payload.ComputedAt); parseErr == nil {
+			computed = computed.UTC()
+			set.ComputedAt = &computed
+		}
+	}
+	if payload.AgeSeconds != nil {
+		age := *payload.AgeSeconds
+		set.AgeSeconds = &age
 	}
 	return set, nil
 }

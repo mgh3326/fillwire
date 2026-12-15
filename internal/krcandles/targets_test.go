@@ -29,12 +29,15 @@ func TestDecodeRecordedTargets(t *testing.T) {
 }
 
 func TestDecodeOptionalKeys(t *testing.T) {
-	set, err := DecodeTargets([]byte(`{"market":"kr","targeted_symbols":["5930"," 000660 ","005930"],"nxt_eligible":[],"backfill":["000660"]}`))
+	set, err := DecodeTargets([]byte(`{"market":"kr","targeted_symbols":["5930"," 000660 ","005930"],"nxt_eligible":[],"backfill":["000660"],"computed_at":"2026-12-15T00:59:30Z","age_seconds":30.5}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(set.Symbols, []string{"005930", "000660"}) || set.NXTEligible == nil || len(set.NXTEligible) != 0 || !reflect.DeepEqual(set.Backfill, []string{"000660"}) {
 		t.Fatalf("set %+v", set)
+	}
+	if set.ComputedAt == nil || set.ComputedAt.Format("2006-01-02T15:04:05Z") != "2026-12-15T00:59:30Z" || set.AgeSeconds == nil || *set.AgeSeconds != 30.5 {
+		t.Fatalf("snapshot metadata %+v", set)
 	}
 	padded, err := DecodeTargets([]byte(`{"targeted_symbols":["005930","5930"]}`))
 	if err != nil || !reflect.DeepEqual(padded.Symbols, []string{"005930"}) {
