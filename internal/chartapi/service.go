@@ -29,6 +29,8 @@ type Config struct {
 	Registry *Registry
 	// Store is read first. Nil means nothing is stored (a dry smoke run).
 	Store Store
+	// History provides confirmed 1m bars absent from Store.
+	History Store
 	// Writer records filled bars. Nil writes nothing (dry).
 	Writer Writer
 	// Writes, when set, says which series the Writer may write; the others
@@ -54,6 +56,7 @@ type Config struct {
 type Service struct {
 	registry          *Registry
 	store             Store
+	history           Store
 	writer            Writer
 	writes            func(Series) bool
 	now               func() time.Time
@@ -75,6 +78,7 @@ func New(cfg Config) (*Service, error) {
 	s := &Service{
 		registry:    cfg.Registry,
 		store:       cfg.Store,
+		history:     cfg.History,
 		writer:      cfg.Writer,
 		writes:      cfg.Writes,
 		now:         cfg.Now,
@@ -168,6 +172,7 @@ type BarStatus struct {
 	Bar    *Bar
 	// Stored is true when the values come from the database.
 	Stored bool
+	Store  string
 }
 
 // FillState is the closed set of fill outcomes in a response.
@@ -270,12 +275,20 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	}
 	storedAt := indexBars(stored.Bars)
 
+	var historyAt map[int64]Bar
+	if s.history != nil && series.Interval == Interval1m {
+		historyAt, err = s.readHistory(waitCtx, series, slots, storedAt, sched, now)
+		if err != nil {
+			return nil, fmt.Errorf("%w: history: %v", ErrStore, err)
+		}
+	}
+
 	var missing []time.Time
 	for _, slot := range slots {
 		if _, ok := storedAt[slot.UnixNano()]; ok {
 			continue
 		}
-		if inRanges(stored.NoTrade, slot) {
+		if _, ok := historyAt[slot.UnixNano()]; ok || inRanges(stored.NoTrade, slot) {
 			continue
 		}
 		missing = append(missing, slot)
@@ -307,8 +320,41 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 		}
 	}
 
-	resp.Bars = s.assemble(adapter, slots, stored, storedAt, fill, now)
+	resp.Bars = s.assemble(adapter, slots, stored, storedAt, historyAt, fill, now)
 	return resp, nil
+}
+
+// readHistory bounds the study database read to the confirmed operational gaps.
+func (s *Service) readHistory(ctx context.Context, series Series, slots []time.Time, stored map[int64]Bar, sched Schedule, now time.Time) (map[int64]Bar, error) {
+	var span Range
+	want := make(map[int64]struct{})
+	for _, slot := range slots {
+		key := slot.UnixNano()
+		if _, ok := stored[key]; ok || sched.FinalAt(slot).After(now) {
+			continue
+		}
+		if span.From.IsZero() {
+			span.From = slot
+		}
+		span.Until = slot.Add(time.Minute)
+		want[key] = struct{}{}
+	}
+	if span.Empty() {
+		return nil, nil
+	}
+	read, err := s.history.Read(ctx, series, span)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]Bar, len(read.Bars))
+	for _, bar := range read.Bars {
+		key := bar.Time.UnixNano()
+		if _, ok := want[key]; ok {
+			bar.Closed = true
+			out[key] = bar
+		}
+	}
+	return out, nil
 }
 
 func fillState(r fillResult, span Range) (FillState, string) {
@@ -441,7 +487,7 @@ func errString(err error) string {
 	return err.Error()
 }
 
-func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt map[int64]Bar, fill *fillResult, now time.Time) []BarStatus {
+func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt, historyAt map[int64]Bar, fill *fillResult, now time.Time) []BarStatus {
 	var fetchedAt, rereadAt map[int64]Bar
 	if fill != nil {
 		fetchedAt = indexBars(fill.fetched.Bars)
@@ -454,7 +500,11 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 	for _, slot := range slots {
 		key := slot.UnixNano()
 		if bar, ok := storedAt[key]; ok {
-			out = append(out, storedStatus(slot, bar))
+			out = append(out, storedStatus(slot, bar, "operational"))
+			continue
+		}
+		if bar, ok := historyAt[key]; ok {
+			out = append(out, storedStatus(slot, bar, "history"))
 			continue
 		}
 		if inRanges(stored.NoTrade, slot) {
@@ -462,7 +512,7 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 			continue
 		}
 		if bar, ok := rereadAt[key]; ok {
-			out = append(out, storedStatus(slot, bar))
+			out = append(out, storedStatus(slot, bar, "operational"))
 			continue
 		}
 		if bar, ok := fetchedAt[key]; ok {
@@ -471,7 +521,7 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 				status = StatusForming
 			}
 			b := bar
-			out = append(out, BarStatus{Time: slot, Status: status, Bar: &b})
+			out = append(out, BarStatus{Time: slot, Status: status, Bar: &b, Store: "rest"})
 			continue
 		}
 		if fill != nil && adapter.OmitsNoTrade && inRanges(fill.fetched.Covered, slot) && !sched.FinalAt(slot).After(fill.fetched.AsOf) {
@@ -487,13 +537,13 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 	return out
 }
 
-func storedStatus(slot time.Time, bar Bar) BarStatus {
+func storedStatus(slot time.Time, bar Bar, store string) BarStatus {
 	status := StatusConfirmed
 	if !bar.Closed {
 		status = StatusForming
 	}
 	b := bar
-	return BarStatus{Time: slot, Status: status, Bar: &b, Stored: true}
+	return BarStatus{Time: slot, Status: status, Bar: &b, Stored: true, Store: store}
 }
 
 func indexBars(bars []Bar) map[int64]Bar {
