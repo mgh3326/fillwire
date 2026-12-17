@@ -41,6 +41,12 @@ func (e *DecodeError) Error() string {
 func (e *DecodeError) Unwrap() error { return ErrDecodeResponse }
 
 var supportedReads = map[string]map[string]struct{}{
+	"/uapi/domestic-stock/v1/ranking/fluctuation": {
+		"FHPST01700000": {},
+	},
+	"/uapi/domestic-stock/v1/quotations/volume-rank": {
+		"FHPST01710000": {},
+	},
 	"/uapi/domestic-stock/v1/trading/inquire-balance": {
 		"VTTC8434R": {}, "TTTC8434R": {},
 	},
@@ -55,10 +61,34 @@ var supportedReads = map[string]map[string]struct{}{
 	},
 }
 
+const (
+	APICodeHTTPRejected     = "HTTP_REJECTED"
+	APICodeInvalidEnvelope  = "INVALID_ENVELOPE"
+	APICodeUpstreamRejected = "UPSTREAM_REJECTED"
+	APICodeTokenExpired     = "TOKEN_EXPIRED"
+	APICodeRateLimited      = "RATE_LIMITED"
+)
+
 type APIError struct {
 	Status  int
 	Code    string
 	Message string
+}
+
+// upstreamCode maps only the three broker codes auto_trader retries to closed
+// values. Any other provider message code stays the generic rejection and is
+// never copied into the error.
+func upstreamCode(shape map[string]json.RawMessage) string {
+	var msgCode string
+	if json.Unmarshal(shape["msg_cd"], &msgCode) == nil {
+		switch msgCode {
+		case "EGW00123", "EGW00121":
+			return APICodeTokenExpired
+		case "EGW00201":
+			return APICodeRateLimited
+		}
+	}
+	return APICodeUpstreamRejected
 }
 
 func (e *APIError) Error() string {
@@ -135,16 +165,30 @@ func (c *Client) send(ctx context.Context, method, path, trID string, query map[
 		return errors.New("kis: response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &APIError{Status: resp.StatusCode, Code: "HTTP_REJECTED", Message: "request rejected"}
+		// KIS sends token expiry (EGW00123/EGW00121) and throttling (EGW00201)
+		// as a business envelope on HTTP 500 as well; expose only the closed
+		// retry classification, never the provider message code.
+		if resp.StatusCode == http.StatusInternalServerError && envelope {
+			var shape map[string]json.RawMessage
+			var rt string
+			if json.Unmarshal(raw, &shape) == nil && shape["rt_cd"] != nil &&
+				json.Unmarshal(shape["rt_cd"], &rt) == nil && rt != "0" {
+				code := upstreamCode(shape)
+				if code == APICodeTokenExpired || code == APICodeRateLimited {
+					return &APIError{Status: resp.StatusCode, Code: code, Message: "request rejected"}
+				}
+			}
+		}
+		return &APIError{Status: resp.StatusCode, Code: APICodeHTTPRejected, Message: "request rejected"}
 	}
 	if envelope {
 		var shape map[string]json.RawMessage
 		if json.Unmarshal(raw, &shape) != nil || shape["rt_cd"] == nil {
-			return &APIError{Status: resp.StatusCode, Code: "INVALID_ENVELOPE", Message: "invalid response envelope"}
+			return &APIError{Status: resp.StatusCode, Code: APICodeInvalidEnvelope, Message: "invalid response envelope"}
 		}
 		var rt string
 		if json.Unmarshal(shape["rt_cd"], &rt) != nil || rt != "0" {
-			return &APIError{Status: resp.StatusCode, Code: "UPSTREAM_REJECTED", Message: "request rejected"}
+			return &APIError{Status: resp.StatusCode, Code: upstreamCode(shape), Message: "request rejected"}
 		}
 	}
 	if output != nil && len(bytes.TrimSpace(raw)) > 0 {
