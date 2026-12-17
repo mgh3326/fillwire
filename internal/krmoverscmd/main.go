@@ -93,19 +93,25 @@ func collectFlags(args []string, stderr io.Writer) (options, error) {
 	return o, nil
 }
 
-func compareFlags(args []string, stderr io.Writer) (shadow, dsnEnv, role string, err error) {
+const defaultPairWindow = 150 * time.Second
+
+func compareFlags(args []string, stderr io.Writer) (shadow, dsnEnv, role string, window time.Duration, err error) {
 	flags := flag.NewFlagSet("kr-movers compare", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&shadow, "shadow", "", "shadow .jsonl or .jsonl.gz file")
 	flags.StringVar(&dsnEnv, "dsn-env", defaultDSNEnv, "environment variable holding the market-data DSN")
 	flags.StringVar(&role, "role", krmovers.DefaultRole, "database reader/writer role")
+	flags.DurationVar(&window, "pair-window", defaultPairWindow, "pair each shadow surface with the nearest AT snapshot of the same surface within this window; 0 requires exact snapshot_at equality")
 	if err = flags.Parse(args); err != nil {
-		return "", "", "", err
+		return "", "", "", 0, err
 	}
 	if flags.NArg() != 0 || strings.TrimSpace(shadow) == "" {
-		return "", "", "", errors.New("compare needs -shadow and no positional arguments")
+		return "", "", "", 0, errors.New("compare needs -shadow and no positional arguments")
 	}
-	return shadow, dsnEnv, role, nil
+	if window < 0 {
+		return "", "", "", 0, errors.New("-pair-window must be zero or positive")
+	}
+	return shadow, dsnEnv, role, window, nil
 }
 
 // Run dispatches fillwire kr-movers collect|compare.
@@ -388,7 +394,7 @@ func writePublicReport(out io.Writer, report krmovers.RunReport, extraFailed boo
 }
 
 func runCompareCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	shadowPath, dsnEnv, role, err := compareFlags(args, stderr)
+	shadowPath, dsnEnv, role, window, err := compareFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
@@ -415,15 +421,12 @@ func runCompareCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return 1
 	}
 	defer pool.Close()
-	times := krmovers.SnapshotTimesFromShadow(records)
-	atRows, err := krmovers.LoadAutoTraderRows(ctx, pool, times)
+	atRows, err := loadCompareRows(ctx, pool, records, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "kr-movers: database compare read failed")
 		return 1
 	}
-	report := krmovers.CompareShadow(records, atRows, 20)
-	report.SnapshotTimes = len(times)
-	report.ShadowFile = shadowPath
+	report, ok := compareReport(records, atRows, window, shadowPath)
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		return 1
@@ -432,8 +435,35 @@ func runCompareCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
 		return 1
 	}
-	if !report.OK {
+	if !ok {
 		return 1
 	}
 	return 0
+}
+
+// loadCompareRows reads the AT rows the compare needs: exact snapshot times
+// for window 0, the shadow time range padded by window otherwise.
+func loadCompareRows(ctx context.Context, pool *pgxpool.Pool, records []krmovers.ShadowRecord, window time.Duration) ([]krmovers.Row, error) {
+	if window == 0 {
+		return krmovers.LoadAutoTraderRows(ctx, pool, krmovers.SnapshotTimesFromShadow(records))
+	}
+	from, to, ok := krmovers.AutoTraderWindow(records, window)
+	if !ok {
+		return nil, nil
+	}
+	return krmovers.LoadAutoTraderRowsBetween(ctx, pool, from, to)
+}
+
+// compareReport is the exact-time report for window 0 (unchanged legacy
+// output) or the paired report otherwise. ok is the exit-0 condition.
+func compareReport(records []krmovers.ShadowRecord, atRows []krmovers.Row, window time.Duration, shadowPath string) (any, bool) {
+	if window == 0 {
+		times := krmovers.SnapshotTimesFromShadow(records)
+		report := krmovers.CompareShadow(records, atRows, 20)
+		report.SnapshotTimes = len(times)
+		report.ShadowFile = shadowPath
+		return report, report.OK
+	}
+	report := krmovers.BuildPairReport(records, atRows, window, shadowPath)
+	return report, report.OK
 }

@@ -239,3 +239,17 @@ func TestConfiguredKISRejectsSuppliedButMissingCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestCompareFlagsPairWindowDefaultsAndValidation(t *testing.T) {
+	shadow, _, _, window, err := compareFlags([]string{"-shadow", "s.jsonl"}, &bytes.Buffer{})
+	if err != nil || shadow != "s.jsonl" || window != defaultPairWindow || defaultPairWindow != 150*time.Second {
+		t.Fatalf("defaults: shadow=%q window=%v err=%v", shadow, window, err)
+	}
+	_, _, _, window, err = compareFlags([]string{"-shadow", "s.jsonl", "-pair-window", "0"}, &bytes.Buffer{})
+	if err != nil || window != 0 {
+		t.Fatalf("exact-time window 0: window=%v err=%v", window, err)
+	}
+	if _, _, _, _, err = compareFlags([]string{"-shadow", "s.jsonl", "-pair-window", "-1s"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "-pair-window") {
+		t.Fatalf("negative window err = %v", err)
+	}
+}
