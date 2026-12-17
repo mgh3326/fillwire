@@ -101,6 +101,30 @@ and OpenDART `list.json` for the official row. It inserts each new filing once
 into Auto Trader `public.market_events` and never updates a stored row. It defaults to off and supports log,
 shadow JSONL and write output. See the [KR disclosures runbook](docs/kr-disclosures.md).
 
+## KR intraday movers 비교 (`fillwire kr-movers compare`)
+
+`fillwire kr-movers compare -shadow <file.jsonl[.gz]>` 는 shadow 기록을 AT
+`public.invest_momentum_event_snapshots` 의 KR 행과 읽기 전용으로 대조합니다.
+두 수집기는 같은 cron 을 서로 다른 호스트에서 돌리므로 `snapshot_at` 이 초 단위까지
+일치하지 않습니다. 그래서 기본 `-pair-window 150s` 로 각 표면(surface)의 shadow 스냅샷을
+**같은 표면**의 AT 스냅샷 중 가장 가까운 것과 짝짓습니다.
+
+- 창 안에 AT 스냅샷이 없으면 `no_at_snapshot`, 가장 가까운 AT 스냅샷이 둘이면
+  (동률) `tie`, 같은 AT 스냅샷을 같은 표면의 shadow 스냅샷 둘이 차지하면
+  `shared_at_snapshot` 으로 unpaired 보고합니다. 추측하지 않습니다.
+- 창 경계는 포함입니다(`150s` 정확히 떨어진 것은 짝).
+- 짝지은 표면마다 두 행 수, 종목 집합 Jaccard, top-10 겹침, 공통 종목의 순위 일치
+  (동일 수, 최대 차이), `change_rate`·`trade_value`·`market_cap` 의 정확 일치 수,
+  status·reason 일치를 보고합니다.
+- 실행(run, shadow 스냅샷 시각 하나)마다 `verdict` 를 냅니다. 짝지은 표면이 하나 이상이고
+  모든 표면의 status 가 같고 Jaccard ≥ 0.9, top-10 겹침 ≥ 9 이면 `consistent`,
+  그 밖에는 `differs` 입니다.
+- 종료 코드는 `differs` 실행이 있거나 unpaired 가 1 이상이면 1 입니다.
+- `-pair-window 0` 은 이전 동작 그대로의 정확한 `snapshot_at` 대조입니다.
+- 제한: AT 는 행이 없는 표면을 저장하지 않으므로, AT 쪽에 스냅샷이 없는 빈 shadow 표면은
+  짝을 찾을 수 없어 unpaired 가 됩니다. 이 경우 종료 코드가 1 입니다.
+  AT 에만 있고 shadow 에 없는 스냅샷은 보고하지 않습니다.
+
 ## Configuration
 
 [`fillwire.toml`](fillwire.toml) is an example-only configuration. The ingest and KIS credentials are referenced by environment-variable name; their values never appear in the configuration or logs.
