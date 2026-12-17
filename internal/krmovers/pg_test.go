@@ -30,6 +30,7 @@ type fakeTx struct {
 	rolledBack bool
 	failRows   bool
 	runExists  bool
+	rollback   func(context.Context) error
 }
 
 func (tx *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -47,7 +48,12 @@ func (tx *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Comma
 }
 
 func (tx *fakeTx) Commit(context.Context) error { tx.committed = true; return nil }
-func (tx *fakeTx) Rollback(context.Context) error {
+func (tx *fakeTx) Rollback(ctx context.Context) error {
+	if tx.rollback != nil {
+		if err := tx.rollback(ctx); err != nil {
+			return err
+		}
+	}
 	if !tx.committed {
 		tx.rolledBack = true
 	}
@@ -130,5 +136,25 @@ func TestInsertRowsSQLShapeIsStable(t *testing.T) {
 	}
 	if strings.Contains(sql, "updated_at") || strings.Contains(sql, "collected_at") {
 		t.Fatalf("SQL touches server-owned timestamps: %s", sql)
+	}
+}
+
+func TestWriteSurfaceRollbackUsesBoundedCleanupContext(t *testing.T) {
+	called := false
+	tx := &fakeTx{runExists: true, rollback: func(ctx context.Context) error {
+		called = true
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("rollback context has no deadline")
+		}
+		if ctx.Err() != nil {
+			t.Errorf("rollback context is already canceled: %v", ctx.Err())
+		}
+		return nil
+	}}
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, already, err := NewStore(&fakeDB{tx: tx}).WriteSurface(parent, uuid.New(), time.Now().UTC(), "2026-11-24", moverSurfaceRows(1))
+	if err != nil || !already || !called {
+		t.Fatalf("already=%v err=%v called=%v", already, err, called)
 	}
 }

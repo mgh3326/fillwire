@@ -61,6 +61,7 @@ type ShadowWriter struct {
 	root      string
 	retention time.Duration
 	maxBytes  int64
+	now       func() time.Time
 	closed    bool
 }
 
@@ -75,7 +76,7 @@ func NewShadowWriter(root string, retention time.Duration, maxBytes int64) (*Sha
 	if err != nil {
 		return nil, err
 	}
-	return &ShadowWriter{sink: sink, root: root, retention: retention, maxBytes: maxBytes}, nil
+	return &ShadowWriter{sink: sink, root: root, retention: retention, maxBytes: maxBytes, now: time.Now}, nil
 }
 
 func (w *ShadowWriter) AppendRun(report RunReport) error {
@@ -97,20 +98,15 @@ func (w *ShadowWriter) Append(record ShadowRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := w.pruneLocked(time.Now().UTC()); err != nil {
+	now := w.now().UTC()
+	targetDay := record.SnapshotAt.UTC().Format("2006-01-02")
+	if err := w.pruneExpiredLocked(now, targetDay); err != nil {
 		return err
 	}
-	size, err := w.sizeLocked()
-	if err != nil {
+	if err := w.fitCapLocked(now, targetDay, int64(len(encoded))+1); err != nil {
 		return err
 	}
-	if size+int64(len(encoded))+1 > w.maxBytes {
-		return ErrShadowFull
-	}
-	if err := w.sink.Append(ShadowStream, shadowName, record.SnapshotAt, record); err != nil {
-		return err
-	}
-	return w.pruneLocked(time.Now().UTC())
+	return w.sink.Append(ShadowStream, shadowName, record.SnapshotAt, record)
 }
 
 func (w *ShadowWriter) Close() error {
@@ -149,18 +145,18 @@ func (w *ShadowWriter) sizeLocked() (int64, error) {
 	return total, err
 }
 
-func (w *ShadowWriter) pruneLocked(now time.Time) error {
-	root := w.streamRoot()
-	entries, err := os.ReadDir(root)
+type dayDir struct {
+	name string
+	day  time.Time
+}
+
+func (w *ShadowWriter) dayDirsLocked() ([]dayDir, error) {
+	entries, err := os.ReadDir(w.streamRoot())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
-	}
-	type dayDir struct {
-		name string
-		day  time.Time
+		return nil, err
 	}
 	days := make([]dayDir, 0, len(entries))
 	for _, entry := range entries {
@@ -173,23 +169,145 @@ func (w *ShadowWriter) pruneLocked(now time.Time) error {
 		}
 	}
 	sort.Slice(days, func(i, j int) bool { return days[i].day.Before(days[j].day) })
-	cutoff := now.UTC().Add(-w.retention)
+	return days, nil
+}
+
+func (w *ShadowWriter) pruneExpiredLocked(now time.Time, targetDay string) error {
+	days, err := w.dayDirsLocked()
+	if err != nil {
+		return err
+	}
+	cutoff := now.Add(-w.retention)
+	protected := map[string]bool{targetDay: true, now.Format("2006-01-02"): true}
 	for _, dir := range days {
-		if dir.day.Before(cutoff) {
-			if err := os.RemoveAll(filepath.Join(root, dir.name)); err != nil {
+		if protected[dir.name] {
+			continue
+		}
+		// A UTC day partition contains timestamps in [day, day+24h); keep it
+		// while any record in it can still be inside the retention window.
+		if dir.day.Add(24 * time.Hour).Before(cutoff) {
+			if err := os.RemoveAll(filepath.Join(w.streamRoot(), dir.name)); err != nil {
 				return fmt.Errorf("krmovers: shadow retention prune failed: %w", err)
 			}
 		}
 	}
-	for len(days) > 1 {
-		size, err := w.sizeLocked()
-		if err != nil || size <= w.maxBytes {
+	return nil
+}
+
+func (w *ShadowWriter) dirSizeLocked(path string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(path, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
-		if err := os.RemoveAll(filepath.Join(root, days[0].name)); err != nil {
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	return total, err
+}
+
+func (w *ShadowWriter) gzipSizeLocked(path string) (int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	reader, err := gzip.NewReader(file)
+	if err != nil {
+		return 0, err
+	}
+	n, copyErr := io.Copy(io.Discard, reader)
+	closeErr := reader.Close()
+	return n, errors.Join(copyErr, closeErr)
+}
+
+// restoreDeltaLocked returns how many extra bytes recording will expose on disk
+// when it restores a compressed target-day partition before appending.
+func (w *ShadowWriter) restoreDeltaLocked(day string) (int64, error) {
+	dir := filepath.Join(w.streamRoot(), day)
+	compressed := filepath.Join(dir, shadowName+".jsonl.gz")
+	info, err := os.Stat(compressed)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	uncompressed, err := w.gzipSizeLocked(compressed)
+	if err != nil {
+		return 0, err
+	}
+	delta := uncompressed - info.Size()
+	if plain, err := os.Stat(filepath.Join(dir, shadowName+".jsonl")); err == nil {
+		delta += plain.Size()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	if delta < 0 {
+		return 0, nil
+	}
+	return delta, nil
+}
+
+func (w *ShadowWriter) fitCapLocked(now time.Time, targetDay string, addBytes int64) error {
+	size, err := w.sizeLocked()
+	if err != nil {
+		return err
+	}
+	delta, err := w.restoreDeltaLocked(targetDay)
+	if err != nil {
+		return err
+	}
+	total := size + delta + addBytes
+	if total <= w.maxBytes {
+		return nil
+	}
+	days, err := w.dayDirsLocked()
+	if err != nil {
+		return err
+	}
+	protected := map[string]bool{targetDay: true, now.Format("2006-01-02"): true}
+	type candidate struct {
+		name string
+		size int64
+	}
+	candidates := make([]candidate, 0, len(days))
+	remaining := total
+	for _, dir := range days {
+		if protected[dir.name] {
+			continue
+		}
+		size, err := w.dirSizeLocked(filepath.Join(w.streamRoot(), dir.name))
+		if err != nil {
+			return err
+		}
+		candidates = append(candidates, candidate{name: dir.name, size: size})
+	}
+	remove := 0
+	for remove < len(candidates) && remaining > w.maxBytes {
+		remaining -= candidates[remove].size
+		remove++
+	}
+	if remaining > w.maxBytes {
+		return ErrShadowFull
+	}
+	for _, victim := range candidates[:remove] {
+		if err := os.RemoveAll(filepath.Join(w.streamRoot(), victim.name)); err != nil {
 			return fmt.Errorf("krmovers: shadow cap prune failed: %w", err)
 		}
-		days = days[1:]
 	}
 	return nil
 }

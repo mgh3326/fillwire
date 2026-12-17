@@ -73,3 +73,17 @@ func TestShadowSnapshotTimesAreUniqueAndSorted(t *testing.T) {
 		t.Fatalf("times = %v", got)
 	}
 }
+
+func TestCompareShadowCountsRequestedSnapshotTimesIncludingEmptySnapshots(t *testing.T) {
+	early := time.Date(2026, 11, 24, 1, 0, 0, 0, time.UTC)
+	later := early.Add(5 * time.Minute)
+	row := compareFixtureRow("1")
+	records := []ShadowRecord{
+		{SnapshotAt: early, Rows: []Row{row}},
+		{SnapshotAt: later, Rows: nil},
+	}
+	report := CompareShadow(records, []Row{row}, 5)
+	if report.SnapshotTimes != 2 {
+		t.Fatalf("snapshot_times = %d, want 2", report.SnapshotTimes)
+	}
+}

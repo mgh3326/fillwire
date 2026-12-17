@@ -3,9 +3,15 @@ package krmovers
 import (
 	"fmt"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+// decimalPattern accepts the base-10 Decimal grammar Python accepts (optional
+// sign, digits with optional fraction, decimal exponent) but rejects big.Rat's
+// non-decimal prefixes (0x/0b/0o) and binary p exponents.
+var decimalPattern = regexp.MustCompile(`^[+-]?(?:(?:[0-9](?:_?[0-9])*)(?:\.(?:[0-9](?:_?[0-9])*)?)?|\.(?:[0-9](?:_?[0-9])*))(?:[eE][+-]?[0-9](?:_?[0-9])*)?$`)
 
 // parseDecimal validates a finite base-10 JSON/provider number and returns an
 // exact plain decimal rendering. big.Rat is only an intermediate exact value;
@@ -13,9 +19,10 @@ import (
 // Decimal accepts it and PostgreSQL NUMERIC stores the value, not its scale.
 func parseDecimal(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.Contains(raw, "/") {
+	if raw == "" || !decimalPattern.MatchString(raw) {
 		return "", false
 	}
+	raw = strings.ReplaceAll(raw, "_", "")
 	value, ok := new(big.Rat).SetString(raw)
 	if !ok {
 		return "", false

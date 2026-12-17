@@ -313,3 +313,53 @@ func TestNaverZeroOrMissingRankFallsBackToProviderOrder(t *testing.T) {
 		t.Fatalf("rows = %+v", outcome.Rows)
 	}
 }
+
+func TestFindRowsDoesNotRescanSubtrees(t *testing.T) {
+	var payload any = map[string]any{"leaf": "not a row"}
+	for i := 0; i < 32; i++ {
+		payload = map[string]any{"result": payload}
+	}
+	done := make(chan []map[string]any, 1)
+	go func() { done <- findRows(payload) }()
+	select {
+	case rows := <-done:
+		if len(rows) != 0 {
+			t.Fatalf("rows = %v", rows)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("findRows rescanned nested subtrees exponentially")
+	}
+}
+
+func TestFindRowsIgnoresArbitraryListKeys(t *testing.T) {
+	payload := map[string]any{
+		"meta": map[string]any{
+			"notes": []any{map[string]any{"itemcode": "005930", "nowPrice": "1"}},
+		},
+	}
+	if rows := findRows(payload); len(rows) != 0 {
+		t.Fatalf("rows = %v", rows)
+	}
+	outcome := ClassifyNaverPayload(payload)
+	if outcome.Status != StatusError || outcome.Reason == nil || *outcome.Reason != ReasonUnparseable || len(outcome.Rows) != 0 {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+}
+
+func TestDecimalRejectsNonDecimalRadixNotation(t *testing.T) {
+	for _, raw := range []string{"0x10", "0b101", "0o17", "0x1p2", "1/2", "", "NaN", "Infinity", "1__0"} {
+		if got, ok := parseDecimal(raw); ok {
+			t.Errorf("parseDecimal(%q) = %q, want rejection", raw, got)
+		}
+	}
+	cases := map[string]string{
+		"1e3": "1000", "1E-2": "0.01", "+1.5": "1.5", "-.5": "-0.5",
+		".5": "0.5", "1.": "1", "1_000": "1000",
+	}
+	for raw, want := range cases {
+		got, ok := parseDecimal(raw)
+		if !ok || got != want {
+			t.Errorf("parseDecimal(%q) = %q,%v, want %q,true", raw, got, ok, want)
+		}
+	}
+}

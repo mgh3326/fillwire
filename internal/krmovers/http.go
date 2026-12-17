@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -74,6 +75,13 @@ func (c *NaverHTTPClient) FetchDomesticStockDefault(ctx context.Context, request
 	decoder.UseNumber()
 	var payload any
 	if err := decoder.Decode(&payload); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, ErrTimeout
+		}
+		var netError net.Error
+		if errors.As(err, &netError) && netError.Timeout() {
+			return nil, ErrTimeout
+		}
 		return nil, ErrBadPayload
 	}
 	return payload, nil
@@ -120,6 +128,32 @@ const (
 // ranking reads used by the documented NXT fallback.
 type KISRankingClient struct {
 	Client *kis.Client
+	// Reissue asks the token source for a replacement after KIS rejects the
+	// presented token with EGW00123/EGW00121. Nil leaves that error surfaced.
+	Reissue func(context.Context) error
+	// Sleep pauses for an EGW00201 backoff; nil uses a context-aware timer.
+	Sleep func(context.Context, time.Duration) error
+}
+
+// kisThrottleBackoff mirrors auto_trader _MARKET_DATA_THROTTLE_BACKOFF_RANGES:
+// two EGW00201 retries with uniform jitter.
+var kisThrottleBackoff = [][2]time.Duration{
+	{200 * time.Millisecond, 400 * time.Millisecond},
+	{400 * time.Millisecond, 800 * time.Millisecond},
+}
+
+func (c *KISRankingClient) sleep(ctx context.Context, delay time.Duration) error {
+	if c.Sleep != nil {
+		return c.Sleep(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func NewKISRankingClient(client *kis.Client) *KISRankingClient {
@@ -129,11 +163,16 @@ func NewKISRankingClient(client *kis.Client) *KISRankingClient {
 func kisError(err error) error {
 	var apiError *kis.APIError
 	if errors.As(err, &apiError) {
+		switch apiError.Code {
+		case kis.APICodeTokenExpired, kis.APICodeRateLimited, kis.APICodeUpstreamRejected:
+			// AT raises RuntimeError after its bounded retries refuse a
+			// provider business envelope; the closed vocabulary records
+			// that as unexpected.
+			return staticError("krmovers: " + ReasonUnexpected)
+		}
 		if apiError.Status >= 400 {
 			return &HTTPError{StatusCode: apiError.Status}
 		}
-		// A provider envelope rejection (rt_cd != 0) is AT's RuntimeError path,
-		// which the closed vocabulary records as unexpected.
 		return staticError("krmovers: " + ReasonUnexpected)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -169,7 +208,39 @@ func (c *KISRankingClient) read(ctx context.Context, path, tr string, query map[
 		return nil, errorOutcomeError(ReasonSourceUnavailable)
 	}
 	var raw json.RawMessage
-	if err := c.Client.Read(ctx, path, tr, query, &raw); err != nil {
+	tokenRetried := false
+	throttled := 0
+	for {
+		err := c.Client.Read(ctx, path, tr, query, &raw)
+		if err == nil {
+			break
+		}
+		var apiError *kis.APIError
+		if errors.As(err, &apiError) {
+			switch apiError.Code {
+			case kis.APICodeTokenExpired:
+				if !tokenRetried {
+					tokenRetried = true
+					if c.Reissue == nil {
+						return nil, kisError(err)
+					}
+					if reissueErr := c.Reissue(ctx); reissueErr != nil {
+						return nil, reissueErr
+					}
+					continue
+				}
+			case kis.APICodeRateLimited:
+				if throttled < len(kisThrottleBackoff) {
+					window := kisThrottleBackoff[throttled]
+					throttled++
+					delay := window[0] + time.Duration(rand.Int64N(int64(window[1]-window[0])+1))
+					if sleepErr := c.sleep(ctx, delay); sleepErr != nil {
+						return nil, sleepErr
+					}
+					continue
+				}
+			}
+		}
 		return nil, kisError(err)
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))

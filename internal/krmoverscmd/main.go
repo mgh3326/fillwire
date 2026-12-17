@@ -131,7 +131,15 @@ func runCollectCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 	return runCollectWithDeps(ctx, args, stdout, stderr, collectDeps{})
 }
 
-type collectDeps struct{ naver krmovers.NaverFetcher }
+type shadowRunWriter interface {
+	AppendRun(krmovers.RunReport) error
+	Close() error
+}
+
+type collectDeps struct {
+	naver     krmovers.NaverFetcher
+	newShadow func(root string, retention time.Duration, maxBytes int64) (shadowRunWriter, error)
+}
 
 func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Writer, deps collectDeps) int {
 	o, err := collectFlags(args, stderr)
@@ -155,6 +163,8 @@ func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			return ExitConfiguration
 		}
 	}
+	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
 	var pool *pgxpool.Pool
 	if o.mode == string(krmovers.ModeWrite) {
 		dsn := os.Getenv(o.dsnEnv)
@@ -162,7 +172,7 @@ func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			fmt.Fprintf(stderr, "the %s environment variable is unset\n", o.dsnEnv)
 			return ExitConfiguration
 		}
-		pool, err = krmovers.OpenPG(ctx, dsn, o.role)
+		pool, err = krmovers.OpenPG(runCtx, dsn, o.role)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			if errors.Is(err, krmovers.ErrWrongRole) || errors.Is(err, krmovers.ErrDSN) {
@@ -172,22 +182,30 @@ func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		}
 		defer pool.Close()
 	}
-	var shadow *krmovers.ShadowWriter
+	var shadow shadowRunWriter
 	if o.mode == string(krmovers.ModeShadow) {
-		shadow, err = krmovers.NewShadowWriter(o.shadowDir, o.shadowRetention, o.shadowMaxBytes)
+		factory := deps.newShadow
+		if factory == nil {
+			factory = func(root string, retention time.Duration, maxBytes int64) (shadowRunWriter, error) {
+				return krmovers.NewShadowWriter(root, retention, maxBytes)
+			}
+		}
+		shadow, err = factory(o.shadowDir, o.shadowRetention, o.shadowMaxBytes)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return ExitConfiguration
 		}
-		defer shadow.Close()
+		defer func() {
+			if shadow != nil {
+				_ = shadow.Close()
+			}
+		}()
 	}
 	kisFetcher, err := configuredKIS(o)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return ExitConfiguration
 	}
-	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
-	defer cancel()
 	naver := deps.naver
 	if naver == nil {
 		naver = &krmovers.NaverHTTPClient{}
@@ -197,7 +215,19 @@ func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		IsSessionDay: calendar.KRTradingDay,
 	}, now)
 	code := applyMode(runCtx, o.mode, &report, shadow, pool, stderr)
-	if err := writePublicReport(stdout, report); err != nil {
+	shadowCloseFailed := false
+	if shadow != nil {
+		closeErr := shadow.Close()
+		shadow = nil
+		if closeErr != nil {
+			fmt.Fprintln(stderr, "kr-movers: shadow close failed")
+			shadowCloseFailed = true
+			if code == 0 {
+				code = 1
+			}
+		}
+	}
+	if err := writePublicReport(stdout, report, shadowCloseFailed); err != nil {
 		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
 		return 1
 	}
@@ -231,10 +261,14 @@ func configuredKIS(o options) (*krmovers.KISRankingClient, error) {
 	}
 	credential := os.Getenv(o.gatewaydTokenEnv)
 	appKey, appSecret := os.Getenv(o.appKeyEnv), os.Getenv(o.appSecretEnv)
-	if credential == "" || appKey == "" || appSecret == "" {
-		// Keep collection runnable without the fallback configured, exactly like
-		// AT's optional kis_fetcher: a needed fallback is source_unavailable.
-		return nil, nil
+	for _, missing := range []struct{ name, value string }{
+		{o.gatewaydTokenEnv, credential},
+		{o.appKeyEnv, appKey},
+		{o.appSecretEnv, appSecret},
+	} {
+		if missing.value == "" {
+			return nil, fmt.Errorf("the %s environment variable is unset", missing.name)
+		}
 	}
 	fetcher, err := tokenfetch.NewClient(o.gatewaydURL, credential)
 	if err != nil {
@@ -258,10 +292,15 @@ func configuredKIS(o options) (*krmovers.KISRankingClient, error) {
 	if err != nil {
 		return nil, errors.New("KIS read client configuration is invalid")
 	}
-	return krmovers.NewKISRankingClient(client), nil
+	ranking := krmovers.NewKISRankingClient(client)
+	ranking.Reissue = func(ctx context.Context) error {
+		_, err := holder.Reissue(ctx, "")
+		return err
+	}
+	return ranking, nil
 }
 
-func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, shadow *krmovers.ShadowWriter, pool *pgxpool.Pool, stderr io.Writer) int {
+func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, shadow shadowRunWriter, pool *pgxpool.Pool, stderr io.Writer) int {
 	mode := krmovers.Mode(rawMode)
 	if report.Status == "outside_session" {
 		report.Status = "outside_session"
@@ -327,11 +366,11 @@ type publicReport struct {
 	Failed      bool            `json:"failed"`
 }
 
-func writePublicReport(out io.Writer, report krmovers.RunReport) error {
+func writePublicReport(out io.Writer, report krmovers.RunReport, extraFailed bool) error {
 	public := publicReport{
 		Status: report.Status, SnapshotAt: report.SnapshotAt, TradingDate: report.TradingDate,
 		RunID: report.RunID.String(), Surfaces: make([]publicSurface, 0, len(report.Surfaces)),
-		Failed: report.Failed(),
+		Failed: report.Failed() || extraFailed,
 	}
 	for _, surface := range report.Surfaces {
 		public.Surfaces = append(public.Surfaces, publicSurface{
@@ -376,18 +415,23 @@ func runCompareCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return 1
 	}
 	defer pool.Close()
-	atRows, err := krmovers.LoadAutoTraderRows(ctx, pool, krmovers.SnapshotTimesFromShadow(records))
+	times := krmovers.SnapshotTimesFromShadow(records)
+	atRows, err := krmovers.LoadAutoTraderRows(ctx, pool, times)
 	if err != nil {
 		fmt.Fprintln(stderr, "kr-movers: database compare read failed")
 		return 1
 	}
-	report := krmovers.CompareRows(krmovers.RowsFromShadow(records), atRows, 20)
+	report := krmovers.CompareShadow(records, atRows, 20)
+	report.SnapshotTimes = len(times)
 	report.ShadowFile = shadowPath
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		return 1
 	}
-	fmt.Fprintln(stdout, string(encoded))
+	if _, err := fmt.Fprintln(stdout, string(encoded)); err != nil {
+		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
+		return 1
+	}
 	if !report.OK {
 		return 1
 	}

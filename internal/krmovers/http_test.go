@@ -144,3 +144,85 @@ func TestKISErrorsMapToTheClosedReasonVocabulary(t *testing.T) {
 		}
 	}
 }
+
+func TestNaverBodyDecodeTimeoutPreservesTimeoutReason(t *testing.T) {
+	body := io.NopCloser(errorReader{err: context.DeadlineExceeded})
+	client := &NaverHTTPClient{Interval: -1, HTTP: &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: body, Header: make(http.Header)}, nil
+	})}}
+	_, err := client.FetchDomesticStockDefault(context.Background(), NaverRequest{TradeType: "KRX", MarketType: "ALL", OrderType: "up", PageSize: 50})
+	if !errors.Is(err, ErrTimeout) || ClassifyError(err) != ReasonTimeout {
+		t.Fatalf("err = %v, reason = %q", err, ClassifyError(err))
+	}
+}
+
+type errorReader struct{ err error }
+
+func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestKISRankingRetriesTokenExpiryAndThrottle(t *testing.T) {
+	t.Run("token expiry 200", func(t *testing.T) {
+		attempts, reissues := 0, 0
+		client := kisTestClient(t, roundTrip(func(*http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return response(200, `{"rt_cd":"1","msg_cd":"EGW00123","output":[]}`), nil
+			}
+			return response(200, `{"rt_cd":"0","output":[{"stck_shrn_iscd":"005930","prdy_ctrt":"1.0"}]}`), nil
+		}))
+		client.Reissue = func(context.Context) error { reissues++; return nil }
+		client.Sleep = func(context.Context, time.Duration) error { return nil }
+		payload, err := client.FluctuationRank(context.Background(), "NX", "up", 50)
+		if err != nil || attempts != 2 || reissues != 1 {
+			t.Fatalf("attempts=%d reissues=%d err=%v", attempts, reissues, err)
+		}
+		if parsed := ClassifyKISPayload(payload); parsed.Status != StatusOK || len(parsed.Rows) != 1 {
+			t.Fatalf("parsed = %+v", parsed)
+		}
+	})
+	t.Run("token expiry on HTTP 500", func(t *testing.T) {
+		attempts, reissues := 0, 0
+		client := kisTestClient(t, roundTrip(func(*http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return response(500, `{"rt_cd":"1","msg_cd":"EGW00121","output":[]}`), nil
+			}
+			return response(200, `{"rt_cd":"0","output":[{"stck_shrn_iscd":"005930","prdy_ctrt":"1.0"}]}`), nil
+		}))
+		client.Reissue = func(context.Context) error { reissues++; return nil }
+		client.Sleep = func(context.Context, time.Duration) error { return nil }
+		if _, err := client.VolumeRank(context.Background(), "NX", 50); err != nil || attempts != 2 || reissues != 1 {
+			t.Fatalf("attempts=%d reissues=%d err=%v", attempts, reissues, err)
+		}
+	})
+	t.Run("throttle twice then success", func(t *testing.T) {
+		attempts := 0
+		var waits []time.Duration
+		client := kisTestClient(t, roundTrip(func(*http.Request) (*http.Response, error) {
+			attempts++
+			if attempts <= 2 {
+				return response(200, `{"rt_cd":"1","msg_cd":"EGW00201","output":[]}`), nil
+			}
+			return response(200, `{"rt_cd":"0","output":[{"stck_shrn_iscd":"005930","prdy_ctrt":"1.0"}]}`), nil
+		}))
+		client.Sleep = func(_ context.Context, delay time.Duration) error { waits = append(waits, delay); return nil }
+		if _, err := client.FluctuationRank(context.Background(), "NX", "up", 50); err != nil || attempts != 3 || len(waits) != 2 {
+			t.Fatalf("attempts=%d waits=%v err=%v", attempts, waits, err)
+		}
+		if waits[0] < 200*time.Millisecond || waits[0] > 400*time.Millisecond || waits[1] < 400*time.Millisecond || waits[1] > 800*time.Millisecond {
+			t.Fatalf("waits = %v", waits)
+		}
+	})
+	t.Run("throttle exhaustion stays bounded", func(t *testing.T) {
+		attempts := 0
+		client := kisTestClient(t, roundTrip(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return response(200, `{"rt_cd":"1","msg_cd":"EGW00201","output":[]}`), nil
+		}))
+		client.Sleep = func(context.Context, time.Duration) error { return nil }
+		_, err := client.FluctuationRank(context.Background(), "NX", "up", 50)
+		if err == nil || ClassifyError(err) != ReasonUnexpected || attempts != 3 {
+			t.Fatalf("attempts=%d err=%v reason=%q", attempts, err, ClassifyError(err))
+		}
+	})
+}

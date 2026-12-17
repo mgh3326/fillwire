@@ -163,3 +163,79 @@ func TestWriteReportFailureIsolationAndAlreadyRecorded(t *testing.T) {
 		t.Fatalf("report leaked database error text: %s", encoded)
 	}
 }
+
+type closingShadow struct {
+	appended bool
+	closeErr error
+}
+
+func (s *closingShadow) AppendRun(krmovers.RunReport) error { s.appended = true; return nil }
+func (s *closingShadow) Close() error                       { return s.closeErr }
+
+func TestCollectShadowCloseFailureReturnsNonzero(t *testing.T) {
+	dir := t.TempDir()
+	calendar := filepath.Join(dir, "calendar.json")
+	if err := os.WriteFile(calendar, []byte(`{"kr_closed":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fetcher := commandFakeNaver{payloads: map[string]any{
+		"up":       []any{map[string]any{"itemcode": "005930", "nowPrice": "78500"}},
+		"down":     []any{},
+		"priceTop": []any{},
+	}}
+	closer := &closingShadow{closeErr: errors.New("close failed")}
+	var stdout, stderr bytes.Buffer
+	code := runCollectWithDeps(context.Background(), []string{
+		"-mode", "shadow", "-calendar", calendar, "-shadow-dir", filepath.Join(dir, "shadow"),
+		"-now", "2026-11-24T01:00:00Z",
+	}, &stdout, &stderr, collectDeps{
+		naver: fetcher,
+		newShadow: func(string, time.Duration, int64) (shadowRunWriter, error) {
+			return closer, nil
+		},
+	})
+	if code == 0 || !closer.appended || !strings.Contains(stderr.String(), "shadow close failed") {
+		t.Fatalf("code=%d appended=%v stderr=%q", code, closer.appended, stderr.String())
+	}
+	var report publicReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || !report.Failed {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+}
+
+func TestConfiguredKISRejectsSuppliedButMissingCredentials(t *testing.T) {
+	cases := []struct {
+		name string
+		env  func(*testing.T)
+		want string
+	}{
+		{"gatewayd credential", func(t *testing.T) {
+			t.Setenv("KRMOVERS_TEST_TOKEN", "")
+			t.Setenv("KRMOVERS_TEST_APP_KEY", "fixture-key")
+			t.Setenv("KRMOVERS_TEST_APP_SECRET", "fixture-secret")
+		}, "KRMOVERS_TEST_TOKEN"},
+		{"app key", func(t *testing.T) {
+			t.Setenv("KRMOVERS_TEST_TOKEN", "fixture-token")
+			t.Setenv("KRMOVERS_TEST_APP_KEY", "")
+			t.Setenv("KRMOVERS_TEST_APP_SECRET", "fixture-secret")
+		}, "KRMOVERS_TEST_APP_KEY"},
+		{"app secret", func(t *testing.T) {
+			t.Setenv("KRMOVERS_TEST_TOKEN", "fixture-token")
+			t.Setenv("KRMOVERS_TEST_APP_KEY", "fixture-key")
+			t.Setenv("KRMOVERS_TEST_APP_SECRET", "")
+		}, "KRMOVERS_TEST_APP_SECRET"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.env(t)
+			_, err := configuredKIS(options{
+				gatewaydURL: "https://gatewayd.example", gatewaydTokenEnv: "KRMOVERS_TEST_TOKEN",
+				appKeyEnv: "KRMOVERS_TEST_APP_KEY", appSecretEnv: "KRMOVERS_TEST_APP_SECRET",
+				gatewaydProvider: "kis-live",
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %s unset", err, tc.want)
+			}
+		})
+	}
+}

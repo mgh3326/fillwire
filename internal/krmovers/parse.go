@@ -54,6 +54,7 @@ func findRows(payload any) []map[string]any {
 	if !ok {
 		return nil
 	}
+	searched := make(map[string]bool, len(listKeys))
 	for _, key := range listKeys {
 		value, exists := object[key]
 		if !exists {
@@ -62,13 +63,23 @@ func findRows(payload any) []map[string]any {
 		if rows, ok := looseRows(value); ok {
 			return rows
 		}
-		if nested := findRows(value); len(nested) > 0 {
-			return nested
+		if child, ok := value.(map[string]any); ok {
+			searched[key] = true
+			if nested := findRows(child); len(nested) > 0 {
+				return nested
+			}
 		}
 	}
-	for _, value := range object {
-		if nested := findRows(value); len(nested) > 0 {
-			return nested
+	for key, value := range object {
+		if searched[key] {
+			continue
+		}
+		// AT only descends into nested mappings in the fallback; an array
+		// under an arbitrary non-list key is not a ranking list.
+		if child, ok := value.(map[string]any); ok {
+			if nested := findRows(child); len(nested) > 0 {
+				return nested
+			}
 		}
 	}
 	return nil

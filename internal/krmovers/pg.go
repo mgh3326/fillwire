@@ -19,6 +19,8 @@ const (
 	SnapshotsTable = "public.invest_momentum_event_snapshots"
 	RunsTable      = "public.invest_momentum_event_runs"
 	DefaultRole    = "at_marketdata_writer"
+	// CleanupTimeout bounds a rollback on a fresh deadline after cancellation.
+	CleanupTimeout = 5 * time.Second
 )
 
 const insertRunSQL = `INSERT INTO public.invest_momentum_event_runs
@@ -137,7 +139,9 @@ func (s *Store) WriteSurface(ctx context.Context, runID uuid.UUID, snapshotAt ti
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback(context.WithoutCancel(ctx))
+			cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), CleanupTimeout)
+			_ = tx.Rollback(cleanup)
+			cancelCleanup()
 		}
 	}()
 	tag, err := tx.Exec(ctx, insertRunSQL, runID.String(), snapshotAt.UTC(), tradingDate, surface.Surface, surface.Status, nullableString(surface.Reason), surface.RowCount)

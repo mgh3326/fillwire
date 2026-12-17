@@ -335,6 +335,14 @@ func CompareRows(fillwire, autoTrader []Row, examples int) CompareReport {
 	return report
 }
 
+// CompareShadow compares the rows in shadow records against AT rows and counts
+// every snapshot time the command requested, including all-empty surfaces.
+func CompareShadow(records []ShadowRecord, autoTrader []Row, examples int) CompareReport {
+	report := CompareRows(RowsFromShadow(records), autoTrader, examples)
+	report.SnapshotTimes = len(SnapshotTimesFromShadow(records))
+	return report
+}
+
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
