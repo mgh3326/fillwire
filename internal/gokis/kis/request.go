@@ -173,7 +173,10 @@ func (c *Client) send(ctx context.Context, method, path, trID string, query map[
 			var rt string
 			if json.Unmarshal(raw, &shape) == nil && shape["rt_cd"] != nil &&
 				json.Unmarshal(shape["rt_cd"], &rt) == nil && rt != "0" {
-				return &APIError{Status: resp.StatusCode, Code: upstreamCode(shape), Message: "request rejected"}
+				code := upstreamCode(shape)
+				if code == APICodeTokenExpired || code == APICodeRateLimited {
+					return &APIError{Status: resp.StatusCode, Code: code, Message: "request rejected"}
+				}
 			}
 		}
 		return &APIError{Status: resp.StatusCode, Code: APICodeHTTPRejected, Message: "request rejected"}

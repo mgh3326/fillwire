@@ -226,3 +226,18 @@ func TestKISRankingRetriesTokenExpiryAndThrottle(t *testing.T) {
 		}
 	})
 }
+
+func TestKISHTTP500NonRetryableEnvelopeKeepsHTTPStatus(t *testing.T) {
+	for _, body := range []string{
+		`{"rt_cd":"1","msg_cd":"OTHER","output":[]}`,
+		`{"rt_cd":"1","output":[]}`,
+	} {
+		client := kisTestClient(t, roundTrip(func(*http.Request) (*http.Response, error) {
+			return response(500, body), nil
+		}))
+		_, err := client.FluctuationRank(context.Background(), "NX", "up", 50)
+		if err == nil || ClassifyError(err) != ReasonHTTP5xx {
+			t.Errorf("body=%s err=%v reason=%q", body, err, ClassifyError(err))
+		}
+	}
+}

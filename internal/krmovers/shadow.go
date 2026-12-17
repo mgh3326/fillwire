@@ -3,6 +3,7 @@ package krmovers
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +63,7 @@ type ShadowWriter struct {
 	retention time.Duration
 	maxBytes  int64
 	now       func() time.Time
+	activeDay string
 	closed    bool
 }
 
@@ -100,12 +102,21 @@ func (w *ShadowWriter) Append(record ShadowRecord) error {
 	}
 	now := w.now().UTC()
 	targetDay := record.SnapshotAt.UTC().Format("2006-01-02")
-	if err := w.pruneExpiredLocked(now, targetDay); err != nil {
+	effectiveDay := targetDay
+	if w.activeDay != "" && effectiveDay < w.activeDay {
+		// recording.DailyWriter keeps writing to the newer open partition on a
+		// clock rollback; mirror that so admission protects the real file.
+		effectiveDay = w.activeDay
+	}
+	if err := w.pruneExpiredLocked(now, effectiveDay); err != nil {
 		return err
 	}
-	if err := w.fitCapLocked(now, targetDay, int64(len(encoded))+1); err != nil {
+	if err := w.fitCapLocked(effectiveDay, int64(len(encoded))+1); err != nil {
 		return err
 	}
+	// Protect the partition recording is about to keep open even if the write
+	// later fails after opening it.
+	w.activeDay = effectiveDay
 	return w.sink.Append(ShadowStream, shadowName, record.SnapshotAt, record)
 }
 
@@ -172,13 +183,16 @@ func (w *ShadowWriter) dayDirsLocked() ([]dayDir, error) {
 	return days, nil
 }
 
-func (w *ShadowWriter) pruneExpiredLocked(now time.Time, targetDay string) error {
+func (w *ShadowWriter) pruneExpiredLocked(now time.Time, effectiveDay string) error {
 	days, err := w.dayDirsLocked()
 	if err != nil {
 		return err
 	}
 	cutoff := now.Add(-w.retention)
-	protected := map[string]bool{targetDay: true, now.Format("2006-01-02"): true}
+	protected := map[string]bool{effectiveDay: true}
+	if w.activeDay != "" {
+		protected[w.activeDay] = true
+	}
 	for _, dir := range days {
 		if protected[dir.name] {
 			continue
@@ -194,120 +208,98 @@ func (w *ShadowWriter) pruneExpiredLocked(now time.Time, targetDay string) error
 	return nil
 }
 
-func (w *ShadowWriter) dirSizeLocked(path string) (int64, error) {
-	var total int64
-	err := filepath.WalkDir(path, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		total += info.Size()
-		return nil
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	return total, err
-}
-
-func (w *ShadowWriter) gzipSizeLocked(path string) (int64, error) {
+func (w *ShadowWriter) gzipSizeAndHashLocked(path string) (int64, [32]byte, error) {
+	var sum [32]byte
 	file, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return 0, sum, err
 	}
 	defer file.Close()
 	reader, err := gzip.NewReader(file)
 	if err != nil {
-		return 0, err
+		return 0, sum, err
 	}
-	n, copyErr := io.Copy(io.Discard, reader)
+	hash := sha256.New()
+	n, copyErr := io.Copy(hash, reader)
 	closeErr := reader.Close()
-	return n, errors.Join(copyErr, closeErr)
+	copy(sum[:], hash.Sum(nil))
+	return n, sum, errors.Join(copyErr, closeErr)
 }
 
-// restoreDeltaLocked returns how many extra bytes recording will expose on disk
-// when it restores a compressed target-day partition before appending.
+// mergedRestoreSizeLocked mirrors recording.restoreCompressed: the restored
+// plaintext is the gzip content, with identical leading plaintext bytes
+// deduplicated when both files exist after an interrupted restore.
+func (w *ShadowWriter) mergedRestoreSizeLocked(compressed, plain string) (int64, error) {
+	existingSize, existingHash, err := w.gzipSizeAndHashLocked(compressed)
+	if err != nil {
+		return 0, err
+	}
+	file, err := os.Open(plain)
+	if errors.Is(err, os.ErrNotExist) {
+		return existingSize, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	rawSize := info.Size()
+	if rawSize >= existingSize {
+		prefixHash := sha256.New()
+		if _, err := io.CopyN(prefixHash, file, existingSize); err != nil {
+			return 0, err
+		}
+		var prefix [32]byte
+		copy(prefix[:], prefixHash.Sum(nil))
+		if prefix == existingHash {
+			return rawSize, nil
+		}
+	}
+	return existingSize + rawSize, nil
+}
+
+// restoreDeltaLocked returns how many bytes recording will add or remove on
+// disk when it restores a compressed target-day partition before appending.
 func (w *ShadowWriter) restoreDeltaLocked(day string) (int64, error) {
 	dir := filepath.Join(w.streamRoot(), day)
 	compressed := filepath.Join(dir, shadowName+".jsonl.gz")
-	info, err := os.Stat(compressed)
+	compInfo, err := os.Stat(compressed)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	uncompressed, err := w.gzipSizeLocked(compressed)
+	plain := filepath.Join(dir, shadowName+".jsonl")
+	finalPlain, err := w.mergedRestoreSizeLocked(compressed, plain)
 	if err != nil {
 		return 0, err
 	}
-	delta := uncompressed - info.Size()
-	if plain, err := os.Stat(filepath.Join(dir, shadowName+".jsonl")); err == nil {
-		delta += plain.Size()
+	var plainSize int64
+	if plainInfo, err := os.Stat(plain); err == nil {
+		plainSize = plainInfo.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return 0, err
 	}
-	if delta < 0 {
-		return 0, nil
-	}
-	return delta, nil
+	return finalPlain - compInfo.Size() - plainSize, nil
 }
 
-func (w *ShadowWriter) fitCapLocked(now time.Time, targetDay string, addBytes int64) error {
+func (w *ShadowWriter) fitCapLocked(effectiveDay string, addBytes int64) error {
 	size, err := w.sizeLocked()
 	if err != nil {
 		return err
 	}
-	delta, err := w.restoreDeltaLocked(targetDay)
+	delta, err := w.restoreDeltaLocked(effectiveDay)
 	if err != nil {
 		return err
 	}
-	total := size + delta + addBytes
-	if total <= w.maxBytes {
-		return nil
-	}
-	days, err := w.dayDirsLocked()
-	if err != nil {
-		return err
-	}
-	protected := map[string]bool{targetDay: true, now.Format("2006-01-02"): true}
-	type candidate struct {
-		name string
-		size int64
-	}
-	candidates := make([]candidate, 0, len(days))
-	remaining := total
-	for _, dir := range days {
-		if protected[dir.name] {
-			continue
-		}
-		size, err := w.dirSizeLocked(filepath.Join(w.streamRoot(), dir.name))
-		if err != nil {
-			return err
-		}
-		candidates = append(candidates, candidate{name: dir.name, size: size})
-	}
-	remove := 0
-	for remove < len(candidates) && remaining > w.maxBytes {
-		remaining -= candidates[remove].size
-		remove++
-	}
-	if remaining > w.maxBytes {
+	if size+delta+addBytes > w.maxBytes {
+		// Refuse before deleting any retained partition: an append that fails
+		// after eviction would lose prior evidence without adding the new row.
 		return ErrShadowFull
-	}
-	for _, victim := range candidates[:remove] {
-		if err := os.RemoveAll(filepath.Join(w.streamRoot(), victim.name)); err != nil {
-			return fmt.Errorf("krmovers: shadow cap prune failed: %w", err)
-		}
 	}
 	return nil
 }
