@@ -39,8 +39,11 @@ func TestCollectOutsideSessionWritesNothingAndPrintsATShape(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("stdout %q: %v", stdout.String(), err)
 	}
-	if report.Status != "outside_session" || len(report.Surfaces) != 0 || report.RunID == "" {
+	if report.Status != "outside_session" || len(report.Surfaces) != 0 || report.RunID == "" || report.Failed {
 		t.Fatalf("report=%+v", report)
+	}
+	if !strings.Contains(stdout.String(), `"surfaces":[]`) || !strings.Contains(stdout.String(), `"failed":false`) {
+		t.Fatalf("public report shape is not AT's: %s", stdout.String())
 	}
 	if strings.Contains(stdout.String(), `"rows"`) {
 		t.Fatalf("public report leaks provider rows: %s", stdout.String())

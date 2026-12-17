@@ -129,19 +129,39 @@ func NewKISRankingClient(client *kis.Client) *KISRankingClient {
 func kisError(err error) error {
 	var apiError *kis.APIError
 	if errors.As(err, &apiError) {
-		if apiError.Status == 401 || apiError.Status == 403 || apiError.Status == 429 || apiError.Status >= 400 {
+		if apiError.Status >= 400 {
 			return &HTTPError{StatusCode: apiError.Status}
 		}
-		return ErrBadPayload
+		// A provider envelope rejection (rt_cd != 0) is AT's RuntimeError path,
+		// which the closed vocabulary records as unexpected.
+		return staticError("krmovers: " + ReasonUnexpected)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ErrTimeout
 	}
-	var netError net.Error
-	if errors.As(err, &netError) && netError.Timeout() {
-		return ErrTimeout
+	var transportError *kis.TransportError
+	if errors.As(err, &transportError) {
+		if transportError.Category == "timeout" {
+			return ErrTimeout
+		}
+		return ErrTransport
 	}
-	return ErrTransport
+	if errors.Is(err, kis.ErrDecodeResponse) {
+		// AT's KIS client raises RuntimeError for a non-JSON body, which maps
+		// to unexpected rather than Naver's bad_response.
+		return staticError("krmovers: " + ReasonUnexpected)
+	}
+	if errors.Is(err, kis.ErrTransportFailure) {
+		return ErrTransport
+	}
+	var netError net.Error
+	if errors.As(err, &netError) {
+		if netError.Timeout() {
+			return ErrTimeout
+		}
+		return ErrTransport
+	}
+	return staticError("krmovers: " + ReasonUnexpected)
 }
 
 func (c *KISRankingClient) read(ctx context.Context, path, tr string, query map[string]string) (any, error) {
@@ -239,7 +259,11 @@ func sortFluctuationRows(rows []map[string]any, direction string) ([]map[string]
 			if err != nil {
 				return nil, err
 			}
-			if strings.HasPrefix(strings.TrimSpace(text), "-") {
+			value, ok := new(big.Rat).SetString(text)
+			if !ok {
+				return nil, ErrBadPayload
+			}
+			if value.Sign() < 0 {
 				negative = append(negative, row)
 			}
 		}

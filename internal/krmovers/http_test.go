@@ -100,7 +100,7 @@ func TestKISDownFiltersNonNegativeAndVolumeUsesDocumentedTransaction(t *testing.
 		paths = append(paths, request.URL.EscapedPath())
 		var output any
 		if strings.Contains(request.URL.EscapedPath(), "fluctuation") {
-			output = []map[string]string{{"stck_shrn_iscd": "000001", "prdy_ctrt": "1.0"}, {"stck_shrn_iscd": "000002", "prdy_ctrt": "-2.0"}, {"stck_shrn_iscd": "000003", "prdy_ctrt": "-3.0"}}
+			output = []map[string]string{{"stck_shrn_iscd": "000001", "prdy_ctrt": "1.0"}, {"stck_shrn_iscd": "000002", "prdy_ctrt": "-2.0"}, {"stck_shrn_iscd": "000003", "prdy_ctrt": "-3.0"}, {"stck_shrn_iscd": "000004", "prdy_ctrt": "-0.0"}}
 		} else {
 			output = []map[string]string{{"stck_shrn_iscd": "005930"}}
 		}
@@ -120,5 +120,27 @@ func TestKISDownFiltersNonNegativeAndVolumeUsesDocumentedTransaction(t *testing.
 	}
 	if paths[0] != kisFluctuationPath || paths[1] != kisVolumePath {
 		t.Fatalf("paths = %v", paths)
+	}
+}
+
+func TestKISErrorsMapToTheClosedReasonVocabulary(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&kis.APIError{Status: 429}, ReasonRateLimited},
+		{&kis.APIError{Status: 503}, ReasonHTTP5xx},
+		{&kis.APIError{Status: 401}, ReasonAuth},
+		{&kis.APIError{Status: 200, Code: "UPSTREAM_REJECTED"}, ReasonUnexpected},
+		{&kis.TransportError{Category: "timeout"}, ReasonTimeout},
+		{&kis.TransportError{Category: "connection"}, ReasonTransport},
+		{&kis.DecodeError{}, ReasonUnexpected},
+		{errors.New("token unavailable"), ReasonUnexpected},
+	}
+	for _, tc := range cases {
+		got := ClassifyError(kisError(tc.err))
+		if got != tc.want {
+			t.Errorf("kisError(%#v) reason = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

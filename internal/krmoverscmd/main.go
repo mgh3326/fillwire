@@ -324,10 +324,15 @@ type publicReport struct {
 	TradingDate string          `json:"trading_date"`
 	RunID       string          `json:"run_id"`
 	Surfaces    []publicSurface `json:"surfaces"`
+	Failed      bool            `json:"failed"`
 }
 
 func writePublicReport(out io.Writer, report krmovers.RunReport) error {
-	public := publicReport{Status: report.Status, SnapshotAt: report.SnapshotAt, TradingDate: report.TradingDate, RunID: report.RunID.String()}
+	public := publicReport{
+		Status: report.Status, SnapshotAt: report.SnapshotAt, TradingDate: report.TradingDate,
+		RunID: report.RunID.String(), Surfaces: make([]publicSurface, 0, len(report.Surfaces)),
+		Failed: report.Failed(),
+	}
 	for _, surface := range report.Surfaces {
 		public.Surfaces = append(public.Surfaces, publicSurface{
 			Surface: surface.Surface, Status: surface.Status, Reason: surface.Reason, RowCount: surface.RowCount,

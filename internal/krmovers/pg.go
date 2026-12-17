@@ -140,7 +140,7 @@ func (s *Store) WriteSurface(ctx context.Context, runID uuid.UUID, snapshotAt ti
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 		}
 	}()
-	tag, err := tx.Exec(ctx, insertRunSQL, runID.String(), snapshotAt.UTC(), tradingDate, surface.Surface, surface.Status, surface.Reason, surface.RowCount)
+	tag, err := tx.Exec(ctx, insertRunSQL, runID.String(), snapshotAt.UTC(), tradingDate, surface.Surface, surface.Status, nullableString(surface.Reason), surface.RowCount)
 	if err != nil {
 		return 0, false, err
 	}
