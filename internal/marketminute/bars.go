@@ -1,7 +1,9 @@
 package marketminute
 
 import (
+	"crypto/sha256"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -45,6 +47,33 @@ type Bar struct {
 	// part of the shadow row; the research writer stores it as the first
 	// receipt (retrieved_at). Zero when the bar did not come from a poll.
 	ReceivedAt time.Time `json:"-"`
+}
+
+// BarFingerprint records the fields of an emitted bar for the same minute.
+type BarFingerprint struct {
+	fields   [sha256.Size]byte
+	value    string
+	hasValue bool
+}
+
+// Fingerprint records the bar's actual fields, including an unproven value.
+func (bar Bar) Fingerprint() BarFingerprint {
+	fields := []string{bar.Open, bar.High, bar.Low, bar.Close, bar.Volume, bar.Source, bar.SessionSegment}
+	fingerprint := BarFingerprint{
+		fields: sha256.Sum256([]byte(strings.Join(fields, "\x1f"))),
+	}
+	if bar.Value != nil {
+		fingerprint.value = *bar.Value
+		fingerprint.hasValue = true
+	}
+	return fingerprint
+}
+
+// IsRepeat ignores missing turnover on an otherwise unchanged reread. Once
+// an OHLCV correction has been emitted with no value, a later proven value
+// can fill it even when its amount equals an older emission's amount.
+func (f BarFingerprint) IsRepeat(previous BarFingerprint) bool {
+	return f.fields == previous.fields && (!f.hasValue || (previous.hasValue && f.value == previous.value))
 }
 
 // FrameResult is what one page produced.
@@ -102,6 +131,10 @@ func firstMinute(venue string) (int, bool) {
 //
 // US value is per bar and is stored as is.
 func BarsFromFrame(rows []FrameRow, market, symbol, venue string, observedBefore time.Time, calendar *Calendar) FrameResult {
+	return barsFromFrame(rows, market, symbol, venue, observedBefore, calendar, false)
+}
+
+func barsFromFrame(rows []FrameRow, market, symbol, venue string, observedBefore time.Time, calendar *Calendar, requireAdjacent bool) FrameResult {
 	result := FrameResult{}
 	if len(rows) == 0 {
 		return result
@@ -147,6 +180,9 @@ func BarsFromFrame(rows []FrameRow, market, symbol, venue string, observedBefore
 		row := parsedRows[start.UnixNano()]
 		var value *decimal
 		if market == "kr" {
+			if requireAdjacent && start.Sub(previous.start) != time.Minute {
+				havePrevious = false
+			}
 			value = krMinuteValue(row, previous, havePrevious, suspectNext, invalidStarts, venue, &suspectNext)
 			if row.accumulated != nil {
 				previous = row

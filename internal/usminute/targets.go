@@ -30,12 +30,24 @@ const (
 	maxTargetsBytes = 1 << 20
 )
 
-// targetsPayload is the part of GET /api/research-minutes/targets?market=us
-// (build_targets_payload) this writer reads: the selected symbols. The tier
-// report and errors are not read.
+// TargetSet is the part of GET /api/research-minutes/targets?market=us this
+// writer reads: the selected symbols and the
+// target cache's snapshot metadata.
+type TargetSet struct {
+	Backfill   []string
+	Symbols    []string
+	ComputedAt *time.Time
+	AgeSeconds *float64
+}
+
+// targetsPayload is build_targets_payload's wire shape. The tier report and
+// errors are not read.
 type targetsPayload struct {
 	Market          string   `json:"market"`
+	Backfill        []string `json:"backfill"`
 	TargetedSymbols []string `json:"targeted_symbols"`
+	ComputedAt      string   `json:"computed_at"`
+	AgeSeconds      *float64 `json:"age_seconds"`
 }
 
 // ValidateTargetsURL allows https, or http to a loopback host: the request
@@ -56,12 +68,12 @@ func ValidateTargetsURL(raw string) error {
 	return errors.New("usminute: targets URL needs https or a loopback host")
 }
 
-// FetchUSSymbols GETs <base>?market=us once and returns the selected symbols
-// in DB form (BRK.B), sorted and de-duplicated. Redirects are refused. An
-// empty list is an answer, not an error.
-func FetchUSSymbols(ctx context.Context, client *http.Client, base, header, token string) ([]string, error) {
+// FetchUSTargets GETs <base>?market=us once and returns the selected symbols
+// in DB form (BRK.B), sorted and de-duplicated, plus optional
+// cache metadata. Redirects are refused. An empty list is an answer, not an error.
+func FetchUSTargets(ctx context.Context, client *http.Client, base, header, token string) (TargetSet, error) {
 	if err := ValidateTargetsURL(base); err != nil {
-		return nil, err
+		return TargetSet{}, err
 	}
 	parsed, _ := url.Parse(strings.TrimSpace(base))
 	query := parsed.Query()
@@ -85,34 +97,54 @@ func FetchUSSymbols(ctx context.Context, client *http.Client, base, header, toke
 	defer cancel()
 	request, err := http.NewRequestWithContext(callCtx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, errors.New("usminute: targets URL is invalid")
+		return TargetSet{}, errors.New("usminute: targets URL is invalid")
 	}
 	if token != "" {
 		if strings.ContainsAny(token, "\r\n") {
-			return nil, errors.New("usminute: targets token is malformed")
+			return TargetSet{}, errors.New("usminute: targets token is malformed")
 		}
 		request.Header.Set(header, token)
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, errors.New("usminute: targets fetch failed")
+		return TargetSet{}, errors.New("usminute: targets fetch failed")
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("usminute: targets fetch status %d", response.StatusCode)
+		return TargetSet{}, fmt.Errorf("usminute: targets fetch status %d", response.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxTargetsBytes+1))
 	if err != nil || len(data) > maxTargetsBytes {
-		return nil, errors.New("usminute: targets response unreadable or too large")
+		return TargetSet{}, errors.New("usminute: targets response unreadable or too large")
 	}
 	var payload targetsPayload
 	if err := json.Unmarshal(data, &payload); err != nil || payload.TargetedSymbols == nil {
-		return nil, errors.New("usminute: targets response carries no targeted_symbols")
+		return TargetSet{}, errors.New("usminute: targets response carries no targeted_symbols")
 	}
 	if payload.Market != "" && payload.Market != "us" {
-		return nil, fmt.Errorf("usminute: targets response is for market %q", payload.Market)
+		return TargetSet{}, fmt.Errorf("usminute: targets response is for market %q", payload.Market)
 	}
-	return NormalizeSymbols(payload.TargetedSymbols), nil
+	set := TargetSet{Symbols: NormalizeSymbols(payload.TargetedSymbols), Backfill: NormalizeSymbols(payload.Backfill)}
+	if payload.ComputedAt != "" {
+		if computed, parseErr := time.Parse(time.RFC3339Nano, payload.ComputedAt); parseErr == nil {
+			computed = computed.UTC()
+			set.ComputedAt = &computed
+		}
+	}
+	if payload.AgeSeconds != nil {
+		age := *payload.AgeSeconds
+		set.AgeSeconds = &age
+	}
+	return set, nil
+}
+
+// FetchUSSymbols is the symbols-only compatibility wrapper of FetchUSTargets.
+func FetchUSSymbols(ctx context.Context, client *http.Client, base, header, token string) ([]string, error) {
+	set, err := FetchUSTargets(ctx, client, base, header, token)
+	if err != nil {
+		return nil, err
+	}
+	return set.Symbols, nil
 }
 
 // directTransport is base (or the default transport) with no proxy.

@@ -95,3 +95,50 @@ func (s *lockedSink) Write(ctx context.Context, bar Bar) error {
 	defer s.mu.Unlock()
 	return s.sink.Write(ctx, bar)
 }
+
+type backfillSink interface {
+	WriteBackfill(context.Context, []Bar, []Bar) error
+}
+
+// writeBackfillSink offers the full frame to sinks that acknowledge recovery
+// explicitly. Append-only outputs receive the same fingerprint-filtered rows
+// as the live path and are flushed before the walk can complete.
+func writeBackfillSink(ctx context.Context, sink Sink, bars, fresh []Bar) error {
+	if sink == nil {
+		return nil
+	}
+	if writer, ok := sink.(backfillSink); ok {
+		return writer.WriteBackfill(ctx, bars, fresh)
+	}
+	for _, bar := range fresh {
+		if err := sink.Write(ctx, bar); err != nil {
+			return err
+		}
+	}
+	if f, ok := sink.(flusher); ok {
+		return f.Flush()
+	}
+	return nil
+}
+
+// WriteBackfill waits for each member's acknowledgement of a recovery.
+func (s MultiSink) WriteBackfill(ctx context.Context, bars, fresh []Bar) error {
+	// Get the durable writer's acknowledgement before appending to the
+	// general outputs. A failed insert can be re-walked without replaying
+	// the recovered range to JSONL or Redis.
+	for _, sink := range s {
+		if writer, ok := sink.(backfillSink); ok {
+			if err := writer.WriteBackfill(ctx, bars, fresh); err != nil {
+				return err
+			}
+		}
+	}
+	for _, sink := range s {
+		if _, ok := sink.(backfillSink); !ok {
+			if err := writeBackfillSink(ctx, sink, bars, fresh); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

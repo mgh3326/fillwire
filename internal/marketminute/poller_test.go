@@ -222,6 +222,78 @@ func TestPollerSkipsRowsAlreadyWritten(t *testing.T) {
 	}
 }
 
+func TestPollerEmitsAChangedBarOnce(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}}}
+	sink := &recordSink{}
+	poller := newTestPoller(t, reader, sink, clock, []Target{{Market: "kr", Symbol: "005930", Venue: "KRX"}}, 1)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	changed := oneBar("005930")
+	*changed[0].Close = "101"
+	reader.results["005930"] = FetchResult{Rows: changed}
+	third, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Rows != 1 || len(sink.bars) != 2 || sink.bars[1].Close != "101" {
+		t.Fatalf("changed bar was not emitted once: report=%+v bars=%+v", third, sink.bars)
+	}
+	fourth, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fourth.Rows != 0 || fourth.Duplicates != 1 || len(sink.bars) != 2 {
+		t.Fatalf("the corrected bar repeated: report=%+v bars=%+v", fourth, sink.bars)
+	}
+}
+
+func TestPollerKeepsProvenValueAcrossPageEdges(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 24, 0, 10, 0, 0, time.UTC)}
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	reader := &scriptedReader{results: make(map[string]FetchResult)}
+	sink := &recordSink{}
+	poller := newTestPoller(t, reader, sink, clock, []Target{target}, 1)
+	open := oneBar(target.Symbol)[0]
+	edge := open
+	edge.DateTime = "2026-11-24 09:01"
+	edge.Value = new("120")
+	priceCorrection := edge
+	priceCorrection.Close = new("101")
+	valueCorrection := priceCorrection
+	valueCorrection.Value = new("125")
+	for i, step := range []struct {
+		rows []FrameRow
+		want int
+	}{
+		{[]FrameRow{edge}, 1},
+		{[]FrameRow{open, edge}, 2},
+		{[]FrameRow{edge}, 0},
+		{[]FrameRow{priceCorrection}, 1},
+		{[]FrameRow{open, priceCorrection}, 1},
+		{[]FrameRow{open, priceCorrection}, 0},
+		{[]FrameRow{open, valueCorrection}, 1},
+		{[]FrameRow{open, valueCorrection}, 0},
+	} {
+		reader.results[target.Symbol] = FetchResult{Rows: step.rows}
+		report, err := poller.Run(context.Background())
+		if err != nil || report.Rows != step.want {
+			t.Fatalf("poll %d: rows=%d, want %d, err=%v", i+1, report.Rows, step.want, err)
+		}
+	}
+	restored := sink.bars[len(sink.bars)-2]
+	if restored.Close != "101" || restored.Value == nil || *restored.Value != "20" {
+		t.Fatalf("restored bar = %+v, want close 101 and proven value 20", restored)
+	}
+	if last := sink.bars[len(sink.bars)-1]; last.Close != "101" || last.Value == nil || *last.Value != "25" {
+		t.Fatalf("latest correction = %+v, want close 101 and proven value 25", last)
+	}
+}
+
 func TestTokenFailureDoesNotOpenTheEndpointCircuit(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{
@@ -283,7 +355,7 @@ func mustEndpoint(t *testing.T) string {
 	return name
 }
 
-func TestSetTargetsKeepsWatermarksAndRefusesABadList(t *testing.T) {
+func TestSetTargetsKeepsEmissionStateAndRefusesABadList(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 24, 0, 5, 0, 0, time.UTC)}
 	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}, "000660": {Rows: oneBar("000660")}}}
 	sink := &recordSink{}
@@ -319,5 +391,82 @@ func TestBarsCarryTheirReceipt(t *testing.T) {
 	}
 	if len(sink.bars) != 1 || !sink.bars[0].ReceivedAt.Equal(clock.Now()) {
 		t.Fatalf("bars = %+v", sink.bars)
+	}
+}
+
+func TestPruneEmittedDropsOnlyOldMinutes(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	oldBar := Bar{TimeUTC: clock.Now().Add(-49 * time.Hour), Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+	newBar := oldBar
+	newBar.TimeUTC = clock.Now()
+	poller.markEmitted(target, []Bar{oldBar, newBar})
+	poller.pruneEmitted()
+	minutes := poller.emitted[targetKey(target)]
+	if len(minutes) != 1 {
+		t.Fatalf("emitted minutes after prune = %+v, want only the current minute", minutes)
+	}
+	if _, ok := minutes[newBar.TimeUTC]; !ok {
+		t.Fatalf("current minute was pruned: %+v", minutes)
+	}
+}
+
+func TestValueReturningToAnEarlierFingerprintIsEmittedOnce(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)}
+	poller := newTestPoller(t, &scriptedReader{}, &recordSink{}, clock, nil, 1)
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	minute := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	barA := Bar{TimeUTC: minute, Symbol: target.Symbol, Venue: target.Venue, Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+	barB := barA
+	barB.Close = "2"
+
+	emit := func(bar Bar) int {
+		fresh := poller.unemittedBars(target, []Bar{bar})
+		poller.markEmitted(target, fresh)
+		return len(fresh)
+	}
+	if emit(barA) != 1 || emit(barA) != 0 || emit(barB) != 1 || emit(barA) != 1 || emit(barA) != 0 {
+		t.Fatal("an A -> unchanged A -> B -> A correction sequence must emit A, suppress the repeat, emit B, emit the return to A once, then suppress it")
+	}
+}
+
+func TestTargetSnapshotIsReportedAndFallsBackToAHash(t *testing.T) {
+	fetched := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+	fallback := NewTargetSnapshot(nil, nil, []string{"005930"}, fetched)
+	if fallback.SymbolsSHA256 == "" || len(fallback.SymbolsSHA256) != 64 || fallback.FetchedAt == nil || !fallback.FetchedAt.Equal(fetched) {
+		t.Fatalf("fallback snapshot = %+v", fallback)
+	}
+
+	computed := time.Date(2026, 12, 15, 0, 59, 30, 0, time.UTC)
+	age := 30.5
+	snapshot := NewTargetSnapshot(&computed, &age, []string{"005930"}, fetched)
+	clock := &testClock{now: time.Date(2026, 12, 15, 0, 40, 30, 0, time.UTC)}
+	reader := &scriptedReader{results: map[string]FetchResult{"005930": {Rows: oneBar("005930")}}}
+	target := Target{Market: "kr", Symbol: "005930", Venue: "KRX"}
+	poller := newTestPoller(t, reader, &recordSink{}, clock, []Target{target}, 1)
+	if err := poller.SetTargetsWithSnapshot([]Target{target}, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TargetSnapshot == nil || report.TargetSnapshot.ComputedAt == nil || !report.TargetSnapshot.ComputedAt.Equal(computed) ||
+		report.TargetSnapshot.AgeSeconds == nil || *report.TargetSnapshot.AgeSeconds != age {
+		t.Fatalf("report target snapshot = %+v", report.TargetSnapshot)
+	}
+
+	fallbackPoller := newTestPoller(t, reader, &recordSink{}, clock, []Target{target}, 1)
+	if err := fallbackPoller.SetTargetsWithSnapshot([]Target{target}, fallback); err != nil {
+		t.Fatal(err)
+	}
+	fallbackReport, err := fallbackPoller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fallbackReport.TargetSnapshot == nil || fallbackReport.TargetSnapshot.SymbolsSHA256 != fallback.SymbolsSHA256 ||
+		fallbackReport.TargetSnapshot.FetchedAt == nil || !fallbackReport.TargetSnapshot.FetchedAt.Equal(fetched) {
+		t.Fatalf("report fallback target snapshot = %+v", fallbackReport.TargetSnapshot)
 	}
 }

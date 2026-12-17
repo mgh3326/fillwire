@@ -107,7 +107,7 @@ type shadowRow struct {
 }
 
 func TestKRWriterShadowFromTargetsURL(t *testing.T) {
-	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930","000660"],"nxt_eligible":["005930"],"targets_tiers":[]}`)
+	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930","000660"],"nxt_eligible":["005930"],"targets_tiers":[],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`)
 	out := filepath.Join(f.dir, "shadow.jsonl")
 	code, _, stderr := f.run(t, "-kr-writer", "shadow", "-kr-writer-out", out,
 		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN")
@@ -151,6 +151,9 @@ func TestKRWriterShadowFromTargetsURL(t *testing.T) {
 	}
 	if !strings.Contains(stderr, `\"nxt_source\":\"payload\"`) || !strings.Contains(stderr, `\"would_write\":6`) {
 		t.Fatalf("writer report missing: %q", stderr)
+	}
+	if !strings.Contains(stderr, `\"target_snapshot\":{\"computed_at\":\"2026-12-15T00:00:00Z\"`) || !strings.Contains(stderr, `\"age_seconds\":12.5`) {
+		t.Fatalf("the poll report does not carry the targets snapshot: %q", stderr)
 	}
 }
 
@@ -345,5 +348,53 @@ func TestKRWriterOnceFailsWhenReadsWereNotWritten(t *testing.T) {
 	f.mu.Unlock()
 	if code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets); code != 0 {
 		t.Fatalf("clean run: exit %d stderr %q", code, stderr)
+	}
+}
+
+func TestOnceBackfillExitAndLiveTail(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, kst.Zone)
+	for _, tc := range []struct {
+		name     string
+		symbols  string
+		wantExit int
+	}{
+		{"completed", `"005930"`, 0},
+		{"pending", `"005930","000660"`, 1},
+		{"write refused", `"005930"`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"market":"kr","targeted_symbols":[%s],"backfill":[%s]}`, tc.symbols, tc.symbols)
+			f := newKRFixture(t, payload, now.Add(-2*time.Minute), now.Add(-time.Hour))
+			if tc.name == "write refused" {
+				f.mu.Lock()
+				f.open = "0"
+				f.mu.Unlock()
+			}
+			output := filepath.Join(f.dir, "live.jsonl")
+			var stderr bytes.Buffer
+			opts, err := parseFlags([]string{
+				"-enabled", "-once", "-calendar", f.calendar,
+				"-host", f.kis.URL, "-token-redis", f.redis,
+				"-app-key-env", "FILLWIRE_TEST_APP_KEY", "-app-secret-env", "FILLWIRE_TEST_APP_SECRET",
+				"-kr-writer", "dry", "-kr-targets-url", f.at.URL, "-out", output,
+				"-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code := runPoll(opts, &stderr, func() time.Time { return now })
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d, want=%d: %s", code, tc.wantExit, &stderr)
+			}
+			if tc.name == "write refused" && !strings.Contains(stderr.String(), "backfill_write_failed") {
+				t.Fatalf("missing backfill write failure: %s", &stderr)
+			}
+			if tc.name == "pending" {
+				data, err := os.ReadFile(output)
+				if err != nil || !bytes.Contains(data, []byte(`"symbol":"000660"`)) || !bytes.Contains(data, []byte(`"symbol":"005930"`)) {
+					t.Fatalf("live output lost while recovery is pending: %s, %v", data, err)
+				}
+			}
+		})
 	}
 }

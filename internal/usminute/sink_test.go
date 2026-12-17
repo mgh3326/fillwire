@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type fakeStore struct {
@@ -161,5 +162,101 @@ func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	rows, err := ReadRows(&out)
 	if err != nil || len(rows) != 2 || rows[1].TimeUTC != start.Add(time.Minute) || rows[0].BatchID != first {
 		t.Fatalf("rows = %+v err=%v", rows, err)
+	}
+}
+
+func TestBackfillFailureLeavesLiveRetryQueueIntact(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{
+		"IBM": errors.New("fixture failure"), "NVDA": errors.New("fixture failure"),
+	}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBars(t, sink, spec{"IBM", "NYSE", 3})
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	backfill := usBar("NASD", SegmentRegular, start)
+	backfill.Symbol = "NVDA"
+	backfill.ReceivedAt = start.Add(time.Hour)
+	if err := sink.WriteBackfill(ctx, []marketminute.Bar{backfill}, nil); err == nil {
+		t.Fatal("failed historical key was acknowledged")
+	}
+	if len(sink.retry) != 1 || sink.retry[0].Symbol != "IBM" || len(sink.pending) != 0 {
+		t.Fatalf("backfill changed the live queues: retry=%v, pending=%v", sink.retry, sink.pending)
+	}
+	delete(store.fail, "IBM")
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.calls) != 3 || store.calls[2][0].Symbol != "IBM" || sink.Snapshot().RetryPending != 0 {
+		t.Fatalf("only the live row should be retried at flush: %v", store.calls)
+	}
+	delete(store.fail, "NVDA")
+	if err := sink.WriteBackfill(ctx, []marketminute.Bar{backfill}, nil); err != nil {
+		t.Fatalf("full frame must reach the store even without fresh shadow rows: %v", err)
+	}
+	if len(store.calls) != 4 || store.calls[3][0].Symbol != "NVDA" {
+		t.Fatalf("rewalk was not written: %v", store.calls)
+	}
+}
+
+func TestRecoveryBatchCannotMasqueradeAsALiveReceipt(t *testing.T) {
+	store := &fakeStore{present: map[Key]bool{}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bar := usBar("NASD", SegmentRegular, start)
+	bar.ReceivedAt = start.Add(time.Hour)
+	if err := sink.WriteBackfill(context.Background(), []marketminute.Bar{bar}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(store.calls[0][0].BatchID, "backfill") {
+		t.Fatalf("historical receipt has live batch ID %q", store.calls[0][0].BatchID)
+	}
+}
+
+type shadowWriteCalls [][]byte
+
+func (calls *shadowWriteCalls) Write(data []byte) (int, error) {
+	*calls = append(*calls, bytes.Clone(data))
+	return len(data), nil
+}
+
+func TestShadowWritesOneLinePerCallForLiveAndBackfill(t *testing.T) {
+	var calls shadowWriteCalls
+	sink, err := NewSink(Config{Mode: ModeShadow, Shadow: &calls})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBars(t, sink, spec{"NVDA", "NASD", 2}, spec{"NVDA", "NASD", 3})
+	if err := sink.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	backfill := []marketminute.Bar{
+		usBar("NASD", SegmentRegular, start),
+		usBar("NASD", SegmentRegular, start.Add(time.Minute)),
+	}
+	for i := range backfill {
+		backfill[i].ReceivedAt = start.Add(time.Hour)
+	}
+	if err := sink.WriteBackfill(t.Context(), backfill, backfill); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(calls) != 4 {
+		t.Fatalf("got %d writes for 4 rows", len(calls))
+	}
+	for i, line := range calls {
+		rows, err := ReadRows(bytes.NewReader(line))
+		if err != nil || !bytes.HasSuffix(line, []byte("\n")) || len(rows) != 1 {
+			t.Fatalf("write %d: %q, err %v", i, line, err)
+		}
+		if strings.HasPrefix(rows[0].BatchID, "backfill-") != (i >= 2) {
+			t.Fatalf("write %d: unexpected batch ID %q", i, rows[0].BatchID)
+		}
 	}
 }

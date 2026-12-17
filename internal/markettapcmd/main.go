@@ -179,6 +179,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "market-tap: disabled (default off); nothing polled")
 		return 0
 	}
+	return runPoll(opts, stderr, time.Now)
+}
+
+func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 	writerMode, err := usminute.ParseMode(opts.dbWriter)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap: %v\n", err)
@@ -224,6 +228,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	if code := checkWriterFlags(opts, writerMode, stderr); code != 0 {
 		return code
+	}
+	if err := validateOutputPaths(opts); err != nil {
+		fmt.Fprintf(stderr, "market-tap: %v\n", err)
+		return ExitConfiguration
 	}
 	if opts.interval <= 0 || opts.workers <= 0 {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
@@ -300,6 +308,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		AppKey:    os.Getenv(opts.appKeyEnv),
 		AppSecret: os.Getenv(opts.appSecret),
 		Host:      opts.host,
+		Now:       clock,
 	}
 	if client.AppKey == "" || client.AppSecret == "" {
 		fmt.Fprintln(stderr, "market-tap: KIS app key and secret environment variables are unset")
@@ -369,6 +378,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		Provider:   opts.provider,
 		AccountRef: opts.accountRef,
 		Workers:    opts.workers,
+		Clock:      clock,
 
 		USDayMarket: opts.usDay,
 		// A window's last bars need a poll after they close; two intervals
@@ -416,14 +426,14 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if err := flush(); err != nil {
-			fmt.Fprintf(stderr, "market-tap: sink flush failed\n")
+			fmt.Fprintf(stderr, "market-tap: sink flush failed: %v\n", err)
 			return 1
 		}
 		encoded, _ := json.Marshal(report)
 		logger.Info("market-tap poll", "report", string(encoded))
 		if kr != nil {
 			if err := kr.flush(); err != nil {
-				fmt.Fprintf(stderr, "market-tap: KR writer flush failed\n")
+				fmt.Fprintf(stderr, "market-tap: KR shadow write failed: %v\n", err)
 				return 1
 			}
 			krReport, _ := json.Marshal(struct {
@@ -451,6 +461,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			pending = written.RetryPending
 		}
 		if opts.once {
+			if reason := onceBackfillFailure(report); reason != "" {
+				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				return 1
+			}
 			if reason := onceFailure(refreshFailed, pending); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				return 1
@@ -465,6 +479,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		case <-time.After(opts.interval):
 		}
 	}
+}
+
+func onceBackfillFailure(report marketminute.Report) string {
+	if report.BackfillIncomplete == 0 && report.BackfillWriteFailed == 0 {
+		return ""
+	}
+	return fmt.Sprintf("백필 미완료 %d건, 쓰기 실패 %d건", report.BackfillIncomplete, report.BackfillWriteFailed)
 }
 
 type targetsFile struct {
@@ -517,10 +538,10 @@ func newLimiter(opts *options) (*ratebudget.Limiter, error) {
 func newSink(opts *options) (marketminute.MultiSink, func() error, func(), error) {
 	var sinks marketminute.MultiSink
 	var jsonl *marketminute.JSONLSink
-	var file *os.File
+	var file *rotatingShadow
 	var client *redis.Client
 	if opts.out != "" {
-		opened, err := os.OpenFile(opts.out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		opened, err := openRotatingShadow(opts.out, time.Now)
 		if err != nil {
 			return nil, nil, nil, errors.New("JSONL output is not writable")
 		}

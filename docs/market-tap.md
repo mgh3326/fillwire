@@ -46,6 +46,9 @@ market-tap \
 | `-kr-discovery` 외 | off | KR 기록기 전용. 1분마다 KIS 등락률 순위(`FHPST01700000`, KRX·NXT)를 읽어 ±3% 를 넘은 종목을 기록기 대상 뒤에 붙이고, 승격·강등 기록을 `-kr-discovery-dir` 에 시작마다 새 JSONL 로 씀. [kr-discovery.md](kr-discovery.md) |
 | `-kr-writer` 외 | `off` | KR 분봉 DB 기록기. `-kr-writer` 를 켜면 `-out`/`-redis` 없이도 실행되고 `-kr-targets-url` 을 쓸 수 있음. `-db-writer`·`-targets-url`·`-us-day-market` 과 함께 쓰지 않음. [kr-minute-writer.md](kr-minute-writer.md) |
 
+AT 대상 응답을 쓴 폴은 `target_snapshot` 에 `computed_at` 과 `age_seconds` 를 기록합니다.
+캐시 시각이 없으면 정렬된 심볼 목록의 `symbols_sha256` 과 `fetched_at` 을 기록합니다.
+
 종료 코드: `0` 정상, `1` 실행 실패, `2` 명령줄 오류, `78` 설정 거부. KIS 자격증명
 환경변수가 비어 있으면 기동을 거부합니다.
 
@@ -250,8 +253,8 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
 - 종목은 DB 점 표기(`BRK/B`·`brk-b` → `BRK.B`)로 씁니다. 정적 `-targets` 의 표기와 무관하게
   auto_trader 와 같은 키가 됩니다.
 - 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
-  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러 워터마크
-  때문에 같은 봉을 다시 읽지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
+  종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러의 값 지문 중복 제거로
+  같은 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
 
 폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
 `refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.
@@ -264,6 +267,35 @@ Python 수집기와의 차이(비교 도구에 gap 으로 나타남):
   writer 는 그 값을 그대로 씁니다.
 - Python 의 가격은 float 를 거친 `Decimal` 이라 `231.15`, 이 writer 는 KIS 문자열
   `231.1500` 을 그대로 넘깁니다. NUMERIC 값으로는 같습니다.
+
+### 회전된 JSONL로 기간 비교
+
+`-out`, `-db-shadow-out`, `-kr-writer-out` 은 각각 한 프로세스가 맡습니다. 다음 행을
+쓰기 전에 UTC 날짜가 바뀌었거나 그 행을 추가하면 활성 파일이 128 MiB를 넘을 때 파일을
+회전합니다. 기존 활성 파일의 날짜는 첫 행의 `time_utc`에서 UTC로 계산하며, 읽을 수 없으면
+파일의 수정 시각을 사용합니다. 보관 이름은 `<path>.<YYYYMMDD>`, 같은 날짜의 다음 파일은
+`<path>.<YYYYMMDD>.1`, `<path>.<YYYYMMDD>.2` 순입니다. 심볼릭 링크로 설정한 경로는
+링크 대상 파일 옆에 보관됩니다. 개행 없이 끝난 활성 파일도 다음 행을 쓰기 전에 원본 그대로
+보관합니다.
+
+비교 기간의 행을 담을 수 있는 보관 파일을 UTC 날짜와 **숫자** 접미사 순서로 나열하고,
+해당하는 활성 파일의 스냅샷을 마지막에 붙입니다. 날짜 접미사는 파일의 날짜이므로 행의
+거래일 범위는 비교 명령의 기간 옵션으로 지정합니다. 마지막 행이 모두 개행으로 끝나면
+`cat`으로 합칩니다. 개행이 없는 정상 행도 보존하려면 확인한 파일 목록을
+`awk '1'`에 순서대로 넘겨 각 행 끝에 개행을 붙입니다.
+
+```sh
+awk '1' us_candles_1m.jsonl.20261201 us_candles_1m.jsonl.20261201.1 \
+  us_candles_1m.jsonl.snapshot > us-period.jsonl
+market-tap compare -shadow us-period.jsonl -python python-period.jsonl \
+  -from 2026-12-01T09:00:00Z -to 2026-12-02T01:00:00Z
+```
+
+개행 없이 끝난 조각은 합치기 전에 해당 파일을 비교기에 개별 입력으로 확인합니다.
+`truncated_tail`로 집계된 경우에만 `sed '$d' <part> > <clean-copy>`로 마지막 조각이
+제외된 복사본을 만들어 목록에 넣습니다. 정상 행은 `awk '1'`에서 보존합니다. 형식·스키마
+오류는 읽기 실패로 드러납니다. 비교 보고서의 `truncated_tail`은 두 입력에서 건너뛴 미완성
+마지막 행의 합입니다.
 
 ### 비교 도구
 
@@ -295,9 +327,9 @@ fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 �
   입니다. 누적값이 감소한 행, 그 다음 행, 값을 읽지 못한 행, 버려진 행 다음 행도
   `null` 입니다. 행은 버리지 않습니다.
 - US `value` 는 분당 값이므로 그대로 기록합니다.
-- 이미 기록한 봉(대상별 마지막 `time_utc` 워터마크 이하)은 다음 폴링에서 다시 쓰지
-않습니다. KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히
-커지고 분당 거래대금이 두 번 집계됩니다.
+- 같은 대상·분·값 지문으로 이미 기록한 봉은 다음 폴링에서 다시 쓰지 않고, 값이 바뀐 봉은 한 번 다시 씁니다.
+  KIS 가 같은 꼬리 페이지를 돌려주므로 이 중복 제거가 없으면 JSONL 이 무한히 커지고 분당 거래대금이
+  두 번 집계됩니다.
 
 `session_segment` 는 `KRX_REGULAR`, `KRX_AFTER`, `NXT_PRE`, `NXT_OVERLAP`,
   `NXT_POST`, `US_PRE`, `US_REGULAR`, `US_POST`, `US_DAY`(주간거래 원천), 또는 `UNKNOWN` 입니다. 주말·휴장일로 표시된

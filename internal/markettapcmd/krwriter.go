@@ -19,7 +19,7 @@ type krWriter struct {
 	mode   krcandles.Mode
 	sink   *krcandles.PollerSink
 	shadow *krcandles.ShadowWriter
-	file   *os.File
+	file   *rotatingShadow
 	pool   *krcandles.Pool
 
 	targetsURL    string
@@ -40,9 +40,6 @@ type krTargetsReport struct {
 	// NXTSource is payload, database, or unavailable (NTX not read).
 	NXTSource string `json:"nxt_source"`
 	NXT       int    `json:"nxt_eligible"`
-	// BackfillSkipped counts movers the payload asked to page back for; the
-	// earlier-page read is not implemented here (hk 7492 ESC answer Q1 A).
-	BackfillSkipped int `json:"backfill_skipped,omitempty"`
 	// Discovered counts promoted symbols (hk 7713) appended after the list;
 	// a promoted symbol already on the list is not counted again.
 	Discovered        int `json:"discovered,omitempty"`
@@ -97,7 +94,7 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 	case krcandles.ModeDry:
 		writer = krcandles.DryWriter{}
 	case krcandles.ModeShadow:
-		file, err := os.OpenFile(opts.krWriterOut, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		file, err := openRotatingShadow(opts.krWriterOut, time.Now)
 		if err != nil {
 			w.close()
 			return nil, ExitConfiguration, errors.New("KR writer shadow output is not writable")
@@ -115,7 +112,7 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 	default:
 		return nil, ExitConfiguration, fmt.Errorf("KR writer mode %q", mode)
 	}
-	w.sink = krcandles.NewPollerSink(writer)
+	w.sink = krcandles.NewPollerSinkWithCalendar(writer, calendar)
 	return w, 0, nil
 }
 
@@ -124,12 +121,17 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now time.Time) (*krTargetsReport, error) {
 	var report *krTargetsReport
 	var plan []marketminute.Target
+	var snapshot *marketminute.TargetSnapshot
+	var backfill []string
 	if w.targetsURL != "" {
 		set, err := krcandles.FetchTargets(ctx, nil, w.targetsURL, w.targetsHeader, w.targetsToken)
 		if err != nil {
 			return nil, err
 		}
-		report = &krTargetsReport{Symbols: len(set.Symbols), BackfillSkipped: len(set.Backfill)}
+		fetchedAt := time.Now().UTC()
+		snapshot = marketminute.NewTargetSnapshot(set.ComputedAt, set.AgeSeconds, set.Symbols, fetchedAt)
+		report = &krTargetsReport{Symbols: len(set.Symbols)}
+		backfill = set.Backfill
 		nxt := map[string]bool{}
 		switch {
 		case set.NXTEligible != nil:
@@ -168,10 +170,8 @@ func (w *krWriter) prepare(ctx context.Context, poller *marketminute.Poller, now
 		}
 		plan = w.appendDiscovered(ctx, plan, report)
 	}
-	if plan != nil {
-		if err := poller.SetTargets(plan); err != nil {
-			return report, err
-		}
+	if err := poller.SetTargetPlan(plan, snapshot, backfill); err != nil {
+		return report, err
 	}
 	w.sink.StartBatch(now)
 	return report, nil
@@ -258,12 +258,7 @@ func (w *krWriter) flush() error {
 	return nil
 }
 
-// close flushes the shadow buffer first, so an error exit does not drop
-// lines the run already produced.
 func (w *krWriter) close() {
-	if w.shadow != nil {
-		w.shadow.Flush()
-	}
 	if w.file != nil {
 		w.file.Close()
 	}

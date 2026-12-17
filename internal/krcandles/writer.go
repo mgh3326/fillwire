@@ -1,7 +1,6 @@
 package krcandles
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,6 +38,7 @@ func ParseMode(raw string) (Mode, error) {
 // websocket flush) and the instant observed BEFORE the request went out. The
 // auction revision rule compares stored receipts with ObservedBefore.
 type Read struct {
+	Backfill       bool
 	ObservedBefore time.Time
 	Bars           []marketminute.Bar
 	// Revise enables the auction revision for this read. The REST minute
@@ -93,7 +93,8 @@ func (DryWriter) WriteRead(_ context.Context, read Read, _ string) (Result, erro
 // table and is not known here.
 type ShadowWriter struct {
 	mu     sync.Mutex
-	buffer *bufio.Writer
+	writer io.Writer
+	err    error
 	clock  func() time.Time
 }
 
@@ -102,7 +103,7 @@ func NewShadowWriter(w io.Writer, clock func() time.Time) *ShadowWriter {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &ShadowWriter{buffer: bufio.NewWriterSize(w, 64*1024), clock: clock}
+	return &ShadowWriter{writer: w, clock: clock}
 }
 
 // WriteRead implements Writer.
@@ -113,21 +114,35 @@ func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (
 	retrieved := s.clock().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.err != nil {
+		return Result{}, s.err
+	}
 	for _, bar := range read.Bars {
-		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: retrieved, BatchID: batchID})
+		receipt := retrieved
+		if read.Backfill && !bar.ReceivedAt.IsZero() {
+			receipt = bar.ReceivedAt.UTC()
+		}
+		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: receipt, BatchID: batchID})
 		if err != nil {
 			return Result{}, err
 		}
-		if _, err := s.buffer.Write(append(line, '\n')); err != nil {
+		line = append(line, '\n')
+		n, err := s.writer.Write(line)
+		if err == nil && n != len(line) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			s.err = err
 			return Result{}, err
 		}
 	}
 	return Result{WouldWrite: len(read.Bars)}, nil
 }
 
-// Flush writes buffered lines through.
+// Flush reports a terminal write error, including one the poller recorded
+// as an individual failed read.
 func (s *ShadowWriter) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.buffer.Flush()
+	return s.err
 }

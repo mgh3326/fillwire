@@ -1,0 +1,248 @@
+package markettapcmd
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestShadowRotatesBeforeCrossingSizeOrUTCDay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	now := time.Date(2026, 12, 16, 8, 59, 59, 0, time.FixedZone("KST", 9*3600))
+	line := []byte("{\"time_utc\":\"2026-12-15T23:59:00Z\"}\n")
+	s, err := openRotatingShadow(path, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.cap != 128*1024*1024 {
+		t.Fatalf("default cap = %d", s.cap)
+	}
+	s.cap = int64(2 * len(line))
+	for i := 0; i < 5; i++ {
+		if n, err := s.Write(line); n != len(line) || err != nil {
+			t.Fatalf("write %d: n=%d err=%v", i, n, err)
+		}
+		if i == 1 {
+			assertFileBytes(t, path, bytes.Repeat(line, 2))
+			if _, err := os.Stat(path + ".20261215"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rotated at exact cap: %v", err)
+			}
+		}
+	}
+	now = now.Add(time.Second)
+	next := []byte("{\"time_utc\":\"2026-12-16T00:00:00Z\"}\n")
+	if _, err := s.Write(next); err != nil {
+		t.Fatal(err)
+	}
+	assertFileBytes(t, path+".20261215", bytes.Repeat(line, 2))
+	assertFileBytes(t, path+".20261215.1", bytes.Repeat(line, 2))
+	assertFileBytes(t, path+".20261215.2", line)
+	assertFileBytes(t, path, next)
+	if _, err := s.Write(bytes.Repeat(next, 3)); err == nil {
+		t.Fatal("oversized row accepted")
+	}
+	assertFileBytes(t, path, next)
+}
+
+func TestShadowOpeningPreservesExistingFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, day string
+	}{
+		{"first row time", "{\"time_utc\":\"2026-12-16T06:59:00+09:00\"}\n{\"time_utc\":\"2026-12-16T00:00:00Z\"}\n", "20261215"},
+		{"mtime fallback", "{\"time_utc\":\"unreadable\"}\n", "20261214"},
+		{"complete without newline", `{"time_utc":"2026-12-16T00:00:00Z"}`, "20261216"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "out")
+			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mtime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			if err := os.Chtimes(path, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			// A retained numbered part still determines the next number
+			// after the earlier unnumbered file has been removed.
+			base := path + "." + tc.day
+			writeFile(t, base+".10", "retained\n")
+			s, err := openRotatingShadow(path, func() time.Time { return now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			assertFileBytes(t, path, []byte(tc.data))
+			if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(mtime) {
+				t.Fatalf("open changed mtime: %v %v", info, err)
+			}
+			line := []byte("{}\n")
+			if _, err := s.Write(line); err != nil {
+				t.Fatal(err)
+			}
+			assertFileBytes(t, base+".10", []byte("retained\n"))
+			assertFileBytes(t, base+".11", []byte(tc.data))
+			assertFileBytes(t, path, line)
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("rotation changed file permissions: %v %v", info, err)
+			}
+		})
+	}
+}
+
+type shortShadowWrite struct {
+	io.WriteCloser
+	calls int
+	got   []byte
+}
+
+func (w *shortShadowWrite) Write(line []byte) (int, error) {
+	w.calls++
+	w.got = append([]byte(nil), line...)
+	n, err := w.WriteCloser.Write(line[:len(line)/2])
+	if err != nil {
+		return n, err
+	}
+	return n, io.ErrShortWrite
+}
+
+func TestShadowShortWriteIsTerminalAndRestartPreservesPrefix(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out")
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	line := []byte("{\"time_utc\":\"2026-12-16T11:59:00Z\"}\n")
+	clock := func() time.Time { return now }
+	s, err := openRotatingShadow(path, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(line); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	short := &shortShadowWrite{WriteCloser: s.file}
+	s.file = short
+	for i := 0; i < 2; i++ {
+		if _, err := s.Write(line); !errors.Is(err, io.ErrShortWrite) {
+			s.Close()
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if short.calls != 1 || !bytes.Equal(short.got, line) {
+		t.Fatalf("write calls=%d line=%q", short.calls, short.got)
+	}
+	original := append(bytes.Clone(line), line[:len(line)/2]...)
+	assertFileBytes(t, path, original)
+	restarted, err := openRotatingShadow(path, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	assertFileBytes(t, path, original)
+	if _, err := restarted.Write(line); err != nil {
+		t.Fatal(err)
+	}
+	assertFileBytes(t, path+".20261216", original)
+	assertFileBytes(t, path, line)
+}
+
+func TestOutputAliasesRefusedBeforeAnyOutputOpens(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "targets")
+	calendar := filepath.Join(dir, "calendar")
+	fresh := filepath.Join(dir, "fresh")
+	targets := `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
+	writeFile(t, input, targets)
+	writeFile(t, calendar, "{}")
+	hard, sym, linkedDir := filepath.Join(dir, "hard"), filepath.Join(dir, "sym"), filepath.Join(dir, "alias")
+	for _, err := range []error{os.Link(input, hard), os.Symlink(input, sym), os.Symlink(dir, linkedDir)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		flags []string
+		both  string
+	}{
+		{[]string{"-out", hard}, "-out and -targets"},
+		{[]string{"-out", sym}, "-out and -targets"},
+		{[]string{"-out", calendar}, "-out and -calendar"},
+		{[]string{"-out", fresh, "-kr-writer", "shadow", "-kr-writer-out", hard}, "-kr-writer-out and -targets"},
+		{[]string{"-out", fresh, "-kr-writer", "shadow", "-kr-writer-out", filepath.Join(linkedDir, "fresh")}, "-kr-writer-out and -out"},
+		{[]string{"-out", fresh, "-db-writer", "shadow", "-db-shadow-out", fresh}, "-db-shadow-out and -out"},
+	} {
+		args := append([]string{"-enabled", "-targets", input, "-calendar", calendar}, tc.flags...)
+		var stderr bytes.Buffer
+		if code := Run(args, io.Discard, &stderr); code != ExitConfiguration || !strings.Contains(stderr.String(), tc.both) {
+			t.Fatalf("%q: code=%d stderr=%q", args, code, &stderr)
+		}
+		if _, err := os.Stat(fresh); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("created an output before rejecting the alias: %v", err)
+		}
+		assertFileBytes(t, input, []byte(targets))
+	}
+	venues := filepath.Join(dir, "venues")
+	writeFile(t, venues, "{}")
+	alias := filepath.Join(dir, "venues-link")
+	if err := os.Link(venues, alias); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	args := []string{"-enabled", "-targets-url", "https://example.invalid/targets", "-targets-token-env", "FIXTURE",
+		"-calendar", calendar, "-us-venues", venues, "-db-writer", "shadow", "-db-shadow-out", alias}
+	if code := Run(args, io.Discard, &stderr); code != ExitConfiguration || !strings.Contains(stderr.String(), "-db-shadow-out and -us-venues") {
+		t.Fatalf("venues alias: code=%d stderr=%q", code, &stderr)
+	}
+}
+
+func TestMarketTapRotatesRawAndKROutput(t *testing.T) {
+	const old = "{\"time_utc\":\"2001-01-02T00:00:00Z\"}\n"
+	f := newKRFixture(t, `{"market":"kr","targeted_symbols":["005930"],"nxt_eligible":[]}`)
+	raw, kr := filepath.Join(f.dir, "raw"), filepath.Join(f.dir, "kr")
+	writeFile(t, raw, old)
+	writeFile(t, kr, old)
+	if code, _, stderr := f.run(t, "-out", raw, "-kr-writer", "shadow", "-kr-writer-out", kr,
+		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN"); code != 0 {
+		t.Fatalf("raw/KR exit %d: %s", code, stderr)
+	}
+	assertRotatedRows(t, raw, old)
+	assertRotatedRows(t, kr, old)
+}
+
+func assertRotatedRows(t *testing.T, path, old string) {
+	t.Helper()
+	assertFileBytes(t, path+".20010102", []byte(old))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		t.Fatalf("%s has no complete lines: %q", path, data)
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		if !json.Valid(scanner.Bytes()) || bytes.Equal(scanner.Bytes(), []byte(strings.TrimSpace(old))) {
+			t.Fatalf("broken or old row in active output: %s", scanner.Bytes())
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFileBytes(t *testing.T, path string, want []byte) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, want) {
+		t.Fatalf("%s: got %q, want %q, err %v", path, data, want, err)
+	}
+}

@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/krcompare"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
@@ -171,35 +172,41 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 		defer conn.Close(context.WithoutCancel(ctx))
 	}
-	load := func(path string, fromDB bool, prefix string) ([]krcompare.Row, error) {
+	load := func(path string, fromDB bool, prefix string) ([]krcompare.Row, int, error) {
 		if fromDB {
 			rows, err := readDB(ctx, conn, opts.from, opts.to, prefix, symbolList)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
-			return krcompare.Filter(rows, opts.from, opts.to, symbols, venues), nil
+			return krcompare.Filter(rows, opts.from, opts.to, symbols, venues), 0, nil
 		}
-		data, err := os.ReadFile(path)
+		file, err := os.Open(path)
 		if err != nil {
-			return nil, errors.New("kr-minute-compare: JSONL file unreadable")
+			return nil, 0, errors.New("kr-minute-compare: JSONL file unreadable")
 		}
-		rows, err := krcompare.DecodeJSONL(data)
+		defer file.Close()
+		reader, err := jsonl.Snapshot(file)
 		if err != nil {
-			return nil, err
+			return nil, 0, errors.New("kr-minute-compare: JSONL file unreadable")
 		}
-		return krcompare.FilterBatch(krcompare.Filter(rows, opts.from, opts.to, symbols, venues), prefix), nil
+		rows, tail, err := krcompare.ReadRows(reader)
+		if err != nil {
+			return nil, 0, err
+		}
+		return krcompare.FilterBatch(krcompare.Filter(rows, opts.from, opts.to, symbols, venues), prefix), tail, nil
 	}
-	fillwire, err := load(opts.fillwireJSONL, opts.fillwireDB, opts.fwPrefix)
+	fillwire, fillwireTail, err := load(opts.fillwireJSONL, opts.fillwireDB, opts.fwPrefix)
 	if err != nil {
 		fmt.Fprintf(stderr, "kr-minute-compare: fillwire side: %v\n", err)
 		return ExitReadFailed
 	}
-	python, err := load(opts.pythonJSONL, opts.pythonDB, opts.pyPrefix)
+	python, pythonTail, err := load(opts.pythonJSONL, opts.pythonDB, opts.pyPrefix)
 	if err != nil {
 		fmt.Fprintf(stderr, "kr-minute-compare: python side: %v\n", err)
 		return ExitReadFailed
 	}
 	report := krcompare.Compare(fillwire, python, compareOptions)
+	report.TruncatedTail = fillwireTail + pythonTail
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {

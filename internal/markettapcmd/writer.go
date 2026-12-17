@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/usminute"
 )
@@ -97,7 +98,7 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 	if mode != usminute.ModeOff {
 		var shadow io.Writer
 		if opts.dbShadowOut != "" {
-			file, err := os.OpenFile(opts.dbShadowOut, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+			file, err := openRotatingShadow(opts.dbShadowOut, time.Now)
 			if err != nil {
 				return fail(errors.New("writer shadow output is not writable"))
 			}
@@ -147,12 +148,13 @@ func onceFailure(refreshFailed bool, pending int) string {
 // refreshTargets reads auto_trader's US targets and replaces the poller's
 // list. A failure keeps the previous list.
 func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute.Poller) error {
-	symbols, err := usminute.FetchUSSymbols(ctx, w.http, w.opts.targetsURL, w.opts.targetsHdr, os.Getenv(w.opts.targetsToken))
+	set, err := usminute.FetchUSTargets(ctx, w.http, w.opts.targetsURL, w.opts.targetsHdr, os.Getenv(w.opts.targetsToken))
 	if err != nil {
 		return err
 	}
+	fetchedAt := time.Now().UTC()
 	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	plan, err := usminute.PlanTargets(resolveCtx, symbols, w.resolver)
+	plan, err := usminute.PlanTargets(resolveCtx, set.Symbols, w.resolver)
 	cancel()
 	if err != nil {
 		return err
@@ -162,7 +164,8 @@ func (w *writerRuntime) refreshTargets(ctx context.Context, poller *marketminute
 		// never put on a guessed venue.
 		w.logger.Warn("market-tap US symbols without a venue are skipped", "count", len(plan.Unresolved), "symbols", plan.Unresolved)
 	}
-	return poller.SetTargets(plan.Targets)
+	snapshot := marketminute.NewTargetSnapshot(set.ComputedAt, set.AgeSeconds, set.Symbols, fetchedAt)
+	return poller.SetTargetPlan(plan.Targets, snapshot, set.Backfill)
 }
 
 // runCompare is "market-tap compare": fillwire rows (the shadow JSONL, plus
@@ -200,7 +203,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		}
 		*item.target = parsed
 	}
-	fillwire, err := readRowsFile(*shadow)
+	fillwire, shadowTail, err := readRowsFile(*shadow)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 		return 1
@@ -217,8 +220,9 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var python []Row
+	var pythonTail int
 	if *pythonFile != "" {
-		python, err = readRowsFile(*pythonFile)
+		python, pythonTail, err = readRowsFile(*pythonFile)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
 			return 1
@@ -249,6 +253,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		python = pythonRows
 	}
 	report := usminute.Compare(fillwire, python, usminute.CompareOptions{From: from, To: to, Examples: *examples})
+	report.TruncatedTail = shadowTail + pythonTail
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
@@ -263,13 +268,17 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 // Row is the writer's row, aliased for the compare helpers.
 type Row = usminute.Row
 
-func readRowsFile(path string) ([]Row, error) {
+func readRowsFile(path string) ([]Row, int, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("%s unreadable", path)
+		return nil, 0, fmt.Errorf("%s unreadable", path)
 	}
 	defer file.Close()
-	return usminute.ReadRows(file)
+	reader, err := jsonl.Snapshot(file)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s unreadable", path)
+	}
+	return usminute.ReadRowsWithTail(reader)
 }
 
 func rowSymbols(rows []Row) []string {

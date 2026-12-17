@@ -1,7 +1,6 @@
 package usminute
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/jsonl"
 )
 
 // PythonBatchPrefixes are the batch_id prefixes of auto_trader's writers: the
@@ -115,12 +116,13 @@ type SymbolGaps struct {
 
 // CompareReport is the compare tool's answer.
 type CompareReport struct {
-	From        string         `json:"from"`
-	To          string         `json:"to"`
-	Symbols     int            `json:"symbols"`
-	Venues      []VenueCompare `json:"venues"`
-	CrossSource CrossSource    `json:"cross_source_day_market"`
-	Gaps        []SymbolGaps   `json:"internal_gaps,omitempty"`
+	TruncatedTail int            `json:"truncated_tail,omitempty"`
+	From          string         `json:"from"`
+	To            string         `json:"to"`
+	Symbols       int            `json:"symbols"`
+	Venues        []VenueCompare `json:"venues"`
+	CrossSource   CrossSource    `json:"cross_source_day_market"`
+	Gaps          []SymbolGaps   `json:"internal_gaps,omitempty"`
 	// OK is true when every matched key is equal (gaps are reported, not
 	// judged: the two writers poll on their own schedules).
 	OK bool `json:"ok"`
@@ -460,26 +462,17 @@ func internalGaps(writer string, rows map[Key]Row) []SymbolGaps {
 	return out
 }
 
-// ReadRows reads shadow JSONL lines. Blank lines are skipped; a malformed line
-// is an error naming its line number.
+// ReadRows reads shadow JSONL, retaining complete rows before an incomplete tail.
 func ReadRows(reader io.Reader) ([]Row, error) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 1<<20)
-	var rows []Row
-	line := 0
-	for scanner.Scan() {
-		line++
-		text := strings.TrimSpace(scanner.Text())
-		if text == "" {
-			continue
-		}
-		var row Row
-		if err := json.Unmarshal([]byte(text), &row); err != nil {
-			return nil, fmt.Errorf("usminute: line %d: %v", line, err)
-		}
-		rows = append(rows, row)
-	}
-	return rows, scanner.Err()
+	rows, _, err := ReadRowsWithTail(reader)
+	return rows, err
+}
+
+// ReadRowsWithTail also returns the number of incomplete final values skipped.
+func ReadRowsWithTail(reader io.Reader) ([]Row, int, error) {
+	return jsonl.Read(reader, 1<<20, "usminute", func(line []byte, row *Row) error {
+		return json.Unmarshal(line, row)
+	})
 }
 
 // selectSQL reads stored rows of some symbols in a time window. NUMERIC

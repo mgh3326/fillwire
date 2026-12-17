@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 		mu.Lock()
 		targetToken, targetMarket = request.Header.Get(usminute.DefaultTargetsTokenHeader), request.URL.Query().Get("market")
 		mu.Unlock()
-		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[]}`))
+		writer.Write([]byte(`{"market":"us","targeted_symbols":["NVDA","BRK.B","ZZZZ"],"errors":[],"computed_at":"2026-12-15T00:00:00Z","age_seconds":12.5}`))
 	}))
 	t.Cleanup(at.Close)
 
@@ -60,6 +61,8 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	calendar := filepath.Join(dir, "calendar.json")
 	venues := filepath.Join(dir, "venues.json")
 	shadow := filepath.Join(dir, "us_candles_1m.jsonl")
+	const oldShadow = "{\"time_utc\":\"2001-01-02T00:00:00Z\"}\n"
+	writeFile(t, shadow, oldShadow)
 	writeFile(t, calendar, fmt.Sprintf(`{"us_day_market":[{"start":%q,"end":%q}]}`,
 		time.Now().Add(-time.Hour).Format(time.RFC3339), time.Now().Add(time.Hour).Format(time.RFC3339)))
 	writeFile(t, venues, `{"NVDA":"NASD","BRK.B":"NYSE"}`)
@@ -78,6 +81,7 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr %q", code, stderr.String())
 	}
+	assertRotatedRows(t, shadow, oldShadow)
 	mu.Lock()
 	slices.Sort(reads)
 	if want := []string{"BAQ NVDA", "BAY BRK/B", "NAS NVDA", "NYS BRK/B"}; !slices.Equal(reads, want) {
@@ -109,6 +113,9 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "market-tap us_candles_1m") || !strings.Contains(stderr.String(), `\"shadowed\":4`) {
 		t.Fatalf("no writer report: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `\"target_snapshot\":{\"computed_at\":\"2026-12-15T00:00:00Z\"`) || !strings.Contains(stderr.String(), `\"age_seconds\":12.5`) {
+		t.Fatalf("the poll report does not carry the targets snapshot: %q", stderr.String())
 	}
 }
 
@@ -217,5 +224,72 @@ func TestCompareRefusesAnEmptyWindow(t *testing.T) {
 	code := Run([]string{"compare", "-shadow", python, "-python", python, "-from", "2026-11-30T00:00:00Z", "-to", "2026-11-29T00:00:00Z"}, &stdout, &stderr)
 	if code != 2 || stdout.Len() != 0 {
 		t.Fatalf("exit %d stdout %q", code, stdout.String())
+	}
+}
+
+func TestCompareFinalJSONLRow(t *testing.T) {
+	data, err := os.ReadFile("../usminute/testdata/python_rows.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	shadow := filepath.Join(t.TempDir(), "shadow")
+	writeFile(t, shadow, strings.Join(lines[:2], "\n")+"\n")
+	prefix := lines[0] + "\n"
+	// Replace the close without changing the key or the batch.
+	changed := strings.Replace(lines[1], `"close":"`, `"close":"9`, 1)
+	closeValue := strings.Split(strings.Split(lines[1], `"close":"`)[1], `"`)[0]
+	badType := strings.Replace(lines[1], `"close":"`+closeValue+`"`, `"close":0`, 1)
+	for _, tc := range []struct {
+		name, suffix   string
+		code, tails    int
+		mismatch, fifo bool
+	}{
+		{"complete", changed, 3, 0, true, false},
+		{"torn", `{"close":`, 0, 1, false, false},
+		{"invalid schema", badType, 1, 0, false, false},
+		{"invalid syntax", `{"close":]`, 1, 0, false, false},
+		{"terminated corruption", "{\n", 1, 0, false, false},
+		{"interior corruption", "{\n" + changed, 1, 0, false, false},
+		{"fifo", changed + "\n", 3, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "reference")
+			payload := []byte(prefix + tc.suffix)
+			var sent chan error
+			if tc.fifo {
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sent = make(chan error, 1)
+				go func() {
+					f, err := os.OpenFile(path, os.O_WRONLY, 0)
+					if err == nil {
+						_, err = f.Write(payload)
+						f.Close()
+					}
+					sent <- err
+				}()
+			} else if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			got := Run([]string{"compare", "-shadow", shadow, "-python", path}, &stdout, &stderr)
+			if sent != nil {
+				if err := <-sent; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got != tc.code {
+				t.Fatalf("exit %d, want %d: %s\n%s", got, tc.code, &stderr, &stdout)
+			}
+			if got == 1 {
+				return
+			}
+			var report usminute.CompareReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || report.TruncatedTail != tc.tails || report.OK == tc.mismatch {
+				t.Fatalf("report: %s, decode: %v", &stdout, err)
+			}
+		})
 	}
 }
