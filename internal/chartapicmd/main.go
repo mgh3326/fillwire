@@ -334,6 +334,7 @@ func buildWithClock(ctx context.Context, o *serveOptions, getenv func(string) st
 		cleanup()
 		return nil, nil, configf("%v", err)
 	}
+	closers = append(closers, svc.Close)
 	srv := &http.Server{
 		Handler:           chartapi.Handler(svc, token),
 		ReadHeaderTimeout: 5 * time.Second,

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 )
 
@@ -46,7 +47,9 @@ type FillError struct {
 	// UnservedBudget lists unfinished items that hit a budget refusal.
 	UnservedBudget []string
 	// Removed names each source taken out of the pass and why.
-	Removed map[string]string
+	Removed    map[string]string
+	retryAfter time.Duration
+	timedOut   bool
 }
 
 func (e *FillError) Error() string {
@@ -61,6 +64,16 @@ func (e *FillError) Error() string {
 // RateLimited reports whether an unfinished item encountered a budget
 // refusal, even if a fallback for that same item failed for another reason.
 func (e *FillError) RateLimited() bool { return len(e.UnservedBudget) > 0 }
+
+func (e *FillError) Unwrap() error {
+	if e.retryAfter > 0 {
+		return &ratebudget.Refusal{Code: ratebudget.CodeRateLimited, RetryAfter: e.retryAfter}
+	}
+	if e.timedOut {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
 
 // collector keeps the bars the runner writes.
 type collector struct {
@@ -129,7 +142,8 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 			fetched.Covered = append(fetched.Covered, chartapi.Range{From: item.From, Until: item.To})
 		}
 	}
-	return fetched, &FillError{Pool: pool, Items: len(items), Unserved: report.Unserved, UnservedBudget: report.UnservedBudget, Removed: report.Removed}
+	return fetched, &FillError{Pool: pool, Items: len(items), Unserved: report.Unserved, UnservedBudget: report.UnservedBudget, Removed: report.Removed,
+		retryAfter: report.BudgetRetryAfter, timedOut: report.UnservedTimeout}
 }
 
 // convert turns a pool bar into the API's bar. The first receipt is the page

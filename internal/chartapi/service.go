@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -15,6 +16,8 @@ const (
 	DefaultMaxWait            = 3 * time.Second
 	DefaultFillTimeout        = 20 * time.Second
 	DefaultMaxConcurrentFills = 8
+	DefaultMaxQueuedSpans     = 16
+	DefaultMaxQueuedMinutes   = 16_000
 )
 
 // ErrInvalid marks a request the caller must fix (HTTP 400).
@@ -49,7 +52,10 @@ type Config struct {
 	// MaxConcurrentFills caps fills in flight across all series; a fill over
 	// the cap is answered busy at once instead of queueing.
 	MaxConcurrentFills int
-	Logger             *slog.Logger
+	// MaxQueuedSpans and MaxQueuedMinutes bound the waiting minute fills.
+	MaxQueuedSpans   int
+	MaxQueuedMinutes int
+	Logger           *slog.Logger
 }
 
 // Service answers chart requests.
@@ -65,7 +71,18 @@ type Service struct {
 	fillSlots         chan struct{}
 	equityMinuteSlots chan struct{}
 	logger            *slog.Logger
-	group             ratebudget.Group
+	ctx               context.Context
+	cancel            context.CancelFunc
+	workers           sync.WaitGroup
+	fillMu            sync.Mutex
+	foreground        map[fillKey]*fillJob
+	background        *fillJob
+	draining          bool
+	queueChanged      chan struct{}
+	queue             []*fillJob
+	queuedMinutes     int
+	maxQueuedSpans    int
+	maxQueuedMinutes  int
 	// onFillStart, when set (tests), runs as a request asks for a fill.
 	onFillStart func()
 }
@@ -107,7 +124,31 @@ func New(cfg Config) (*Service, error) {
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.foreground = make(map[fillKey]*fillJob)
+	s.queueChanged = make(chan struct{}, 1)
+	s.maxQueuedSpans = cfg.MaxQueuedSpans
+	if s.maxQueuedSpans <= 0 {
+		s.maxQueuedSpans = DefaultMaxQueuedSpans
+	}
+	s.maxQueuedMinutes = cfg.MaxQueuedMinutes
+	if s.maxQueuedMinutes <= 0 {
+		s.maxQueuedMinutes = DefaultMaxQueuedMinutes
+	}
 	return s, nil
+}
+
+// Close cancels fills, discards queued work and waits for workers to exit.
+func (s *Service) Close() {
+	s.fillMu.Lock()
+	s.cancel()
+	for _, job := range s.queue {
+		job.continuing = false
+	}
+	s.queue = nil
+	s.queuedMinutes = 0
+	s.fillMu.Unlock()
+	s.workers.Wait()
 }
 
 // WriteMode reports the writer's mode (dry without a writer).
@@ -202,6 +243,8 @@ type FillReport struct {
 	Error    string
 	// WriteError is set when the fetched bars could not be written.
 	WriteError string
+	// Continuing indicates a minute fill is active or queued behind this response.
+	Continuing bool
 }
 
 // Response answers one Query.
@@ -338,21 +381,28 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	default:
 		span := Range{From: missing[0], Until: sched.Next(missing[len(missing)-1])}
 		resp.Fill.Source = adapter.Fetcher.Source()
-		resp.Fill.Span = &span
+		job := s.startFill(adapter, series, span, missing, waitBound)
+		resp.Fill.Span = &job.key.span
 		select {
-		case result := <-s.startFill(adapter, series, span, missing, waitBound):
-			fill = &result
-			resp.Fill.State, resp.Fill.Error = fillState(result, span)
-			resp.Fill.Inserted = result.inserted
-			if result.writeErr != nil {
-				resp.Fill.WriteError = result.writeErr.Error()
-			}
+		case <-job.done:
 		case <-waitCtx.Done():
-			resp.Fill.State = FillTimeout
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
+		s.fillMu.Lock()
+		select {
+		case <-job.done:
+			result := job.result
+			fill = &result
+			resp.Fill.State, resp.Fill.Error = fillState(result, job.key.span)
+			resp.Fill.Inserted = result.inserted
+			resp.Fill.WriteError = errString(result.writeErr)
+		default:
+			resp.Fill.State = FillTimeout
+		}
+		resp.Fill.Continuing = job.continuing
+		s.fillMu.Unlock()
 	}
 
 	resp.Bars = s.assemble(adapter, slots, stored, storedAt, historyAt, fill, now)
@@ -419,28 +469,6 @@ func fillState(r fillResult, span Range) (FillState, string) {
 	return FillOK, ""
 }
 
-// startFill runs one fill per (series, span) at a time: identical in-flight
-// requests share it. The fill runs on its own deadline, detached from the
-// request, so a request that stops waiting does not cancel the writes.
-func (s *Service) startFill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) <-chan fillResult {
-	out := make(chan fillResult, 1)
-	key := series.Key() + "|" + span.From.Format(time.RFC3339) + "|" + span.Until.Format(time.RFC3339)
-	if s.onFillStart != nil {
-		s.onFillStart()
-	}
-	go func() {
-		value, _ := s.group.Do(key, func() (any, error) {
-			return s.fill(adapter, series, span, missing, waitBound), nil
-		})
-		result, ok := value.(fillResult)
-		if !ok {
-			result = fillResult{fetchErr: errors.New("chartapi: fill ended without a result")}
-		}
-		out <- result
-	}()
-	return out
-}
-
 func (s *Service) fill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) (result fillResult) {
 	slots := s.fillSlots
 	if series.Interval == Interval1m && (series.Market == "kr" || series.Market == "us") {
@@ -448,9 +476,12 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	}
 	select {
 	case slots <- struct{}{}:
-		defer func() { <-slots }()
 	default:
 		return fillResult{busy: true}
+	}
+	defer func() { <-slots }()
+	if err := s.ctx.Err(); err != nil {
+		return fillResult{fetchErr: err}
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -458,14 +489,22 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 			result = fillResult{fetchErr: fmt.Errorf("chartapi: fill panicked: %v", r)}
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), s.fillTimeout)
+	ctx, cancel := context.WithTimeout(s.ctx, s.fillTimeout)
 	defer cancel()
-	// The leader's caller stops waiting at waitBound; a rate-limit cooldown
-	// past it is reported, not slept through.
-	ctx = WithWaitBound(ctx, waitBound)
-
-	fetched, err := adapter.Fetcher.Fetch(ctx, series, span)
+	background := waitBound.IsZero()
+	// The dispatcher waits on refusals so other providers can run meanwhile.
+	if background {
+		waitBound = time.Now()
+	}
+	fetched, err := adapter.Fetcher.Fetch(WithWaitBound(ctx, waitBound), series, span)
 	result = fillResult{fetched: fetched, fetchErr: err}
+	if background {
+		cancel()
+		// Partial pages remain writable after the fetch deadline.
+		writeCtx, finishWrite := context.WithTimeout(s.ctx, s.fillTimeout)
+		defer finishWrite()
+		ctx = writeCtx
+	}
 
 	want := make(map[int64]struct{}, len(missing))
 	for _, t := range missing {

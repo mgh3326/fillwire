@@ -112,6 +112,7 @@ type wireBar struct {
 }
 
 type wireFill struct {
+	Continuing bool      `json:"continuing,omitempty"`
 	State      FillState `json:"state"`
 	Source     string    `json:"source,omitempty"`
 	SpanFrom   string    `json:"span_from,omitempty"`
@@ -156,6 +157,7 @@ func encodeResponse(r *Response) wireResponse {
 		AsOf:      stamp(r.AsOf),
 		WriteMode: r.WriteMode,
 		Fill: wireFill{
+			Continuing: r.Fill.Continuing,
 			State:      r.Fill.State,
 			Source:     r.Fill.Source,
 			Inserted:   r.Fill.Inserted,
