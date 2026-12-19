@@ -76,7 +76,7 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return time.Time{}, fmt.Errorf("Upbit %s: HTTP %d", path, resp.StatusCode)
+		return time.Time{}, &statusError{path, resp.StatusCode}
 	}
 	if !closedAt.IsZero() && !ServerPast(resp.Header, roundTrip, closedAt) {
 		return time.Time{}, errors.New("Upbit REST request did not establish a closed candle window")
@@ -95,6 +95,13 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	}
 	return receivedAt, nil
 }
+
+type statusError struct {
+	path   string
+	status int
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("Upbit %s: HTTP %d", e.path, e.status) }
 
 // Always collected, and the only markets whose collection coverage is recorded.
 var fixedMarkets = []string{"KRW-BTC", "KRW-ETH", "KRW-XRP"}
@@ -228,35 +235,45 @@ type candleWire struct {
 // candles reads [from, until) where the span contains at most 200 calendar
 // minutes. One response covers the entire span even for illiquid markets.
 func (p *publicClient) candles(ctx context.Context, market string, from, until time.Time) (map[time.Time]Bar, error) {
+	bars, _, err := p.candlePage(ctx, market, from, until)
+	return bars, err
+}
+
+// candlePage is candles plus whether the page itself shows that it reached
+// from: it is full, or it holds a candle older than from. A short page with
+// neither is the start of the market's history or a truncated answer.
+func (p *publicClient) candlePage(ctx context.Context, market string, from, until time.Time) (map[time.Time]Bar, bool, error) {
 	count := int(until.Sub(from) / time.Minute)
 	if count < 1 || count > pageSize {
-		return nil, errors.New("invalid Upbit candle window")
+		return nil, false, errors.New("invalid Upbit candle window")
 	}
 	query := url.Values{"market": {market}, "count": {strconv.Itoa(count)}, "to": {until.Format(time.RFC3339)}}
 	var rows []candleWire
 	received, err := p.get(ctx, "/v1/candles/minutes/1", query, &rows, until.Add(closeMargin))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(rows) > count {
-		return nil, errors.New("Upbit candle response exceeds count")
+		return nil, false, errors.New("Upbit candle response exceeds count")
 	}
+	reached := len(rows) == count
 	bars := make(map[time.Time]Bar)
 	last := until
 	for _, row := range rows {
 		at, err := time.Parse("2006-01-02T15:04:05", row.UTC)
 		if err != nil || at != at.Truncate(time.Minute) || !at.Before(last) || row.Unit != 1 || row.Market != market {
-			return nil, errors.New("invalid or unordered Upbit candle row")
+			return nil, false, errors.New("invalid or unordered Upbit candle row")
 		}
 		last = at
 		if at.Before(from) {
+			reached = true
 			continue
 		}
 		var values [6]string
 		for i, raw := range []json.Number{row.Open, row.High, row.Low, row.Close, row.Base, row.Quote} {
 			v, ok := number(raw)
 			if !ok || v.Sign() <= 0 {
-				return nil, errors.New("invalid Upbit candle numeric field")
+				return nil, false, errors.New("invalid Upbit candle numeric field")
 			}
 			values[i] = decimal(v)
 		}
@@ -266,5 +283,5 @@ func (p *publicClient) candles(ctx context.Context, market string, from, until t
 			BaseVolume: values[4], QuoteVolume: values[5],
 		}
 	}
-	return bars, nil
+	return bars, reached, nil
 }

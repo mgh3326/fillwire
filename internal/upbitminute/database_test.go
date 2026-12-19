@@ -220,4 +220,5 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 	if err := writer.QueryRowContext(ctx, "SELECT count(*) FROM public.upbit_minute_collection_coverage").Scan(&count); err != nil || count != 3 {
 		t.Fatalf("stored coverage rows after a multi-row flush %d, error %v", count, err)
 	}
+	checkBackfillAgainstPostgres(t, admin, writer)
 }
