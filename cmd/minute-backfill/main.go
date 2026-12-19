@@ -26,8 +26,12 @@ const usage = `Usage:
   minute-backfill run --market crypto (--symbols LIST | --top N) --from YYYY-MM-DD --to YYYY-MM-DD [options]
   minute-backfill probe --market crypto [--symbols LIST | --top N] [--days LIST] [options]
   minute-backfill gate --calendar FILE --source KIWOOM|KB|NH|TOSS --pool POOL --symbols LIST --out FILE [options]
+  minute-backfill gaps --symbols LIST --from YYYY-MM-DD --to YYYY-MM-DD
+  minute-backfill fill --symbols LIST --from YYYY-MM-DD --to YYYY-MM-DD [--batch-id ID]
 
 Run store writes against the desktop research schema. Probe reports JSON Lines.
+Gaps lists Upbit minutes missing from public.crypto_candles_1m (read-only) and
+fill inserts only those; both read UPBIT_MINUTE_WRITER_DSN and use UTC dates.
 Gate writes a sourcepool equivalence report during the live session.
 `
 
@@ -199,8 +203,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 	if command == "gate" {
 		return runGate(ctx, args[1:], stdout, stderr, now)
 	}
+	if command == "gaps" || command == "fill" {
+		return upbitminute.RunBackfill(ctx, command, args[1:], os.Getenv("UPBIT_MINUTE_WRITER_DSN"), upbitHTTP(), stdout, stderr, now())
+	}
 	if command != "run" && command != "probe" {
-		return errors.New("expected subcommand run, probe or gate")
+		return errors.New("expected subcommand run, probe, gate, gaps or fill")
 	}
 	o, err := parse(command, args[1:], stderr)
 	if errors.Is(err, flag.ErrHelp) {

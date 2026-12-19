@@ -1300,6 +1300,42 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 - 요청은 기본 8회/s, `--upbit-rate` 상한은 10회/s 입니다. 429 는 `Retry-After` 와 `Remaining-Req` 를 따라 물러나며 다시 시도합니다(한 페이지 6회). 418(일시 차단)은 `Retry-After` 가 있으면 그만큼(최소 1분) 쉬고, 없으면 해제 시각을 알 수 없으므로 실행 전체를 멈춥니다. 한동안 기다린 뒤 다시 실행하세요.
 - Upbit 한도는 IP 단위이므로 **IP 마다 한 프로세스만** 실행하세요. 같은 IP 의 다른 캔들 조회(`fillwire upbit-minute`, chart API, auto_trader 수집기)도 같은 10회/s 를 나눠 씁니다. 함께 돌면 `--upbit-rate` 를 낮추세요.
 - 거래가 촘촘한 종목은 하루에 8회를 요청합니다. 8회/s 기준으로 1종목 × 1년(2,920회)은 약 6분, 100종목 × 1년은 약 10시간입니다. 워커는 하나라 응답이 125ms 보다 느리면 그만큼 더 걸립니다.
+### 운영 DB Upbit 분봉 빈 구간 채우기 (`gaps` / `fill`)
+
+위의 `run --market crypto` 는 연구 DB 의 `crypto_minute_bars` 에만 씁니다. auto_trader 가 읽는 `public.crypto_candles_1m` 의 빈 구간은 `gaps` 로 찾고 `fill` 로 채웁니다. 둘 다 `UPBIT_MINUTE_WRITER_DSN`([Upbit 1분봉 writer](docs/upbit-minute.md) 와 같은 `at_marketdata_writer` 로그인)을 쓰며, `--from`·`--to` 는 양끝을 포함하는 **UTC 날짜**입니다.
+
+빌드 호스트(저장소 체크아웃)에서 바이너리를 pi 에 복사합니다. `uname -m` 이 `aarch64` 가 아니면 `GOARCH` 를 바꾸세요. `PI_HOST` 는 pi 의 ssh 이름입니다.
+
+```sh
+ssh "$PI_HOST" uname -m
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/minute-backfill-linux ./cmd/minute-backfill
+ssh "$PI_HOST" 'mkdir -p -m 700 ~/minute-backfill'
+scp /tmp/minute-backfill-linux "$PI_HOST":minute-backfill/minute-backfill
+```
+
+pi 에서 `UPBIT_MINUTE_WRITER_DSN` 이 수집기와 같은 값으로 주입된 셸에서 실행합니다. DSN 은 화면에 출력하지 마세요. 먼저 빈 구간을 확인합니다(읽기 전용, Upbit 요청 없음).
+
+```sh
+~/minute-backfill/minute-backfill gaps --symbols KRW-BTC,KRW-ETH,KRW-XRP \
+  --from 2026-03-27 --to 2026-04-14 > ~/minute-backfill/gaps.jsonl
+```
+
+그다음 빈 구간만 채웁니다. 다른 마켓은 `--symbols` 에 넣어 같은 순서로 실행합니다.
+
+```sh
+~/minute-backfill/minute-backfill fill --symbols KRW-BTC,KRW-ETH,KRW-XRP \
+  --from 2026-03-27 --to 2026-04-14 --batch-id upbit_rest_backfill_1m-hk9366
+```
+
+끝나면 `gaps` 를 다시 실행합니다. BTC·ETH·XRP 는 `fill` 의 `unproven_minutes` 가 0 이면 출력이 비어야 합니다.
+
+- **빈 분**: 저장된 봉이 없고 수집 구간 기록(`upbit_minute_collection_coverage`)에도 없는 분입니다. 아직 닫힌 지 1분이 지나지 않은 분은 제외합니다. `gaps` 는 구간마다 JSON 한 줄(`from` 포함, `until` 제외)을 stdout 에, 마켓별 합계를 stderr 에 냅니다.
+- **쓰기**: `INSERT ... ON CONFLICT DO NOTHING` 만 합니다. 기존 행은 바뀌지 않습니다. `source_event_at` 은 REST 응답을 받은 시각입니다. 테이블에 batch id 열이 없으므로 `--batch-id`(`backfill` 포함 필수, 생략 시 `upbit_rest_backfill_1m-<UTC 시각>`)를 `source` 에 저장합니다.
+- **닫힌 봉만**: 요청마다 Upbit `Date` 로 구간이 닫혔음을 확인합니다. 확인하지 못하면 그 마켓은 오류로 끝납니다.
+- **수집 구간 기록**: 테이블 제약상 KRW-BTC·KRW-ETH·KRW-XRP 만 남깁니다. 기록은 고치거나 지울 수 없으므로, 응답이 요청 구간 앞까지 닿았다고 확인되지 않으면(상장 이전 또는 잘린 응답) 봉만 넣고 기록하지 않습니다(`unproven_minutes`). 나머지 마켓은 봉만 넣으며, 거래가 없던 분은 `gaps` 에 계속 나옵니다.
+- **재실행**: `fill` 은 매번 빈 구간을 다시 계산하므로 중단 뒤 같은 명령을 다시 실행하면 됩니다. 마켓별 결과는 JSON 한 줄이며, 실패한 마켓은 `error` 를 담고 종료 코드는 1 입니다.
+- **요청 한도**: 요청은 초당 최대 5회이고, 429 는 물러났다 다시 시도하며 418 은 실행 전체를 멈춥니다. 같은 IP 의 `upbit-minute` 수집기와 한도를 나눠 쓰므로 `fill` 은 한 번에 하나만 실행하세요.
+
 ### 연구 DB 적재 토큰
 
 키움·NH·KB 는 소스마다 다음 순서로 토큰 하나를 고릅니다.
