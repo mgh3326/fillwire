@@ -51,6 +51,9 @@ func waitDeadline(ctx context.Context) (time.Time, bool) {
 // answers rate_limited instead of sleeping past its latency bound.
 func (b *Budget) Wait(ctx context.Context, key ratebudget.Key) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := b.Limiter.Acquire(key)
 		if err == nil {
 			return nil
