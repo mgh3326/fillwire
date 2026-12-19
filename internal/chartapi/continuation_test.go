@@ -66,6 +66,9 @@ func TestRateLimitedMinutesFinishInBackground(t *testing.T) {
 		}
 		time.Sleep(time.Second + time.Nanosecond)
 		synctest.Wait()
+		if svc.background != nil {
+			t.Fatal("the covered no-trade minute kept the continuation active")
+		}
 		if len(spans) != 2 || spans[1] != (Range{minute(1), minute(3)}) {
 			t.Fatalf("fetched spans: %v", spans)
 		}
