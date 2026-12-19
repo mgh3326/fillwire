@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,16 +32,21 @@ func TestRateLimitedMinutesFinishInBackground(t *testing.T) {
 		}
 		budget := Budget{Limiter: limiter}
 		key := ratebudget.Key{Provider: "p", AccountRef: "a", Endpoint: "e|/x"}
+		var mu sync.Mutex
 		var upstreamAt []time.Duration
 		var spans []Range
 		fetcher := fetchFunc(func(ctx context.Context, _ Series, span Range) (Fetched, error) {
+			mu.Lock()
 			spans = append(spans, span)
+			mu.Unlock()
 			fetched := Fetched{AsOf: minute(10)}
 			for at := span.From; span.Contains(at); at = at.Add(time.Minute) {
 				if err := budget.Wait(ctx, key); err != nil {
 					return fetched, err
 				}
+				mu.Lock()
 				upstreamAt = append(upstreamAt, time.Since(start))
+				mu.Unlock()
 				fetched.Covered = append(fetched.Covered, Range{at, at.Add(time.Minute)})
 				if !at.Equal(minute(2)) { // a covered minute with no trades
 					fetched.Bars = append(fetched.Bars, bar(at, "1", "fixture"))
@@ -61,14 +67,21 @@ func TestRateLimitedMinutesFinishInBackground(t *testing.T) {
 		wantStatuses(t, resp.Bars, StatusConfirmed, StatusNotCollected, StatusNotCollected)
 		time.Sleep(time.Second - time.Nanosecond)
 		synctest.Wait()
-		if len(upstreamAt) != 1 {
-			t.Fatalf("upstream calls before refill: %v", upstreamAt)
+		mu.Lock()
+		beforeRefill := append([]time.Duration(nil), upstreamAt...)
+		mu.Unlock()
+		if len(beforeRefill) != 1 {
+			t.Fatalf("upstream calls before refill: %v", beforeRefill)
 		}
 		time.Sleep(time.Second + time.Nanosecond)
 		synctest.Wait()
-		if svc.background != nil {
+		svc.fillMu.Lock()
+		pending := svc.background != nil || len(svc.queue) > 0
+		svc.fillMu.Unlock()
+		if pending {
 			t.Fatal("the covered no-trade minute kept the continuation active")
 		}
+		svc.Close()
 		if len(spans) != 3 || spans[1] != (Range{minute(1), minute(3)}) || spans[2] != (Range{minute(2), minute(3)}) {
 			t.Fatalf("fetched spans: %v", spans)
 		}

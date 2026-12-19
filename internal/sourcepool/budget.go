@@ -18,6 +18,16 @@ var (
 	ErrBudgetWait = errors.New("sourcepool: no ratebudget slot within the wait limit")
 )
 
+// budgetRefusal preserves the limiter's delay while keeping the existing
+// source-pool error and failure classification.
+type budgetRefusal struct {
+	class   error
+	refusal *ratebudget.Refusal
+}
+
+func (e budgetRefusal) Error() string   { return e.class.Error() }
+func (e budgetRefusal) Unwrap() []error { return []error{e.class, e.refusal} }
+
 // budget is the ratebudget handle one Fetch runs under. Every HTTP request an
 // adapter sends, continuation pages and token retries included, takes its
 // own slot through AcquireRequest and reports its own outcome through
@@ -113,11 +123,11 @@ func ObserveRequest(ctx context.Context, result Result) {
 // take acquires one slot, sleeping through rate refusals.
 func (b *budget) take(ctx context.Context) error {
 	deadline, bounded := ctx.Value(budgetDeadlineKey{}).(time.Time)
-	refused := false
+	var lastRefusal *ratebudget.Refusal
 	for {
 		if err := ctx.Err(); err != nil {
-			if refused && errors.Is(err, context.DeadlineExceeded) {
-				return ErrBudgetWait
+			if lastRefusal != nil && errors.Is(err, context.DeadlineExceeded) {
+				return budgetRefusal{ErrBudgetWait, lastRefusal}
 			}
 			return err
 		}
@@ -135,9 +145,9 @@ func (b *budget) take(ctx context.Context) error {
 			return err
 		}
 		if refusal.Code == ratebudget.CodeCircuitOpen && refusal.RetryAfter > 0 {
-			return ErrCircuitOpen
+			return budgetRefusal{ErrCircuitOpen, refusal}
 		}
-		refused = true
+		lastRefusal = refusal
 		wait := max(refusal.RetryAfter, time.Millisecond)
 		if refusal.RetryAfter == 0 {
 			wait = 100 * time.Millisecond
@@ -149,11 +159,11 @@ func (b *budget) take(ctx context.Context) error {
 		}
 		b.mu.Unlock()
 		if over {
-			return ErrBudgetWait
+			return budgetRefusal{ErrBudgetWait, refusal}
 		}
 		if err := b.sleep(ctx, wait); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
-				return ErrBudgetWait
+				return budgetRefusal{ErrBudgetWait, refusal}
 			}
 			return err
 		}

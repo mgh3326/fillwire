@@ -167,19 +167,19 @@ func (s *Service) drainFills() {
 			continue
 		}
 
-		remaining, delay, retry := s.continueFill(job)
+		attempt := s.continueFill(job)
 		s.fillMu.Lock()
 		s.background = nil
 		job.continuing = false
-		if retry && s.ctx.Err() == nil {
-			if len(remaining) < len(job.missing) {
+		if len(attempt.remaining) > 0 && s.ctx.Err() == nil {
+			if len(attempt.remaining) < len(job.missing) {
 				job.noProgress = 0
-			} else {
+			} else if !attempt.deferred {
 				job.noProgress++
 			}
-			job.missing = remaining
+			job.missing = attempt.remaining
 			if job.noProgress < 8 {
-				job.retryAfter = time.Now().Add(delay)
+				job.retryAfter = time.Now().Add(attempt.delay)
 				s.enqueue(job)
 			} else {
 				s.logDropped(job)
@@ -189,7 +189,14 @@ func (s *Service) drainFills() {
 	}
 }
 
-func (s *Service) continueFill(job *fillJob) ([]time.Time, time.Duration, bool) {
+type fillAttempt struct {
+	remaining []time.Time
+	delay     time.Duration
+	// Deferred attempts blocked on local capacity rather than upstream progress.
+	deferred bool
+}
+
+func (s *Service) continueFill(job *fillJob) fillAttempt {
 	missing := job.missing
 	// Fetch one contiguous run of unresolved minutes.
 	sched := job.adapter.Schedule
@@ -204,13 +211,15 @@ func (s *Service) continueFill(job *fillJob) ([]time.Time, time.Duration, bool) 
 	if result.busy || errors.Is(result.writeErr, context.DeadlineExceeded) {
 		delay = max(delay, time.Second)
 	} else if (result.fetchErr != nil && delay == 0) || result.writeErr != nil {
-		return nil, 0, false
+		return fillAttempt{}
 	}
 	if len(remaining) == n && delay == 0 {
 		delay = time.Second
 	}
 	remaining = append(remaining, missing[n:]...)
-	return remaining, delay, len(remaining) > 0
+	var refusal *ratebudget.Refusal
+	deferred := result.busy || errors.As(result.fetchErr, &refusal) && refusal.RetryAfter > 0
+	return fillAttempt{remaining: remaining, delay: delay, deferred: deferred}
 }
 
 func continuationDelay(err error) time.Duration {

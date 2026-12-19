@@ -67,6 +67,10 @@ type RunReport struct {
 	Unserved []string `json:"unserved,omitempty"`
 	// UnservedBudget lists still-unserved items that encountered a budget refusal.
 	UnservedBudget []string `json:"unserved_budget,omitempty"`
+	// BudgetRetryAfter is the earliest known delay for still-unserved work.
+	BudgetRetryAfter time.Duration `json:"-"`
+	// UnservedTimeout indicates a timeout on a source for still-unserved work.
+	UnservedTimeout bool `json:"-"`
 }
 
 type delivery struct {
@@ -80,6 +84,7 @@ type shardResult struct {
 	delivered []delivery
 	orphans   []int
 	failure   string
+	err       error
 	partial   delivery
 }
 
@@ -123,7 +128,8 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		reserve := min(25*time.Millisecond, max(0, time.Until(r.ReadDeadline)/8))
 		workCtx = context.WithValue(workCtx, budgetDeadlineKey{}, r.ReadDeadline.Add(-reserve))
 	}
-	budgetDenied := make(map[int]bool)
+	budgetDenied := make(map[int]time.Duration)
+	timedOut := make(map[int]bool)
 	partials := make(map[int]shardResult)
 	for wave := 0; len(pending) > 0 && len(healthy) > 0; wave++ {
 		waveItems := make([]Item, len(pending))
@@ -165,8 +171,18 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 				report.Removed[result.source] = result.failure
 				orphans = append(orphans, result.orphans...)
 				if result.failure == FailBudget || result.failure == FailCircuitOpen {
+					var refusal *ratebudget.Refusal
+					var delay time.Duration
+					if errors.As(result.err, &refusal) {
+						delay = refusal.RetryAfter
+					}
 					for _, index := range result.orphans {
-						budgetDenied[index] = true
+						budgetDenied[index] = earlierRetry(budgetDenied[index], delay)
+					}
+				}
+				if result.failure == FailSlow {
+					for _, index := range result.orphans {
+						timedOut[index] = true
 					}
 				}
 				if len(result.partial.bars) > 0 {
@@ -204,9 +220,11 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 	for _, index := range pending {
 		key := items[index].Key()
 		report.Unserved = append(report.Unserved, key)
-		if budgetDenied[index] {
+		if delay, denied := budgetDenied[index]; denied {
 			report.UnservedBudget = append(report.UnservedBudget, key)
+			report.BudgetRetryAfter = earlierRetry(report.BudgetRetryAfter, delay)
 		}
+		report.UnservedTimeout = report.UnservedTimeout || timedOut[index]
 		if result, ok := partials[index]; ok {
 			for _, bar := range result.partial.bars {
 				if err := r.Sink.Write(ctx, bar); err != nil {
@@ -217,6 +235,13 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		}
 	}
 	return report, nil
+}
+
+func earlierRetry(a, b time.Duration) time.Duration {
+	if a <= 0 || b <= 0 {
+		return max(a, b)
+	}
+	return min(a, b)
 }
 
 // refuseOverlaps rejects two items of one venue and symbol whose windows
@@ -258,9 +283,10 @@ func (r *Runner) work(ctx context.Context, source Source, items []Item, indexes 
 	result := shardResult{source: source.Name()}
 	for position, index := range indexes {
 		var retainPartial bool
-		bars, failure, _ := fetchBudgeted(ctx, r.Limiter, source, items[index], r.slowAfter(), r.maxWait(), r.sleep(), &retainPartial)
+		bars, failure, err := fetchBudgeted(ctx, r.Limiter, source, items[index], r.slowAfter(), r.maxWait(), r.sleep(), &retainPartial)
 		if failure != "" {
 			result.failure = failure
+			result.err = err
 			if retainPartial {
 				result.partial = delivery{index: index, source: source.Name(), bars: bars}
 			}

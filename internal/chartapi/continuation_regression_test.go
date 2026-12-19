@@ -121,3 +121,59 @@ func TestContinuationDoesNotMatchFormerlyFormingMinute(t *testing.T) {
 		wantStatuses(t, resp.Bars, StatusConfirmed)
 	})
 }
+
+func TestContinuationSurvivesSaturatedFillSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fetcher := fetchFunc(func(ctx context.Context, _ Series, span Range) (Fetched, error) {
+			if bound, _ := ctx.Value(waitBoundKey{}).(time.Time); bound.After(time.Now()) {
+				return Fetched{AsOf: minute(10)}, &ratebudget.Refusal{RetryAfter: time.Second}
+			}
+			return Fetched{AsOf: minute(10), Covered: []Range{span},
+				Bars: []Bar{bar(span.From, "1", "fixture")}}, nil
+		})
+		writer := &fakeWriter{mode: WriteShadow}
+		svc := newService(t, Config{Writer: writer, MaxConcurrentFills: 1,
+			Now: func() time.Time { return minute(10) }}, testAdapter(fetcher))
+		defer svc.Close()
+		resp, err := svc.Bars(t.Context(), query(minute(0), minute(1)))
+		if err != nil || !resp.Fill.Continuing {
+			t.Fatalf("response=%+v error=%v", resp, err)
+		}
+		svc.fillSlots <- struct{}{}
+		time.Sleep(10*time.Second + time.Millisecond)
+		<-svc.fillSlots
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if written := writer.bars(); len(written) != 1 {
+			t.Fatalf("writes after capacity freed: %v", written)
+		}
+	})
+}
+
+func TestKnownBudgetCooldownsDoNotExhaustProgressAllowance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		fetcher := fetchFunc(func(_ context.Context, _ Series, span Range) (Fetched, error) {
+			calls++
+			if calls <= 10 {
+				return Fetched{AsOf: minute(10)}, &ratebudget.Refusal{
+					Code: ratebudget.CodeCircuitOpen, RetryAfter: time.Second,
+				}
+			}
+			return Fetched{AsOf: minute(10), Covered: []Range{span},
+				Bars: []Bar{bar(span.From, "1", "fixture")}}, nil
+		})
+		writer := &fakeWriter{mode: WriteShadow}
+		svc := newService(t, Config{Writer: writer, Now: func() time.Time { return minute(10) }}, testAdapter(fetcher))
+		defer svc.Close()
+		resp, err := svc.Bars(t.Context(), query(minute(0), minute(1)))
+		if err != nil || !resp.Fill.Continuing {
+			t.Fatalf("response=%+v error=%v", resp, err)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if len(writer.bars()) != 1 {
+			t.Fatal("the continuation did not write after the known cooldowns")
+		}
+	})
+}
