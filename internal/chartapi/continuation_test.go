@@ -69,7 +69,7 @@ func TestRateLimitedMinutesFinishInBackground(t *testing.T) {
 		if svc.background != nil {
 			t.Fatal("the covered no-trade minute kept the continuation active")
 		}
-		if len(spans) != 2 || spans[1] != (Range{minute(1), minute(3)}) {
+		if len(spans) != 3 || spans[1] != (Range{minute(1), minute(3)}) || spans[2] != (Range{minute(2), minute(3)}) {
 			t.Fatalf("fetched spans: %v", spans)
 		}
 		if len(upstreamAt) != 3 || upstreamAt[0] != 0 || upstreamAt[1] != time.Second || upstreamAt[2] != 2*time.Second {
@@ -148,7 +148,7 @@ func TestContinuationQueueCapsAndShutdown(t *testing.T) {
 		var log bytes.Buffer
 		var backgroundCalls int
 		fetcher := fetchFunc(func(ctx context.Context, _ Series, _ Range) (Fetched, error) {
-			if _, foreground := ctx.Value(waitBoundKey{}).(time.Time); !foreground {
+			if bound, _ := ctx.Value(waitBoundKey{}).(time.Time); !bound.After(time.Now()) {
 				backgroundCalls++
 				<-ctx.Done()
 				return Fetched{}, ctx.Err()

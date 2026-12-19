@@ -77,6 +77,8 @@ type Service struct {
 	fillMu            sync.Mutex
 	foreground        map[fillKey]*fillJob
 	background        *fillJob
+	draining          bool
+	queueChanged      chan struct{}
 	queue             []*fillJob
 	queuedMinutes     int
 	maxQueuedSpans    int
@@ -124,6 +126,7 @@ func New(cfg Config) (*Service, error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.foreground = make(map[fillKey]*fillJob)
+	s.queueChanged = make(chan struct{}, 1)
 	s.maxQueuedSpans = cfg.MaxQueuedSpans
 	if s.maxQueuedSpans <= 0 {
 		s.maxQueuedSpans = DefaultMaxQueuedSpans
@@ -471,18 +474,10 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	if series.Interval == Interval1m && (series.Market == "kr" || series.Market == "us") {
 		slots = s.equityMinuteSlots
 	}
-	if waitBound.IsZero() {
-		select {
-		case slots <- struct{}{}:
-		case <-s.ctx.Done():
-			return fillResult{fetchErr: s.ctx.Err()}
-		}
-	} else {
-		select {
-		case slots <- struct{}{}:
-		default:
-			return fillResult{busy: true}
-		}
+	select {
+	case slots <- struct{}{}:
+	default:
+		return fillResult{busy: true}
 	}
 	defer func() { <-slots }()
 	if err := s.ctx.Err(); err != nil {
@@ -496,14 +491,20 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	}()
 	ctx, cancel := context.WithTimeout(s.ctx, s.fillTimeout)
 	defer cancel()
-	// The leader's caller stops waiting at waitBound; a rate-limit cooldown
-	// past it is reported, not slept through.
-	if !waitBound.IsZero() {
-		ctx = WithWaitBound(ctx, waitBound)
+	background := waitBound.IsZero()
+	// The dispatcher waits on refusals so other providers can run meanwhile.
+	if background {
+		waitBound = time.Now()
 	}
-
-	fetched, err := adapter.Fetcher.Fetch(ctx, series, span)
+	fetched, err := adapter.Fetcher.Fetch(WithWaitBound(ctx, waitBound), series, span)
 	result = fillResult{fetched: fetched, fetchErr: err}
+	if background {
+		cancel()
+		// Partial pages remain writable after the fetch deadline.
+		writeCtx, finishWrite := context.WithTimeout(s.ctx, s.fillTimeout)
+		defer finishWrite()
+		ctx = writeCtx
+	}
 
 	want := make(map[int64]struct{}, len(missing))
 	for _, t := range missing {

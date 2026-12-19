@@ -112,7 +112,7 @@ type wireBar struct {
 }
 
 type wireFill struct {
-	Continuing bool      `json:"continuing"`
+	Continuing bool      `json:"continuing,omitempty"`
 	State      FillState `json:"state"`
 	Source     string    `json:"source,omitempty"`
 	SpanFrom   string    `json:"span_from,omitempty"`

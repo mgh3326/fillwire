@@ -3,6 +3,7 @@ package chartapi
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -21,6 +22,7 @@ type fillJob struct {
 	missing    []time.Time
 	retryAfter time.Time
 	continuing bool
+	noProgress int
 }
 
 func (s *Service) startFill(adapter Adapter, series Series, span Range, missing []time.Time, waitBound time.Time) *fillJob {
@@ -33,10 +35,18 @@ func (s *Service) startFill(adapter Adapter, series Series, span Range, missing 
 	if job := s.foreground[key]; job != nil {
 		return job
 	}
-	// Successful writes may move the edges of a later request's missing span.
+	// A forming slot or a slot already answered by a prior attempt may be
+	// inside the original span without being part of the remaining work.
 	matches := func(job *fillJob) bool {
-		return job != nil && job.key.series == series && job.key.span.Contains(span.From) &&
-			!span.Until.After(job.key.span.Until)
+		if job == nil || job.key.series != series {
+			return false
+		}
+		for _, slot := range missing {
+			if _, ok := slices.BinarySearchFunc(job.missing, slot, time.Time.Compare); !ok {
+				return false
+			}
+		}
+		return true
 	}
 	if matches(s.background) {
 		return s.background
@@ -94,24 +104,27 @@ func (s *Service) enqueue(job *fillJob) {
 		return
 	}
 	for len(s.queue) >= s.maxQueuedSpans || s.queuedMinutes+len(job.missing) > s.maxQueuedMinutes {
-		dropped := s.popQueued()
+		dropped := s.removeQueued(0)
 		dropped.continuing = false
 		s.logDropped(dropped)
 	}
 	job.continuing = true
 	s.queue = append(s.queue, job)
 	s.queuedMinutes += len(job.missing)
-	if s.background == nil {
-		s.background = s.popQueued()
+	if !s.draining {
+		s.draining = true
 		s.workers.Add(1)
-		go s.drainFills(s.background)
+		go s.drainFills()
+	}
+	select {
+	case s.queueChanged <- struct{}{}:
+	default:
 	}
 }
 
-func (s *Service) popQueued() *fillJob {
-	job := s.queue[0]
-	s.queue[0] = nil
-	s.queue = s.queue[1:]
+func (s *Service) removeQueued(index int) *fillJob {
+	job := s.queue[index]
+	s.queue = slices.Delete(s.queue, index, index+1)
 	s.queuedMinutes -= len(job.missing)
 	return job
 }
@@ -121,54 +134,83 @@ func (s *Service) logDropped(job *fillJob) {
 		"span_from", job.key.span.From, "span_until", job.key.span.Until, "minutes", len(job.missing))
 }
 
-func (s *Service) drainFills(job *fillJob) {
+func (s *Service) drainFills() {
 	defer s.workers.Done()
-	for job != nil {
-		s.continueFill(job)
+	for {
 		s.fillMu.Lock()
-		job.continuing = false
-		s.background = nil
-		if len(s.queue) > 0 {
-			s.background = s.popQueued()
+		if len(s.queue) == 0 || s.ctx.Err() != nil {
+			s.draining = false
+			s.fillMu.Unlock()
+			return
 		}
-		job = s.background
+		var earliest time.Time
+		for i, job := range s.queue {
+			if !job.retryAfter.After(time.Now()) {
+				s.background = s.removeQueued(i)
+				break
+			}
+			if earliest.IsZero() || job.retryAfter.Before(earliest) {
+				earliest = job.retryAfter
+			}
+		}
+		job := s.background
+		s.fillMu.Unlock()
+
+		if job == nil {
+			timer := time.NewTimer(time.Until(earliest))
+			select {
+			case <-s.ctx.Done():
+			case <-s.queueChanged:
+			case <-timer.C:
+			}
+			timer.Stop()
+			continue
+		}
+
+		remaining, delay, retry := s.continueFill(job)
+		s.fillMu.Lock()
+		s.background = nil
+		job.continuing = false
+		if retry && s.ctx.Err() == nil {
+			if len(remaining) < len(job.missing) {
+				job.noProgress = 0
+			} else {
+				job.noProgress++
+			}
+			job.missing = remaining
+			if job.noProgress < 8 {
+				job.retryAfter = time.Now().Add(delay)
+				s.enqueue(job)
+			} else {
+				s.logDropped(job)
+			}
+		}
 		s.fillMu.Unlock()
 	}
 }
 
-func (s *Service) continueFill(job *fillJob) {
+func (s *Service) continueFill(job *fillJob) ([]time.Time, time.Duration, bool) {
 	missing := job.missing
-	retryAfter := job.retryAfter
-	for len(missing) > 0 && s.ctx.Err() == nil {
-		if delay := time.Until(retryAfter); delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-s.ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-		// Fetch one contiguous run of unresolved minutes. This avoids
-		// rereading completed pages when there are holes inside the span.
-		sched := job.adapter.Schedule
-		n := 1
-		for n < len(missing) && sched.Next(missing[n-1]).Equal(missing[n]) {
-			n++
-		}
-		span := Range{From: missing[0], Until: sched.Next(missing[n-1])}
-		result := s.fill(job.adapter, job.key.series, span, missing[:n], time.Time{})
-		remaining := remainingMinutes(job.adapter, missing[:n], result, s.now())
-		delay := continuationDelay(result.fetchErr)
-		if (result.fetchErr != nil && delay == 0) || result.writeErr != nil {
-			return
-		}
-		if len(remaining) == n && delay == 0 {
-			delay = time.Second
-		}
-		retryAfter = time.Now().Add(delay)
-		missing = append(remaining, missing[n:]...)
+	// Fetch one contiguous run of unresolved minutes.
+	sched := job.adapter.Schedule
+	n := 1
+	for n < len(missing) && sched.Next(missing[n-1]).Equal(missing[n]) {
+		n++
 	}
+	span := Range{From: missing[0], Until: sched.Next(missing[n-1])}
+	result := s.fill(job.adapter, job.key.series, span, missing[:n], time.Time{})
+	remaining := remainingMinutes(job.adapter, missing[:n], result, s.now())
+	delay := continuationDelay(result.fetchErr)
+	if result.busy || errors.Is(result.writeErr, context.DeadlineExceeded) {
+		delay = max(delay, time.Second)
+	} else if (result.fetchErr != nil && delay == 0) || result.writeErr != nil {
+		return nil, 0, false
+	}
+	if len(remaining) == n && delay == 0 {
+		delay = time.Second
+	}
+	remaining = append(remaining, missing[n:]...)
+	return remaining, delay, len(remaining) > 0
 }
 
 func continuationDelay(err error) time.Duration {
