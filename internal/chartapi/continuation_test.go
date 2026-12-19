@@ -95,7 +95,9 @@ func TestTimedOutMinutesShareContinuation(t *testing.T) {
 				return Fetched{AsOf: minute(10), Bars: []Bar{bar(at, "1", "fixture")},
 					Covered: []Range{{at, span.Until}}}, nil
 			}
-			close(started)
+			if calls == 2 {
+				close(started)
+			}
 			select {
 			case <-resume:
 			case <-ctx.Done():
@@ -172,7 +174,14 @@ func TestContinuationQueueCapsAndShutdown(t *testing.T) {
 		synctest.Wait()
 		request(2, 3)
 		request(4, 5)
-		request(6, 7)  // span count evicts [2,3)
+		request(6, 7) // span count evicts [2,3)
+		svc.fillMu.Lock()
+		keptNewest := len(svc.queue) == 2 && svc.queue[0].key.span.From.Equal(minute(4)) &&
+			svc.queue[1].key.span.From.Equal(minute(6))
+		svc.fillMu.Unlock()
+		if !keptNewest {
+			t.Fatal("span cap failed to evict the oldest waiting job")
+		}
 		request(8, 11) // minute count evicts [4,5) and [6,7)
 		if resp := request(12, 16); resp.Fill.Continuing {
 			t.Fatalf("oversized job says it is continuing: %+v", resp.Fill)
