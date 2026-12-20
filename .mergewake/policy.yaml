@@ -27,6 +27,20 @@ blocking:
     reason: Live-account witness and broker token issuance (gatewayd owns KIS/Toss OAuth for the production fleet); a wrong token publish or invalidation breaks live sessions before a revert.
   - paths: ['.github/workflows/**', '.mergewake/**', 'go.mod', 'go.sum']
     reason: Verification, dependency and policy changes can bypass recovery controls.
+# Operator decision 609 A (2026-12-21, mergewake hk 9491): an accepted defer of a review finding on a
+# money or order path tells the design lane at once; the merge is not held. Order sending, broker
+# tokens and the execution-ledger fill writers.
+defer_notice:
+  paths:
+    - 'internal/exec/**'
+    - 'internal/kislive/**'
+    - 'internal/gatewayd/**'
+    - 'cmd/gatewayd/**'
+    - 'internal/kismockedge/**'
+    - 'cmd/kis-mock-edge/**'
+    - 'execution_contracts/**'
+    - 'internal/sink/**'
+    - 'internal/decode/**'
 review_gate:
   land: graded
 fast_lane:
