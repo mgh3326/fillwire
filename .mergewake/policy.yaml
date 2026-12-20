@@ -41,6 +41,16 @@ defer_notice:
     - 'execution_contracts/**'
     - 'internal/sink/**'
     - 'internal/decode/**'
+    # hk 9525 (PR #143 review): other order senders, broker-token readers and fill writers.
+    - 'cmd/fillwire/**'
+    - 'internal/binancefills/**'
+    - 'internal/execmockcmd/**'
+    - 'cmd/execmock/**'
+    - 'internal/canary/**'
+    - 'cmd/edge-canary/**'
+    - 'internal/tokenfetch/**'
+    - 'internal/reader/**'
+    - 'internal/stream/**'
 review_gate:
   land: graded
 fast_lane:
