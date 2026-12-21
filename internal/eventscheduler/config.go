@@ -29,6 +29,7 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
+	KRMarketDaily               KRMarketDailyConfig               `toml:"kr_market_daily"`
 	DARTDaily                   DailyMarketEventConfig            `toml:"dart_daily"`
 	FinnhubEarnings             DailyMarketEventConfig            `toml:"finnhub_earnings"`
 	CryptoNotices               CryptoNoticesConfig               `toml:"crypto_notices"`
@@ -40,6 +41,14 @@ type SourcesConfig struct {
 	UpbitUniverse               UniverseConfig                    `toml:"upbit_symbol_universe"`
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterConfig     `toml:"kr_trading_flags_kis_master"`
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayConfig `toml:"kr_trading_flags_naver_intraday"`
+}
+
+type KRMarketDailyConfig struct {
+	Enabled      bool   `toml:"enabled"`
+	Write        bool   `toml:"write"`
+	CalendarFile string `toml:"calendar_file"`
+	CalendarFrom string `toml:"calendar_from"`
+	CalendarTo   string `toml:"calendar_to"`
 }
 
 type DailyMarketEventConfig struct {
@@ -99,6 +108,7 @@ type UniverseConfig struct {
 
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
+	KRMarketDaily               KRMarketDailyConfig
 	DARTDaily                   DailyMarketEventConfig
 	FinnhubEarnings             DailyMarketEventConfig
 	HealthListen                string
@@ -212,6 +222,7 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
+		KRMarketDaily:    cfg.Sources.KRMarketDaily,
 		DARTDaily:        cfg.Sources.DARTDaily,
 		FinnhubEarnings:  cfg.Sources.FinnhubEarnings,
 		KRUniverse:       cfg.Sources.KRUniverse,
@@ -238,6 +249,17 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.%s.write requires enabled = true", source.name)
 		}
 	}
+	if market := &out.KRMarketDaily; market.Write && !market.Enabled {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.kr_market_daily.write requires enabled = true")
+	} else if market.Enabled {
+		market.CalendarFile = strings.TrimSpace(market.CalendarFile)
+		from, startErr := time.Parse(time.DateOnly, market.CalendarFrom)
+		to, endErr := time.Parse(time.DateOnly, market.CalendarTo)
+		if market.CalendarFile == "" || startErr != nil || endErr != nil || to.Before(from) {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.kr_market_daily requires calendar_file and calendar coverage dates")
+		}
+	}
+
 	if out.DARTDaily.Enabled {
 		dart := &out.DARTDaily
 		dart.BudgetFile = strings.TrimSpace(dart.BudgetFile)

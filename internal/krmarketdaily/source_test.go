@@ -1,0 +1,238 @@
+package krmarketdaily
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+)
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func response(status int, contentType, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status, Header: http.Header{"Content-Type": {contentType}},
+		Body: io.NopCloser(strings.NewReader(body)),
+	}
+}
+func fixtureClient(t *testing.T, route func(*http.Request) string) *Client {
+	t.Helper()
+	client := NewClient()
+	client.acquire = func(context.Context) (func(), error) { return func() {}, nil }
+	client.http.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		name := route(req)
+		if name == "" {
+			return response(404, "application/json", `{}`), nil
+		}
+		data, err := os.ReadFile("testdata/" + name + ".json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response(200, "application/json; charset=utf-8", string(data)), nil
+	})
+	return client
+}
+func kstAt(t *testing.T, value string) time.Time {
+	t.Helper()
+	at, err := time.ParseInLocation("2006-01-02 15:04:05", value, kst.Zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+func testCalendar(t *testing.T) Calendar {
+	t.Helper()
+	calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Calendar{Calendar: calendar, From: kstAt(t, "2026-11-01 00:00:00"), To: kstAt(t, "2026-12-31 00:00:00")}
+}
+
+type captureWriter struct{ saved []Capture }
+
+func (w *captureWriter) Save(_ context.Context, capture Capture) error {
+	w.saved = append(w.saved, capture)
+	return nil
+}
+
+func TestDailyFixtureParity(t *testing.T) {
+	client := fixtureClient(t, func(req *http.Request) string {
+		q := req.URL.Query()
+		switch {
+		case req.URL.Host == mobileHost && strings.HasPrefix(req.URL.Path, "/api/stocks/marketValue/") && q.Get("pageSize") == "100":
+			return "breadth_page_" + q.Get("page")
+		case req.URL.Host == stockHost && req.URL.Path == trendPath+"/daily" &&
+			q.Get("tradeType") == "KRX" && q.Get("bizdate") == "20261125" && q.Get("pageSize") == "30":
+			return "investor_groups"
+		case req.URL.Host == stockHost && req.URL.Path == trendPath+"Deposit" && q.Get("pageSize") == "20":
+			return "deposit_credit"
+		}
+		return ""
+	})
+	now := kstAt(t, "2026-11-25 15:40:00")
+	writer := &captureWriter{}
+	source := Source{Mode: Daily, Calendar: testCalendar(t), Provider: client, Enabled: true, Writer: writer, Clock: func() time.Time { return now }}
+	early, err := source.Collect(context.Background(), now, time.Time{})
+	if err != nil || len(early.Breadth) != 0 || len(early.Investors) != 4 {
+		t.Fatalf("15:40 KRX gap parity: %+v, %v", early, err)
+	}
+	now = kstAt(t, "2026-11-25 18:30:00")
+	out, err := source.Collect(context.Background(), now, time.Time{})
+	if err != nil || len(out.Breadth) != 2 || len(out.Investors) != 4 || len(out.Deposits) != 1 {
+		t.Fatalf("daily result: %+v, %v", out, err)
+	}
+	row := out.Breadth[0]
+	if row.Label != "after_close" || row.Up != 1 || row.Down != 1 || row.Flat != 1 || row.Total != 3 ||
+		row.Fetched != 3 || !row.Complete || !row.ObservedAt.Equal(now) || !row.ReceivedAt.Equal(row.ObservedAt) {
+		t.Fatalf("breadth %+v", row)
+	}
+	if out.Investors[0].Net != "1200" || out.Investors[1].Net != "-2.50" || out.Investors[1].Name != nil ||
+		out.Deposits[0].Bizdate != "2026-11-24" || out.Deposits[0].Customer != "62500.25" ||
+		out.Deposits[0].AmountUnit != "억원" || len(writer.saved) != 0 {
+		t.Fatalf("daily rows %+v", out)
+	}
+	source.Enabled, source.Write = false, true
+	disabled, err := source.Collect(context.Background(), now, time.Time{})
+	if err != nil || disabled.Status != "disabled" || len(writer.saved) != 0 {
+		t.Fatalf("disabled source reached writer: %+v %v", disabled, err)
+	}
+}
+
+func TestConfirmFixtureParity(t *testing.T) {
+	name := "daily_tentative_krx_kospi"
+	client := fixtureClient(t, func(req *http.Request) string {
+		if req.URL.Query().Get("bizdate") != "20261201" {
+			t.Fatalf("unexpected target: %s", req.URL)
+		}
+		return name
+	})
+	now := kstAt(t, "2026-12-02 09:59:59")
+	writer := &captureWriter{}
+	source := Source{Mode: Confirm, Enabled: true, Write: true, Writer: writer, Provider: client, Calendar: testCalendar(t), Clock: func() time.Time { return now }}
+	tentative, err := source.Collect(context.Background(), now, time.Time{})
+	if err == nil || tentative.Status != "tentative" || len(writer.saved) != 1 {
+		t.Fatalf("tentative values must be saved but fail the run: %+v %v", tentative, err)
+	}
+	known := map[string]knownValue{}
+	for _, row := range tentative.Confirmations[0].Observed {
+		known[row.Code] = knownValue{values: row.values()}
+	}
+	if len(known) != 12 || len(planRevisions(known, tentative.Confirmations[0])) != 0 {
+		t.Fatal("expected unchanged tentative values for twelve groups")
+	}
+	name, now = "daily_confirmed_krx_kospi", kstAt(t, "2026-12-02 10:00:00")
+	confirmed, err := source.Collect(context.Background(), now, time.Time{})
+	if err != nil || confirmed.Status != "ok" || len(writer.saved) != 2 {
+		t.Fatalf("%+v %v", confirmed, err)
+	}
+	planned := planRevisions(known, confirmed.Confirmations[0])
+	if len(planned) != 12 {
+		t.Fatalf("first confirmation must retain all groups: %d", len(planned))
+	}
+	var changed []string
+	for _, row := range planned {
+		if row.Seq != 1 || row.Basis != "confirmed" {
+			t.Fatalf("revision %+v", row)
+		}
+		if !sameValues(known[row.Code].values, row.values()) {
+			changed = append(changed, row.Code)
+		}
+		known[row.Code] = knownValue{values: row.values(), seq: row.Seq, confirmed: true}
+	}
+	slices.Sort(changed)
+	if !slices.Equal(changed, []string{"1000", "5000", "7100", "8000", "9000", "9001"}) {
+		t.Fatalf("fixture changed groups: %v", changed)
+	}
+	if len(planRevisions(known, confirmed.Confirmations[0])) != 0 || len(planRevisions(known, tentative.Confirmations[0])) != 0 {
+		t.Fatal("repeat confirmation or later tentative produced a revision")
+	}
+	now = kstAt(t, "2026-12-25 10:05:00")
+	holiday, err := source.Collect(context.Background(), now, time.Time{})
+	if err != nil || holiday.Status != "not_a_session" || len(writer.saved) != 2 {
+		t.Fatalf("holiday %v %+v", err, holiday)
+	}
+}
+
+func TestIntradayFixtureParity(t *testing.T) {
+	client := fixtureClient(t, func(req *http.Request) string {
+		q := req.URL.Query()
+		if req.URL.Path != trendPath+"/time" || q.Get("pageSize") != "100" || q.Get("startIdx") != "0" || q.Has("bizdate") {
+			t.Fatalf("unexpected trend/time request: %s", req.URL)
+		}
+		if q.Get("tradeType") == "NXT" && q.Get("marketType") == "KOSDAQ" {
+			return ""
+		}
+		return "trend_time_krx_kospi"
+	})
+	now := kstAt(t, "2026-12-01 18:30:00")
+	writer := &captureWriter{}
+	source := Source{Mode: Intraday, Enabled: true, Write: true, Writer: writer, Calendar: testCalendar(t), Provider: client, Clock: func() time.Time { return now }}
+	out, err := source.Collect(context.Background(), now, time.Time{})
+	if err == nil || out.Status != "partial" || len(out.Errors) != 1 || len(out.Snapshots) != 3*4*12 || len(writer.saved) != 1 {
+		t.Fatalf("partial run: %s, %d rows, %v", out.Status, len(out.Snapshots), err)
+	}
+	row := out.Snapshots[0]
+	if row.RawTime != "124500" || row.Day != "2026-12-01" || row.Market != "KOSPI" || row.Venue != "KRX" ||
+		!row.ProviderAt.Equal(kstAt(t, "2026-12-01 12:45:00")) || !row.ReceivedAt.Equal(now) {
+		t.Fatalf("snapshot %+v", row)
+	}
+}
+
+func TestRejectedNaverResponses(t *testing.T) {
+	for _, tc := range []struct {
+		status               int
+		contentType, payload string
+	}{
+		{302, "application/json", `{}`},
+		{404, "application/json", `{}`},
+		{200, "text/html", `{}`},
+		{200, "application/json", `{"content":[]}{ }`},
+		{200, "application/json", `{"content":null}`},
+		{200, "application/json", `{"content":[null]}`},
+	} {
+		t.Run(fmt.Sprintf("%d/%s/%s", tc.status, tc.contentType, tc.payload), func(t *testing.T) {
+			client := NewClient()
+			client.acquire = func(context.Context) (func(), error) { return func() {}, nil }
+			calls := 0
+			client.http.Transport = transport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				resp := response(tc.status, tc.contentType, tc.payload)
+				resp.Header.Set("Location", "https://stock.naver.com/elsewhere")
+				return resp, nil
+			})
+			if _, err := client.Deposits(context.Background()); err == nil || calls != 1 {
+				t.Fatalf("calls %d err %v", calls, err)
+			}
+			if _, err := client.get(context.Background(), "evil.invalid", "/", nil); err == nil || calls != 1 {
+				t.Fatal("host allowlist failed")
+			}
+		})
+	}
+}
+
+func TestSchedule(t *testing.T) {
+	for _, tc := range []struct{ mode, after, want string }{
+		{Daily, "2026-12-21 15:40:00", "2026-12-21 18:30:00"},
+		{Daily, "2026-12-18 18:30:00", "2026-12-21 15:40:00"},
+		{Confirm, "2026-12-18 10:05:00", "2026-12-21 10:05:00"},
+		{Intraday, "2026-12-21 07:59:59", "2026-12-21 08:00:00"},
+		{Intraday, "2026-12-21 19:58:00", "2026-12-21 20:00:00"},
+		{Intraday, "2026-12-21 20:00:00", "2026-12-22 08:00:00"},
+	} {
+		source := Source{Mode: tc.mode}
+		if got := source.NextPoll(kstAt(t, tc.after)); !got.Equal(kstAt(t, tc.want)) {
+			t.Errorf("%s next after %s = %s, want %s", tc.mode, tc.after, got, tc.want)
+		}
+	}
+}
