@@ -77,7 +77,11 @@ AT 6674/6777 계약의 holdings ∪ watch ∪ 오늘의 first captures 대상 �
 계산하며, fillwire는 최대 30개를 처리합니다.
 
 `kr_news`는 Naver aggregate home의 flash/main/ranking/focus feed와 대상 종목의 Naver
-item news를 수집합니다. 저장은 `news_articles`와 `symbol_news_relevance`에만 하고,
+item news를 수집합니다. aggregate 기사는 active
+`public.kr_symbol_universe`의 전체 회사명으로 longest-match를 계산해
+`symbol_news_relevance`에 연결합니다. 이를 위해 AT 9626이
+`symbol`, `name`, `is_active` 열 `SELECT` 권한을 추가합니다. 저장은 `news_articles`와
+`symbol_news_relevance`에 하고,
 `first_received_at`은 첫 INSERT에만 씁니다. KST 발행 문자열을 원문으로 보존하고
 `published_at`은 UTC로, `article_published_at`은 KST 벽시각으로 기록합니다.
 재수집은 기존 URL 행의 내용을 갱신하고 feed source는 발행 정밀도가 높아질 때 승격합니다.

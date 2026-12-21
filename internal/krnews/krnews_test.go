@@ -31,7 +31,12 @@ type fakeTargets []string
 
 func (f fakeTargets) Symbols(context.Context) ([]string, error) { return []string(f), nil }
 
-type fakeStore struct{ batches [][]Article }
+type fakeStore struct {
+	batches  [][]Article
+	universe []UniverseSymbol
+}
+
+func (f *fakeStore) Universe(context.Context) ([]UniverseSymbol, error) { return f.universe, nil }
 
 func (f *fakeStore) Upsert(_ context.Context, a []Article) (int, int, error) {
 	f.batches = append(f.batches, a)
@@ -121,6 +126,17 @@ func TestSourceKeepsAggregateAndContinuesAfterOneSymbolFailure(t *testing.T) {
 	got := summary.(map[string]any)["symbols"].([]any)
 	if len(got) != 2 || got[0].(map[string]any)["error"] != "fetch" {
 		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestAggregateNamesUseLongestActiveSymbolMatch(t *testing.T) {
+	store := &fakeStore{universe: []UniverseSymbol{{Symbol: "000880", Name: "한화"}, {Symbol: "042660", Name: "한화오션"}}}
+	src := Source{Client: fakeClient{aggregate: []map[string]any{{"url": "https://n.news.naver.com/a", "title": "한화오션 수주"}}}, Targets: fakeTargets{}, Store: store}
+	if _, _, err := src.Poll(context.Background(), json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.batches) != 1 || len(store.batches[0]) != 1 || store.batches[0][0].Symbol == nil || *store.batches[0][0].Symbol != "042660" {
+		t.Fatalf("batches=%+v", store.batches)
 	}
 }
 func ptr(s string) *string { return &s }

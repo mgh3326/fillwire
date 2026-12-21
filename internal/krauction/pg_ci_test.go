@@ -143,7 +143,9 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 			('005380', '현대차', 'KOSPI', true, true), ('005385', '현대차우', 'KOSPI', false, true),
 			('005387', '현대차2우B', 'KOSPI', false, true), ('005389', '현대차3우B', 'KOSPI', false, false)`,
 		"GRANT USAGE ON SCHEMA public TO at_marketdata_writer",
-		"GRANT SELECT ON public.kr_symbol_universe TO at_marketdata_writer",
+		// Shared test fixture covers KRAuction's name/NXT reads and KR news's
+		// aggregate matcher (symbol, name, is_active) under column grants.
+		"GRANT SELECT (symbol, name, nxt_eligible, is_active) ON public.kr_symbol_universe TO at_marketdata_writer",
 	} {
 		if _, err := admin.Exec(ctx, stmt); err != nil {
 			t.Fatalf("fixture %.60q: %v", stmt, err)

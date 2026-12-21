@@ -47,8 +47,11 @@ type Client interface {
 
 // Store applies symbol_news_store-compatible article and relevance semantics.
 type Store interface {
+	Universe(context.Context) ([]UniverseSymbol, error)
 	Upsert(context.Context, []Article) (int, int, error)
 }
+
+type UniverseSymbol struct{ Symbol, Name string }
 
 // TargetSource supplies AT's selected KR target set.
 type TargetSource interface {
@@ -75,9 +78,26 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	aggregateReceived := now().UTC()
 	aggregate := make([]Article, 0, len(items))
 	if err == nil {
+		universe, universeErr := s.Store.Universe(ctx)
+		if universeErr != nil {
+			err = universeErr
+		}
 		for _, item := range items {
-			if a, ok := Parse(item, AggregateFeedSource, nil, aggregateReceived); ok {
-				aggregate = append(aggregate, a)
+			if a, ok := Parse(item, AggregateFeedSource, nil, aggregateReceived); ok && err == nil {
+				text := a.Title
+				if a.Summary != nil {
+					text += "\n" + *a.Summary
+				}
+				matches := matchUniverseSymbols(text, universe)
+				if len(matches) == 0 {
+					aggregate = append(aggregate, a)
+					continue
+				}
+				for _, symbol := range matches {
+					copy := a
+					copy.Symbol = &symbol
+					aggregate = append(aggregate, copy)
+				}
 			}
 		}
 	}

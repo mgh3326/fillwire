@@ -1,6 +1,58 @@
 package krnews
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
+
+type textSpan struct{ start, end int }
+
+func matchUniverseSymbols(text string, universe []UniverseSymbol) []string {
+	if text == "" {
+		return nil
+	}
+	lower := strings.ToLower(text)
+	ordered := append([]UniverseSymbol(nil), universe...)
+	sort.Slice(ordered, func(i, j int) bool { return len([]rune(ordered[i].Name)) > len([]rune(ordered[j].Name)) })
+	claimed := []textSpan{}
+	matches := map[string]bool{}
+	for _, entry := range ordered {
+		if entry.Symbol == "" || strings.TrimSpace(entry.Name) == "" || matches[entry.Symbol] {
+			continue
+		}
+		needle := strings.ToLower(strings.TrimSpace(entry.Name))
+		for offset := 0; offset < len(lower); {
+			at := strings.Index(lower[offset:], needle)
+			if at < 0 {
+				break
+			}
+			start := offset + at
+			end := start + len(needle)
+			if (!isASCII(needle) || (beforeBoundary(lower, start) && afterBoundary(lower, end))) && !overlaps(claimed, start, end) {
+				claimed = append(claimed, textSpan{start, end})
+				matches[entry.Symbol] = true
+				break
+			}
+			offset = start + 1
+		}
+	}
+	out := make([]string, 0, len(matches))
+	for symbol := range matches {
+		out = append(out, symbol)
+	}
+	sort.Strings(out)
+	return out
+}
+func beforeBoundary(s string, index int) bool { return index == 0 || !wordByte(s[index-1]) }
+func afterBoundary(s string, index int) bool  { return index == len(s) || !wordByte(s[index]) }
+func overlaps(spans []textSpan, start, end int) bool {
+	for _, span := range spans {
+		if start < span.end && end > span.start {
+			return true
+		}
+	}
+	return false
+}
 
 var symbolAliases = map[string][]string{
 	"005930": {"삼성전자", "삼전", "삼전닉스", "Samsung Electronics"}, "000660": {"SK하이닉스", "하이닉스", "닉스", "삼전닉스", "SK Hynix"}, "035420": {"네이버", "NAVER"}, "035720": {"카카오"}, "323410": {"카카오뱅크"}, "377300": {"카카오페이"}, "207940": {"삼성바이오", "삼성바이오로직스"}, "005380": {"현대차", "현대자동차", "Hyundai Motor"}, "005490": {"POSCO", "포스코"}, "373220": {"LG에너지솔루션", "LG엔솔"}, "000270": {"기아", "기아차", "Kia"}, "006400": {"삼성SDI", "삼성에스디아이"}, "068270": {"셀트리온"}, "066570": {"LG전자", "엘지전자", "LG Electronics"}, "105560": {"KB금융", "KB금융지주"},
@@ -72,4 +124,4 @@ func hasASCIIToken(text, needle string) bool {
 	}
 	return false
 }
-func wordByte(c byte) bool { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' }
+func wordByte(c byte) bool { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }

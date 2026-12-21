@@ -47,6 +47,27 @@ func (s *PGStore) Close() { s.pool.Close() }
 // Pool exposes the read/write pool for the offline comparison command.
 func (s *PGStore) Pool() *pgxpool.Pool { return s.pool }
 
+// Universe reads only the three AT-granted columns used by aggregate matching.
+func (s *PGStore) Universe(ctx context.Context) ([]UniverseSymbol, error) {
+	rows, err := s.pool.Query(ctx, `SELECT symbol,name FROM public.kr_symbol_universe WHERE is_active=true`)
+	if err != nil {
+		return nil, errors.New("kr_news: KR symbol universe read failed")
+	}
+	defer rows.Close()
+	out := []UniverseSymbol{}
+	for rows.Next() {
+		var row UniverseSymbol
+		if err := rows.Scan(&row.Symbol, &row.Name); err != nil {
+			return nil, errors.New("kr_news: KR symbol universe read failed")
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errors.New("kr_news: KR symbol universe read failed")
+	}
+	return out, nil
+}
+
 func (s *PGStore) Upsert(ctx context.Context, articles []Article) (int, int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
