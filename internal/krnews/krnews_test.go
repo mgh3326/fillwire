@@ -67,6 +67,16 @@ func TestRecordedNaverItemNewsFixture(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 }
+
+func TestRelevanceHintsFollowATTermRules(t *testing.T) {
+	hints := relevanceHints("005930", "삼전전자와 반도체 코스피 기사", nil)
+	if len(hints["alias_match"]) != 1 || hints["alias_match"][0] != "삼전" || len(hints["invest_keywords"]) != 1 || hints["invest_keywords"][0] != "반도체" || len(hints["market_terms"]) != 1 || hints["market_terms"][0] != "코스피" {
+		t.Fatalf("hints=%v", hints)
+	}
+	if got := relevanceHints("005930", "Tether 뉴스", nil); got["alias_match"] != nil {
+		t.Fatalf("ASCII alias matched substring: %v", got)
+	}
+}
 func TestSourceKeepsAggregateAndContinuesAfterOneSymbolFailure(t *testing.T) {
 	store := &fakeStore{}
 	src := Source{Client: fakeClient{aggregate: []map[string]any{{"url": "https://n.news.naver.com/a", "title": "집계"}}, bySymbol: map[string][]map[string]any{"000660": {{"url": "https://n.news.naver.com/b", "title": "종목"}}}, fail: "005930"}, Targets: fakeTargets{"005930", "000660"}, Store: store, Now: func() time.Time { return time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC) }}

@@ -32,10 +32,11 @@ type NewsSnapshot struct {
 	Links              []LinkSnapshot `json:"links"`
 }
 type LinkSnapshot struct {
-	Symbol     string `json:"symbol"`
-	FeedSource string `json:"feed_source"`
-	Status     string `json:"status"`
-	FirstSeen  bool   `json:"first_seen"`
+	Symbol     string              `json:"symbol"`
+	FeedSource string              `json:"feed_source"`
+	Status     string              `json:"status"`
+	FirstSeen  bool                `json:"first_seen"`
+	Hints      map[string][]string `json:"hints"`
 }
 type RowDifference struct {
 	URL    string   `json:"url"`
@@ -218,7 +219,7 @@ func loadSnapshot(ctx context.Context, pool *pgxpool.Pool, keys []string) (map[s
 		return nil, errors.New("kr_news: compare snapshot failed")
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen',r.first_seen_at IS NOT NULL) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.url=ANY($1) GROUP BY a.id`, keys)
+	rows, err := tx.Query(ctx, `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.url=ANY($1) GROUP BY a.id`, keys)
 	if err != nil {
 		return nil, errors.New("kr_news: compare read failed")
 	}

@@ -123,6 +123,7 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 			}
 			parsedRows := make([]Disclosure, 0, len(rows))
 			stop := false
+			receivedAt := now().UTC()
 			for _, row := range rows {
 				d, parseErr := Parse(symbol, row)
 				if parseErr != nil {
@@ -147,7 +148,7 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 						break
 					}
 				}
-				ev := Event{Symbol: symbol, ID: d.ID, Title: d.Title, EventDate: d.EventDate(), RawTime: d.RawTime, ProviderAt: d.ProviderAt, ReceivedAt: now().UTC(), Raw: raw, DartReceipt: receipt}
+				ev := Event{Symbol: symbol, ID: d.ID, Title: d.Title, EventDate: d.EventDate(), RawTime: d.RawTime, ProviderAt: d.ProviderAt, ReceivedAt: receivedAt, Raw: raw, DartReceipt: receipt}
 				added, writeErr := s.Store.Insert(ctx, ev)
 				if writeErr != nil {
 					errorsN++

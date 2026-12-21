@@ -27,6 +27,7 @@ const (
 )
 
 var articleCode = regexp.MustCompile(`(?:^|/)([0-9]{3})/([0-9]{6,})(?:\?|$)`)
+var canonicalPath = regexp.MustCompile(`^/(?:mnews/)?article/([0-9]+)/([0-9]+)/?$`)
 
 // Article is a normalized news_articles row and optional symbol link.
 type Article struct {
@@ -72,10 +73,11 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	report := map[string]any{"aggregate": map[string]any{}, "symbols": []any{}}
 	items, err := s.Client.Aggregate(ctx)
+	aggregateReceived := now().UTC()
 	aggregate := make([]Article, 0, len(items))
 	if err == nil {
 		for _, item := range items {
-			if a, ok := Parse(item, AggregateFeedSource, nil, now()); ok {
+			if a, ok := Parse(item, AggregateFeedSource, nil, aggregateReceived); ok {
 				aggregate = append(aggregate, a)
 			}
 		}
@@ -104,9 +106,10 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 			continue
 		}
 		code := symbol
+		received := now().UTC()
 		batch := make([]Article, 0, len(rows))
 		for _, row := range rows {
-			if a, ok := Parse(row, ItemFeedSource, &code, now()); ok {
+			if a, ok := Parse(row, ItemFeedSource, &code, received); ok {
 				batch = append(batch, a)
 			}
 		}
@@ -164,12 +167,39 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	return a, true
 }
 
+// CanonicalURL matches AT's Naver identity, ignoring sid/tracking query fields.
+func CanonicalURL(raw string) (string, []string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", nil, errors.New("kr_news: invalid article URL")
+	}
+	host, path := strings.ToLower(u.Hostname()), u.EscapedPath()
+	if host == "n.news.naver.com" {
+		if match := canonicalPath.FindStringSubmatch(path); len(match) == 3 {
+			canonical := "https://n.news.naver.com/article/" + match[1] + "/" + match[2]
+			return canonical, []string{raw, canonical, "https://n.news.naver.com/mnews/article/" + match[1] + "/" + match[2]}, nil
+		}
+	}
+	q := u.Query()
+	for key := range q {
+		low := strings.ToLower(key)
+		if low == "sid" || low == "from" || low == "trackingcode" || strings.HasPrefix(low, "utm_") {
+			q.Del(key)
+		}
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	canonical := u.String()
+	return canonical, []string{raw, canonical}, nil
+}
+
 // ParsePublishTime keeps Naver's original value and assigns zone-less times to KST.
 func ParsePublishTime(raw string) (*time.Time, *string, *string) {
 	text := strings.TrimSpace(raw)
 	var parsed time.Time
 	var precision string
-	formats := []struct{ layout, precision string }{{"20060102150405", "second"}, {"200601021504", "minute"}, {"20060102", "date"}, {"2006-01-02 15:04:05", "second"}, {"2006-01-02 15:04", "minute"}, {"2006-01-02", "date"}, {time.RFC3339Nano, "second"}}
+	formats := []struct{ layout, precision string }{{"20060102150405", "second"}, {"200601021504", "minute"}, {"20060102", "date"}, {"2006-01-02 15:04:05", "second"}, {"2006-01-02 15:04", "minute"}, {"2006-01-02T15:04:05", "second"}, {"2006-01-02T15:04", "minute"}, {"2006-01-02", "date"}, {time.RFC3339Nano, "second"}}
 	for _, f := range formats {
 		var err error
 		if strings.Contains(f.layout, "Z07") {
