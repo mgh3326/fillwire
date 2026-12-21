@@ -96,11 +96,11 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 		skipBreadth := mode == krmarketdaily.Daily && !breadthAllowed
 		if !cfg.Write {
 			name += "_dry_run"
-		} else if skipBreadth {
-			// Investor and deposit writes alone must not complete the full daily slot.
-			name += "_without_breadth"
-		} else if mode == krmarketdaily.Daily {
-			// The legacy key also held completions from runs without breadth.
+		} else if mode == krmarketdaily.Daily && breadthAllowed {
+			// Only a run that collects breadth gets a new identity, so a slot
+			// the base release completed without breadth stays open for
+			// recovery. Runs without breadth keep the base release's key and
+			// find its completions after an upgrade.
 			name += "_with_breadth"
 		}
 		specs = append(specs, eventscheduler.Spec{
