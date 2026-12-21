@@ -34,6 +34,8 @@ import (
 
 const usage = `usage: event-scheduler [-config FILE]
        event-scheduler market-events -source dart|finnhub_earnings|kis_ksd -slot RFC3339 [-config FILE] [-python-dsn-env NAME]
+       event-scheduler benzinga-calendars -slot RFC3339 [-force] [-category LIST] [-symbols LIST]
+       event-scheduler compare-benzinga-calendars -from YYYY-MM-DD -to YYYY-MM-DD -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE
        event-scheduler compare-market-events -dry-run-file FILE -python-dsn-env NAME [-role ROLE]
        event-scheduler universe-replay -market kr|us|upbit -captures DIR -before FILE [options]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
@@ -68,6 +70,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return runKRMarketDaily(ctx, args[1:], stdout, stderr)
 		case "market-events":
 			return runMarketEvents(ctx, args[1:], stdout, stderr)
+		case "benzinga-calendars":
+			return runBenzinga(ctx, args[1:], stdout, stderr)
+		case "compare-benzinga-calendars":
+			return runCompareBenzinga(ctx, args[1:], stdout, stderr)
 		case "compare-market-events":
 			return runCompareMarketEvents(ctx, args[1:], stdout, stderr)
 		case "kr-investor-flow-dry-run":
@@ -146,6 +152,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("dart_daily")
 	scheduler.SetDisabled("finnhub_earnings")
 	scheduler.SetDisabled(marketevents.KISKSD)
+	scheduler.SetDisabled(marketevents.Benzinga)
 	specs := append([]eventscheduler.Spec(nil), scheduler.MarketEventSpecs...)
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{

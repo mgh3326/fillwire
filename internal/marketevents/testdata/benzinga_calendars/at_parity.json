@@ -1,0 +1,1577 @@
+{
+  "analyst_insight_doc_example.json": {
+    "category": "analyst_insight",
+    "rows": [
+      {
+        "category": "analyst_insight",
+        "company_name": "Innodata",
+        "content_hash": "f3e40d3f98c75a841ece654ccb608885c518b7dad1f6f5c57bbe6cdc42650f01",
+        "currency": "USD",
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T15:47:36Z",
+        "provider_updated_raw": "1767628056",
+        "raw_payload_json": {
+          "action": "Upgrades",
+          "analyst_id": "669ea49c3f2d7e0001303664",
+          "analyst_insights": "BWS Financial upgraded Innodata's stock to Top Pick with a price target of $110.00.  \n\n **Strong Financial Performance and Growth Prospects**: Innodata has demonstrated significant financial growth and potential, particularly highlighted by the announcement of $68 million in pretraining deals on its last earnings call. This reflects the company's ability to secure large contracts and its strong positioning within the rapidly evolving AI landscape, which is likely to drive further revenue growth and investor confidence.\n\n**Strategic Government Contract Win**: The acquisition of a government contract entering the fourth quarter of 2025 positions Innodata for substantial expansion into new business areas by 2026. This move is expected to contribute significantly to the company's revenue towards the end of the year, showcasing its strategic growth initiatives and enhancing its market value.",
+          "date": "2026-01-05",
+          "firm": "BWS Financial",
+          "firm_id": "57f832d56b87f600016fa43f",
+          "id": "695bdd0f7bad4dcabd14a073",
+          "pt": "110.00",
+          "rating": "Top Pick",
+          "rating_id": "695bd5818f047b0001feddd2",
+          "security": {
+            "cik": "903651",
+            "exchange": "NASDAQ",
+            "isin": "US4576422053",
+            "name": "Innodata",
+            "symbol": "INOD"
+          },
+          "updated": 1767628056
+        },
+        "source_event_id": "benzinga:analyst_insight:695bdd0f7bad4dcabd14a073",
+        "source_url": null,
+        "status": "released",
+        "symbol": "INOD",
+        "time_hint": "unknown",
+        "title": "INOD BWS Financial Upgrades",
+        "values": [
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "action",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "",
+            "value_details": {
+              "value": "Upgrades"
+            }
+          },
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "rating",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "",
+            "value_details": {
+              "value": "Top Pick"
+            }
+          },
+          {
+            "actual": "110.00000000",
+            "forecast": null,
+            "metric_name": "price_target",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/share"
+          }
+        ]
+      },
+      {
+        "category": "analyst_insight",
+        "company_name": "Innodata",
+        "content_hash": "dafb4dbac7ed14acedda4bbae2553b70f4576bd81287d48b6f7bc267ac19b14d",
+        "currency": "USD",
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T15:16:40Z",
+        "provider_updated_raw": "1767626200",
+        "raw_payload_json": {
+          "action": "Maintains",
+          "analyst_id": "669ea49c3f2d7e0001303664",
+          "analyst_insights": "BWS Financial maintained their Buy rating on Innodata's stock with a price target of $110.00.  \n\n **Strong Revenue Growth Potential**: Innodata has demonstrated a robust financial trajectory by securing $68 million in pretraining deals, indicating a substantial demand for its AI data preparation and engineering services. This growth is a clear indicator of the company's ability to attract significant contracts, thereby bolstering investor confidence in its revenue prospects and operational strength.\n\n**Strategic Government Contract**: The company's entrance into the fourth quarter of 2025 with a government contract positions it for expanded business opportunities in 2026. This strategic move not only diversifies Innodata's revenue streams but also sets the stage for greater financial benefits towards the end of the year, showcasing the company's potential for increased market share and profitability.",
+          "date": "2026-01-05",
+          "firm": "BWS Financial",
+          "firm_id": "57f832d56b87f600016fa43f",
+          "id": "695bd5cf7bad4dcabd14a070",
+          "pt": "110.00",
+          "rating": "Buy",
+          "rating_id": "695bd5818f047b0001feddd2",
+          "security": {
+            "cik": "903651",
+            "exchange": "NASDAQ",
+            "isin": "US4576422053",
+            "name": "Innodata",
+            "symbol": "INOD"
+          },
+          "updated": 1767626200
+        },
+        "source_event_id": "benzinga:analyst_insight:695bd5cf7bad4dcabd14a070",
+        "source_url": null,
+        "status": "released",
+        "symbol": "INOD",
+        "time_hint": "unknown",
+        "title": "INOD BWS Financial Maintains",
+        "values": [
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "action",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "",
+            "value_details": {
+              "value": "Maintains"
+            }
+          },
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "rating",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "",
+            "value_details": {
+              "value": "Buy"
+            }
+          },
+          {
+            "actual": "110.00000000",
+            "forecast": null,
+            "metric_name": "price_target",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/share"
+          }
+        ]
+      }
+    ]
+  },
+  "conference_calls.json": {
+    "category": "conference",
+    "rows": [
+      {
+        "category": "conference",
+        "company_name": "RLJ Lodging",
+        "content_hash": "ffdaaada36ddedbe64f60ebd14a440ef57babf5aadda9fb5a3f67f8869bda7c4",
+        "currency": null,
+        "event_date": "2026-02-27",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 2,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-12-22T07:39:58Z",
+        "provider_updated_raw": "1766389198",
+        "raw_payload_json": {
+          "access_code": "",
+          "cusip": "74965L101",
+          "date": "2026-02-27",
+          "exchange": "NYSE",
+          "id": "69455ad26f0e8300014905ae",
+          "importance": 2,
+          "international_num": "(201) 493-6780",
+          "isin": "US74965L1017",
+          "name": "RLJ Lodging",
+          "notes": "",
+          "phone_num": "(877) 407-3982",
+          "reservation_num": "",
+          "start_time": "10:00:00",
+          "ticker": "RLJ",
+          "time": "09:01:54",
+          "updated": 1766389198,
+          "webcast_url": "https://edge.media-server.com/mmc/p/vrgtwapr/"
+        },
+        "source_event_id": "benzinga:conference:69455ad26f0e8300014905ae",
+        "source_url": "https://edge.media-server.com/mmc/p/vrgtwapr/",
+        "status": "scheduled",
+        "symbol": "RLJ",
+        "time_hint": "unknown",
+        "title": "RLJ conference call",
+        "values": []
+      }
+    ]
+  },
+  "congress_trade_doc_example.json": {
+    "category": "congress_trade",
+    "rows": [
+      {
+        "category": "congress_trade",
+        "company_name": "Alphakeys Blackstone Life",
+        "content_hash": "f7975279ea2568f6337d748c03a428fe5b8c6cc68bd426316890bf007b8e74c4",
+        "currency": "USD",
+        "event_date": "2026-06-09",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-06-10T13:02:47Z",
+        "provider_updated_raw": "1781096567",
+        "raw_payload_json": {
+          "amendment_number": 0,
+          "amount": "$1,001 - $15,000",
+          "chamber": "House",
+          "description": "Professionally Managed Account.",
+          "disclosure_url": "https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/2026/20034496.pdf",
+          "filer_info": {
+            "chamber": "House",
+            "committees": {
+              "Committee on Foreign Affairs": [
+                "East Asia and Pacific",
+                "Western Hemisphere"
+              ],
+              "Committee on Homeland Security": [
+                "Border Security and Enforcement",
+                "Transportation and Maritime Security"
+              ],
+              "Committee on Science, Space, and Technology": [
+                "Energy",
+                "Research and Technology"
+              ]
+            },
+            "display_name": "Sheri Biggs",
+            "district": "3",
+            "headshot": "https://clerk.house.gov/content/assets/img/members/B001325.jpg",
+            "id": "67782294211dee338b2b86f2",
+            "leadership_positions": [],
+            "member_id": "B001325",
+            "member_name": "Sheri Biggs",
+            "party": "R",
+            "state": "SC",
+            "status": "Member",
+            "updated": 1781096558,
+            "website": ""
+          },
+          "id": "6a296077f07735f389b33f69",
+          "notification_date": "2026-06-08",
+          "ownership": "SP",
+          "report_date": "2026-06-09",
+          "report_id": "20034496",
+          "security": {
+            "name": "Alphakeys Blackstone Life",
+            "ticker": "",
+            "type": ""
+          },
+          "transaction_date": "2026-04-28",
+          "transaction_id": "e3b297fc9ab6ec13d9c099e4edede8ff70de242f",
+          "transaction_type": "P",
+          "updated": 1781096567
+        },
+        "source_event_id": "benzinga:congress_trade:6a296077f07735f389b33f69",
+        "source_url": "https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/2026/20034496.pdf",
+        "status": "released",
+        "symbol": null,
+        "time_hint": "unknown",
+        "title": "Congress trade: Sheri Biggs",
+        "values": [
+          {
+            "actual": "1001.00000000",
+            "forecast": null,
+            "metric_name": "trade_amount_min",
+            "period": "2026-04-28",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": "15000.00000000",
+            "forecast": null,
+            "metric_name": "trade_amount_max",
+            "period": "2026-04-28",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          }
+        ]
+      }
+    ]
+  },
+  "dividends.json": {
+    "category": "dividend",
+    "rows": [
+      {
+        "category": "dividend",
+        "company_name": "First Trust Exchange-Traded Fund VIII FT Vest U.S. Equity Buffer & Premium Income ETF - March",
+        "content_hash": "a9d0082d85c10e4f9b95d6b15d540917a328bc89f7870b1990697715c98bf140",
+        "currency": "USD",
+        "event_date": "2026-12-31",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 1,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-03T08:35:36Z",
+        "provider_updated_raw": "1767429336",
+        "raw_payload_json": {
+          "confirmed": false,
+          "currency": "USD",
+          "cusip": "33740U620",
+          "date": "2026-12-31",
+          "dividend": "0.1636",
+          "dividend_prior": "0.1636",
+          "dividend_type": "Cash",
+          "dividend_yield": "",
+          "end_regular_dividend": false,
+          "ex_dividend_date": "2027-01-04",
+          "exchange": "BATS",
+          "frequency": 12,
+          "id": "6958d4d893cde40001ee2606",
+          "importance": 1,
+          "isin": "US33740U6203",
+          "name": "First Trust Exchange-Traded Fund VIII FT Vest U.S. Equity Buffer & Premium Income ETF - March",
+          "notes": "",
+          "payable_date": "2027-01-05",
+          "period": "JAN",
+          "record_date": "2027-01-04",
+          "ticker": "XIMR",
+          "updated": 1767429336,
+          "year": 2027
+        },
+        "source_event_id": "benzinga:dividend:6958d4d893cde40001ee2606",
+        "source_url": null,
+        "status": "scheduled",
+        "symbol": "XIMR",
+        "time_hint": "unknown",
+        "title": "XIMR dividend (Cash)",
+        "values": [
+          {
+            "actual": null,
+            "forecast": "0.16360000",
+            "metric_name": "dividend",
+            "period": "JAN",
+            "previous": "0.16360000",
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          }
+        ]
+      }
+    ]
+  },
+  "earnings.json": {
+    "category": "earnings",
+    "rows": [
+      {
+        "category": "earnings",
+        "company_name": "Apple",
+        "content_hash": "3e7fcd289f3274a11bb11d7c2760d82c450f0a475f43a4d3014ba07a5a0e0d72",
+        "currency": "USD",
+        "event_date": "2026-10-29",
+        "fiscal_quarter": 4,
+        "fiscal_year": 2026,
+        "importance": 5,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-12-19T23:30:11Z",
+        "provider_updated_raw": "1766187011",
+        "raw_payload_json": {
+          "currency": "USD",
+          "cusip": "037833100",
+          "date": "2026-10-29",
+          "date_confirmed": 0,
+          "eps": "",
+          "eps_est": "1.990",
+          "eps_prior": "1.850",
+          "eps_surprise": "",
+          "eps_surprise_percent": "",
+          "eps_type": "",
+          "exchange": "NASDAQ",
+          "id": "69030cfb619d3a00015b72a3",
+          "importance": 5,
+          "isin": "US0378331005",
+          "name": "Apple",
+          "notes": "",
+          "period": "Q4",
+          "period_year": 2026,
+          "revenue": "",
+          "revenue_est": "",
+          "revenue_prior": "102466000000.000",
+          "revenue_surprise": "",
+          "revenue_surprise_percent": "",
+          "revenue_type": "",
+          "ticker": "AAPL",
+          "time": "16:00:00",
+          "updated": 1766187011
+        },
+        "source_event_id": "benzinga:earnings:69030cfb619d3a00015b72a3",
+        "source_url": null,
+        "status": "tentative",
+        "symbol": "AAPL",
+        "time_hint": "unknown",
+        "title": "AAPL earnings release",
+        "values": [
+          {
+            "actual": null,
+            "forecast": "1.99000000",
+            "metric_name": "eps",
+            "period": "Q4-2026",
+            "previous": "1.85000000",
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "revenue",
+            "period": "Q4-2026",
+            "previous": "102466000000.00000000",
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          }
+        ]
+      },
+      {
+        "category": "earnings",
+        "company_name": "Microsoft",
+        "content_hash": "f932b5e28a47eea450c6f6996e578338cb64bcd83f4a13938005a1d0b9fff613",
+        "currency": "USD",
+        "event_date": "2026-11-04",
+        "fiscal_quarter": 1,
+        "fiscal_year": 2027,
+        "importance": 5,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-12-19T23:30:22Z",
+        "provider_updated_raw": "1766187022",
+        "raw_payload_json": {
+          "currency": "USD",
+          "cusip": "594918104",
+          "date": "2026-11-04",
+          "date_confirmed": 1,
+          "eps": "2.18",
+          "eps_est": "2.10",
+          "eps_prior": "1.88",
+          "eps_surprise": "0.08",
+          "eps_surprise_percent": "3.81",
+          "eps_type": "GAAP",
+          "exchange": "NASDAQ",
+          "id": "69030cfb619d3a00015b72a4",
+          "importance": 5,
+          "isin": "US5949181045",
+          "name": "Microsoft",
+          "notes": "",
+          "period": "Q1",
+          "period_year": 2027,
+          "revenue": "89537000000",
+          "revenue_est": "88500000000",
+          "revenue_prior": "81800000000",
+          "revenue_surprise": "1037000000",
+          "revenue_surprise_percent": "1.17",
+          "revenue_type": "GAAP",
+          "ticker": "MSFT",
+          "time": "amc",
+          "updated": 1766187022
+        },
+        "source_event_id": "benzinga:earnings:69030cfb619d3a00015b72a4",
+        "source_url": null,
+        "status": "released",
+        "symbol": "MSFT",
+        "time_hint": "after_close",
+        "title": "MSFT earnings release",
+        "values": [
+          {
+            "actual": "2.18000000",
+            "forecast": "2.10000000",
+            "metric_name": "eps",
+            "period": "Q1-2027",
+            "previous": "1.88000000",
+            "surprise": "0.08000000",
+            "surprise_pct": "3.81000000",
+            "unit": "USD"
+          },
+          {
+            "actual": "89537000000.00000000",
+            "forecast": "88500000000.00000000",
+            "metric_name": "revenue",
+            "period": "Q1-2027",
+            "previous": "81800000000.00000000",
+            "surprise": "1037000000.00000000",
+            "surprise_pct": "1.17000000",
+            "unit": "USD"
+          }
+        ]
+      }
+    ]
+  },
+  "economics.json": {
+    "category": "economic",
+    "rows": [
+      {
+        "category": "economic",
+        "company_name": null,
+        "content_hash": "8a25c58566706ce036a5f14270a541bbbf839e19950b49849b1088d144500f88",
+        "currency": null,
+        "event_date": "2026-03-08",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 1,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-01-08T13:07:47Z",
+        "provider_updated_raw": "1736341667",
+        "raw_payload_json": {
+          "actual": "",
+          "actual_t": "%",
+          "consensus": "",
+          "consensus_t": "",
+          "country": "USA",
+          "date": "2026-03-08",
+          "description": "Challenger Job Cuts (YoY) report tracks the percentage change in layoffs reported by employers during a given month compared to the same month of the previous year.",
+          "event_category": "Employment",
+          "event_name": "Challenger Job Cuts (YoY)",
+          "event_period": "",
+          "id": "6745790147f2830001365a27",
+          "importance": 1,
+          "notes": "",
+          "period_year": 2026,
+          "prior": "",
+          "prior_t": "%",
+          "time": "02:30:09",
+          "updated": 1736341667
+        },
+        "source_event_id": "benzinga:economic:6745790147f2830001365a27",
+        "source_url": null,
+        "status": "scheduled",
+        "symbol": null,
+        "time_hint": "unknown",
+        "title": "Challenger Job Cuts (YoY)",
+        "values": []
+      },
+      null
+    ]
+  },
+  "fda_doc_example.json": {
+    "category": "fda",
+    "rows": [
+      {
+        "category": "fda",
+        "company_name": "Alpha Tau Medical Ltd.",
+        "content_hash": "1c7c38adf981e8ee1144816fe086f0fc84f4b4586a4561f6e60b628eb422c93f",
+        "currency": null,
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T14:03:43Z",
+        "provider_updated_raw": "1767621823",
+        "raw_payload_json": {
+          "commentary": "",
+          "companies": [
+            {
+              "cik": "",
+              "id": "62b3773a118ebc0001427b67",
+              "name": "Alpha Tau Medical Ltd.",
+              "securities": [
+                {
+                  "exchange": "NASDAQ",
+                  "symbol": "DRTS"
+                }
+              ]
+            }
+          ],
+          "created": 1767621777,
+          "date": "2026-01-05",
+          "drug": {
+            "generic": false,
+            "id": "62b3771c9c3cd100011418ce",
+            "indication_symptom": [
+              "Prostate cancer"
+            ],
+            "name": "Alpha DaRT"
+          },
+          "event_type": "Provided Update",
+          "id": "695bc49183cac20001bec514",
+          "nic_number": "",
+          "notes": "",
+          "outcome": "Alpha Tau Medical Ltd.  announced the submission of the first module of its pre-market approval (PMA) application to the U.S. Food and Drug Administration (FDA), following the FDA's previous decision to allow the Company to use the more flexible modular approach.",
+          "outcome_brief": "",
+          "source_link": "https://www.benzinga.com/pressreleases/26/01/g49690927/alpha-tau-submits-first-pre-market-approval-module-to-the-fda-for-alpha-dart-for-the-treatment-of-",
+          "source_type": "Press Release",
+          "status": "",
+          "target_date": "",
+          "time": "09:00:00",
+          "updated": 1767621823
+        },
+        "source_event_id": "benzinga:fda:695bc49183cac20001bec514",
+        "source_url": "https://www.benzinga.com/pressreleases/26/01/g49690927/alpha-tau-submits-first-pre-market-approval-module-to-the-fda-for-alpha-dart-for-the-treatment-of-",
+        "status": "released",
+        "symbol": "DRTS",
+        "time_hint": "unknown",
+        "title": "Alpha Tau Medical Ltd. Alpha DaRT Provided Update",
+        "values": []
+      }
+    ]
+  },
+  "guidance.json": {
+    "category": "guidance",
+    "rows": [
+      {
+        "category": "guidance",
+        "company_name": "RedCloud Holdings",
+        "content_hash": "3846630be62e7bd6930b4a5dd388b9f22866eaf89614cd601d075d88b63a9a35",
+        "currency": "USD",
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": 2026,
+        "importance": 1,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T14:35:35Z",
+        "provider_updated_raw": "1767623735",
+        "raw_payload_json": {
+          "currency": "USD",
+          "cusip": "00BMCD000",
+          "date": "2026-01-05",
+          "eps_guidance_est": "",
+          "eps_guidance_max": "",
+          "eps_guidance_min": "",
+          "eps_guidance_prior_max": "",
+          "eps_guidance_prior_min": "",
+          "eps_type": "",
+          "exchange": "NASDAQ",
+          "id": "695bcc0c83cac20001becbd4",
+          "importance": 1,
+          "is_primary": "Y",
+          "name": "RedCloud Holdings",
+          "notes": "",
+          "period": "FY",
+          "period_year": 2026,
+          "prelim": "Y",
+          "revenue_guidance_est": "91170920.000",
+          "revenue_guidance_max": "100000000.000",
+          "revenue_guidance_min": "100000000.000",
+          "revenue_guidance_prior_max": "100000000",
+          "revenue_guidance_prior_min": "100000000.000",
+          "revenue_type": "GAAP",
+          "ticker": "RCT",
+          "time": "09:30:00",
+          "updated": 1767623735
+        },
+        "source_event_id": "benzinga:guidance:695bcc0c83cac20001becbd4",
+        "source_url": null,
+        "status": "released",
+        "symbol": "RCT",
+        "time_hint": "unknown",
+        "title": "RCT guidance",
+        "values": [
+          {
+            "actual": null,
+            "forecast": "100000000.00000000",
+            "metric_name": "revenue_guidance_min",
+            "period": "FY-2026",
+            "previous": "100000000.00000000",
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": null,
+            "forecast": "100000000.00000000",
+            "metric_name": "revenue_guidance_max",
+            "period": "FY-2026",
+            "previous": "100000000.00000000",
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": null,
+            "forecast": "91170920.00000000",
+            "metric_name": "revenue_guidance_est",
+            "period": "FY-2026",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          }
+        ]
+      }
+    ]
+  },
+  "insider_trade_doc_example.json": {
+    "category": "insider_trade",
+    "rows": [
+      {
+        "category": "insider_trade",
+        "company_name": "CHOICEONE FINANCIAL SERVICES INC",
+        "content_hash": "91211903e90636dc069350573639446339f5c4964eb01effcc5ba645e02c753e",
+        "currency": null,
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T19:55:07Z",
+        "provider_updated_raw": "1767642907",
+        "raw_payload_json": {
+          "accession_number": "0000905729-26-000009",
+          "company_cik": "0000803164",
+          "company_name": "CHOICEONE FINANCIAL SERVICES INC",
+          "company_symbol": "COFS",
+          "filing_date": "2026-01-05T19:54:05Z",
+          "footnotes": null,
+          "form_type": "4",
+          "html_url": "https://www.sec.gov/Archives/edgar/data/0000803164/000090572926000009//Archives/edgar/data/803164/000090572926000009/0000905729-26-000009-index.htm",
+          "id": "695c171b1bd4be0001967659",
+          "is_10b5": false,
+          "owner": {
+            "insider_cik": "0001788991",
+            "insider_name": "Gregory McConnell",
+            "insider_title": "",
+            "is_director": true,
+            "is_officer": false,
+            "is_ten_percent_owner": false,
+            "raw_signature": "/s/ Sarah A. Harper, by Power of Attorney"
+          },
+          "remaining_shares": "34400",
+          "traded_percentage": "0.68%",
+          "transactions": [
+            {
+              "acquired_or_disposed": "A",
+              "conversion_exercise_price_derivative": "",
+              "date_deemed_execution": null,
+              "date_exercisable": null,
+              "date_expiration": null,
+              "date_transaction": "2026-01-01T00:00:00Z",
+              "is_derivative": false,
+              "ownership": "d",
+              "post_transaction_quantity": "34400",
+              "price_per_share": "29.52",
+              "remaining_underlying_shares": "",
+              "security_title": "Common Stock",
+              "shares": "233",
+              "transaction_code": "a",
+              "transaction_id": "0000803164_0000905729-26-000009_nd_t_0",
+              "underlying_security_title": "",
+              "underlying_shares": "",
+              "voluntarily_reported": false
+            }
+          ],
+          "updated": 1767642907
+        },
+        "source_event_id": "benzinga:insider_trade:695c171b1bd4be0001967659",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/0000803164/000090572926000009//Archives/edgar/data/803164/000090572926000009/0000905729-26-000009-index.htm",
+        "status": "released",
+        "symbol": "COFS",
+        "time_hint": "unknown",
+        "title": "COFS insider filing: Gregory McConnell",
+        "values": [
+          {
+            "actual": "233.00000000",
+            "forecast": null,
+            "metric_name": "transaction_1_shares",
+            "period": "2026-01-01T00:00:00Z",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": "29.52000000",
+            "forecast": null,
+            "metric_name": "transaction_1_price",
+            "period": "2026-01-01T00:00:00Z",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/share"
+          },
+          {
+            "actual": "6878.16000000",
+            "forecast": null,
+            "metric_name": "transaction_1_value",
+            "period": "2026-01-01T00:00:00Z",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "transaction_1_code",
+            "period": "2026-01-01T00:00:00Z",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "",
+            "value_details": {
+              "value": "a"
+            }
+          },
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "transaction_1_acquired_or_disposed",
+            "period": "2026-01-01T00:00:00Z",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "",
+            "value_details": {
+              "value": "A"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ipo_doc_example.json": {
+    "category": "ipo",
+    "rows": [
+      null
+    ]
+  },
+  "ipo_schema_doc_example.json": {
+    "category": "ipo",
+    "rows": [
+      {
+        "category": "ipo",
+        "company_name": "SEP Growth Holdings Corp",
+        "content_hash": "34d806336bf336c3c5b66b8fe5c99b486914799542bb04f995c5c1a5c0c356d9",
+        "currency": "USD",
+        "event_date": "2024-01-09",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T08:07:11Z",
+        "provider_updated_raw": "1767600431",
+        "raw_payload_json": {
+          "currency": "USD",
+          "date": "2024-01-09",
+          "deal_status": "Priced",
+          "description": "",
+          "exchange": "NASDAQ",
+          "id": "604b6d8a36622a000186b793",
+          "initial_filing_date": "",
+          "insider_lockup_date": "",
+          "insider_lockup_days": 180,
+          "ipo_type": "SPAC Unit",
+          "last_yr_income": 0,
+          "last_yr_income_year": 0,
+          "last_yr_revenue": 0,
+          "last_yr_revenue_year": 0,
+          "lead_underwriters": [
+            "Citigroup",
+            "JP Morgan"
+          ],
+          "market_cap_at_offer": 0,
+          "name": "SEP Growth Holdings Corp",
+          "notes": "",
+          "offering_shares": 25000000,
+          "offering_shares_ord_adr": 0,
+          "offering_value": 0,
+          "open_date_verified": false,
+          "ord_shares_out_after_offer": 0,
+          "other_underwriters": [],
+          "price_max": "",
+          "price_min": "",
+          "price_open": "",
+          "price_public_offering": "68.00",
+          "pricing_date": "",
+          "pricing_date_verified": false,
+          "sec_accession_number": "",
+          "sec_filing_url": "",
+          "shares_outstanding": 0,
+          "sic": 0,
+          "spac_converted_to_target": false,
+          "state_location": "",
+          "ticker": "SEPGU",
+          "time": "08:32:58",
+          "underwriter_quiet_expiration_date": "",
+          "underwriter_quiet_expiration_days": 0,
+          "updated": 1767600431
+        },
+        "source_event_id": "benzinga:ipo:604b6d8a36622a000186b793",
+        "source_url": null,
+        "status": "released",
+        "symbol": "SEPGU",
+        "time_hint": "unknown",
+        "title": "SEPGU IPO",
+        "values": [
+          {
+            "actual": "25000000.00000000",
+            "forecast": null,
+            "metric_name": "offering_shares",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": "0.00000000",
+            "forecast": null,
+            "metric_name": "offering_value",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": "68.00000000",
+            "forecast": null,
+            "metric_name": "price_public_offering",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": "0.00000000",
+            "forecast": null,
+            "metric_name": "market_cap_at_offer",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          }
+        ]
+      }
+    ]
+  },
+  "merger_acquisition_doc_example.json": {
+    "category": "merger_acquisition",
+    "rows": [
+      {
+        "category": "merger_acquisition",
+        "company_name": "DXP Enterprises",
+        "content_hash": "337608929d152f9cad3244a59f1b443996adc37999525a0c09d8f0d9383133f7",
+        "currency": "USD",
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 2,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T14:01:29Z",
+        "provider_updated_raw": "1767621689",
+        "raw_payload_json": {
+          "acquirer_cusip": "233377407",
+          "acquirer_exchange": "NASDAQ",
+          "acquirer_isin": "US2333774071",
+          "acquirer_name": "DXP Enterprises",
+          "acquirer_ticker": "DXPE",
+          "currency": "USD",
+          "date": "2026-01-05",
+          "date_completed": "2026-01-05",
+          "date_expected": "",
+          "deal_payment_type": "",
+          "deal_size": "",
+          "deal_status": "Completed",
+          "deal_terms_extra": "Terms of the transaction are not being disclosed.",
+          "deal_type": "Acquisition",
+          "id": "695bc1b183cac20001bec44e",
+          "importance": 2,
+          "notes": "",
+          "target_exchange": "",
+          "target_name": "PREMIERflow, LLC",
+          "target_ticker": "",
+          "updated": 1767621689
+        },
+        "source_event_id": "benzinga:merger_acquisition:695bc1b183cac20001bec44e",
+        "source_url": null,
+        "status": "released",
+        "symbol": "DXPE",
+        "time_hint": "unknown",
+        "title": "DXP Enterprises / PREMIERflow, LLC / Acquisition",
+        "values": []
+      }
+    ]
+  },
+  "offering_doc_example.json": {
+    "category": "offering",
+    "rows": [
+      {
+        "category": "offering",
+        "company_name": "SBC Medical Group Holding",
+        "content_hash": "e1a64f629d147b50c072a0cee006182971cc4028dbfaa8a8e8d527f73a389c11",
+        "currency": "USD",
+        "event_date": "2025-12-29",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 2,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-12-30T00:24:36Z",
+        "provider_updated_raw": "1767054276",
+        "raw_payload_json": {
+          "currency": "USD",
+          "cusip": "73245B107",
+          "date": "2025-12-29",
+          "dollar_shares": "50000000.000",
+          "exchange": "NASDAQ",
+          "id": "69531bc06ab0a40001b39686",
+          "importance": 2,
+          "name": "SBC Medical Group Holding",
+          "notes": "",
+          "number_shares": 0,
+          "offering_type": "",
+          "price": "",
+          "proceeds": "",
+          "shelf": true,
+          "ticker": "SBC",
+          "time": "19:24:32",
+          "updated": 1767054276,
+          "url": ""
+        },
+        "source_event_id": "benzinga:offering:69531bc06ab0a40001b39686",
+        "source_url": null,
+        "status": "released",
+        "symbol": "SBC",
+        "time_hint": "unknown",
+        "title": "SBC offering",
+        "values": [
+          {
+            "actual": "50000000.00000000",
+            "forecast": null,
+            "metric_name": "dollar_shares",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": "0.00000000",
+            "forecast": null,
+            "metric_name": "number_shares",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          }
+        ]
+      }
+    ]
+  },
+  "option_activity_doc_example.json": {
+    "category": "option_activity",
+    "rows": [
+      {
+        "category": "option_activity",
+        "company_name": null,
+        "content_hash": "7c4a2a11c29ec64b2e8cf1f6fb136fa2f3f9e3fb9fce23179c4b3674e9f0938e",
+        "currency": "USD",
+        "event_date": "2025-12-29",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-12-29T21:15:39Z",
+        "provider_updated_raw": "1767042939",
+        "raw_payload_json": {
+          "aggressor_ind": "0.73",
+          "ask": "5.75",
+          "bid": "5.2",
+          "cost_basis": "336000.0",
+          "date": "2025-12-29",
+          "date_expiration": "2026-09-18",
+          "description": "Freeport-McMoRan Option Alert: Sep 18 $50 Puts at the Ask: 600 vs 636 OI; Earnings 1/22 Before Open [est] ",
+          "description_extended": "Freeport-McMoRan Option Alert: Sep 18 $50 Puts at the Ask: 600 @ $5.6 vs 636 OI; Earnings 1/22 Before Open [est] Ref=$51.4",
+          "exchange": "NYSE",
+          "execution_estimate": "AT_ASK",
+          "id": "6952ef7b6ab0a40001b39586",
+          "midpoint": "5.475",
+          "open_interest": "636",
+          "option_activity_type": "TRADE",
+          "option_symbol": "FCX260918P00050000",
+          "price": "5.6",
+          "put_call": "PUT",
+          "sentiment": "BEARISH",
+          "size": "600",
+          "strike_price": "50.00",
+          "ticker": "FCX",
+          "time": "16:15:32",
+          "trade_count": 1,
+          "underlying_price": "51.4",
+          "underlying_type": "STOCK",
+          "updated": 1767042939,
+          "volume": "1601"
+        },
+        "source_event_id": "benzinga:option_activity:6952ef7b6ab0a40001b39586",
+        "source_url": null,
+        "status": "released",
+        "symbol": "FCX",
+        "time_hint": "unknown",
+        "title": "Freeport-McMoRan Option Alert: Sep 18 $50 Puts at the Ask: 600 vs 636 OI; Earnings 1/22 Before Open [est]",
+        "values": [
+          {
+            "actual": "5.60000000",
+            "forecast": null,
+            "metric_name": "option_price",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/contract"
+          },
+          {
+            "actual": "5.20000000",
+            "forecast": null,
+            "metric_name": "option_bid",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/contract"
+          },
+          {
+            "actual": "5.75000000",
+            "forecast": null,
+            "metric_name": "option_ask",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/contract"
+          },
+          {
+            "actual": "336000.00000000",
+            "forecast": null,
+            "metric_name": "option_cost_basis",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD"
+          },
+          {
+            "actual": "600.00000000",
+            "forecast": null,
+            "metric_name": "option_size",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "contracts"
+          },
+          {
+            "actual": "636.00000000",
+            "forecast": null,
+            "metric_name": "option_open_interest",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "contracts"
+          },
+          {
+            "actual": "50.00000000",
+            "forecast": null,
+            "metric_name": "option_strike",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/share"
+          },
+          {
+            "actual": "51.40000000",
+            "forecast": null,
+            "metric_name": "underlying_price",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "USD/share"
+          },
+          {
+            "actual": "1601.00000000",
+            "forecast": null,
+            "metric_name": "option_volume",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "contracts"
+          },
+          {
+            "actual": "0.73000000",
+            "forecast": null,
+            "metric_name": "aggressor_indicator",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "ratio"
+          }
+        ]
+      }
+    ]
+  },
+  "ratings.json": {
+    "category": "analyst_rating",
+    "rows": [
+      {
+        "category": "analyst_rating",
+        "company_name": "Monday.Com",
+        "content_hash": "73de59fb09ef94e692298989e6d3b999e072a1da33cfdf5eb8b5278df77240b6",
+        "currency": "USD",
+        "event_date": "2026-01-05",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 3,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2026-01-05T19:52:45Z",
+        "provider_updated_raw": "1767642765",
+        "raw_payload_json": {
+          "action_company": "Maintains",
+          "action_pt": "Lowers",
+          "adjusted_pt_current": "260.00",
+          "adjusted_pt_prior": "300.00",
+          "analyst": "Jefferies",
+          "analyst_id": "57fe0358ac6af40001334e62",
+          "analyst_name": "Brent Thill",
+          "currency": "USD",
+          "cusip": "001176213",
+          "date": "2026-01-05",
+          "exchange": "NASDAQ",
+          "id": "695c16678f047b0001fee512",
+          "importance": 3,
+          "isin": "IL0011762130",
+          "name": "Monday.Com",
+          "notes": "",
+          "pt_current": "260.0000",
+          "pt_pct_change": "-13.33",
+          "pt_prior": "300.00",
+          "rating_current": "Buy",
+          "rating_prior": "Buy",
+          "ticker": "MNDY",
+          "time": "14:52:07",
+          "updated": 1767642765,
+          "url": "https://www.benzinga.com/quote/MNDY/analyst-ratings",
+          "url_calendar": "https://www.benzinga.com/quote/MNDY/analyst-ratings",
+          "url_news": "https://www.benzinga.com/stock-articles/MNDY/analyst-ratings"
+        },
+        "source_event_id": "benzinga:analyst_rating:695c16678f047b0001fee512",
+        "source_url": "https://www.benzinga.com/quote/MNDY/analyst-ratings",
+        "status": "released",
+        "symbol": "MNDY",
+        "time_hint": "unknown",
+        "title": "MNDY Jefferies Maintains Buy",
+        "values": [
+          {
+            "actual": "260.00000000",
+            "forecast": null,
+            "metric_name": "price_target",
+            "period": null,
+            "previous": "300.00000000",
+            "surprise": null,
+            "surprise_pct": "-13.33000000",
+            "unit": "USD"
+          }
+        ]
+      }
+    ]
+  },
+  "short_interest.json": {
+    "category": "short_interest",
+    "rows": [
+      {
+        "category": "short_interest",
+        "company_name": "Apple Inc. Common Stock",
+        "content_hash": "928e541514cc88882442652e4ce66dba18328978df816683da2e3e81be2abe04",
+        "currency": null,
+        "event_date": "2026-01-12",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": null,
+        "provider_updated_raw": null,
+        "published_date": "2026-01-12",
+        "raw_payload_json": {
+          "averageDailyVolume": "41632615",
+          "company": "Apple Inc. Common Stock",
+          "daysToCover": 2.71,
+          "exchange": "NNM",
+          "exchangeReceiptDate": "2026-01-05",
+          "industry": "Consumer Electronics",
+          "percentChangeMoMo": -7.62,
+          "recordDate": "2026-01-12",
+          "sector": "Technology",
+          "settlementDate": "2025-12-31",
+          "sharesFloat": "14688854878",
+          "sharesOutstanding": "14697926000",
+          "shortPercentOfFloat": 0.77,
+          "shortPriorMo": "122035714",
+          "symbol": "AAPL",
+          "totalShortInterest": "112732788"
+        },
+        "source_event_id": "benzinga:short_interest:AAPL:2025-12-31",
+        "source_url": null,
+        "status": "released",
+        "symbol": "AAPL",
+        "time_hint": "unknown",
+        "title": "AAPL short interest (settlement 2025-12-31)",
+        "values": [
+          {
+            "actual": "112732788.00000000",
+            "forecast": null,
+            "metric_name": "short_interest",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": "2.71000000",
+            "forecast": null,
+            "metric_name": "days_to_cover",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "days"
+          },
+          {
+            "actual": "0.77000000",
+            "forecast": null,
+            "metric_name": "short_percent_of_float",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "%"
+          },
+          {
+            "actual": "-7.62000000",
+            "forecast": null,
+            "metric_name": "short_interest_change_pct_mom",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "%"
+          },
+          {
+            "actual": "14688854878.00000000",
+            "forecast": null,
+            "metric_name": "shares_float",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": "41632615.00000000",
+            "forecast": null,
+            "metric_name": "average_daily_volume",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": "14697926000.00000000",
+            "forecast": null,
+            "metric_name": "shares_outstanding",
+            "period": "2025-12-31",
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": null,
+            "forecast": null,
+            "metric_name": "short_interest_prior_month",
+            "period": "2025-12-31",
+            "previous": "122035714.00000000",
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          }
+        ]
+      }
+    ]
+  },
+  "split_doc_example.json": {
+    "category": "split",
+    "rows": [
+      {
+        "category": "split",
+        "company_name": "TC BioPharm (Holdings)",
+        "content_hash": "62f8c28c6b389a5a503d7cf9f92d937aad16e53f2e224e122bccc9014af8867a",
+        "currency": null,
+        "event_date": "2025-12-30",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": 1,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": null,
+        "provider_created_raw": null,
+        "provider_updated_at": "2025-01-02T11:19:43Z",
+        "provider_updated_raw": "1735816783",
+        "raw_payload_json": {
+          "cusip": "87807D509",
+          "date_announced": "2025-12-30",
+          "date_distribution": "2025-01-06",
+          "date_ex": "2025-01-07",
+          "date_recorded": "2025-01-02",
+          "exchange": "NASDAQ",
+          "id": "677675329a903000017cb6f1",
+          "importance": 1,
+          "name": "TC BioPharm (Holdings)",
+          "notes": "",
+          "optionable": false,
+          "ratio": "1.25:1",
+          "split_type": "ADR Ratio Change",
+          "ticker": "TCBP",
+          "updated": 1735816783
+        },
+        "source_event_id": "benzinga:split:677675329a903000017cb6f1",
+        "source_url": null,
+        "status": "released",
+        "symbol": "TCBP",
+        "time_hint": "unknown",
+        "title": "TCBP stock split",
+        "values": [
+          {
+            "actual": "1.25000000",
+            "forecast": null,
+            "metric_name": "split_ratio_numerator",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          },
+          {
+            "actual": "1.00000000",
+            "forecast": null,
+            "metric_name": "split_ratio_denominator",
+            "period": null,
+            "previous": null,
+            "surprise": null,
+            "surprise_pct": null,
+            "unit": "shares"
+          }
+        ]
+      }
+    ]
+  },
+  "wiim.json": {
+    "category": "wiim",
+    "rows": [
+      {
+        "category": "wiim",
+        "company_name": null,
+        "content_hash": "05fe883d1f1823e634369ae21ce7850db41a53c968c19c7481083eba09d97aed",
+        "currency": null,
+        "event_date": "2024-01-01",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": "2024-01-01T17:35:14Z",
+        "provider_created_raw": "Mon, 01 Jan 2024 13:35:14 -0400",
+        "provider_updated_at": "2024-01-01T17:35:15Z",
+        "provider_updated_raw": "Mon, 01 Jan 2024 13:35:15 -0400",
+        "raw_payload_json": {
+          "author": "Benzinga Insights",
+          "body": "",
+          "channels": [
+            {
+              "name": "WIIM"
+            }
+          ],
+          "created": "Mon, 01 Jan 2024 13:35:14 -0400",
+          "id": 36444586,
+          "stocks": [
+            {
+              "cusip": "037833100",
+              "exchange": "NASDAQ",
+              "isin": "US0378331005",
+              "name": "AAPL"
+            },
+            {
+              "cusip": "18452B209",
+              "exchange": "NASDAQ",
+              "isin": "US18452B2097",
+              "name": "CLSK"
+            },
+            {
+              "cusip": "67066G104",
+              "exchange": "NASDAQ",
+              "isin": "US67066G1040",
+              "name": "NVDA"
+            }
+          ],
+          "tags": [
+            {
+              "name": "BZI-AUOA"
+            }
+          ],
+          "teaser": "",
+          "title": "10 Information Technology Stocks With Whale Alerts In Today's Session",
+          "updated": "Mon, 01 Jan 2024 13:35:15 -0400",
+          "url": "https://www.benzinga.com/markets/options/24/01/36444586/10-information-technology-stocks-with-whale-alerts-in-todays-session"
+        },
+        "source_event_id": "benzinga:wiim:36444586",
+        "source_url": "https://www.benzinga.com/markets/options/24/01/36444586/10-information-technology-stocks-with-whale-alerts-in-todays-session",
+        "status": "released",
+        "symbol": "AAPL",
+        "symbols": [
+          "AAPL",
+          "CLSK",
+          "NVDA"
+        ],
+        "time_hint": "unknown",
+        "title": "10 Information Technology Stocks With Whale Alerts In Today's Session",
+        "values": []
+      }
+    ]
+  }
+}

@@ -24,16 +24,20 @@ type Filing struct {
 }
 
 type Partition struct {
-	KSDEvents []KSDEvent `json:"ksd_events,omitempty"`
-	Date      string     `json:"partition_date"`
-	Status    string     `json:"status"`
-	Error     string     `json:"last_error,omitempty"`
-	Started   bool       `json:"-"`
-	Earnings  []Earnings `json:"earnings,omitempty"`
-	Filings   []Filing   `json:"filings,omitempty"`
+	Category       string          `json:"category,omitempty"`
+	BenzingaEvents []BenzingaEvent `json:"benzinga_events,omitempty"`
+	KSDEvents      []KSDEvent      `json:"ksd_events,omitempty"`
+	Date           string          `json:"partition_date"`
+	Status         string          `json:"status"`
+	Error          string          `json:"last_error,omitempty"`
+	Started        bool            `json:"-"`
+	Earnings       []Earnings      `json:"earnings,omitempty"`
+	Filings        []Filing        `json:"filings,omitempty"`
 }
 
-func (p Partition) EventCount() int { return len(p.Earnings) + len(p.Filings) + len(p.KSDEvents) }
+func (p Partition) EventCount() int {
+	return len(p.Earnings) + len(p.Filings) + len(p.KSDEvents) + len(p.BenzingaEvents)
+}
 
 type Capture struct {
 	KSDResults []KSDKindResult `json:"ksd_results,omitempty"`

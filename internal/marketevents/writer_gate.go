@@ -45,8 +45,12 @@ func (s PGStore) CheckKSDWriter(ctx context.Context) error {
 func checkWriter(ctx context.Context, query func(context.Context, string, ...any) pgx.Row, ksd bool) error {
 	grants, refusal := writerGrants, errWriterNotReady
 	if ksd {
-		grants, refusal = ksdWriterGrants, errKSDWriterNotReady
+		return checkEventWriter(ctx, query, ksdWriterGrants, errKSDWriterNotReady, true, KISKSD)
 	}
+	return checkEventWriter(ctx, query, grants, refusal, false, "")
+}
+
+func checkEventWriter(ctx context.Context, query func(context.Context, string, ...any) pgx.Row, grants []tableGrant, refusal error, deleteValues bool, additionalSource string) error {
 	for _, grant := range grants {
 		var permitted bool
 		err := query(ctx, `SELECT current_user='at_marketdata_writer'
@@ -62,7 +66,7 @@ AND NOT EXISTS (
 			return refusal
 		}
 	}
-	if ksd {
+	if deleteValues {
 		var permitted bool
 		err := query(ctx, `SELECT pg_catalog.has_table_privilege(
 pg_catalog.to_regclass('public.market_event_values'),'DELETE')`).Scan(&permitted)
@@ -76,7 +80,7 @@ JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
 WHERE t.tgrelid=pg_catalog.to_regclass('public.market_events')
 AND t.tgname='trg_market_events_writer_notice_source_guard' AND t.tgenabled IN ('O','A')
 AND (t.tgtype & 19)=19`).Scan(&guard)
-	if err != nil || !guardSupportsSources(guard, ksd) {
+	if err != nil || !guardSupportsAdditionalSource(guard, additionalSource) {
 		return refusal
 	}
 	return nil
@@ -101,6 +105,13 @@ func guardSupportsDailyEvents(body string) bool {
 }
 
 func guardSupportsSources(body string, ksd bool) bool {
+	if ksd {
+		return guardSupportsAdditionalSource(body, KISKSD)
+	}
+	return guardSupportsAdditionalSource(body, "")
+}
+
+func guardSupportsAdditionalSource(body, additionalSource string) bool {
 	tokens, ok := sqlTokens(body)
 	if !ok {
 		return false
@@ -131,7 +142,7 @@ func guardSupportsSources(body string, ksd bool) bool {
 			"old", ".", "source", ")", "then", "raise", "exception"}) {
 			return false
 		}
-		return allowed["'upbit_notice'"] && allowed["'bithumb_notice'"] && allowed["'dart'"] && allowed["'finnhub'"] && (!ksd || allowed["'kis_ksd'"])
+		return allowed["'upbit_notice'"] && allowed["'bithumb_notice'"] && allowed["'dart'"] && allowed["'finnhub'"] && (additionalSource == "" || allowed["'"+additionalSource+"'"])
 	}
 	return false
 }
