@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -94,38 +96,186 @@ func anyStrings(in []string) []any {
 	return out
 }
 
-// paddedNumeric mimics a PostgreSQL numeric column cast to text (fixed scale).
-func paddedNumeric(s string) string {
-	if strings.Contains(s, ".") {
-		return s + "000000000000"
-	}
-	return s + ".000000000000"
+// The seed is an independent capture of the Auto Trader table rows for the
+// snapshot whose HTTP answers are testdata/strategy-registry-config.json and
+// contracts/level-plans/v2/examples/active_kr.yaml. It is not derived from
+// either HTTP response.
+type directSeed struct {
+	PlanBatch directSeedBatch  `json:"plan_batch"`
+	PlanRows  []directSeedPlan `json:"plan_rows"`
+	Registry  directSeedReg    `json:"registry"`
 }
 
-func optPadded(p *string) any {
-	if p == nil {
+type directSeedBatch struct {
+	ID             int64           `json:"id"`
+	Market         string          `json:"market"`
+	ObservedAt     string          `json:"observed_at"`
+	CutoffAt       string          `json:"cutoff_at"`
+	SessionDate    string          `json:"session_date"`
+	RulesVersion   string          `json:"rules_version"`
+	Params         json.RawMessage `json:"params"`
+	WatchlistState string          `json:"watchlist_state"`
+	Warnings       []string        `json:"warnings"`
+	PlanCount      int             `json:"plan_count"`
+}
+
+type directSeedPlan struct {
+	ID                 int64           `json:"id"`
+	BatchID            int64           `json:"batch_id"`
+	Symbol             string          `json:"symbol"`
+	PlanVersion        int             `json:"plan_version"`
+	State              string          `json:"state"`
+	ReasonCode         *string         `json:"reason_code"`
+	RationaleCodes     []string        `json:"rationale_codes"`
+	QuoteCurrency      string          `json:"quote_currency"`
+	Quantity           *string         `json:"quantity"`
+	Notional           *string         `json:"notional"`
+	SellTargetPrice    *string         `json:"sell_target_price"`
+	StopPrice          *string         `json:"stop_price"`
+	InvalidationPrice  *string         `json:"invalidation_price"`
+	ValidUntil         *string         `json:"valid_until"`
+	Budget             string          `json:"budget"`
+	BudgetSource       string          `json:"budget_source"`
+	DataCutoff         string          `json:"data_cutoff"`
+	LastBarAt          *string         `json:"last_bar_at"`
+	MockOnly           bool            `json:"mock_only"`
+	Atr                *string         `json:"atr"`
+	SupportPrice       *string         `json:"support_price"`
+	ResistancePrice    *string         `json:"resistance_price"`
+	ReasonDetail       *string         `json:"reason_detail"`
+	InputSHA256        string          `json:"input_sha256"`
+	BuyLimitPrice      *string         `json:"buy_limit_price"`
+	BuyMaxPrice        *string         `json:"buy_max_price"`
+	ScoringRunID       *string         `json:"scoring_run_id"`
+	InputsScoringRunID *string         `json:"inputs_scoring_run_id"`
+	Session            *string         `json:"session"`
+	Venue              *string         `json:"venue"`
+	AccountType        *string         `json:"account_type"`
+	Side               *string         `json:"side"`
+	RuleVersion        *string         `json:"rule_version"`
+	Horizon            *string         `json:"horizon"`
+	TriggerKind        *string         `json:"trigger_kind"`
+	TriggerParams      json.RawMessage `json:"trigger_params"`
+	PriceMethod        *string         `json:"price_method"`
+	PriceLower         *string         `json:"price_lower"`
+	PriceUpper         *string         `json:"price_upper"`
+	PriceParams        json.RawMessage `json:"price_params"`
+	Judgement          *string         `json:"judgement"`
+	ThesisState        *string         `json:"thesis_state"`
+	NextReviewDate     *string         `json:"next_review_date"`
+	ScoringBoard       *string         `json:"scoring_board"`
+	ScoringRank        *int64          `json:"scoring_rank"`
+	ScoringScore       *string         `json:"scoring_score"`
+	Held               json.RawMessage `json:"held"`
+}
+
+type directSeedReg struct {
+	WatchlistRows  []seedWatchlistRow  `json:"watchlist_rows"`
+	StrategyEvents []seedStrategyEvent `json:"strategy_events"`
+}
+
+type seedWatchlistRow struct {
+	Market    string `json:"market"`
+	BudgetKRW string `json:"budget_krw"`
+}
+
+type seedStrategyEvent struct {
+	StrategyID     string   `json:"strategy_id"`
+	CodeSHA        string   `json:"code_sha"`
+	Markets        []string `json:"markets"`
+	PriceInputs    []string `json:"price_inputs"`
+	NonPriceInputs []string `json:"non_price_inputs"`
+	Stage          string   `json:"stage"`
+	Version        int64    `json:"version"`
+}
+
+func loadDirectSeed(t *testing.T) directSeed {
+	t.Helper()
+	data, err := os.ReadFile("testdata/directdb-seed.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seed directSeed
+	if err := json.Unmarshal(data, &seed); err != nil {
+		t.Fatal(err)
+	}
+	return seed
+}
+
+func seedTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	tm, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tm
+}
+
+func seedDate(t *testing.T, s string) time.Time {
+	t.Helper()
+	tm, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tm
+}
+
+func seedOptTime(t *testing.T, s *string) any {
+	t.Helper()
+	if s == nil {
 		return nil
 	}
-	return paddedNumeric(*p)
+	return seedTime(t, *s)
 }
 
-func dbRowsFromRecordedResponse(t *testing.T, resp plansResponseV2) ([]any, [][]any) {
+func seedOptDate(t *testing.T, s *string) any {
 	t.Helper()
-	params := string(resp.Params)
-	if params == "" {
-		params = "{}"
+	if s == nil {
+		return nil
 	}
-	observed := resp.GeneratedAt.UTC()
-	cutoff := resp.CutoffAt.UTC()
+	return seedDate(t, *s)
+}
+
+func jsonRawText(raw json.RawMessage) string {
+	trim := strings.TrimSpace(string(raw))
+	if trim == "" || trim == "null" {
+		return "null"
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trim), &v); err != nil {
+		return trim
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return trim
+	}
+	return string(out)
+}
+
+func jsonRawValue(raw json.RawMessage) any {
+	trim := strings.TrimSpace(string(raw))
+	if trim == "" || trim == "null" {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trim), &v); err != nil {
+		return nil
+	}
+	return v
+}
+
+func dbRowsFromSeed(t *testing.T, seed directSeed) ([]any, [][]any) {
+	t.Helper()
+	b := seed.PlanBatch
 	batch := []any{
-		resp.BatchID, resp.Market, observed, cutoff, resp.SessionDate,
-		resp.RulesVersion, params, resp.WatchlistState,
-		anyStrings(resp.Warnings), int32(resp.PlanCount),
+		b.ID, b.Market, seedTime(t, b.ObservedAt), seedTime(t, b.CutoffAt),
+		seedDate(t, b.SessionDate), b.RulesVersion, jsonRawText(b.Params),
+		b.WatchlistState, anyStrings(b.Warnings), int32(b.PlanCount),
 	}
-	rows := make([][]any, 0, len(resp.Plans))
-	for _, p := range resp.Plans {
+	rows := make([][]any, 0, len(seed.PlanRows))
+	for _, p := range seed.PlanRows {
 		raw := make([]any, dbPlanCols)
-		raw[dbPlanID] = p.PlanID
+		raw[dbPlanID] = p.ID
 		raw[dbPlanBatchID] = p.BatchID
 		raw[dbPlanSymbol] = p.Symbol
 		raw[dbPlanVersion] = int32(p.PlanVersion)
@@ -133,96 +283,98 @@ func dbRowsFromRecordedResponse(t *testing.T, resp plansResponseV2) ([]any, [][]
 		raw[dbPlanReasonCode] = optAnyString(p.ReasonCode)
 		raw[dbPlanRationaleCodes] = anyStrings(p.RationaleCodes)
 		raw[dbPlanQuoteCurrency] = p.QuoteCurrency
-		raw[dbPlanQuantity] = optPadded(p.Quantity)
-		raw[dbPlanNotional] = optPadded(p.Notional)
-		raw[dbPlanSellTargetPrice] = optPadded(p.SellTargetPrice)
-		raw[dbPlanStopPrice] = optPadded(p.StopPrice)
-		raw[dbPlanInvalidationPrice] = optPadded(p.InvalidationPrice)
-		if p.Expiry != nil {
-			raw[dbPlanValidUntil] = *p.Expiry
-		}
-		raw[dbPlanBudget] = paddedNumeric(p.Budget)
+		raw[dbPlanQuantity] = optAnyString(p.Quantity)
+		raw[dbPlanNotional] = optAnyString(p.Notional)
+		raw[dbPlanSellTargetPrice] = optAnyString(p.SellTargetPrice)
+		raw[dbPlanStopPrice] = optAnyString(p.StopPrice)
+		raw[dbPlanInvalidationPrice] = optAnyString(p.InvalidationPrice)
+		raw[dbPlanValidUntil] = seedOptTime(t, p.ValidUntil)
+		raw[dbPlanBudget] = p.Budget
 		raw[dbPlanBudgetSource] = p.BudgetSource
-		raw[dbPlanDataCutoff] = p.DataCutoff
-		if p.LastBarAt != nil {
-			raw[dbPlanLastBarAt] = *p.LastBarAt
-		}
+		raw[dbPlanDataCutoff] = seedTime(t, p.DataCutoff)
+		raw[dbPlanLastBarAt] = seedOptTime(t, p.LastBarAt)
 		raw[dbPlanMockOnly] = p.MockOnly
-		raw[dbPlanAtr] = optPadded(p.Atr)
-		raw[dbPlanSupportPrice] = optPadded(p.SupportPrice)
-		raw[dbPlanResistancePrice] = optPadded(p.ResistancePrice)
+		raw[dbPlanAtr] = optAnyString(p.Atr)
+		raw[dbPlanSupportPrice] = optAnyString(p.SupportPrice)
+		raw[dbPlanResistancePrice] = optAnyString(p.ResistancePrice)
 		raw[dbPlanReasonDetail] = optAnyString(p.ReasonDetail)
 		raw[dbPlanInputSHA256] = p.InputSHA256
+		raw[dbPlanBuyLimitPrice] = optAnyString(p.BuyLimitPrice)
+		raw[dbPlanBuyMaxPrice] = optAnyString(p.BuyMaxPrice)
 		raw[dbPlanScoringRunID] = optAnyString(p.ScoringRunID)
+		if p.ScoringRunID == nil {
+			raw[dbPlanScoringRunID] = optAnyString(p.InputsScoringRunID)
+		}
+		raw[dbPlanSession] = optAnyString(p.Session)
+		raw[dbPlanVenue] = optAnyString(p.Venue)
+		raw[dbPlanAccountType] = optAnyString(p.AccountType)
+		raw[dbPlanSide] = optAnyString(p.Side)
+		raw[dbPlanRuleVersion] = optAnyString(p.RuleVersion)
+		raw[dbPlanHorizon] = optAnyString(p.Horizon)
+		raw[dbPlanTriggerKind] = optAnyString(p.TriggerKind)
+		raw[dbPlanTriggerParams] = jsonRawText(p.TriggerParams)
+		raw[dbPlanPriceMethod] = optAnyString(p.PriceMethod)
+		raw[dbPlanPriceLower] = optAnyString(p.PriceLower)
+		raw[dbPlanPriceUpper] = optAnyString(p.PriceUpper)
+		raw[dbPlanPriceParams] = jsonRawText(p.PriceParams)
+		raw[dbPlanJudgement] = optAnyString(p.Judgement)
+		raw[dbPlanThesisState] = optAnyString(p.ThesisState)
+		raw[dbPlanNextReviewDate] = seedOptDate(t, p.NextReviewDate)
 		raw[dbPlanScoringBoard] = optAnyString(p.ScoringBoard)
 		if p.ScoringRank != nil {
 			raw[dbPlanScoringRank] = int32(*p.ScoringRank)
 		}
 		raw[dbPlanScoringScore] = optAnyString(p.ScoringScore)
-
-		if p.V2Source == "derived" {
-			// Derived rows store the v2 group and order fields NULL in the table;
-			// AT derives them on read from market, state, mock_only and buy zone.
-			raw[dbPlanTriggerParams] = "null"
-			raw[dbPlanPriceParams] = "null"
-			raw[dbPlanHeld] = "null"
-		} else {
-			raw[dbPlanSession] = p.Session
-			raw[dbPlanVenue] = p.Venue
-			raw[dbPlanAccountType] = p.AccountType
-			raw[dbPlanSide] = p.Side
-			raw[dbPlanRuleVersion] = p.RuleVersion
-			raw[dbPlanHorizon] = p.Horizon
-			if p.Trigger != nil {
-				raw[dbPlanTriggerKind] = p.Trigger.Kind
-				params, err := json.Marshal(p.Trigger.Params)
-				if err != nil {
-					t.Fatal(err)
-				}
-				raw[dbPlanTriggerParams] = string(params)
-			} else {
-				raw[dbPlanTriggerParams] = "null"
-			}
-			if p.OrderPrice != nil {
-				raw[dbPlanPriceMethod] = p.OrderPrice.Method
-				raw[dbPlanPriceLower] = paddedNumeric(p.OrderPrice.LowerBound)
-				raw[dbPlanPriceUpper] = paddedNumeric(p.OrderPrice.UpperBound)
-				raw[dbPlanBuyLimitPrice] = paddedNumeric(p.OrderPrice.LowerBound)
-				raw[dbPlanBuyMaxPrice] = paddedNumeric(p.OrderPrice.UpperBound)
-				if len(p.OrderPrice.Params) > 0 {
-					params, err := json.Marshal(p.OrderPrice.Params)
-					if err != nil {
-						t.Fatal(err)
-					}
-					raw[dbPlanPriceParams] = string(params)
-				} else {
-					raw[dbPlanPriceParams] = "null"
-				}
-			} else {
-				raw[dbPlanPriceParams] = "null"
-			}
-			if len(p.LongHorizon) > 0 {
-				var lh struct {
-					Judgement      *string `json:"judgement"`
-					ThesisState    string  `json:"thesis_state"`
-					NextReviewDate string  `json:"next_review_date"`
-				}
-				if err := json.Unmarshal(p.LongHorizon, &lh); err != nil {
-					t.Fatal(err)
-				}
-				raw[dbPlanJudgement] = optAnyString(lh.Judgement)
-				raw[dbPlanThesisState] = lh.ThesisState
-				raw[dbPlanNextReviewDate] = lh.NextReviewDate
-			}
-			if len(p.Held) > 0 {
-				raw[dbPlanHeld] = string(p.Held)
-			} else {
-				raw[dbPlanHeld] = "null"
-			}
-		}
+		raw[dbPlanHeld] = jsonRawText(p.Held)
 		rows = append(rows, raw)
 	}
 	return batch, rows
+}
+
+// registrySeedResults derives the final query rows the fake transaction
+// returns; the Postgres CI test runs the actual SQL over the same seed.
+func registrySeedResults(t *testing.T, seed directSeed, market string) (string, [][]any) {
+	t.Helper()
+	var budget int64
+	for _, row := range seed.Registry.WatchlistRows {
+		if row.Market != market {
+			continue
+		}
+		n, err := strconv.ParseInt(row.BudgetKRW, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		budget += n
+	}
+	latest := map[string]seedStrategyEvent{}
+	for _, ev := range seed.Registry.StrategyEvents {
+		if cur, ok := latest[ev.StrategyID]; !ok || ev.Version > cur.Version {
+			latest[ev.StrategyID] = ev
+		}
+	}
+	ids := make([]string, 0, len(latest))
+	for id := range latest {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	strategies := make([][]any, 0, len(ids))
+	for _, id := range ids {
+		ev := latest[id]
+		if ev.Stage != "live" && ev.Stage != "mock_running" {
+			continue
+		}
+		hasMarket := false
+		for _, m := range ev.Markets {
+			if m == market {
+				hasMarket = true
+			}
+		}
+		if !hasMarket {
+			continue
+		}
+		strategies = append(strategies, []any{ev.StrategyID, ev.CodeSHA, anyStrings(ev.Markets), ev.Stage})
+	}
+	return strconv.FormatInt(budget, 10), strategies
 }
 
 func TestLevelPlansDBAndHTTPYieldIdenticalStructures(t *testing.T) {
@@ -243,7 +395,8 @@ func TestLevelPlansDBAndHTTPYieldIdenticalStructures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batchRow, planRows := dbRowsFromRecordedResponse(t, httpResp)
+	seed := loadDirectSeed(t)
+	batchRow, planRows := dbRowsFromSeed(t, seed)
 	pool := &fakeDirectPool{tx: &fakeDirectTx{results: map[string][][]any{
 		"FROM public.level_plan_batches": {batchRow},
 		"FROM public.level_plans":        planRows,
@@ -322,12 +475,11 @@ func TestStrategyRegistryDBAndHTTPYieldIdenticalStructures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seed := loadDirectSeed(t)
+	budget, strategyRows := registrySeedResults(t, seed, "kr")
 	pool := &fakeDirectPool{tx: &fakeDirectTx{results: map[string][][]any{
-		"FROM public.operator_watchlist_current": {{"1000000"}},
-		"FROM public.strategy_stage_events": {
-			{"level_plan_v3", "0123456789abcdef0123456789abcdef01234567", []any{"kr", "us_day"}, "mock_running"},
-			{"other", "ffffffffffffffffffffffffffffffffffffffff", []any{"kr"}, "live"},
-		},
+		"FROM public.operator_watchlist_current": {{budget}},
+		"FROM public.strategy_stage_events":      strategyRows,
 	}}}
 	db := newPGDirectDB(pool, directReadTimeout)
 	dbGate, err := newRegistryGate(options{plansSource: plansSourceDB, direct: db, mode: "mock", strategyID: testRegistryID})
@@ -390,12 +542,8 @@ func TestLevelPlansDBNoBatchIsErrNoBatch(t *testing.T) {
 }
 
 func TestLevelPlansDBRowChecks(t *testing.T) {
-	fixture := yamlToJSON(t, contractDir+"examples/active_kr.yaml")
-	resp, err := decodeLevelPlansResponse(fixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	batchRow, planRows := dbRowsFromRecordedResponse(t, resp)
+	seed := loadDirectSeed(t)
+	batchRow, planRows := dbRowsFromSeed(t, seed)
 	mutate := func(fn func(batch []any, rows [][]any)) ([]any, [][]any) {
 		b := append([]any{}, batchRow...)
 		rows := make([][]any, len(planRows))
@@ -453,6 +601,35 @@ func TestLevelPlansDBRowChecks(t *testing.T) {
 	}
 }
 
+func TestConfirmedModesRejectFixturePlanSource(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"mock", "live"} {
+		opts := options{
+			mode: mode, confirm: true, allowLive: false,
+			plansFixture: "testdata/level-plans.json", plansRefresh: time.Hour,
+			redisURL: "redis://127.0.0.1:1", journal: t.TempDir(),
+		}
+		err := runLevelPlan(ctx, opts, strings.NewReader(""), &strings.Builder{}, &strings.Builder{})
+		if err == nil || !strings.Contains(err.Error(), "level plans URL") {
+			t.Fatalf("%s accepted a fixture as the confirmed plan source: err=%v", mode, err)
+		}
+	}
+	seed := loadDirectSeed(t)
+	batchRow, planRows := dbRowsFromSeed(t, seed)
+	pool := &fakeDirectPool{tx: &fakeDirectTx{results: map[string][][]any{
+		"FROM public.level_plan_batches": {batchRow},
+		"FROM public.level_plans":        planRows,
+	}}}
+	db := newPGDirectDB(pool, directReadTimeout)
+	opts := options{
+		mode: "live", confirm: true, allowLive: false, plansSource: plansSourceDB, direct: db,
+		plansRefresh: time.Hour, redisURL: "redis://127.0.0.1:1", journal: t.TempDir(),
+	}
+	if err := runLevelPlan(ctx, opts, strings.NewReader(""), &strings.Builder{}, &strings.Builder{}); err == nil || strings.Contains(err.Error(), "level plans URL") {
+		t.Fatalf("confirmed live DB source was refused as a plan source: err=%v", err)
+	}
+}
+
 func TestPlanSourceCLIConfig(t *testing.T) {
 	var out, errOut strings.Builder
 	run := func(args ...string) (int, string) {
@@ -485,17 +662,33 @@ func TestRegistryGateDBRequiresStrategyID(t *testing.T) {
 
 func TestPlainDecimalTextMatchesPlain(t *testing.T) {
 	for in, want := range map[string]string{
-		"150.000000000000000000": "150",
-		"1500000.000000000000":   "1500000",
-		"10000.000000000000":     "10000",
-		"0.010000":               "0.01",
-		"0.001":                  "0.001",
-		"0.000":                  "0",
-		"-0.5000":                "-0.5",
+		"150.000000000000000000":             "150",
+		"1500000.000000000000":               "1500000",
+		"10000.000000000000":                 "10000",
+		"0.010000":                           "0.01",
+		"0.001":                              "0.001",
+		"0.000":                              "0",
+		"-0.000":                             "-0",
+		"-0.5000":                            "-0.5",
+		"12345678901234567.123456789012":     "12345678901234567.12345678901",
+		"1234567890123456789012345678.5":     "1234567890123456789012345678",
+		"0.12345678901234567890123456789":    "0.1234567890123456789012345679",
+		"9999999999999999999999999999.5":     "10000000000000000000000000000",
+		"123456789012345678901234567890.000": "123456789012345678901234567900",
 	} {
 		if got := plainDecimalText(in); got != want {
 			t.Errorf("plainDecimalText(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestDecimalParityAboveContextPrecision(t *testing.T) {
+	raw := "12345678901234567.123456789012"
+	// Python Decimal.normalize() at the default 28-digit context serializes this
+	// numeric(38,12) value as the HTTP response below.
+	httpValue := "12345678901234567.12345678901"
+	if got := plainDecimalText(raw); got != httpValue {
+		t.Fatalf("DB serialization %q != HTTP serialization %q", got, httpValue)
 	}
 }
 

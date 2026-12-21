@@ -799,7 +799,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			return errors.New("level_plan -confirm requires -mode mock")
 		}
 	case "mock", "live":
-		if !opts.confirm || (opts.redisURL == "" && !upbit && !us) || !opts.hasPlanSource() || opts.journal == "" {
+		if !opts.confirm || (opts.redisURL == "" && !upbit && !us) || !opts.hasConfirmedPlanSource() || opts.journal == "" {
 			feed := "Redis, "
 			if upbit || us {
 				feed = ""

@@ -44,6 +44,13 @@ func (o options) planSource() string {
 	return o.plansSource
 }
 
+func (o options) hasConfirmedPlanSource() bool {
+	if o.planSource() == plansSourceDB {
+		return o.direct != nil && o.plansURL == "" && o.plansFixture == ""
+	}
+	return o.plansURL != "" && o.plansFixture == ""
+}
+
 func (o options) hasPlanSource() bool {
 	if o.planSource() == plansSourceDB {
 		return o.direct != nil && o.plansURL == "" && o.plansFixture == ""
@@ -180,7 +187,7 @@ func queryRows(ctx context.Context, tx directTx, sql string, columns int, args .
 // _BATCH: newest batch for the market, excluding the krx_mock account batch
 // stored under the same market (live_batch_predicate).
 const levelPlanBatchSQL = `
-SELECT id, market, observed_at, cutoff_at, session_date::text, rules_version,
+SELECT id, market, observed_at, cutoff_at, session_date, rules_version,
        COALESCE(params::text, '{}'), watchlist_state, warnings, plan_count
   FROM public.level_plan_batches
  WHERE market = $1 AND params ->> 'account' IS DISTINCT FROM 'kis_mock'
@@ -233,7 +240,7 @@ SELECT
   COALESCE(level_plans.price_params::text, 'null'),
   level_plans.judgement,
   level_plans.thesis_state,
-  level_plans.next_review_date::text,
+  level_plans.next_review_date,
   level_plans.inputs ->> 'scoring_board',
   CAST(level_plans.inputs ->> 'scoring_rank' AS integer),
   level_plans.inputs ->> 'scoring_score',
@@ -430,6 +437,34 @@ func dbOptTime(raw []any, i int, field string) (*time.Time, error) {
 	return &t, nil
 }
 
+func dbDate(raw []any, i int, field string) (string, error) {
+	v, err := dbFieldAt(raw, i, field)
+	if err != nil {
+		return "", err
+	}
+	t, ok := v.(time.Time)
+	if !ok {
+		return "", planRowError(field)
+	}
+	return t.Format("2006-01-02"), nil
+}
+
+func dbOptDate(raw []any, i int, field string) (*string, error) {
+	v, err := dbFieldAt(raw, i, field)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, nil
+	}
+	t, ok := v.(time.Time)
+	if !ok {
+		return nil, planRowError(field)
+	}
+	s := t.Format("2006-01-02")
+	return &s, nil
+}
+
 func dbStrings(raw []any, i int, field string) ([]string, error) {
 	v, err := dbFieldAt(raw, i, field)
 	if err != nil {
@@ -558,6 +593,18 @@ func (r *dbFieldReader) optTimestamp(i int, field string) *time.Time {
 	return t
 }
 
+func (r *dbFieldReader) optDate(i int, field string) *string {
+	if r.err != nil {
+		return nil
+	}
+	d, err := dbOptDate(r.raw, i, field)
+	if err != nil {
+		r.err = err
+		return nil
+	}
+	return d
+}
+
 func (r *dbFieldReader) strings(i int, field string) []string {
 	if r.err != nil {
 		return nil
@@ -590,7 +637,7 @@ func parseLevelPlanBatch(raw []any) (planBatchDB, error) {
 	if err != nil {
 		return planBatchDB{}, err
 	}
-	sessionDate, err := dbString(raw, 4, "batch session_date")
+	sessionDate, err := dbDate(raw, 4, "batch session_date")
 	if err != nil {
 		return planBatchDB{}, err
 	}
@@ -697,8 +744,13 @@ func buildLevelPlansResponse(batch planBatchDB, rawRows [][]any) (plansResponseV
 	return resp, nil
 }
 
+const decimalContextPrecision = 28
+
 func plainDecimalText(s string) string {
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
 	sign := ""
 	if strings.HasPrefix(s, "+") {
 		s = s[1:]
@@ -706,21 +758,67 @@ func plainDecimalText(s string) string {
 		sign = "-"
 		s = s[1:]
 	}
-	intPart, frac, hasDot := strings.Cut(s, ".")
-	trimmedInt := strings.TrimLeft(intPart, "0")
-	if trimmedInt == "" {
-		trimmedInt = "0"
+	if strings.ContainsAny(s, "eE") {
+		// numeric::text from PostgreSQL never uses exponent form.
+		return sign + s
 	}
-	if hasDot {
-		frac = strings.TrimRight(frac, "0")
-		if frac != "" {
-			return sign + trimmedInt + "." + frac
+	intPart, frac, _ := strings.Cut(s, ".")
+	digits := intPart + frac
+	pointPos := len(intPart)
+	lead := 0
+	for lead < len(digits) && digits[lead] == '0' {
+		lead++
+	}
+	digits = digits[lead:]
+	pointPos -= lead
+	if digits == "" {
+		return sign + "0"
+	}
+	if len(digits) > decimalContextPrecision {
+		kept := digits[:decimalContextPrecision]
+		dropped := digits[decimalContextPrecision:]
+		roundUp := dropped[0] > '5' ||
+			(dropped[0] == '5' && (strings.Trim(dropped[1:], "0") != "" || (kept[len(kept)-1]-'0')%2 == 1))
+		if roundUp {
+			b := []byte(kept)
+			i := len(b) - 1
+			for i >= 0 && b[i] == '9' {
+				b[i] = '0'
+				i--
+			}
+			if i < 0 {
+				kept = "1" + string(b)
+			} else {
+				b[i]++
+				kept = string(b)
+			}
 		}
+		digits = kept
+		pointPos -= decimalContextPrecision
+	} else {
+		pointPos -= len(digits)
 	}
-	if trimmedInt == "0" {
-		sign = ""
+	var out strings.Builder
+	out.WriteString(sign)
+	if pointPos >= 0 {
+		out.WriteString(digits)
+		out.WriteString(strings.Repeat("0", pointPos))
+		return out.String()
 	}
-	return sign + trimmedInt
+	pos := len(digits) + pointPos
+	if pos > 0 {
+		out.WriteString(digits[:pos])
+		frac := strings.TrimRight(digits[pos:], "0")
+		if frac != "" {
+			out.WriteString(".")
+			out.WriteString(frac)
+		}
+		return out.String()
+	}
+	out.WriteString("0.")
+	out.WriteString(strings.Repeat("0", -pos))
+	out.WriteString(strings.TrimRight(digits, "0"))
+	return out.String()
 }
 
 func plainDecimalOpt(s *string) *string {
@@ -877,7 +975,7 @@ func planRowFromDB(raw []any, batch planBatchDB) (planRowV2, error) {
 	priceParamsRaw := r.str(dbPlanPriceParams, "price_params")
 	judgement := r.optStr(dbPlanJudgement, "judgement")
 	thesisState := r.optStr(dbPlanThesisState, "thesis_state")
-	nextReview := r.optStr(dbPlanNextReviewDate, "next_review_date")
+	nextReview := r.optDate(dbPlanNextReviewDate, "next_review_date")
 	scoringBoard := r.optStr(dbPlanScoringBoard, "scoring_board")
 	if scoringBoard != nil && *scoringBoard != "buy" && *scoringBoard != "sell" && r.err == nil {
 		r.err = planRowError("scoring_board")

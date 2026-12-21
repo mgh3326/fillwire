@@ -96,7 +96,9 @@ in configuration terms; the command line flag is `-plans-source`. It changes
 only the read path; send paths and modes are unchanged.
 
 With `-plans-source http`, the existing URL, fixture and token flags apply as
-below.
+below. Local fixtures remain available for `dry` and `shadow`; `mock` and `live`
+require the remote HTTP URL (or `-plans-source db`), so a confirmed run cannot
+decide from a local replay file whether to call AT's issue route.
 
 With `-plans-source db`:
 
@@ -116,7 +118,9 @@ With `-plans-source db`:
   the same response and `planRowV2` structures as HTTP; a row with NULL v2
   columns (`side` NULL) gets the same derived session, venue, account type,
   side, rule version, horizon, trigger and order price as auto_trader's
-  `v2.derive`. Decimal text is normalized the same way as `v2.plain`.
+  `v2.derive`. Decimal text is normalized the same way as `v2.plain`
+  including the 28-significant-digit decimal context, and date columns are
+  formatted `YYYY-MM-DD` in Go rather than by PostgreSQL `DateStyle`.
 - Strategy registry config reads `market_budget_krw` as the sum of the
   market's budgets in `public.operator_watchlist_current`, and strategies from
   the latest `public.strategy_stage_events` event per `strategy_id` (the same
