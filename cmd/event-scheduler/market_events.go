@@ -100,7 +100,13 @@ func buildMarketEventSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig
 		}
 		specs = append(specs, eventscheduler.Spec{Name: item.label, Interval: 24 * time.Hour, Source: source})
 	}
-	return specs, closeAll, nil
+	benzinga, closeBenzinga, err := buildBenzingaSpecs(ctx, cfg, os.Getenv, connectBenzingaWriter)
+	if err != nil {
+		closeAll()
+		return nil, nil, err
+	}
+	closes = append(closes, closeBenzinga)
+	return append(specs, benzinga...), closeAll, nil
 }
 
 func runMarketEvents(ctx context.Context, args []string, stdout, stderr io.Writer) int {
