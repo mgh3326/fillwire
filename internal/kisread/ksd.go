@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
+	"net/http"
 	"slices"
+	"time"
 )
 
 type ksdEndpoint struct{ path, tr string }
@@ -27,6 +30,35 @@ var ksdEndpoints = map[string]ksdEndpoint{
 	"sharehld_meet": {ksdPath + "sharehld-meet", "HHKDB669111C0"},
 }
 
+const (
+	ksdLiveInterval = time.Second
+	ksdHTTPTimeout  = 5 * time.Second
+)
+
+// ksdRetryBackoff mirrors auto_trader _MARKET_DATA_THROTTLE_BACKOFF_RANGES:
+// two retries with uniform jitter.
+var ksdRetryBackoff = [][2]time.Duration{
+	{200 * time.Millisecond, 400 * time.Millisecond},
+	{400 * time.Millisecond, 800 * time.Millisecond},
+}
+
+type ksdResponse struct {
+	Output json.RawMessage `json:"output1"`
+}
+
+func isKSDEndpoint(path, tr string) bool {
+	for _, endpoint := range ksdEndpoints {
+		if endpoint.path == path && endpoint.tr == tr {
+			return true
+		}
+	}
+	return false
+}
+
+func ksdRetryable(err error) bool {
+	return errors.Is(err, errReadTransport) || errors.Is(err, errReadResponseUnreadable) || errors.Is(err, errReadRateLimited)
+}
+
 // KSD reads one window from the live calendar API.
 func (c *Client) KSD(ctx context.Context, kind, from, to string) ([]map[string]any, error) {
 	endpoint, ok := ksdEndpoints[kind]
@@ -42,11 +74,21 @@ func (c *Client) KSD(ctx context.Context, kind, from, to string) ([]map[string]a
 	case "rev_split":
 		query["MARKET_GB"] = "0"
 	}
-	var response struct {
-		Output json.RawMessage `json:"output1"`
-	}
-	if _, err := c.doRead(ctx, endpoint.path, endpoint.tr, query, false, &response); err != nil {
-		return nil, err
+	var response ksdResponse
+	for attempt := 0; ; attempt++ {
+		response = ksdResponse{}
+		_, err := c.doRead(ctx, endpoint.path, endpoint.tr, query, false, &response)
+		if err == nil {
+			break
+		}
+		if !ksdRetryable(err) || attempt >= len(ksdRetryBackoff) {
+			return nil, err
+		}
+		window := ksdRetryBackoff[attempt]
+		backoff := window[0] + time.Duration(rand.Int64N(int64(window[1]-window[0])+1))
+		if err := c.pause(ctx, backoff); err != nil {
+			return nil, err
+		}
 	}
 	if len(response.Output) == 0 {
 		return nil, nil
@@ -62,7 +104,7 @@ func (c *Client) KSD(ctx context.Context, kind, from, to string) ([]map[string]a
 
 // NewLiveCachedClient uses the existing read-only Redis token cache path.
 func NewLiveCachedClient(appKey, appSecret string, cache *CachedToken) *Client {
-	return &Client{AppKey: appKey, AppSecret: appSecret, cachedToken: func(ctx context.Context) string {
+	return &Client{AppKey: appKey, AppSecret: appSecret, HTTP: &http.Client{Timeout: ksdHTTPTimeout}, cachedToken: func(ctx context.Context) string {
 		token, _ := cache.Token(ctx)
 		return token
 	}}
