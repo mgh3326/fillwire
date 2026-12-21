@@ -191,16 +191,27 @@ func Latest(ctx context.Context, r redis.Cmdable, symbol string) (Snapshot, bool
 	return s, true, nil
 }
 
+// maxClockSkew is how far the KIS and host clocks may disagree.
+const maxClockSkew = 2 * time.Second
+
 // Newest reads the newest KRX book of a stream that several producers may
 // write. Their write order is not the market's order, because kis_book_tape
 // mirrors through a queue. Books are ordered by exchange time, one clock for
-// every producer, and by receive time within its one-second precision.
+// every producer. Within its one-second precision a websocket book beats a
+// REST book, whose receive time is when the answer ended, not when the book was
+// sampled; books of one source are ordered by receive time. So a REST book that
+// is really the newer one of its second loses: an accepted limit until the
+// producers write a sequence.
+//
+// A book ahead of its receipt or of now by more than maxClockSkew is dropped.
+// KIS sends no date, so the previous session's 15:30 book read at 09:00 decodes
+// as 15:30 today.
 //
 // It considers the entries written within window of the last one. A book is
 // written after it is received, so a book written earlier than that is already
 // older than window. Only Redis IDs are compared for this, never two clocks.
-// An undecodable entry is an error only when no KRX book is left without it.
-func Newest(ctx context.Context, r redis.Cmdable, symbol string, window time.Duration) (Snapshot, bool, error) {
+// An undecodable or dropped entry is an error only when no KRX book is left.
+func Newest(ctx context.Context, r redis.Cmdable, symbol string, now time.Time, window time.Duration) (Snapshot, bool, error) {
 	if !SymbolOK(symbol) {
 		return Snapshot{}, false, errors.New("bookfeed: invalid symbol")
 	}
@@ -236,8 +247,11 @@ func Newest(ctx context.Context, r redis.Cmdable, symbol string, window time.Dur
 		if s.Venue == VenueNXT {
 			continue
 		}
-		if !found || s.Exchange.After(newest.Exchange) ||
-			s.Exchange.Equal(newest.Exchange) && !s.Received.Before(newest.Received) {
+		if s.Exchange.After(s.Received.Add(maxClockSkew)) || s.Received.After(now.Add(maxClockSkew)) {
+			invalid = errors.New("bookfeed: book is ahead of the clock")
+			continue
+		}
+		if !found || !newest.newerThan(s) {
 			newest, found = s, true
 		}
 	}
@@ -245,4 +259,14 @@ func Newest(ctx context.Context, r redis.Cmdable, symbol string, window time.Dur
 		return Snapshot{}, false, invalid
 	}
 	return newest, true, nil
+}
+
+func (s Snapshot) newerThan(other Snapshot) bool {
+	if !s.Exchange.Equal(other.Exchange) {
+		return s.Exchange.After(other.Exchange)
+	}
+	if s.Source != other.Source {
+		return s.Source == "ws"
+	}
+	return s.Received.After(other.Received)
 }

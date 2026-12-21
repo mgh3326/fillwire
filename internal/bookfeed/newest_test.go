@@ -17,7 +17,7 @@ func TestNewestOrdersBooksAcrossProducers(t *testing.T) {
 		bid                int64
 		exchange, received time.Duration
 		venue              string
-		broken             bool
+		broken, rest       bool
 	}
 	const ms = time.Millisecond
 	for _, test := range []struct {
@@ -39,7 +39,26 @@ func TestNewestOrdersBooksAcrossProducers(t *testing.T) {
 			{id: "100050-0", bid: 70900, exchange: 3000 * ms, received: 3100 * ms}}},
 		{name: "stale REST answer received later", want: 68900, entries: []entry{
 			{id: "100000-0", bid: 68900, exchange: 3000 * ms, received: 3100 * ms},
-			{id: "100500-0", bid: 70900, exchange: 0, received: 3500 * ms}}},
+			{id: "100500-0", bid: 70900, exchange: 0, received: 3500 * ms, rest: true}}},
+		{name: "same second, REST answer ends after the websocket book", want: 68900, entries: []entry{
+			{id: "100000-0", bid: 68900, exchange: 3000 * ms, received: 3500 * ms},
+			{id: "100500-0", bid: 70900, exchange: 3000 * ms, received: 3800 * ms, rest: true}}},
+		{name: "same second, REST written first", want: 68900, entries: []entry{
+			{id: "100000-0", bid: 70900, exchange: 3000 * ms, received: 3800 * ms, rest: true},
+			{id: "100500-0", bid: 68900, exchange: 3000 * ms, received: 3500 * ms}}},
+		{name: "REST of a later second", want: 68900, entries: []entry{
+			{id: "100000-0", bid: 70900, exchange: 3000 * ms, received: 3100 * ms},
+			{id: "100500-0", bid: 68900, exchange: 4000 * ms, received: 4500 * ms, rest: true}}},
+		{name: "previous session's close reads as today", want: 68900, entries: []entry{
+			{id: "100000-0", bid: 70900, exchange: 5*time.Hour + 30*time.Minute, received: 3000 * ms, rest: true},
+			{id: "100500-0", bid: 68900, exchange: 3000 * ms, received: 3500 * ms}}},
+		{name: "only the previous session's close", wantErr: true, entries: []entry{
+			{id: "100000-0", bid: 70900, exchange: 5*time.Hour + 30*time.Minute, received: 3000 * ms, rest: true}}},
+		{name: "received ahead of now", want: 68900, entries: []entry{
+			{id: "100000-0", bid: 68900, exchange: 3000 * ms, received: 3100 * ms},
+			{id: "100500-0", bid: 70900, exchange: 8000 * ms, received: 8000 * ms}}},
+		{name: "exchange clock within the skew", want: 68900, entries: []entry{
+			{id: "100000-0", bid: 68900, exchange: 5000 * ms, received: 3000 * ms}}},
 		{name: "in order", want: 70900, entries: []entry{
 			{id: "100000-0", bid: 68900, exchange: 3000 * ms, received: 3100 * ms},
 			{id: "101000-0", bid: 70900, exchange: 4000 * ms, received: 4100 * ms}}},
@@ -67,6 +86,9 @@ func TestNewestOrdersBooksAcrossProducers(t *testing.T) {
 					s.Bids[i] = book.Level{Price: e.bid - int64(i)*100, Qty: 1}
 					s.Asks[i] = book.Level{Price: e.bid + int64(i+1)*100, Qty: 1}
 				}
+				if e.rest {
+					s.Source = "rest"
+				}
 				values := s.Values()
 				if e.broken {
 					values = map[string]any{"symbol": "005930"}
@@ -75,7 +97,7 @@ func TestNewestOrdersBooksAcrossProducers(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got, ok, err := Newest(t.Context(), client, "005930", 5*time.Second)
+			got, ok, err := Newest(t.Context(), client, "005930", base.Add(5*time.Second), 5*time.Second)
 			if (err != nil) != test.wantErr || ok != (test.want != 0) || got.Bids[0].Price != test.want {
 				t.Fatalf("bid %d ok %v err %v, want %d", got.Bids[0].Price, ok, err, test.want)
 			}

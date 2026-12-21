@@ -111,7 +111,7 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 		},
 		Journal: journal,
 		Book: func(ctx context.Context, symbol string) (bookfeed.Snapshot, bool, error) {
-			return bookfeed.Newest(ctx, cache, symbol, bracketexec.QuoteMaxAge)
+			return bookfeed.Newest(ctx, cache, symbol, time.Now(), bracketexec.QuoteMaxAge)
 		},
 		Broker: kismockedge.KISMockBroker{
 			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
