@@ -121,6 +121,10 @@ func TestCompareFlagsCLIUsageAndConfiguration(t *testing.T) {
 }
 
 func TestKRTradingFlagsDefaultOffConfigDoesNotRequireDSNs(t *testing.T) {
+	// Poison DSNs: any connection or write attempt would fail, so exit 0
+	// proves no database is opened with both sources disabled.
+	t.Setenv("AT_MARKETDATA_WRITER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "event-scheduler.toml")
 	contents := `health_listen = "127.0.0.1:0"

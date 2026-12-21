@@ -222,7 +222,7 @@ func databaseIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
 	return identity, nil
 }
 
-const loadWindowRowsSQL = `SELECT symbol, category, state, raw_code, reason_code, effective_date::text, source, observed_at
+const loadWindowRowsSQL = `SELECT symbol, category, state, raw_code, reason_code, to_char(effective_date, 'YYYY-MM-DD'), source, observed_at
 FROM public.kr_symbol_trading_flags
 WHERE observed_at >= $1 AND observed_at < $2
 ORDER BY symbol, category`
