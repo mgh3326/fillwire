@@ -41,7 +41,7 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 | `at-batch2-daily-candles-us` | 화–토 07:00 KST (월–금 22:00 UTC) → 달력상 ET 마감 + 30분, 미국 거래 세션 날짜의 익일 07:00 KST에 재시도 | `daily-candles sync -market us` 병합, 상주 타이머 필요 | KIS·Toss 해시 분할 및 실패 시 Yahoo (K/T/Y) | `KEEP` 확인 후 포트 |
 | `at-batch2-daily-candles-crypto` | 매일 09:00 → 09:02, 실패분만 09:10 재시도 | `daily-candles sync -market crypto` 병합, 상주 타이머 필요 | Upbit 일봉 (U), 마켓별 | `KEEP` 확인 후 포트 |
 | `at-binance-usdm-daily` | 매일(부록) → 09:02, 실패분만 09:10 재시도 | `daily-candles sync -market binance-usdm` 병합, 타이머와 오프라인 비교 보강 필요 | Binance USD-M Demo (F), 심볼별; 운영 시리즈와 분리 | `KEEP` 확인 후 포트 |
-| `at-intraday-movers` | KRX·NXT 전후장 5분 → 정규장 2분, NXT·장후 5분 | 이벤트 스케줄러의 KR 순위 수집 추가 | Naver Finance·KIS 순위 (N/K), 원천별 순위 유지 | `KEEP` 확인 후 포트 |
+| `at-intraday-movers` | KRX·NXT 전후장 5분 → 정규장 2분, NXT·장후 5분 | `kr-movers` 수집·기록·shadow 비교 경로 구현, 실측 parity와 운영 인계 필요 | Naver Finance·KIS 순위 (N/K), 원천별 순위 유지 | 한 거래일 비교 후 별도 인계 |
 | `at-us-intraday-movers` | 04:00–20:10 ET 지정 창 5분 → 정규장 2분, 그 밖의 기존 창 5분 | 이벤트 스케줄러의 US 순위 수집 추가 | Alpaca·KIS·Toss (A/K/T·W), 원천·세션별 | `KEEP` 확인 후 포트 |
 | `at-kr-news-timing` | 07:00–20:00 5분 → 검색 API 2분, Finance 표면 5분 | 이벤트 스케줄러의 KR 뉴스 수집 추가 | Naver 검색·Finance (S/N), 질의군별 | `KEEP` 확인 후 포트 |
 | `at-naver-disclosures` | 07:30–20:00 5분 → 기존 창 5분 | 이벤트 스케줄러의 Naver 공시 수집 추가 | Naver Finance (N), 페이지 커서 | `KEEP` 확인 후 포트 |
@@ -76,6 +76,50 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 나머지 두 잡도 실제 등록을 확인한 뒤 인수한다.
 `data-plane-*`은 추적 README에서 OCI 배포 제안으로 표기한다. 실제 등록이
 있는 곳에서만 잡을 수정한다.
+
+### KR movers 인수 게이트
+
+`internal/krmovers`와 `fillwire kr-movers collect`가 `at-intraday-movers`의 Go 기록 경로다.
+기본 모드는 `dry`이며, `shadow`는 비교용 JSONL만 쓰고 `write`는 명시적으로 선택해야
+`public.invest_momentum_event_runs`와 `public.invest_momentum_event_snapshots`에 기록한다.
+Python Dagu 등록이나 AT 스키마·grant는 이 경로가 바꾸지 않는다. AT가 소유한 역할과 표를
+그대로 사용한다.
+
+수집 표면은 KST 거래일의 NXT pre 08:00–08:50, 정규 KRX 09:00–15:30, NXT post와
+KRX after 16:00–20:00이다. 정규 세 표면은 Naver의 상승·하락·거래대금 순위, NXT와
+NXT post 두 표면은 Naver 우선이며 지원하지 않는 400/404에만 KIS 국내 순위로 대체한다.
+KRX after는 Naver의 상승·하락·거래대금 세 표면을 기록한다. 각 surface의 run status,
+닫힌 실패 사유, AT 키와 충돌 규칙, 최초 수신시각 및 축소된 `raw_payload` 계약을 유지한다.
+
+`at-intraday-movers`를 중지하기 전에 다음을 별도로 완료한다.
+
+1. 재조회할 수 없는 ranking의 Python·Go 병행 비교는 최대 12개 예정 slot 또는 60분 중
+   먼저 닿는 범위까지만 수행한다. 두 경로가 같은 slot에서 각자 원천을 읽고, 원천별
+   호출 예산에 양쪽 조회와 재시도를 함께 차감한다. 이 bounded window는 한 거래일
+   전체 parity를 뜻하지 않는다.
+2. `shadow` JSONL을 `fillwire kr-movers compare`로 AT의 해당 기간 행과 대조한다.
+   이 명령의 paired verdict는 surface status 동등성, symbol-set Jaccard 0.9 이상,
+   top-10 symbol overlap 9 이상만 강제한다. `rank_equal`, `rank_max_diff`,
+   `change_rate_equal`, `trade_value_equal`, `market_cap_equal`은 보고 지표이며 verdict에
+   포함되지 않고, `price`와 `volume`은 비교하지 않는다. 따라서 exit 0은 parity 승인이
+   아니다. bounded-window 승인용 보고서는 manifest의 각 예정 slot × surface를 shadow와 AT의
+   `invest_momentum_event_runs` 양쪽에서 확인하고, 누락·중복·예상 밖 기록이 0개인지,
+   status와 reason이 일치하는지 검증해야 한다. 그 뒤 `invest_momentum_event_snapshots`의
+   모든 row key와 rank, price, change amount/rate, volume, trade value, market cap, name,
+   source, first-receipt 존재 및 slim raw payload를 직접 대조한다. 빈/error surface도
+   runs 행으로 비교하며 snapshot 행 부재만으로 상태를 추정하지 않는다. NXT fallback
+   출처와 시간 경계도 확인해 이 체크리스트와 비교 보고서를 함께 보존한다.
+3. AT에 Go write가 활성화되어 있고 Go 자체 수집분으로 세 개의 연속 예정 slot이 실제
+   AT 행에 저장된 것을 확인하기 전에는 Python Dagu 잡을 중지하지 않는다. 관측은
+   point-in-time ranking이라 cursor나 backfill이 없다. 어느 경로의 slot이 빠졌거나
+   Go 저장 검증을 못 하면 Python을 유지한다. Python 중지와 Go 단독 운영은 bounded-window
+   비교가 아니라 이 세 번 연속 Go-owned commit 증거가 준비된 뒤 디자인 세션이 별도
+   cutover 절차로 결정한다. 이 PR은 스케줄을 바꾸거나 write 모드를 활성화하지 않는다.
+
+이 저장소에는 실제 AT run과 snapshot 행의 비교 fixture가 없어 bounded-window 실측 parity도
+아직 검증되지 않았다. 허용된 로컬 증거는 fakes·fixture 기반 경계, 정규화, SQL idempotency
+및 shadow/compare 테스트다. bounded-window 대조는 AT의 읽기 가능한 복제본과 양쪽 기록
+경로가 준비된 인수 창에서 수행하고 결과를 cutover 결정에 첨부한다.
 
 ### 공급자별 공표 한도와 초기 수집 예산
 
