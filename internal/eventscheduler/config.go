@@ -16,22 +16,31 @@ import (
 
 // Config is one event-scheduler TOML file. Unknown keys are refused.
 type Config struct {
-	HealthListen     string        `toml:"health_listen"`
-	WriterDSNEnv     string        `toml:"writer_dsn_env"`
-	WriterRole       string        `toml:"writer_role"`
-	CheckpointDSNEnv string        `toml:"checkpoint_dsn_env"`
-	Sources          SourcesConfig `toml:"sources"`
+	HealthListen         string        `toml:"health_listen"`
+	WriterDSNEnv         string        `toml:"writer_dsn_env"`
+	WriterRole           string        `toml:"writer_role"`
+	CheckpointDSNEnv     string        `toml:"checkpoint_dsn_env"`
+	KRTargetsURL         string        `toml:"kr_targets_url"`
+	KRTargetsTokenEnv    string        `toml:"kr_targets_token_env"`
+	KRTargetsTokenHeader string        `toml:"kr_targets_token_header"`
+	Sources              SourcesConfig `toml:"sources"`
 }
 
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
-	CryptoNotices    CryptoNoticesConfig    `toml:"crypto_notices"`
-	USMovers         USMoversConfig         `toml:"us_movers"`
-	KRXOfficialDaily KRXOfficialDailyConfig `toml:"krx_official_daily"`
-	KRUniverse       UniverseConfig         `toml:"kr_symbol_universe"`
-	USUniverse       UniverseConfig         `toml:"us_symbol_universe"`
-	UpbitUniverse    UniverseConfig         `toml:"upbit_symbol_universe"`
+	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
+	USMovers      USMoversConfig      `toml:"us_movers"`
+	KRNews        EventSourceConfig   `toml:"kr_news"`
+	KRUniverse    UniverseConfig      `toml:"kr_symbol_universe"`
+	USUniverse    UniverseConfig      `toml:"us_symbol_universe"`
+	UpbitUniverse UniverseConfig      `toml:"upbit_symbol_universe"`
+}
+
+// EventSourceConfig configures a Korean Naver news source.
+type EventSourceConfig struct {
+	Enabled  bool   `toml:"enabled"`
+	Interval string `toml:"interval"`
 }
 
 // CryptoNoticesConfig is the first source (Upbit and Bithumb notices).
@@ -48,12 +57,6 @@ type USMoversConfig struct {
 	CalendarFile string `toml:"calendar_file"`
 }
 
-// KRXOfficialDailyConfig enables the two fixed KRX post-session collection slots.
-type KRXOfficialDailyConfig struct {
-	Enabled bool `toml:"enabled"`
-	Write   bool `toml:"write"`
-}
-
 type UniverseConfig struct {
 	Enabled                bool   `toml:"enabled"`
 	ApprovedSlot           string `toml:"approved_slot"`
@@ -62,16 +65,24 @@ type UniverseConfig struct {
 
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
-	HealthListen     string
-	WriterDSNEnv     string
-	WriterRole       string
-	CheckpointDSNEnv string
-	CryptoNotices    CryptoNoticesRuntime
-	USMovers         USMoversRuntime
-	KRXOfficialDaily KRXOfficialDailyRuntime
-	KRUniverse       UniverseConfig
-	USUniverse       UniverseConfig
-	UpbitUniverse    UniverseConfig
+	HealthListen         string
+	WriterDSNEnv         string
+	WriterRole           string
+	CheckpointDSNEnv     string
+	KRTargetsURL         string
+	KRTargetsTokenEnv    string
+	KRTargetsTokenHeader string
+	CryptoNotices        CryptoNoticesRuntime
+	USMovers             USMoversRuntime
+	KRNews               EventSourceRuntime
+	KRUniverse           UniverseConfig
+	USUniverse           UniverseConfig
+	UpbitUniverse        UniverseConfig
+}
+
+type EventSourceRuntime struct {
+	Enabled  bool
+	Interval time.Duration
 }
 
 // CryptoNoticesRuntime holds the resolved crypto notices settings.
@@ -85,11 +96,6 @@ type USMoversRuntime struct {
 	Enabled      bool
 	Interval     time.Duration
 	CalendarFile string
-}
-
-type KRXOfficialDailyRuntime struct {
-	Enabled bool
-	Write   bool
 }
 
 const (
@@ -124,24 +130,45 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 	if strings.TrimSpace(cfg.CheckpointDSNEnv) == "" {
 		cfg.CheckpointDSNEnv = DefaultCheckpointDSNEnv
 	}
+	if strings.TrimSpace(cfg.KRTargetsTokenEnv) == "" {
+		cfg.KRTargetsTokenEnv = "RESEARCH_MINUTES_INGEST_TOKEN"
+	}
+	if strings.TrimSpace(cfg.KRTargetsTokenHeader) == "" {
+		cfg.KRTargetsTokenHeader = "X-Research-Minutes-Ingest-Token"
+	}
 	out := RuntimeConfig{
-		HealthListen:     cfg.HealthListen,
-		WriterDSNEnv:     cfg.WriterDSNEnv,
-		WriterRole:       cfg.WriterRole,
-		CheckpointDSNEnv: cfg.CheckpointDSNEnv,
+		HealthListen:         cfg.HealthListen,
+		WriterDSNEnv:         cfg.WriterDSNEnv,
+		WriterRole:           cfg.WriterRole,
+		CheckpointDSNEnv:     cfg.CheckpointDSNEnv,
+		KRTargetsURL:         strings.TrimSpace(cfg.KRTargetsURL),
+		KRTargetsTokenEnv:    cfg.KRTargetsTokenEnv,
+		KRTargetsTokenHeader: cfg.KRTargetsTokenHeader,
 		CryptoNotices: CryptoNoticesRuntime{
 			Enabled:  cfg.Sources.CryptoNotices.Enabled,
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
-		KRUniverse:       cfg.Sources.KRUniverse,
-		USUniverse:       cfg.Sources.USUniverse,
-		UpbitUniverse:    cfg.Sources.UpbitUniverse,
-		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
-		KRXOfficialDaily: KRXOfficialDailyRuntime{Enabled: cfg.Sources.KRXOfficialDaily.Enabled, Write: cfg.Sources.KRXOfficialDaily.Write},
+		KRUniverse:    cfg.Sources.KRUniverse,
+		USUniverse:    cfg.Sources.USUniverse,
+		UpbitUniverse: cfg.Sources.UpbitUniverse,
+		USMovers:      USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRNews:        EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
 	}
-	if out.KRXOfficialDaily.Write && !out.KRXOfficialDaily.Enabled {
-		return RuntimeConfig{}, errors.New("event-scheduler: sources.krx_official_daily.write requires enabled = true")
+	for name, pair := range map[string]struct {
+		raw string
+		out *EventSourceRuntime
+	}{
+		"kr_news": {cfg.Sources.KRNews.Interval, &out.KRNews},
+	} {
+		if strings.TrimSpace(pair.raw) == "" {
+			continue
+		}
+		d, err := time.ParseDuration(pair.raw)
+		if err != nil || d < minInterval {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.%s.interval must be a duration of at least %s", name, minInterval)
+		}
+		pair.out.Interval = d
 	}
 	if raw := strings.TrimSpace(cfg.Sources.CryptoNotices.Interval); raw != "" {
 		d, err := time.ParseDuration(raw)

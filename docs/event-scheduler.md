@@ -3,9 +3,8 @@
 hk 9599. auto_trader에서 Python 컨테이너로 반복 실행하던 시장·이벤트 수집을
 fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·소스별 주기·공급자
 예산·체크포인트·writer 역할·상태 엔드포인트를 `cmd/event-scheduler`와
-`internal/eventscheduler`에 두고, 소스로 암호화폐 거래소 공지
-(`crypto_notices`), US 장중 movers (`us_movers`), KRX 공식 일별 통계
-(`krx_official_daily`)를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
+`internal/eventscheduler`에 두고, 첫 소스로 암호화폐 거래소 공지
+(`crypto_notices`)를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
 기본 설정으로는 어떤 HTTP 요청도, DB 쓰기도 하지 않습니다.
 
 ## 왜 별도 `cmd/event-scheduler`인가
@@ -26,7 +25,6 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 | 프레임워크 | `internal/eventscheduler` | 소스별 ticker 루프(단일 비행), 체크포인트 Store, `/healthz`, 설정 검증 |
 | 체크포인트 스키마 | `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql` | Goose 마이그레이션. fillwire 소유 스키마 `fillwire_scheduler.checkpoints` |
 | 첫 소스 | `internal/cryptonotices` | Upbit·Bithumb 공지 정규화·리비전·writer·비교 |
-| KRX 공식 일별 통계 | `internal/krxofficialdaily` | KRX Open API 읽기·엄격한 행 검증·기본 dry-run·동일 트랜잭션 기록 |
 | 기록자 역할 | `at_marketdata_writer` | 시세 writer 계약(hk 7488)과 같은 전용 로그인. 모든 연결이 `SET ROLE` 후 `current_user`를 확인하고 아니면 기동 거부 |
 | 공급자 예산 | `internal/ratebudget` | 호스트별 `0.5 req/s`, burst 1, `ResearchShare=1`. Upbit `api-manager.upbit.com`, Bithumb `api.bithumb.com`, Bithumb `feed-api.bithumb.com` 각각 별도 공급자 키 |
 
@@ -46,6 +44,9 @@ health_listen = "127.0.0.1:8793"
 writer_dsn_env = "AT_MARKETDATA_WRITER_DSN"          # at_marketdata_writer DSN 환경변수 이름
 writer_role = "at_marketdata_writer"
 checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"  # fillwire_scheduler 스키마 DSN 환경변수 이름
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets?market=kr"
+kr_targets_token_env = "RESEARCH_MINUTES_INGEST_TOKEN"
+kr_targets_token_header = "X-Research-Minutes-Ingest-Token"
 
 [sources.crypto_notices]
 enabled = false     # 기본 false. true일 때만 수집
@@ -57,9 +58,10 @@ enabled = false     # 기본 false. true일 때만 Alpaca·Benzinga 순위를 �
 interval = "2m"     # 정규장 주기; pre/post는 5m, XNYS 조기 폐장 반영
 calendar_file = "market-calendar.json" # marketminute calendar JSON
 
-[sources.krx_official_daily]
-enabled = false     # 기본 false. true일 때만 KRX Open API를 조회
-write = false       # 기본 false. true여야 AT 테이블에 insert-only 기록
+[sources.kr_news]
+enabled = false
+interval = "5m"
+
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`는 설정 거부(종료 코드 78)입니다.
@@ -82,31 +84,6 @@ Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에
 않습니다. 키가 없으면 해당 소스·면을 `error`/`source_unavailable`로 남기며
 빈 순위로 취급하지 않습니다.
 
-### KRX 공식 일별 통계
-
-`krx_official_daily`는 화–토 08:30·10:30 KST에 전날 날짜로 KOSPI
-`sto/stk_bydd_trd`와 KOSDAQ `sto/ksq_bydd_trd`를 조회합니다. 두 요청 모두
-HTTPS의 정확한 호스트 `data-dbg.krx.co.kr`에만 보내고 redirect를 거부합니다.
-`KRX_OPENAPI_AUTH_KEY` 값은 `AUTH_KEY` 헤더로만 전달하며 출력하지 않습니다.
-`BAS_DD`가 요청 날짜와 다르거나 `ISU_CD`가 `^[0-9A-Z]{6}$`가 아니면 그
-행을 거부합니다. 숫자는 쉼표를 제거해 정확한 10진 문자열로 보존하며
-missing/empty/unparsable/negative 값은 0 대신 NULL과 `field_reasons`로 남깁니다.
-
-기본 설정은 요청과 DB 쓰기를 하지 않습니다. `enabled = true`만 켜면 두
-시각에 공급자를 조회해 행 수와 거부 수를 로그에 출력하는 dry-run입니다.
-별도 `write = true`가 있어야 `public.krx_official_daily`를 기록합니다.
-빈 `OutBlock_1`은 `not_published_yet`, 행이 있으나 한 시장의 모든 행이
-거부되면 `all_rows_rejected`로 실패하며 어떤 테이블도 기록하지 않습니다.
-쓰기 모드는 기존 키 `(symbol, session_date)`로 `ON CONFLICT DO NOTHING`을
-사용해 최초 수신 행을 보존하고, 수신 KST 날짜가 세션 날짜보다 뒤인 경우에만
-시장별 `row_count`/`rejected_count` 완료 증거를 같은 트랜잭션에 넣습니다.
-hk 8568의 일봉 대사는 커밋 뒤에도 AT 소유로 남으며 이 소스는 실행하지 않습니다.
-
-AT의 2026-11-25 KOSPI/KOSDAQ 캡처와 hk 6959 합성 알파벳 종목 fixture를
-`internal/krxofficialdaily/testdata`에 옮겼습니다. 실제 저장 행과의 한 세션
-비교는 별도 AT 읽기 전용 복제본과 KRX provider key가 준비된 설계 세션에서
-수행합니다. 이 PR은 라이브 비교를 주장하지 않습니다.
-
 표면은 `us:alpaca_screener:<session>:<side>`(up/down/active)와
 `us:benzinga_market_movers:<session>:<side>`(up/down)입니다. 거래일은 ET
 날짜, 시장은 `us`, 거래 유형과 market_type은 `US`입니다. 제공하지 않은
@@ -120,6 +97,32 @@ AT의 2026-11-25 KOSPI/KOSDAQ 캡처와 hk 6959 합성 알파벳 종목 fixture�
 실제 세션 비교 결과를 만들지 않았습니다. 비교 전환은 독립된 DB 스냅샷을
 사용해야 합니다. 동일 테이블을 한 번만 읽으면 작성 주체를 구분할 수 없어
 그 결과는 전환 증거가 아닙니다. 본 PR은 Dagu 등록을 변경하지 않습니다.
+
+### 한국 네이버 뉴스
+
+`[sources.kr_news]`는 기본 꺼짐이고 기본 주기는 `5m`입니다. 켜면
+`GET /trading/api/research-minutes/targets?market=kr`에서
+대상 종목을 읽습니다. `RESEARCH_MINUTES_INGEST_TOKEN`을
+`X-Research-Minutes-Ingest-Token` 헤더로 전달합니다. API가 holdings, watch,
+당일 최초 수집 종목의 우선순위와 상한 30을 계산합니다.
+
+`kr_news`는 Naver `mainnews` feed 및 대상 종목별 item news를 저장합니다. 집계 기사는
+활성 `kr_symbol_universe` 회사명을 longest-match해 연결합니다. AT writer role의
+기존 테이블 전체 `SELECT` 권한을 사용합니다. 기사 행은 `news_articles`, 심볼
+연결은 `symbol_news_relevance`와 `news_article_related_symbols`에 저장합니다.
+최초 수신 시각은 첫 INSERT에서만 설정하고, `revised_at`은 실제 내용이 바뀔 때만
+갱신합니다. 한국 시각의 원문 발행 값과 UTC 값, 정밀도를 보존합니다.
+
+`event-scheduler compare-news`는 뉴스 행과 링크만 비교합니다. 별도의 읽기 전용 비교 role은
+`news_articles` 전체와 `symbol_news_relevance`의 `article_id, market, symbol, feed_source,
+status, first_seen_at, hints`, `news_article_related_symbols`의 `article_id, market,
+symbol, display_name, source, matched_term, score, rank, relation_type, raw,
+relation_evidence, created_at`
+열을 읽을 수 있어야 합니다. Naver 뉴스의 전환 증거는 별도 Python 기준 DB와 Go 후보 DB의
+전체 KST 날짜 비교입니다.
+예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
+두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
+종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
 
 ### 상태 엔드포인트
 
