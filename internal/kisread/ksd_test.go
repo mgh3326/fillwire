@@ -192,10 +192,27 @@ func TestKSDRetriesSlowResponseBodyWithinDeadline(t *testing.T) {
 	}
 }
 
-func TestNewLiveCachedClientSetsKSDHTTPTimeout(t *testing.T) {
+func TestNewLiveCachedClientUsesFiveSecondRequestDeadline(t *testing.T) {
 	client := NewLiveCachedClient("key", "secret", &CachedToken{})
-	if client.HTTP == nil || client.HTTP.Timeout != 5*time.Second {
-		t.Fatalf("HTTP timeout=%v", client.HTTP)
+	if client.HTTP == nil {
+		t.Fatal("live KSD client has no HTTP client")
+	}
+	client.cachedToken = nil
+	client.Token = func() string { return "test-token" }
+	var ttl time.Duration
+	client.HTTP.Transport = ksdRoundTripper(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok {
+			t.Fatal("KSD request has no deadline")
+		}
+		ttl = time.Until(deadline)
+		return ksdJSONResponse(`{"rt_cd":"0","output1":[]}`), nil
+	})
+	if _, err := client.KSD(context.Background(), "dividend", "20261101", "20261108"); err != nil {
+		t.Fatal(err)
+	}
+	if ttl <= 4*time.Second || ttl > 5*time.Second {
+		t.Fatalf("request deadline TTL=%s, want about 5s", ttl)
 	}
 }
 
