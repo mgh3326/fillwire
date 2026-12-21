@@ -228,7 +228,14 @@ func TestPostgresKRTradingFlagsMissingGrantFailsClosed(t *testing.T) {
 
 	symbol := "T9632B"
 	t0 := time.Date(2026, 12, 21, 7, 0, 0, 0, time.UTC)
-	if _, err := store.Upsert(ctx, []Row{flagRow(symbol, CategoryTradingHalt, "none", SourceKISMaster, "N", t0)}); err != nil {
+	// Seed through the admin connection: PostgreSQL checks UPDATE privilege for
+	// every INSERT ... ON CONFLICT DO UPDATE statement even when the key is new,
+	// so the restricted writer cannot seed its own row.
+	if _, err := adminScratch.Exec(ctx, `
+INSERT INTO public.kr_symbol_trading_flags
+  (symbol, category, state, raw_code, reason_code, effective_date, source, observed_at)
+VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6)`,
+		symbol, CategoryTradingHalt, "none", "N", SourceKISMaster, t0); err != nil {
 		t.Fatal(err)
 	}
 	// With only SELECT/INSERT granted, the conflict UPDATE is refused; the

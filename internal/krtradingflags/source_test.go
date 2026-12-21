@@ -27,6 +27,8 @@ func TestKISMasterSourceSkipsOutsideWindowWithoutFetching(t *testing.T) {
 		{"saturday", kstTime(2026, 12, 19, 7, 30), "non_trading_day"},
 		{"sunday", kstTime(2026, 12, 20, 7, 30), "non_trading_day"},
 		{"before 07:00", kstTime(2026, 12, 21, 6, 59), "before_window"},
+		{"after 07:59", kstTime(2026, 12, 21, 8, 0), "after_window"},
+		{"after the Naver window", kstTime(2026, 12, 21, 16, 30), "after_window"},
 	}
 	for _, tc := range cases {
 		fetcher := fixtureFetcher(t)
@@ -41,7 +43,7 @@ func TestKISMasterSourceSkipsOutsideWindowWithoutFetching(t *testing.T) {
 			t.Fatalf("%s: cursor changed %s", tc.name, cursor)
 		}
 		skip, ok := summary.(SkipSummary)
-		if !ok || skip.Skipped != tc.want || skip.Source != SourceKISMaster {
+		if !ok || skip.Skipped != tc.want || skip.Source != SourceKISMaster || skip.SkipReason() != tc.want {
 			t.Fatalf("%s: summary %+v", tc.name, summary)
 		}
 		if len(fetcher.zipCalls) != 0 || writer.calls != 0 {
@@ -50,7 +52,7 @@ func TestKISMasterSourceSkipsOutsideWindowWithoutFetching(t *testing.T) {
 	}
 }
 
-func TestKISMasterSourceRunsOncePerKSTDateAtOrAfter0700(t *testing.T) {
+func TestKISMasterSourceRunsOncePerKSTDateInsideThe0700Hour(t *testing.T) {
 	fetcher := fixtureFetcher(t)
 	writer := newFakeWriter()
 	at := kstTime(2026, 12, 21, 7, 0)
@@ -91,16 +93,22 @@ func TestKISMasterSourceRunsOncePerKSTDateAtOrAfter0700(t *testing.T) {
 	}
 }
 
-func TestKISMasterSourceCatchesUpLaterInTheDay(t *testing.T) {
+func TestKISMasterSourceDoesNotCatchUpAfterTheWindow(t *testing.T) {
+	// A missed 07:00 baseline must not run at 10:30: a later observed_at would
+	// let the morning baseline replace the same day's Naver overlay.
 	fetcher := fixtureFetcher(t)
 	writer := newFakeWriter()
 	source := NewKISMasterSource(fetcher, writer, fixedClock(kstTime(2026, 12, 21, 10, 30)), nil)
-	_, summary, err := source.Poll(context.Background(), json.RawMessage(`{"last_success_date":"2026-12-18"}`))
+	cursor, summary, err := source.Poll(context.Background(), json.RawMessage(`{"last_success_date":"2026-12-18"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if writer.calls != 1 {
-		t.Fatalf("catch-up did not run: %+v", summary)
+	skip, ok := summary.(SkipSummary)
+	if !ok || skip.Skipped != "after_window" {
+		t.Fatalf("summary %+v", summary)
+	}
+	if len(cursor) == 0 || writer.calls != 0 || len(fetcher.zipCalls) != 0 {
+		t.Fatalf("cursor=%s writer=%d fetches=%v", cursor, writer.calls, fetcher.zipCalls)
 	}
 }
 

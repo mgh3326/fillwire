@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -267,7 +268,12 @@ func TestSyncKISMasterRefusesMostlyUnmappedBeforeWrite(t *testing.T) {
 		lines = append(lines, string(buildMasterRow(fmt.Sprintf("A%05d", i), kospiWidths, kospiFieldIndex, map[string]string{})))
 	}
 	kospiZip := makeZip(t, "kospi_code.mst", strings.Join(lines, "\r\n")+"\r\n")
-	kosdaqZip := makeZip(t, "kosdaq_code.mst", "")
+	// KOSDAQ has one usable row so the refusal is the unmapped guard, not an
+	// empty exchange.
+	kosdaqLine := string(buildMasterRow("068270", kosdaqWidths, kosdaqFieldIndex, map[string]string{
+		"trading_halt": "N", "delisting_trade": "N", "management": "N", "market_alert": "00",
+	}))
+	kosdaqZip := makeZip(t, "kosdaq_code.mst", kosdaqLine+"\r\n")
 	fetcher := &fakeFetcher{zips: map[string][]byte{KOSPIZipName: kospiZip, KOSDAQZipName: kosdaqZip}}
 	writer := newFakeWriter()
 	_, err := SyncKISMaster(context.Background(), fetcher, writer, testObservedAt, false)
@@ -280,6 +286,35 @@ func TestSyncKISMasterRefusesMostlyUnmappedBeforeWrite(t *testing.T) {
 	}
 	if len(fetcher.zipCalls) != 2 {
 		t.Fatalf("fetches %v", fetcher.zipCalls)
+	}
+}
+
+func TestSyncKISMasterRefusesArchiveWithNoUsableRows(t *testing.T) {
+	validKosdaq := makeZip(t, "kosdaq_code.mst", string(buildMasterRow("068270", kosdaqWidths, kosdaqFieldIndex, map[string]string{
+		"trading_halt": "N", "delisting_trade": "N", "management": "N", "market_alert": "00",
+	}))+"\r\n")
+	validKospi := readTestdata(t, KOSPIZipName)
+	cases := []struct {
+		name   string
+		kospi  []byte
+		kosdaq []byte
+	}{
+		{"empty KOSPI member", makeZip(t, "kospi_code.mst", ""), validKosdaq},
+		{"all-skipped KOSPI rows", makeZip(t, "kospi_code.mst", "short\r\n"+string(buildMasterRow("12", kospiWidths, kospiFieldIndex, map[string]string{}))+"\r\n"), validKosdaq},
+		{"empty KOSDAQ member", validKospi, makeZip(t, "kosdaq_code.mst", "")},
+		{"all-skipped KOSDAQ rows", validKospi, makeZip(t, "kosdaq_code.mst", "short\r\n")},
+	}
+	for _, tc := range cases {
+		fetcher := &fakeFetcher{zips: map[string][]byte{KOSPIZipName: tc.kospi, KOSDAQZipName: tc.kosdaq}}
+		writer := newFakeWriter()
+		_, err := SyncKISMaster(context.Background(), fetcher, writer, testObservedAt, false)
+		var flagErr *Error
+		if !errors.As(err, &flagErr) || flagErr.Reason != "bad_response" {
+			t.Errorf("%s: error %v", tc.name, err)
+		}
+		if writer.calls != 0 {
+			t.Errorf("%s: writer called %d times", tc.name, writer.calls)
+		}
 	}
 }
 
@@ -320,6 +355,54 @@ func TestSyncNaverIntradayDryRunReturnsGoldenRowsAndWritesNothing(t *testing.T) 
 	want := goldenRows(t, golden, testObservedAt)
 	if !reflect.DeepEqual(summary.Rows, want) {
 		t.Fatalf("rows differ:\ngot  %+v\nwant %+v", summary.Rows, want)
+	}
+}
+
+func TestSyncNaverIntradayEmptyListDryRunEmitsRowsArray(t *testing.T) {
+	fetcher := fixtureFetcher(t)
+	fetcher.naverPayload = []byte(`[]`)
+	writer := newFakeWriter()
+	summary, err := SyncNaverIntraday(context.Background(), fetcher, writer, testObservedAt, DefaultNaverPageSize, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writer.calls != 0 || summary.Write != nil {
+		t.Fatalf("empty dry run wrote: calls=%d write=%+v", writer.calls, summary.Write)
+	}
+	if summary.Rows == nil || len(summary.Rows) != 0 {
+		t.Fatalf("empty dry run rows must be an empty non-nil slice: %#v", summary.Rows)
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded["rows"]) != "[]" {
+		t.Fatalf("empty dry-run JSON rows = %s, want []", decoded["rows"])
+	}
+	if string(decoded["source"]) != `"naver_intraday"` {
+		t.Fatalf("empty dry-run JSON source = %s", decoded["source"])
+	}
+}
+
+func TestSyncSummaryRowsFieldIsNullForWrite(t *testing.T) {
+	summary, err := SyncNaverIntraday(context.Background(), fixtureFetcher(t), newFakeWriter(), testObservedAt, DefaultNaverPageSize, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded["rows"]) != "null" {
+		t.Fatalf("write summary JSON rows = %s, want null", decoded["rows"])
 	}
 }
 

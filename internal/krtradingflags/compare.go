@@ -50,19 +50,24 @@ type SourceCoverage struct {
 // CompareReport is the parity report between the auto_trader reference rows
 // and the Go candidate rows (a candidate database or a dry-run file) over one
 // window. observed_at is our own receipt clock and differs between the two
-// paths, so it is not compared by value; the window selects the rows.
+// paths, so it is not compared by value; the window selects the rows. Rows of
+// a requested source whose observed_at falls outside the window are counted in
+// reference_outside_window / candidate_outside_window and compared by neither
+// side (a dry-run capture made outside the window shows up here).
 type CompareReport struct {
-	Window           CompareWindow    `json:"window"`
-	Sources          []string         `json:"sources"`
-	ReferenceRows    int              `json:"reference_rows"`
-	CandidateRows    int              `json:"candidate_rows"`
-	PythonOnly       []RowKey         `json:"python_only"`
-	GoOnly           []RowKey         `json:"go_only"`
-	Differences      []RowDifference  `json:"differences"`
-	Coverage         []SourceCoverage `json:"coverage"`
-	CoverageComplete bool             `json:"coverage_complete"`
-	Inconclusive     bool             `json:"inconclusive"`
-	Parity           bool             `json:"parity"`
+	Window                 CompareWindow    `json:"window"`
+	Sources                []string         `json:"sources"`
+	ReferenceRows          int              `json:"reference_rows"`
+	CandidateRows          int              `json:"candidate_rows"`
+	ReferenceOutsideWindow int              `json:"reference_outside_window"`
+	CandidateOutsideWindow int              `json:"candidate_outside_window"`
+	PythonOnly             []RowKey         `json:"python_only"`
+	GoOnly                 []RowKey         `json:"go_only"`
+	Differences            []RowDifference  `json:"differences"`
+	Coverage               []SourceCoverage `json:"coverage"`
+	CoverageComplete       bool             `json:"coverage_complete"`
+	Inconclusive           bool             `json:"inconclusive"`
+	Parity                 bool             `json:"parity"`
 }
 
 func rowKey(row Row) RowKey {
@@ -103,9 +108,13 @@ func rowDifferences(reference, candidate Row) []FieldDifference {
 }
 
 // CompareRows compares the in-window rows of both sides keyed by
-// (symbol, category). Coverage requires at least one in-window row of every
-// requested source on both sides; with no differences but incomplete coverage
-// the report is inconclusive and not parity (the cryptonotices compare rule).
+// (symbol, category). Both sides are first scoped to the requested sources
+// and the window: keys, counts and differences include only rows of a
+// requested source, so a single-source compare never reports another
+// source's rows as mismatches. Coverage requires at least one in-window row
+// of every requested source on both sides; with no differences but incomplete
+// coverage the report is inconclusive and not parity (the cryptonotices
+// compare rule).
 func CompareRows(reference, candidate []Row, window CompareWindow, sources []string) CompareReport {
 	report := CompareReport{
 		Window:      window,
@@ -115,9 +124,20 @@ func CompareRows(reference, candidate []Row, window CompareWindow, sources []str
 		Differences: []RowDifference{},
 		Coverage:    []SourceCoverage{},
 	}
+	wanted := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		wanted[source] = true
+	}
+	scoped := func(row Row) bool {
+		return len(wanted) == 0 || wanted[row.Source]
+	}
 	refMap := map[RowKey]Row{}
 	for _, row := range reference {
+		if !scoped(row) {
+			continue
+		}
 		if !inWindow(row, window) {
+			report.ReferenceOutsideWindow++
 			continue
 		}
 		refMap[rowKey(row)] = row
@@ -125,7 +145,11 @@ func CompareRows(reference, candidate []Row, window CompareWindow, sources []str
 	}
 	candMap := map[RowKey]Row{}
 	for _, row := range candidate {
+		if !scoped(row) {
+			continue
+		}
 		if !inWindow(row, window) {
+			report.CandidateOutsideWindow++
 			continue
 		}
 		candMap[rowKey(row)] = row
@@ -328,43 +352,75 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	return CompareRows(refRows, candRows, window, sources), nil
 }
 
+// DryRunCapture is the parsed event-scheduler kr-trading-flags dry-run
+// output. Rows is an array (possibly empty) for a dry run; a write summary has
+// rows null and is refused.
+type DryRunCapture struct {
+	Source string `json:"source"`
+	DryRun bool   `json:"dry_run"`
+	Rows   []Row  `json:"rows"`
+}
+
+// LoadDryRunCapture reads and validates an event-scheduler kr-trading-flags
+// dry-run output file. An empty dry run ("rows": []) is valid.
+func LoadDryRunCapture(path string) (DryRunCapture, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return DryRunCapture{}, contractError("bad_dry_run_file", "dry-run file is unreadable")
+	}
+	var capture DryRunCapture
+	if err := json.Unmarshal(data, &capture); err != nil {
+		return DryRunCapture{}, contractError("bad_dry_run_file", "dry-run file is not valid JSON")
+	}
+	if !capture.DryRun {
+		return DryRunCapture{}, contractError("bad_dry_run_file", "file is not a dry-run output")
+	}
+	if capture.Rows == nil {
+		return DryRunCapture{}, contractError("bad_dry_run_file", "dry-run output has no rows array")
+	}
+	if err := ValidateRows(capture.Rows); err != nil {
+		return DryRunCapture{}, err
+	}
+	return capture, nil
+}
+
 // LoadDryRunRows reads the rows of an event-scheduler kr-trading-flags dry-run
 // output file.
 func LoadDryRunRows(path string) ([]Row, error) {
-	data, err := os.ReadFile(path)
+	capture, err := LoadDryRunCapture(path)
 	if err != nil {
-		return nil, contractError("bad_dry_run_file", "dry-run file is unreadable")
-	}
-	var file struct {
-		DryRun bool  `json:"dry_run"`
-		Rows   []Row `json:"rows"`
-	}
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, contractError("bad_dry_run_file", "dry-run file is not valid JSON")
-	}
-	if !file.DryRun {
-		return nil, contractError("bad_dry_run_file", "file is not a dry-run output")
-	}
-	if file.Rows == nil {
-		return nil, contractError("bad_dry_run_file", "dry-run output has no rows")
-	}
-	if err := ValidateRows(file.Rows); err != nil {
 		return nil, err
 	}
-	return file.Rows, nil
+	return capture.Rows, nil
+}
+
+// dryRunSources returns the requested sources, or else the sources present in
+// the dry-run rows, or else the dry-run summary's own source when the capture
+// has zero rows.
+func dryRunSources(capture DryRunCapture, requested []string) []string {
+	if len(requested) > 0 {
+		return requested
+	}
+	if sources := RowSources(capture.Rows); len(sources) > 0 {
+		return sources
+	}
+	if ValidSource(capture.Source) {
+		return []string{capture.Source}
+	}
+	return nil
 }
 
 // CompareDryRun compares the rows a dry run would write against the rows
 // stored in the auto_trader reference database in [From, To). When sources is
-// empty it is derived from the dry-run rows.
+// empty it is derived from the dry-run rows, or from the dry-run summary's
+// source for an empty capture.
 func CompareDryRun(ctx context.Context, reference *pgxpool.Pool, dryRunPath string, window CompareWindow, sources []string) (CompareReport, error) {
-	candidateRows, err := LoadDryRunRows(dryRunPath)
+	capture, err := LoadDryRunCapture(dryRunPath)
 	if err != nil {
 		return CompareReport{}, err
 	}
-	if len(sources) == 0 {
-		sources = RowSources(candidateRows)
-	}
+	candidateRows := capture.Rows
+	sources = dryRunSources(capture, sources)
 	if err := validateWindowAndSources(window, sources); err != nil {
 		return CompareReport{}, err
 	}

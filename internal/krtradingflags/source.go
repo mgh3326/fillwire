@@ -17,20 +17,32 @@ const (
 
 // Schedule windows in KST (auto_trader deploy/dagu/at-kr-trading-flags):
 //
-//	kis-master      weekdays 07:00 KST daily baseline
+//	kis-master      weekdays 07:00-07:59 KST daily baseline
 //	naver-intraday  weekdays 09:00-15:59 KST every 10 minutes
+//
+// The baseline window ends before the Naver window starts: a baseline retry
+// at 07:xx is still older than every intraday observation, so the write guard
+// never lets a morning baseline replace a same-day intraday state.
 const (
 	kisMasterRunHour   = 7
 	naverWindowStart   = 9
 	naverWindowEndHour = 16 // exclusive
 )
 
-// SkipSummary is the summary of a poll that made no provider request.
+// SkipSummary is the summary of a poll that made no provider request. It
+// implements eventscheduler.Skip (SkipReason), so the scheduler records the
+// attempt and summary without advancing last_success_at or clearing the last
+// error and failure count.
 type SkipSummary struct {
 	Source    string `json:"source"`
 	Skipped   string `json:"skipped"`
 	LocalTime string `json:"local_time"`
 }
+
+// SkipReason is the schedule skip reason (eventscheduler.Skip).
+func (s SkipSummary) SkipReason() string { return s.Skipped }
+
+var _ interface{ SkipReason() string } = SkipSummary{}
 
 type sourceCursor struct {
 	LastSuccessDate string `json:"last_success_date,omitempty"`
@@ -50,8 +62,8 @@ type Source struct {
 }
 
 // NewKISMasterSource builds the daily KIS master baseline source. The
-// interval is the poll cadence; Poll acts once per weekday at or after 07:00
-// KST (see Poll).
+// interval is the poll cadence; Poll acts once per weekday inside the 07:00
+// KST hour (see Poll).
 func NewKISMasterSource(fetcher Fetcher, writer Writer, clock func() time.Time, logger *slog.Logger) *Source {
 	return newSource(SourceNameKISMaster, SourceKISMaster, fetcher, writer, 0, clock, logger)
 }
@@ -98,10 +110,13 @@ func skipSummary(source, reason string, local time.Time) SkipSummary {
 
 // Poll runs one scheduled cycle.
 //
-// kis-master: on a weekday, once per KST date at or after 07:00. The first
-// poll at or after 07:00 runs the baseline; a later poll on the same KST date
-// skips (already_ran_today). A failed run leaves the cursor's date untouched,
-// so the next poll retries. Outside the window no provider request is made.
+// kis-master: on a weekday inside 07:00-07:59 KST, once per KST date. A poll
+// before 07:00 (before_window) or after 07:59 (after_window) skips, so a
+// catch-up can never stamp a morning baseline with an afternoon observed_at
+// over the same day's Naver overlay. A failed run inside the hour leaves the
+// cursor's date untouched, so the next poll in that hour retries; a later poll
+// on the same date after success skips (already_ran_today). Outside the window
+// no provider request is made.
 //
 // naver-intraday: on a weekday inside 09:00-15:59 KST only; outside the window
 // no provider request is made.
@@ -120,6 +135,9 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 		}
 		if local.Hour() < kisMasterRunHour {
 			return previous, skipSummary(SourceKISMaster, "before_window", local), nil
+		}
+		if local.Hour() > kisMasterRunHour {
+			return previous, skipSummary(SourceKISMaster, "after_window", local), nil
 		}
 		if cursor.LastSuccessDate == local.Format("2006-01-02") {
 			return previous, skipSummary(SourceKISMaster, "already_ran_today", local), nil

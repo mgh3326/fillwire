@@ -413,6 +413,18 @@ func compareFlagsExit(err error) int {
 	return exitFailed
 }
 
+// warnOutsideWindow makes an out-of-window capture explicit on stderr: a
+// dry-run file stamped outside [from, to) contributes zero candidate rows.
+func warnOutsideWindow(stderr io.Writer, report krtradingflags.CompareReport) {
+	window := "[" + report.Window.From.UTC().Format(time.RFC3339) + ", " + report.Window.To.UTC().Format(time.RFC3339) + ")"
+	if report.CandidateOutsideWindow > 0 {
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: %d candidate rows are outside the compare window %s\n", report.CandidateOutsideWindow, window)
+	}
+	if report.ReferenceOutsideWindow > 0 {
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: %d reference rows are outside the compare window %s\n", report.ReferenceOutsideWindow, window)
+	}
+}
+
 // runCompareFlags compares public.kr_symbol_trading_flags over [from, to)
 // between the auto_trader reference database and either a separate candidate
 // database or the rows of an event-scheduler kr-trading-flags dry run.
@@ -494,6 +506,7 @@ func runCompareFlags(ctx context.Context, args []string, stdout, stderr io.Write
 		fmt.Fprintln(stderr, err)
 		return compareFlagsExit(err)
 	}
+	warnOutsideWindow(stderr, report)
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	encoder.SetEscapeHTML(false)

@@ -25,7 +25,9 @@ type Summary struct {
 	SkippedRows  int            `json:"skipped_rows"`
 	ByState      map[string]int `json:"by_state"`
 	Write        *WriteStats    `json:"write"`
-	Rows         []Row          `json:"rows,omitempty"`
+	// Rows is the dry-run row set: an array (possibly empty) for a dry run and
+	// null for a write or resident summary.
+	Rows []Row `json:"rows"`
 }
 
 // RefuseIfMostlyUnmapped refuses the KIS master write when a category has at
@@ -79,6 +81,15 @@ func CollectKISMaster(ctx context.Context, fetcher Fetcher) ([]Observation, int,
 	kosdaqObs, kosdaqSkipped, err := ParseKISMasterZip(KOSDAQExchange, KOSDAQZipName, kosdaq)
 	if err != nil {
 		return nil, 0, err
+	}
+	// A valid archive with zero usable rows (an empty member or only invalid
+	// symbol rows) must not be written as a partial baseline and must not
+	// advance the daily cursor: refuse before any write.
+	if len(kospiObs) == 0 {
+		return nil, 0, contractError("bad_response", "KOSPI master archive has no usable symbol rows")
+	}
+	if len(kosdaqObs) == 0 {
+		return nil, 0, contractError("bad_response", "KOSDAQ master archive has no usable symbol rows")
 	}
 	observations := make([]Observation, 0, len(kospiObs)+len(kosdaqObs))
 	observations = append(observations, kospiObs...)

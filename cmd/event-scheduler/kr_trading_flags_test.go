@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
 )
@@ -62,6 +64,46 @@ func TestKRTradingFlagsCLIDefaultsToDryRunAndPrintsRows(t *testing.T) {
 		if len(summary.Rows) == 0 || len(summary.Rows) != summary.Observations {
 			t.Fatalf("%s: rows %d observations %d", source, len(summary.Rows), summary.Observations)
 		}
+	}
+}
+
+func TestKRTradingFlagsCLIEmptyNaverDryRunPrintsRowsArray(t *testing.T) {
+	fetcher := newFixtureFetcher(t)
+	fetcher.naver = []byte(`[]`)
+	var stdout, stderr bytes.Buffer
+	code := runKRTradingFlags(context.Background(), []string{"-source", "naver-intraday"}, &stdout, &stderr, fetcher)
+	if code != exitOK {
+		t.Fatalf("code %d stderr %s", code, stderr.String())
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded["rows"]) != "[]" || string(decoded["source"]) != `"naver_intraday"` {
+		t.Fatalf("stdout %s", stdout.String())
+	}
+}
+
+func TestWarnOutsideWindowSurfacesOutOfWindowCapture(t *testing.T) {
+	report := krtradingflags.CompareReport{
+		Window: krtradingflags.CompareWindow{
+			From: time.Date(2026, 12, 21, 7, 0, 0, 0, time.UTC),
+			To:   time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC),
+		},
+		CandidateOutsideWindow: 3,
+		ReferenceOutsideWindow: 1,
+	}
+	var stderr bytes.Buffer
+	warnOutsideWindow(&stderr, report)
+	text := stderr.String()
+	if !strings.Contains(text, "3 candidate rows are outside the compare window [2026-12-21T07:00:00Z, 2026-12-21T08:00:00Z)") ||
+		!strings.Contains(text, "1 reference rows are outside the compare window") {
+		t.Fatalf("stderr %q", text)
+	}
+	stderr.Reset()
+	warnOutsideWindow(&stderr, krtradingflags.CompareReport{Window: report.Window})
+	if stderr.Len() != 0 {
+		t.Fatalf("quiet report warned %q", stderr.String())
 	}
 }
 
