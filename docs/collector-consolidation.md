@@ -93,30 +93,33 @@ KRX after는 Naver의 상승·하락·거래대금 세 표면을 기록한다. �
 
 `at-intraday-movers`를 중지하기 전에 다음을 별도로 완료한다.
 
-1. 한 거래일 전체의 예정 슬롯에서 Python과 Go를 같은 슬롯에 병행 실행한다. 두 경로가
-   각자 원천을 읽으며, 원천별 호출 예산에 양쪽 조회와 재시도를 함께 차감한다.
+1. 재조회할 수 없는 ranking의 Python·Go 병행 비교는 최대 12개 예정 slot 또는 60분 중
+   먼저 닿는 범위까지만 수행한다. 두 경로가 같은 slot에서 각자 원천을 읽고, 원천별
+   호출 예산에 양쪽 조회와 재시도를 함께 차감한다. 이 bounded window는 한 거래일
+   전체 parity를 뜻하지 않는다.
 2. `shadow` JSONL을 `fillwire kr-movers compare`로 AT의 해당 기간 행과 대조한다.
    이 명령의 paired verdict는 surface status 동등성, symbol-set Jaccard 0.9 이상,
    top-10 symbol overlap 9 이상만 강제한다. `rank_equal`, `rank_max_diff`,
    `change_rate_equal`, `trade_value_equal`, `market_cap_equal`은 보고 지표이며 verdict에
    포함되지 않고, `price`와 `volume`은 비교하지 않는다. 따라서 exit 0은 parity 승인이
-   아니다. 승인용 보고서는 manifest의 각 예정 slot × surface를 shadow와 AT의
+   아니다. bounded-window 승인용 보고서는 manifest의 각 예정 slot × surface를 shadow와 AT의
    `invest_momentum_event_runs` 양쪽에서 확인하고, 누락·중복·예상 밖 기록이 0개인지,
    status와 reason이 일치하는지 검증해야 한다. 그 뒤 `invest_momentum_event_snapshots`의
    모든 row key와 rank, price, change amount/rate, volume, trade value, market cap, name,
    source, first-receipt 존재 및 slim raw payload를 직접 대조한다. 빈/error surface도
    runs 행으로 비교하며 snapshot 행 부재만으로 상태를 추정하지 않는다. NXT fallback
    출처와 시간 경계도 확인해 이 체크리스트와 비교 보고서를 함께 보존한다.
-3. AT에 Go write가 활성화되어 있고 세 개의 연속 예정 slot이 실제로 저장된 것을 확인하기
-   전에는 Python Dagu 잡을 중지하지 않는다. 관측은 point-in-time ranking이라 cursor나
-   backfill이 없다. 어느 경로의 slot이 빠졌거나 write 검증을 못 하면 Python을 유지하며,
-   별도 운영 절차에서 다음 예정 slot 경계에 맞춰 인계한다. 이 PR은 스케줄을 바꾸거나
-   write 모드를 활성화하지 않는다.
+3. AT에 Go write가 활성화되어 있고 Go 자체 수집분으로 세 개의 연속 예정 slot이 실제
+   AT 행에 저장된 것을 확인하기 전에는 Python Dagu 잡을 중지하지 않는다. 관측은
+   point-in-time ranking이라 cursor나 backfill이 없다. 어느 경로의 slot이 빠졌거나
+   Go 저장 검증을 못 하면 Python을 유지한다. Python 중지와 Go 단독 운영은 bounded-window
+   비교가 아니라 이 세 번 연속 Go-owned commit 증거가 준비된 뒤 디자인 세션이 별도
+   cutover 절차로 결정한다. 이 PR은 스케줄을 바꾸거나 write 모드를 활성화하지 않는다.
 
-이 저장소에는 실제 AT run과 snapshot 행의 비교 fixture가 없어 이 변경만으로 한 거래일
-실측 parity를 주장할 수 없다. 허용된 로컬 증거는 fakes·fixture 기반 경계, 정규화, SQL
-idempotency 및 shadow/compare 테스트다. 실측 비교는 AT의 읽기 가능한 복제본과 양쪽
-기록 경로가 준비된 인수 창에서 수행하고 결과를 cutover 결정에 첨부한다.
+이 저장소에는 실제 AT run과 snapshot 행의 비교 fixture가 없어 bounded-window 실측 parity도
+아직 검증되지 않았다. 허용된 로컬 증거는 fakes·fixture 기반 경계, 정규화, SQL idempotency
+및 shadow/compare 테스트다. bounded-window 대조는 AT의 읽기 가능한 복제본과 양쪽 기록
+경로가 준비된 인수 창에서 수행하고 결과를 cutover 결정에 첨부한다.
 
 ### 공급자별 공표 한도와 초기 수집 예산
 
