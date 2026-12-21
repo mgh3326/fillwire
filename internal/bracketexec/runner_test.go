@@ -715,6 +715,18 @@ func TestRefusedCancelReadsTheOrderBeforeRetrying(t *testing.T) {
 	h.wantPosts("buy 10@71000", "sell 10@75000", "cancel 2", "cancel 2", "sell 6@68900")
 }
 
+func TestRefusedCancelIsNotRepeatedWhileReadsFail(t *testing.T) {
+	h := hold(t, true)
+	h.passes(1)
+	h.exchange.fill(2, 4, 75000) // no notice
+	h.exchange.readError = errors.New("fixture outage")
+	for range 6 {
+		h.setBook(68900, 69000)
+		h.passes(1)
+	}
+	h.wantPosts("buy 10@71000", "sell 10@75000", "cancel 2")
+}
+
 func TestFillNoticeGoesAheadOfRoutineReads(t *testing.T) {
 	h := newHarness(t, at("10:00:00"), true)
 	h.plans = nil
@@ -757,7 +769,10 @@ func TestBrokerBranchIsPartOfTheOrder(t *testing.T) {
 		h.setBook(70900, 71000)
 		h.exchange.extra = []map[string]string{foreign(h, "06010")}
 		h.passes(8)
-		h.wantPosts("buy 10@71000")
+		h.wantPosts("buy 10@71000") // the foreign fill is not ours
+		h.runner.OnFill(h.exchange.fill(1, 10, 71000))
+		h.passes(3)
+		h.wantPosts("buy 10@71000", "sell 10@75000") // our own fill still is
 	})
 	t.Run("differing rows without a known branch bind neither", func(t *testing.T) {
 		o := order(entry, 0, accepted, 10, 0, 71000)
