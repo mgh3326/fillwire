@@ -12,7 +12,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
@@ -188,6 +190,67 @@ func TestKSDRetriesSlowResponseBodyWithinDeadline(t *testing.T) {
 	defer cancel()
 	_, err := client.KSD(ctx, "dividend", "20261101", "20261108")
 	if err == nil || calls != 3 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+// A response body that cannot be read must not strip the retry from a status
+// that may be throttling: KIS reports EGW00201 with HTTP 500 as well as 429.
+func TestKSDRetriesNon200WithUnreadableBodyWithinBound(t *testing.T) {
+	bodies := []struct {
+		name string
+		body func(context.Context) io.ReadCloser
+	}{
+		{"slow", func(ctx context.Context) io.ReadCloser { return ksdBlockingBody{ctx: ctx} }},
+		{"truncated", func(context.Context) io.ReadCloser {
+			return io.NopCloser(io.MultiReader(strings.NewReader(`{"rt_cd":`), iotest.ErrReader(io.ErrUnexpectedEOF)))
+		}},
+		{"reset", func(context.Context) io.ReadCloser { return io.NopCloser(iotest.ErrReader(syscall.ECONNRESET)) }},
+	}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		want := errReadResponseUnreadable
+		if status == http.StatusTooManyRequests {
+			want = errReadRateLimited
+		}
+		for _, broken := range bodies {
+			for _, tc := range []struct {
+				name                string
+				failures, wantCalls int
+				wantErr             error
+			}{
+				{"then success", 1, 2, nil},
+				{"persistent", 3, 3, want},
+			} {
+				t.Run(fmt.Sprintf("%d %s %s", status, broken.name, tc.name), func(t *testing.T) {
+					clock := newKSDFakeClock()
+					var starts []time.Time
+					client := ksdTestClient(clock, ksdRoundTripper(func(r *http.Request) (*http.Response, error) {
+						starts = append(starts, clock.Now())
+						clock.Advance(900 * time.Millisecond)
+						if len(starts) <= tc.failures {
+							return &http.Response{StatusCode: status, Header: make(http.Header), Body: broken.body(r.Context())}, nil
+						}
+						return ksdJSONResponse(`{"rt_cd":"0","output1":[]}`), nil
+					}))
+					client.HTTP.Timeout = 20 * time.Millisecond
+					_, err := client.KSD(context.Background(), "dividend", "20261101", "20261108")
+					if len(starts) != tc.wantCalls || !errors.Is(err, tc.wantErr) {
+						t.Fatalf("calls=%d err=%v, want calls=%d err=%v", len(starts), err, tc.wantCalls, tc.wantErr)
+					}
+					requireKSDRetryWaits(t, clock, starts)
+				})
+			}
+		}
+	}
+}
+
+func TestKSDDoesNotRetryReadableNon200WithoutThrottleCode(t *testing.T) {
+	calls := 0
+	client := ksdTestClient(newKSDFakeClock(), ksdRoundTripper(func(*http.Request) (*http.Response, error) {
+		calls++
+		return ksdJSONResponseStatus(http.StatusInternalServerError, `{"rt_cd":"1","msg_cd":"EGW00123"}`), nil
+	}))
+	if _, err := client.KSD(context.Background(), "dividend", "20261101", "20261108"); err == nil || calls != 1 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }

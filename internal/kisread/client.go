@@ -145,8 +145,10 @@ func (c *Client) doRead(ctx context.Context, path, tr string, query map[string]s
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		if resp.StatusCode != 200 {
-			return "", errors.New("kisread: read HTTP failure")
+		// 429 names throttling by itself. Any other status may be the HTTP 500
+		// EGW00201 throttle whose code was in the lost body.
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "", errReadRateLimited
 		}
 		return "", errReadResponseUnreadable
 	}
