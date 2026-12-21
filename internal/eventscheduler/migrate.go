@@ -37,22 +37,16 @@ func ApplyCheckpointMigration(ctx context.Context, dsn string) (bool, error) {
 	if _, err := tx.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS fillwire_scheduler`); err != nil {
 		return false, errors.New("event-scheduler: checkpoint schema setup failed")
 	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS fillwire_scheduler.goose_db_version (
-		id bigserial PRIMARY KEY,
-		version_id bigint NOT NULL,
-		is_applied boolean NOT NULL
+	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS fillwire_scheduler.event_scheduler_schema_version (
+		version_id bigint PRIMARY KEY,
+		applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
 	)`); err != nil {
 		return false, errors.New("event-scheduler: checkpoint version table setup failed")
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO fillwire_scheduler.goose_db_version (version_id, is_applied)
-		SELECT 0, true
-		WHERE NOT EXISTS (SELECT 1 FROM fillwire_scheduler.goose_db_version)`); err != nil {
-		return false, errors.New("event-scheduler: checkpoint version initialization failed")
-	}
 	var applied bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM fillwire_scheduler.goose_db_version
-		WHERE version_id = $1 AND is_applied
+		SELECT 1 FROM fillwire_scheduler.event_scheduler_schema_version
+		WHERE version_id = $1
 	)`, checkpointMigrationVersion).Scan(&applied); err != nil {
 		return false, errors.New("event-scheduler: checkpoint version read failed")
 	}
@@ -64,7 +58,7 @@ func ApplyCheckpointMigration(ctx context.Context, dsn string) (bool, error) {
 	}
 	var latest int64
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version_id), 0)
-		FROM fillwire_scheduler.goose_db_version WHERE is_applied`).Scan(&latest); err != nil {
+		FROM fillwire_scheduler.event_scheduler_schema_version`).Scan(&latest); err != nil {
 		return false, errors.New("event-scheduler: checkpoint version read failed")
 	}
 	if latest > checkpointMigrationVersion {
@@ -83,7 +77,7 @@ func ApplyCheckpointMigration(ctx context.Context, dsn string) (bool, error) {
 			return false, errors.New("event-scheduler: checkpoint migration failed")
 		}
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO fillwire_scheduler.goose_db_version (version_id, is_applied) VALUES ($1, true)`, checkpointMigrationVersion); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO fillwire_scheduler.event_scheduler_schema_version (version_id) VALUES ($1)`, checkpointMigrationVersion); err != nil {
 		return false, errors.New("event-scheduler: checkpoint version write failed")
 	}
 	if err := tx.Commit(ctx); err != nil {

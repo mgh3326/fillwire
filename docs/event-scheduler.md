@@ -652,15 +652,16 @@ docker run --rm --network host \
 ```
 
 `migrate`는 포함된 Goose up migration을 트랜잭션으로 적용하고
-`fillwire_scheduler.goose_db_version` 안에 버전을 기록합니다. 반복 실행은 이미 적용됨을
+`fillwire_scheduler.event_scheduler_schema_version` 안에 버전을 기록합니다. 반복 실행은 이미 적용됨을
 알리고 변경하지 않습니다. 운영 유닛은 `-e FILLWIRE_EVENT_SCHEDULER_DSN`처럼 이름만
 전달합니다. 호스트 측 Infisical wrapper가 환경을 채우며, 비밀값을 unit이나 TOML에
 기록하지 않습니다. 프로세스 health는 `http://127.0.0.1:8793/healthz`에서 확인합니다.
 `WantedBy=multi-user.target`로 활성화한 unit은 호스트 재부팅 때 시작하고, 프로세스가
 실패하면 5초 뒤 재시작합니다.
 
-1. **마이그레이션.** `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을
-   fillwire 소유 스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
+1. **마이그레이션.** 게시 이미지의 `event-scheduler migrate`를 실행해
+   `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을 fillwire 소유
+   스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
    shadow 실행은 격리된 체크포인트 store/schema를 씁니다.
 2. **권한.** AT hk 9607이 적용된 환경이며, 쓰기 모드 기본값은 계속 꺼짐(`enabled = false`)입니다.
    권한이 없으면 `store` 오류로 fail-closed됩니다.

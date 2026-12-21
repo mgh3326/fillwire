@@ -271,8 +271,8 @@ func TestApplyCheckpointMigrationAgainstPostgres(t *testing.T) {
 	var checkpointTable, versionTable, publicVersionTable bool
 	if err := conn.QueryRow(ctx, `SELECT
 		to_regclass('fillwire_scheduler.checkpoints') IS NOT NULL,
-		to_regclass('fillwire_scheduler.goose_db_version') IS NOT NULL,
-		to_regclass('public.goose_db_version') IS NOT NULL`).Scan(&checkpointTable, &versionTable, &publicVersionTable); err != nil {
+		to_regclass('fillwire_scheduler.event_scheduler_schema_version') IS NOT NULL,
+		to_regclass('public.event_scheduler_schema_version') IS NOT NULL`).Scan(&checkpointTable, &versionTable, &publicVersionTable); err != nil {
 		t.Fatal(err)
 	}
 	if !checkpointTable || !versionTable || publicVersionTable {
