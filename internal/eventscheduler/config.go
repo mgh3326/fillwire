@@ -36,6 +36,7 @@ type SourcesConfig struct {
 	CryptoNotices               CryptoNoticesConfig               `toml:"crypto_notices"`
 	USMovers                    USMoversConfig                    `toml:"us_movers"`
 	KRNews                      EventSourceConfig                 `toml:"kr_news"`
+	NaverResearch               EventSourceConfig                 `toml:"naver_research"`
 	KRXOfficialDaily            KRXOfficialDailyConfig            `toml:"krx_official_daily"`
 	KRUniverse                  UniverseConfig                    `toml:"kr_symbol_universe"`
 	USUniverse                  UniverseConfig                    `toml:"us_symbol_universe"`
@@ -123,6 +124,7 @@ type RuntimeConfig struct {
 	CryptoNotices               CryptoNoticesRuntime
 	USMovers                    USMoversRuntime
 	KRNews                      EventSourceRuntime
+	NaverResearch               EventSourceRuntime
 	KRXOfficialDaily            KRXOfficialDailyRuntime
 	KRUniverse                  UniverseConfig
 	USUniverse                  UniverseConfig
@@ -233,6 +235,7 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		UpbitUniverse:    cfg.Sources.UpbitUniverse,
 		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
 		KRNews:           EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
+		NaverResearch:    EventSourceRuntime{Enabled: cfg.Sources.NaverResearch.Enabled, Interval: 30 * time.Minute},
 		KRXOfficialDaily: KRXOfficialDailyRuntime{Enabled: cfg.Sources.KRXOfficialDaily.Enabled, Write: cfg.Sources.KRXOfficialDaily.Write},
 		KRTradingFlagsKISMaster: KRTradingFlagsKISMasterRuntime{
 			Enabled:  cfg.Sources.KRTradingFlagsKISMaster.Enabled,
@@ -287,7 +290,8 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		raw string
 		out *EventSourceRuntime
 	}{
-		"kr_news": {cfg.Sources.KRNews.Interval, &out.KRNews},
+		"kr_news":        {cfg.Sources.KRNews.Interval, &out.KRNews},
+		"naver_research": {cfg.Sources.NaverResearch.Interval, &out.NaverResearch},
 	} {
 		if strings.TrimSpace(pair.raw) == "" {
 			continue
@@ -295,6 +299,9 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		d, err := time.ParseDuration(pair.raw)
 		if err != nil || d < minInterval {
 			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.%s.interval must be a duration of at least %s", name, minInterval)
+		}
+		if name == "naver_research" && d != 30*time.Minute {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.naver_research.interval must be 30m")
 		}
 		pair.out.Interval = d
 	}

@@ -3,16 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
+	"github.com/mgh3326/fillwire/internal/krtradingflags"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
+	"github.com/mgh3326/fillwire/internal/naverresearch"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -30,6 +35,17 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	}
 }
 
+func TestNaverResearchAndIntradayClientsShareHostGate(t *testing.T) {
+	research := naverresearch.NewHTTPClient()
+	flags, err := krtradingflags.NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if research.Gate != naverbudget.Default() || flags.Gate != naverbudget.Default() || research.Gate != flags.Gate {
+		t.Fatal("stock.naver.com clients do not share the process gate")
+	}
+}
+
 func TestKRXDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
 	cfg, err := eventscheduler.ParseConfig(nil)
 	if err != nil {
@@ -37,6 +53,32 @@ func TestKRXDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
 	}
 	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
 	if code != exitOK || scheduler == nil || scheduler.KRXOfficialDaily != nil {
+		t.Fatalf("code=%d source=%v", code, scheduler)
+	}
+	cleanup()
+}
+
+func TestNaverResearchEnabledRequiresSchedulerDatabase(t *testing.T) {
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "")
+	cfg, err := eventscheduler.ParseConfig([]byte("[sources.naver_research]\nenabled=true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitConfiguration || scheduler != nil || cleanup != nil {
+		t.Fatalf("code=%d scheduler=%v", code, scheduler)
+	}
+}
+
+func TestNaverResearchDefaultOffDoesNotOpenWriterOrSchedulerDB(t *testing.T) {
+	t.Setenv("AT_MARKETDATA_WRITER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	cfg, err := eventscheduler.ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitOK || scheduler == nil || scheduler.NaverResearch != nil {
 		t.Fatalf("code=%d source=%v", code, scheduler)
 	}
 	cleanup()
@@ -69,6 +111,42 @@ func TestCompareIdentityExitSeparatesRefusalFromReadFailure(t *testing.T) {
 	}
 	if compareIdentityExit(errors.New("identity query failed")) != exitFailed {
 		t.Fatal("identity query failure did not map to exit 1")
+	}
+}
+
+func TestCompareResearchCommandReportsFixtureParity(t *testing.T) {
+	at := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
+	report := naverresearch.Report{DedupKey: "naver_research:market:7", SourceReportID: "7", Source: "naver_research", Category: "market", Title: "fixture"}
+	from, to := at.Add(-time.Hour), at.Add(time.Hour)
+	baseline := from
+	categories := map[string]bool{}
+	for _, category := range naverresearch.Categories {
+		categories[category] = true
+	}
+	observations := []naverresearch.Observation{}
+	for slot := from; slot.Before(to); slot = slot.Add(30 * time.Minute) {
+		observations = append(observations, naverresearch.Observation{At: slot, Categories: categories})
+	}
+	capture := naverresearch.Capture{Rows: []naverresearch.CapturedRow{{ReceivedAt: at, Report: report}}, BaselineBefore: &baseline, Observations: observations}
+	data, err := json.Marshal(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refPath := filepath.Join(t.TempDir(), "at.json")
+	candidatePath := filepath.Join(t.TempDir(), "fillwire.json")
+	if err := os.WriteFile(refPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candidatePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-from", at.Add(-time.Hour).Format(time.RFC3339), "-to", at.Add(time.Hour).Format(time.RFC3339), "-reference-file", refPath, "-candidate-file", candidatePath}
+	var stdout, stderr bytes.Buffer
+	if code := runCompareResearch(context.Background(), args, &stdout, &stderr); code != exitOK {
+		t.Fatalf("code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"parity":true`) || !strings.Contains(stdout.String(), `"reference_rows":1`) {
+		t.Fatalf("output=%s", stdout.String())
 	}
 }
 
@@ -113,5 +191,32 @@ func TestInvalidConfigAndUsageExitCodes(t *testing.T) {
 	if code := run(context.Background(), []string{"compare", "-from", "2026-12-21T00:00:00Z", "-to", "2026-12-22T00:00:00Z",
 		"-python-dsn-env", "TEST_UNSET_PYTHON_DSN", "-go-dsn-env", "TEST_UNSET_GO_DSN"}, &stdout, &stderr); code != exitConfiguration {
 		t.Fatalf("missing dsn code %d stderr %s", code, stderr.String())
+	}
+}
+
+func TestResearchCaptureAtomicWriteAndRejectsCorruptExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "capture.json")
+	old := []byte("{corrupt")
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readResearchCaptureIfExists(path); err == nil {
+		t.Fatal("corrupt capture accepted")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("corrupt capture changed: %q err=%v", got, err)
+	}
+	if err := atomicWriteResearchCapture(path, []byte("{\"rows\":[]}\n")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != "{\"rows\":[]}\n" {
+		t.Fatalf("capture=%q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "capture.json" {
+		t.Fatalf("entries=%v err=%v", entries, err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
@@ -119,6 +120,9 @@ type Fetcher interface {
 type HTTPClient struct {
 	HTTP  *http.Client
 	Pacer Pacer
+	Gate  interface {
+		Acquire(context.Context) (func(), error)
+	}
 }
 
 // NewHTTPClient builds the production client.
@@ -135,6 +139,7 @@ func NewHTTPClient() (*HTTPClient, error) {
 			},
 		},
 		Pacer: &BudgetPacer{Limiter: limiter},
+		Gate:  naverbudget.Default(),
 	}, nil
 }
 
@@ -246,6 +251,13 @@ func (c *HTTPClient) NaverStatus(ctx context.Context, pageSize int) ([]byte, err
 			}
 			return nil, transportError("rate_limited", "Naver status request was rate limited")
 		}
+	}
+	if c.Gate != nil {
+		release, err := c.Gate.Acquire(ctx)
+		if err != nil {
+			return nil, transportError("rate_limited", "Naver status request was rate limited")
+		}
+		defer release()
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, naverTimeout)
 	defer cancel()

@@ -219,6 +219,8 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 				return
 			}
 			previous = saved.SourceCursor
+		} else if len(daily.SourceCursor) > 0 {
+			previous = daily.SourceCursor
 		} else if len(previous) > 0 {
 			previous = json.RawMessage(`{}`)
 		}

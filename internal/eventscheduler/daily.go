@@ -121,6 +121,10 @@ func nextDailyAttempt(source dailyScheduledSource, now time.Time, saved dailySta
 	return latest, retryAt
 }
 
+func nextDailyState(previous dailyState, slot time.Time) dailyState {
+	return dailyState{Slot: slot.UTC(), SourceCursor: append(json.RawMessage(nil), previous.SourceCursor...)}
+}
+
 func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailyScheduledSource) {
 	var state dailyState
 	var lastSuccess *time.Time
@@ -164,7 +168,7 @@ func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailySchedul
 			continue
 		}
 		if !state.Slot.Equal(slot) {
-			state = dailyState{Slot: slot.UTC()}
+			state = nextDailyState(state, slot)
 		}
 		s.runCycle(ctx, spec, &state)
 	}
