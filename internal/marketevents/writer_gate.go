@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -55,17 +56,96 @@ func grantColumns(raw string) []string {
 	return append([]string{}, strings.Fields(raw)...)
 }
 
-var guardedSourceList = regexp.MustCompile(`(?i)\bOLD\.source\s+NOT\s+IN\s*\(([^)]*)\)`)
-
+// The guard contract shared with the AT migration (hk 9607, widened by hk
+// 9648). The active function body, read as SQL tokens so that comments and
+// other string literals cannot name a source, must hold exactly one
+// "OLD.source NOT IN" and it must be in this form, with plain literals only:
+//
+//	AND (OLD.source NOT IN ('upbit_notice', 'bithumb_notice', 'dart', 'finnhub')
+//	     OR NEW.source IS DISTINCT FROM OLD.source) THEN RAISE EXCEPTION
+//
+// Anything else is refused. The check proves the source list, not that no other
+// statement in the function rejects a row.
 func guardSupportsDailyEvents(body string) bool {
-	allowed := guardedSourceList.FindStringSubmatch(body)
-	if allowed == nil {
+	tokens, ok := sqlTokens(body)
+	if !ok {
 		return false
 	}
-	for _, source := range []string{"upbit_notice", "bithumb_notice", "dart", "finnhub"} {
-		if !strings.Contains(allowed[1], "'"+source+"'") {
-			return false
+	head := []string{"old", ".", "source", "not", "in", "("}
+	at := -1
+	for i := range tokens {
+		if startsWith(tokens[i:], head) {
+			if at >= 0 {
+				return false
+			}
+			at = i
 		}
 	}
-	return true
+	if at < 2 || tokens[at-2] != "and" || tokens[at-1] != "(" {
+		return false
+	}
+	allowed := map[string]bool{}
+	rest := tokens[at+len(head):]
+	for len(rest) >= 2 && strings.HasPrefix(rest[0], "'") {
+		allowed[rest[0]] = true
+		separator := rest[1]
+		rest = rest[2:]
+		if separator == "," {
+			continue
+		}
+		if separator != ")" || !startsWith(rest, []string{"or", "new", ".", "source", "is", "distinct", "from",
+			"old", ".", "source", ")", "then", "raise", "exception"}) {
+			return false
+		}
+		return allowed["'upbit_notice'"] && allowed["'bithumb_notice'"] && allowed["'dart'"] && allowed["'finnhub'"]
+	}
+	return false
+}
+
+func startsWith(tokens, prefix []string) bool {
+	return len(tokens) >= len(prefix) && slices.Equal(tokens[:len(prefix)], prefix)
+}
+
+// One token per match: comment openers, quoted text, words, then any other rune.
+var sqlToken = regexp.MustCompile(`^(?:\s+|--[^\r\n]*|/\*|[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|\$(?:[A-Za-z_]\w*)?\$|[A-Za-z_][\w$]*|.)`)
+
+// sqlTokens drops whitespace and comments and lowercases words; string
+// literals keep their quotes. An unterminated comment or string is not ok.
+func sqlTokens(body string) (tokens []string, ok bool) {
+	for body != "" {
+		token := sqlToken.FindString(body)
+		if token == "" {
+			return nil, false
+		}
+		body = body[len(token):]
+		switch {
+		case token == "/*": // PostgreSQL block comments nest.
+			for depth := 1; depth > 0; {
+				opened, closed := strings.Index(body, "/*"), strings.Index(body, "*/")
+				if closed < 0 {
+					return nil, false
+				}
+				if opened >= 0 && opened < closed {
+					depth, body = depth+1, body[opened+2:]
+				} else {
+					depth, body = depth-1, body[closed+2:]
+				}
+			}
+		case token == "'" || token == `"`:
+			return nil, false
+		case strings.HasPrefix(token, "--") || strings.TrimSpace(token) == "":
+		case token[0] == '$' && len(token) > 1: // Dollar-quoted text is one literal.
+			end := strings.Index(body, token)
+			if end < 0 {
+				return nil, false
+			}
+			tokens = append(tokens, token+body[:end]+token)
+			body = body[end+len(token):]
+		case token[0] == '\'' || token[0] == '"':
+			tokens = append(tokens, token)
+		default:
+			tokens = append(tokens, strings.ToLower(token))
+		}
+	}
+	return tokens, true
 }
