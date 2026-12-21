@@ -1,0 +1,173 @@
+package marketevents
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/krdisclosure"
+)
+
+const noticeGuard = `IF current_user='at_marketdata_writer' AND
+ (OLD.source NOT IN ('upbit_notice','bithumb_notice') OR NEW.source IS DISTINCT FROM OLD.source)
+ THEN RAISE EXCEPTION 'writer source refused'; END IF;`
+
+func TestDailyWriterGuardCompatibility(t *testing.T) {
+	if guardSupportsDailyEvents(noticeGuard + " -- planned: 'dart','finnhub'") {
+		t.Fatal("notice-only AT guard was accepted")
+	}
+	if !guardSupportsDailyEvents(dailyGuard()) {
+		t.Fatal("extended AT guard was rejected")
+	}
+}
+
+func dailyGuard() string {
+	return strings.Replace(noticeGuard, "'bithumb_notice'", "'bithumb_notice','dart','finnhub'", 1)
+}
+
+// Uses only the disposable PostgreSQL service provisioned by the CI lane.
+func TestPostgresDailyMarketEventWriterACL(t *testing.T) {
+	adminDSN, writerDSN := os.Getenv("KR_DISCLOSURES_CI_ADMIN_DSN"), os.Getenv("KR_DISCLOSURES_CI_WRITER_DSN")
+	if adminDSN == "" || writerDSN == "" {
+		t.Skip("requires isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	config, err := pgx.ParseConfig(adminDSN)
+	if err != nil {
+		t.Fatal("invalid CI admin DSN")
+	}
+	server, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatal("CI admin connection failed")
+	}
+	defer server.Close(context.Background())
+	database := fmt.Sprintf("daily_events_ci_%d", time.Now().UnixNano())
+	if _, err := server.Exec(ctx, "CREATE DATABASE "+database); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Exec(context.Background(), "DROP DATABASE "+database+" WITH (FORCE)")
+	config.Database = database
+	admin, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatal("CI fixture connection failed")
+	}
+	defer admin.Close(context.Background())
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	schema, err := os.ReadFile("../krdisclosure/testdata/market_events.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(string(schema))
+	exec(`CREATE TABLE public.market_event_values (
+id bigserial PRIMARY KEY,event_id bigint NOT NULL REFERENCES public.market_events(id),metric_name text NOT NULL,period text,
+actual numeric(28,8),forecast numeric(28,8),unit text,value_details jsonb,updated_at timestamptz DEFAULT now());
+CREATE UNIQUE INDEX value_identity ON public.market_event_values(event_id,metric_name,coalesce(period,''));
+CREATE TABLE public.market_event_ingestion_partitions (
+id bigserial PRIMARY KEY,source text NOT NULL,category text NOT NULL,market text NOT NULL,partition_date date NOT NULL,
+status text NOT NULL DEFAULT 'pending',started_at timestamptz,finished_at timestamptz,last_error text,
+event_count integer NOT NULL DEFAULT 0,retry_count integer NOT NULL DEFAULT 0,updated_at timestamptz DEFAULT now(),
+UNIQUE(source,category,market,partition_date));`)
+	setGuard := func(body string) {
+		exec("CREATE OR REPLACE FUNCTION public.daily_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " + body + " RETURN NEW; END; $$")
+	}
+	setGuard(noticeGuard)
+	exec(`CREATE TRIGGER trg_market_events_writer_notice_source_guard BEFORE UPDATE ON public.market_events
+FOR EACH ROW EXECUTE FUNCTION public.daily_guard()`)
+	exec("GRANT SELECT, INSERT ON public.market_events TO at_marketdata_writer")
+	exec("GRANT USAGE ON public.market_events_id_seq TO at_marketdata_writer")
+	writerConfig, err := pgxpool.ParseConfig(writerDSN)
+	if err != nil {
+		t.Fatal("invalid CI writer DSN")
+	}
+	writerConfig.ConnConfig.Database = database
+	writerConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE at_marketdata_writer")
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, writerConfig)
+	if err != nil {
+		t.Fatal("CI writer connection failed")
+	}
+	defer pool.Close()
+	store := PGStore{Pool: pool}
+	if err := store.CheckWriter(ctx); !errors.Is(err, errWriterNotReady) {
+		t.Fatalf("legacy privileges accepted: %v", err)
+	}
+	exec(`GRANT UPDATE (category,market,country,symbol,company_name,title,event_date,published_date,published_precision,published_at,
+published_offset,group_key,release_time_utc,release_time_local,source_timezone,time_hint,importance,status,source_url,raw_payload_json,updated_at)
+ON public.market_events TO at_marketdata_writer;
+GRANT INSERT (event_id,metric_name,period,actual,forecast,unit,value_details),
+UPDATE (actual,forecast,unit,value_details,updated_at), SELECT (event_id,metric_name,period,actual,forecast,unit,value_details)
+ON public.market_event_values TO at_marketdata_writer;
+GRANT INSERT (source,category,market,partition_date),
+UPDATE (status,started_at,finished_at,event_count,last_error,retry_count,updated_at),
+SELECT (id,source,category,market,partition_date,status,started_at,finished_at,event_count,retry_count)
+ON public.market_event_ingestion_partitions TO at_marketdata_writer;
+GRANT USAGE ON public.market_event_values_id_seq,public.market_event_ingestion_partitions_id_seq TO at_marketdata_writer;`)
+	if err := store.CheckWriter(ctx); !errors.Is(err, errWriterNotReady) {
+		t.Fatalf("notice-only trigger accepted after column grants: %v", err)
+	}
+	setGuard(dailyGuard())
+	if err := store.CheckWriter(ctx); err != nil {
+		t.Fatalf("extended ACL rejected: %v", err)
+	}
+	const day = "2026-11-24"
+	received := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	precision := "date"
+	actual := "10"
+	dart := Partition{Date: day, Status: "succeeded", Started: true, Filings: []Filing{{
+		Event: krdisclosure.Event{Category: "disclosure", Market: "kr", Country: "KR", EventDate: day, Source: DART,
+			SourceEventID: "20261124000001", FirstReceivedAt: received, PublishedPrecision: &precision, PublishedDate: ptrDay(day),
+			RawPayload: map[string]any{"rcept_dt": "20261124", "dart_reset_floor_basis": "stored"}},
+		Values: []Value{{Metric: "conversion_price", Unit: "KRW/share", Details: map[string]*string{"actual": &actual}}},
+	}}}
+	finnhub := Partition{Date: day, Status: "succeeded", Started: true, Earnings: []Earnings{{
+		Symbol: "AAPL", Date: day, Status: "scheduled", Values: []Value{{Metric: "eps", Unit: "USD", Forecast: &actual}},
+	}}}
+	for attempt := range 2 {
+		if attempt == 1 {
+			event := &dart.Filings[0].Event
+			event.Category = "earnings"
+			event.FirstReceivedAt = received.Add(time.Hour)
+			event.PublishedDate, event.PublishedPrecision = nil, nil
+			event.RawPayload = map[string]any{"rcept_dt": "2026-11-24 09:15:00"}
+			dart.Filings[0].PreserveDetail = true
+			dart.Filings[0].Values = nil
+			finnhub.Earnings[0].Status = "released"
+		}
+		if err := store.Save(ctx, DART, dart, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(ctx, FinnhubEarnings, finnhub, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var receipt, basis, category string
+	var first time.Time
+	var published *string
+	if err := admin.QueryRow(ctx, `SELECT raw_payload_json->>'rcept_dt',raw_payload_json->>'dart_reset_floor_basis',category,first_received_at,published_precision
+FROM public.market_events WHERE source='dart'`).Scan(&receipt, &basis, &category, &first, &published); err != nil {
+		t.Fatal(err)
+	}
+	if receipt != "2026-11-24 09:15:00" || basis != "stored" || category != "earnings" || !first.Equal(received) || published != nil {
+		t.Fatalf("incorrect DART replay: %s %s %s %v %v", receipt, basis, category, first, published)
+	}
+	var status string
+	if err := admin.QueryRow(ctx, `SELECT status FROM public.market_events WHERE source='finnhub'`).Scan(&status); err != nil || status != "released" {
+		t.Fatalf("incorrect Finnhub replay: %q %v", status, err)
+	}
+}
+
+func ptrDay(date string) *string { return &date }

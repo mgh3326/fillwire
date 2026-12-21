@@ -513,3 +513,23 @@ GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptono
 다른 소스(hk 9602, 9603), Dagu 변경·등록, 배포, 운영 DB 쓰기. auto_trader 스키마/역할
 변경은 AT 마이그레이션이 소유합니다. KR 거래 상태 플래그 소스의 write 모드 활성화와
 Dagu 전환은 이 PR이 하지 않습니다(hk 9632).
+
+### DART 일일 공시와 Finnhub 미국 실적
+
+`sources.dart_daily`와 `sources.finnhub_earnings`는 기본 꺼짐입니다. 운영에서
+`enabled = true`와 `write = true`를 함께 설정하기 전에 AT의 hk 9645
+(`market_event_values`, `market_event_ingestion_partitions`, ID 시퀀스 권한)와
+hk 9648 (`market_events` 열별 UPDATE 권한과 hk 9607 비공지 행 갱신 가드
+확장)을 적용해야 합니다. 스케줄러는 `at_marketdata_writer`의 권한과 활성 가드에서
+`dart`, `finnhub` 지원을 시작 시 읽기 전용으로 확인합니다.
+
+DART의 07:00 KST 실행은 전일·당일, 18:30 KST 실행은 당일을 처리합니다.
+두 시각의 재시도 및 재시작 복구는 각 슬롯의 15분 창에 한정됩니다. 이 창을
+지났거나 접수 시각 수집이 끝내 `pending`으로 남은 날짜는 기존 AT Python
+일일 수집기를 해당 날짜 범위로 수동 재실행해 복구합니다.
+
+Finnhub는 15:41 KST에 오늘 −7일부터 +60일까지를 확인하며 이미 성공한 날짜는
+건너뜁니다. 성공 처리한 빈 미래 날짜를 포함해 Finnhub 파티션을 저장소에서 다시
+채울 때는 기존 AT Python CLI에 `--force`를 사용합니다. Go의 수동
+`event-scheduler market-events -force`는 대조용 전체 창을 출력하며 DB에
+쓰지 않습니다. 스케줄 전환 뒤에도 이 두 AT 수동 복구 경로를 유지합니다.

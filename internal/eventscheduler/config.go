@@ -29,6 +29,8 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
+	DARTDaily                   DailyMarketEventConfig            `toml:"dart_daily"`
+	FinnhubEarnings             DailyMarketEventConfig            `toml:"finnhub_earnings"`
 	CryptoNotices               CryptoNoticesConfig               `toml:"crypto_notices"`
 	USMovers                    USMoversConfig                    `toml:"us_movers"`
 	KRNews                      EventSourceConfig                 `toml:"kr_news"`
@@ -38,6 +40,16 @@ type SourcesConfig struct {
 	UpbitUniverse               UniverseConfig                    `toml:"upbit_symbol_universe"`
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterConfig     `toml:"kr_trading_flags_kis_master"`
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayConfig `toml:"kr_trading_flags_naver_intraday"`
+}
+
+type DailyMarketEventConfig struct {
+	Enabled      bool   `toml:"enabled"`
+	Write        bool   `toml:"write"`
+	CalendarFile string `toml:"calendar_file"`
+	CalendarFrom string `toml:"calendar_from"`
+	CalendarTo   string `toml:"calendar_to"`
+	BudgetFile   string `toml:"budget_file"`
+	DailyCalls   int    `toml:"daily_calls"`
 }
 
 // KRTradingFlagsKISMasterConfig enables the daily KIS master baseline.
@@ -87,6 +99,8 @@ type UniverseConfig struct {
 
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
+	DARTDaily                   DailyMarketEventConfig
+	FinnhubEarnings             DailyMarketEventConfig
 	HealthListen                string
 	WriterDSNEnv                string
 	WriterRole                  string
@@ -198,6 +212,8 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
+		DARTDaily:        cfg.Sources.DARTDaily,
+		FinnhubEarnings:  cfg.Sources.FinnhubEarnings,
 		KRUniverse:       cfg.Sources.KRUniverse,
 		USUniverse:       cfg.Sources.USUniverse,
 		UpbitUniverse:    cfg.Sources.UpbitUniverse,
@@ -214,6 +230,31 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			PageSize: DefaultKRTradingFlagsNaverPageSize,
 		},
 	}
+	for _, source := range []struct {
+		name   string
+		config DailyMarketEventConfig
+	}{{"dart_daily", out.DARTDaily}, {"finnhub_earnings", out.FinnhubEarnings}} {
+		if source.config.Write && !source.config.Enabled {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.%s.write requires enabled = true", source.name)
+		}
+	}
+	if out.DARTDaily.Enabled {
+		dart := &out.DARTDaily
+		dart.BudgetFile = strings.TrimSpace(dart.BudgetFile)
+		dart.CalendarFile = strings.TrimSpace(dart.CalendarFile)
+		from, startErr := time.Parse(time.DateOnly, dart.CalendarFrom)
+		to, endErr := time.Parse(time.DateOnly, dart.CalendarTo)
+		if dart.BudgetFile == "" || dart.CalendarFile == "" || startErr != nil || endErr != nil || to.Before(from) {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.dart_daily requires budget_file, calendar_file and calendar coverage dates")
+		}
+		if dart.DailyCalls == 0 {
+			dart.DailyCalls = 3000
+		}
+		if dart.DailyCalls < 1 || dart.DailyCalls > 10000 {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.dart_daily.daily_calls must be between 1 and 10000")
+		}
+	}
+
 	if out.KRXOfficialDaily.Write && !out.KRXOfficialDaily.Enabled {
 		return RuntimeConfig{}, errors.New("event-scheduler: sources.krx_official_daily.write requires enabled = true")
 	}
