@@ -20,12 +20,16 @@ import (
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
+	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 	"github.com/mgh3326/fillwire/internal/usmovers"
 )
 
 const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
+       event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
 `
 
 const (
@@ -45,6 +49,9 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "compare" {
 		return runCompare(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "compare-news" {
+		return runCompareNews(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprint(stdout, usage)
@@ -84,6 +91,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
+	scheduler.SetDisabled("kr_news")
+	scheduler.SetDisabled("naver_disclosures")
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
@@ -95,6 +104,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.USMovers.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "us_movers", Interval: cfg.USMovers.Interval, Source: scheduler.USMovers})
+	}
+	if cfg.KRNews.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "kr_news", Interval: cfg.KRNews.Interval, Source: scheduler.KRNews})
+	}
+	if cfg.NaverDisclosures.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "naver_disclosures", Interval: cfg.NaverDisclosures.Interval, Source: scheduler.NaverDisclosures})
 	}
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
@@ -126,14 +141,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // wiredScheduler keeps the scheduler and the crypto source together.
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
-	CryptoNotices eventscheduler.Source
-	USMovers      eventscheduler.Source
+	CryptoNotices    eventscheduler.Source
+	USMovers         eventscheduler.Source
+	KRNews           eventscheduler.Source
+	NaverDisclosures eventscheduler.Source
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.NaverDisclosures.Enabled {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -148,7 +165,8 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, disclosureSource eventscheduler.Source
+	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
 		if strings.TrimSpace(writerDSN) == "" {
@@ -211,16 +229,132 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		usSource = &usmovers.Source{Calendar: calendar, DB: writer, Store: krmovers.NewStore(writer), RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
+	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled {
+		if cfg.KRTargetsURL == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: kr_targets_url is required for KR news sources")
+			return nil, nil, exitConfiguration
+		}
+		token := os.Getenv(cfg.KRTargetsTokenEnv)
+		if strings.TrimSpace(token) == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for KR news targets\n", cfg.KRTargetsTokenEnv)
+			return nil, nil, exitConfiguration
+		}
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		targets := krnews.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}
+		if cfg.KRNews.Enabled {
+			pool, openErr := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			if openErr != nil {
+				for _, fn := range cleanupFns {
+					fn()
+				}
+				fmt.Fprintln(stderr, openErr)
+				return nil, nil, writerOpenExit(openErr)
+			}
+			store := krnews.NewPGStore(pool)
+			cleanupFns = append(cleanupFns, pool.Close)
+			newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
+		}
+		if cfg.NaverDisclosures.Enabled {
+			pool, openErr := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			if openErr != nil {
+				for _, fn := range cleanupFns {
+					fn()
+				}
+				fmt.Fprintln(stderr, openErr)
+				return nil, nil, writerOpenExit(openErr)
+			}
+			store := naverdisclosures.NewPGStore(pool)
+			cleanupFns = append(cleanupFns, pool.Close)
+			disclosureSource = &naverdisclosures.Source{Client: &naverdisclosures.HTTPClient{Gate: naverGate}, Targets: naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}, Store: store}
+		}
+	}
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	cleanup = func() {
 		for _, fn := range cleanupFns {
 			fn()
 		}
 	}
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverDisclosures: disclosureSource}, cleanup, exitOK
+}
+
+func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("event-scheduler compare-news", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	fromRaw := flags.String("from", "", "window start (RFC3339, inclusive)")
+	toRaw := flags.String("to", "", "window end (RFC3339, exclusive)")
+	pythonEnv := flags.String("python-dsn-env", "", "Python reference PostgreSQL DSN variable")
+	goEnv := flags.String("go-dsn-env", "", "Go candidate PostgreSQL DSN variable")
+	role := flags.String("role", "", "read-only role granted the comparison columns")
+	timeout := flags.Duration("timeout", 2*time.Minute, "compare read timeout")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if flags.NArg() != 0 || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *role == "" || *timeout <= 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	from, err := time.Parse(time.RFC3339Nano, *fromRaw)
+	if err != nil {
+		return exitUsage
+	}
+	to, err := time.Parse(time.RFC3339Nano, *toRaw)
+	if err != nil || !to.After(from) {
+		return exitUsage
+	}
+	pythonDSN, goDSN := os.Getenv(*pythonEnv), os.Getenv(*goEnv)
+	if strings.TrimSpace(pythonDSN) == "" || strings.TrimSpace(goDSN) == "" {
+		fmt.Fprintln(stderr, "event-scheduler compare-news: database DSN variable is unset")
+		return exitConfiguration
+	}
+	readCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	reference, err := krmovers.OpenPG(readCtx, pythonDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare-news: reference database connection failed")
+		return writerOpenExit(err)
+	}
+	defer reference.Close()
+	candidate, err := krmovers.OpenPG(readCtx, goDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare-news: candidate database connection failed")
+		return writerOpenExit(err)
+	}
+	defer candidate.Close()
+	report, err := krnews.CompareDBs(readCtx, reference, candidate, krnews.CompareWindow{From: from.UTC(), To: to.UTC()})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		if errors.Is(err, krnews.ErrSameDatabase) {
+			return exitConfiguration
+		}
+		return exitFailed
+	}
+	encoded, err := krnews.EncodeCompareReport(report)
+	if err != nil {
+		return exitFailed
+	}
+	if _, err := stdout.Write(append(encoded, '\n')); err != nil {
+		return exitFailed
+	}
+	if report.Parity {
+		return exitOK
+	}
+	return exitDifference
 }
 
 func usMoversWriterExit(err error) int {
+	return writerOpenExit(err)
+}
+
+func writerOpenExit(err error) int {
 	if errors.Is(err, krmovers.ErrDSN) || errors.Is(err, krmovers.ErrWrongRole) {
 		return exitConfiguration
 	}
@@ -284,26 +418,24 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	readCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	pythonStore, err := cryptonotices.OpenPG(readCtx, pythonDSN, *role)
+	pythonStore, err := krmovers.OpenPG(readCtx, pythonDSN, *role)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database connection failed")
-		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
-			return exitConfiguration
-		}
-		return exitFailed
+		return writerOpenExit(err)
 	}
 	defer pythonStore.Close()
-	goStore, err := cryptonotices.OpenPG(readCtx, goDSN, *role)
+	goStore, err := krmovers.OpenPG(readCtx, goDSN, *role)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: go database connection failed")
-		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
-			return exitConfiguration
-		}
-		return exitFailed
+		return writerOpenExit(err)
 	}
 	defer goStore.Close()
+	if err := krnews.EnsureDistinctDatabases(readCtx, pythonStore, goStore); err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitConfiguration
+	}
 	window := cryptonotices.Window{From: from.UTC(), To: to.UTC()}
-	pythonConn, err := pythonStore.Pool().Acquire(readCtx)
+	pythonConn, err := pythonStore.Acquire(readCtx)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database connection failed")
 		return exitFailed
@@ -314,12 +446,18 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, "event-scheduler compare: python database snapshot failed")
 		return exitFailed
 	}
-	goConn, err := goStore.Pool().Acquire(readCtx)
+	goConn, err := goStore.Acquire(readCtx)
 	if err != nil {
 		pythonReader.Close(readCtx)
 		pythonConn.Release()
 		fmt.Fprintln(stderr, "event-scheduler compare: go database connection failed")
 		return exitFailed
+	}
+	if err := krnews.EnsureDistinctConnections(readCtx, pythonConn.Conn(), goConn.Conn()); err != nil {
+		goConn.Release()
+		pythonConn.Release()
+		fmt.Fprintln(stderr, err)
+		return exitConfiguration
 	}
 	goReader, err := cryptonotices.OpenWindowReader(readCtx, goConn.Conn())
 	if err != nil {

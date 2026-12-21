@@ -143,6 +143,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 			('005380', '현대차', 'KOSPI', true, true), ('005385', '현대차우', 'KOSPI', false, true),
 			('005387', '현대차2우B', 'KOSPI', false, true), ('005389', '현대차3우B', 'KOSPI', false, false)`,
 		"GRANT USAGE ON SCHEMA public TO at_marketdata_writer",
+		// Mirror the table-wide SELECT grant from AT's marketdata writer role.
 		"GRANT SELECT ON public.kr_symbol_universe TO at_marketdata_writer",
 	} {
 		if _, err := admin.Exec(ctx, stmt); err != nil {
