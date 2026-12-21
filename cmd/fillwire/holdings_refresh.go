@@ -29,7 +29,7 @@ func refreshTossOrder(ctx context.Context, h *holdingsrefresh.Sender, record tos
 }
 
 // Construct lazily so recorder-only serve configurations need no ingest token.
-// Both modules share the same rate gates across supervisor restarts.
+// All refresh producers share the rate gates across supervisor restarts.
 func serveHoldingsRefresh(contents []byte, logger *slog.Logger) func() (*holdingsrefresh.Sender, error) {
 	return sync.OnceValues(func() (*holdingsrefresh.Sender, error) {
 		var input struct {

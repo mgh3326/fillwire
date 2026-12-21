@@ -61,10 +61,13 @@ func (h *Sender) Send(ctx context.Context, signal sink.HoldingsRefresh) {
 		var status *sink.HTTPStatusError
 		if errors.As(err, &status) && status.StatusCode == http.StatusNotFound {
 			h.mu.Lock()
-			defer h.mu.Unlock()
 			now := time.Now()
-			if now.Sub(h.lastDisabled) >= time.Hour {
+			logDisabled := now.Sub(h.lastDisabled) >= time.Hour
+			if logDisabled {
 				h.lastDisabled = now
+			}
+			h.mu.Unlock()
+			if logDisabled {
 				h.logger.Warn("AT 보유 갱신 경로가 비활성화되었거나 아직 제공되지 않습니다", "status", status.StatusCode)
 			}
 			return
