@@ -145,6 +145,66 @@ func TestCompareReportsRevisionFieldMismatchAndPythonOnlyRevision(t *testing.T) 
 	}
 }
 
+func TestCompareUsesExactJSONBDecimalEquality(t *testing.T) {
+	cases := []struct {
+		name      string
+		reference string
+		candidate string
+		wantParse bool
+	}{
+		{"scale equality 1 vs 1.0", `{"n":1}`, `{"n":1.0}`, true},
+		{"exponent equality", `{"n":1e2}`, `{"n":100}`, true},
+		{"unordered keys", `{"a":1,"b":[1,2]}`, `{"b":[1,2],"a":1}`, true},
+		{"high precision distinct", `{"n":1.00000000000000001}`, `{"n":1.00000000000000002}`, false},
+		{"float64 collision distinct", `{"n":9007199254740993}`, `{"n":9007199254740992}`, false},
+		{"array order matters", `{"a":[1,2]}`, `{"a":[2,1]}`, false},
+	}
+	for _, tc := range cases {
+		reference := sampleRow("88001")
+		reference.RawPayload = tc.reference
+		reference.Revisions[0].RawPayload = tc.reference
+		candidate := sampleRow("88001")
+		candidate.RawPayload = tc.candidate
+		candidate.Revisions[0].RawPayload = tc.candidate
+		report := Compare([]Row{reference}, []Row{candidate})
+		if report.Parity != tc.wantParse {
+			t.Errorf("%s: parity %v, diffs %+v", tc.name, report.Parity, report.Differences)
+		}
+	}
+}
+
+func TestCoverageGateMakesEmptyOrPartialWindowInconclusive(t *testing.T) {
+	row := sampleRow("88001")
+	report := Compare([]Row{row}, []Row{row})
+	ApplyCoverage(&report, []string{UpbitSource}, map[string]WindowCounts{UpbitSource: {Events: 1}}, map[string]WindowCounts{UpbitSource: {Events: 1}})
+	if !report.Parity || !report.CoverageComplete || report.Inconclusive {
+		t.Fatalf("covered parity report %+v", report)
+	}
+
+	empty := Compare(nil, nil)
+	if !empty.Parity {
+		t.Fatalf("pure empty compare parity %v", empty.Parity)
+	}
+	ApplyCoverage(&empty, []string{UpbitSource, BithumbSource}, map[string]WindowCounts{}, map[string]WindowCounts{})
+	if empty.Parity || empty.CoverageComplete || !empty.Inconclusive {
+		t.Fatalf("empty window gate %+v", empty)
+	}
+
+	partial := Compare([]Row{row}, []Row{row})
+	ApplyCoverage(&partial, []string{UpbitSource, BithumbSource},
+		map[string]WindowCounts{UpbitSource: {Events: 1}, BithumbSource: {Revisions: 2}},
+		map[string]WindowCounts{UpbitSource: {Events: 1}})
+	if partial.Parity || partial.CoverageComplete || !partial.Inconclusive {
+		t.Fatalf("partial coverage gate %+v", partial)
+	}
+
+	diff := Compare([]Row{row}, nil)
+	ApplyCoverage(&diff, []string{UpbitSource, BithumbSource}, map[string]WindowCounts{}, map[string]WindowCounts{})
+	if diff.Parity || diff.Inconclusive {
+		t.Fatalf("differences must stay non-inconclusive: %+v", diff)
+	}
+}
+
 func TestCompareIgnoresExactReceiptClockAndSortsKeys(t *testing.T) {
 	a := sampleRow("88001")
 	b := sampleRow("88002")

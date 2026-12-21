@@ -3,8 +3,12 @@ package cryptonotices
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 func providerReports(t *testing.T, summary any) map[string]ProviderReport {
@@ -552,6 +556,99 @@ func TestCursorKeepsNewestIDsAndMarksProviderFailure(t *testing.T) {
 	}
 	if after[UpbitSource].NewestSourceEventID != "88001" || after[UpbitSource].LastError != KindTransport {
 		t.Fatalf("failed provider cursor %+v", after[UpbitSource])
+	}
+}
+
+func TestUpbitUniverseLookupFailureDoesNotPreventBithumbCollection(t *testing.T) {
+	state := newFakeState("STABLE")
+	store := &fakeStore{state: state, tickersErr: storeError("read Upbit universe failed")}
+	fetcher := &fakeFetcher{
+		upbitPages:  map[int]UpbitPage{1: {Notices: []map[string]any{upbitFixtureRow(t)}, TotalPages: 1}},
+		bithumbRows: []map[string]any{bithumbFixtureRow(t)}, bithumbTickers: map[string]bool{"STABLE": true},
+	}
+	src := testSource(store, fetcher, fixedClock(received), 4)
+	cursor, summary, err := src.Poll(context.Background(), nil)
+	if err == nil {
+		t.Fatal("expected Upbit setup error")
+	}
+	reports := providerReports(t, summary)
+	if reports[UpbitSource].Error == nil || *reports[UpbitSource].Error != KindStore || reports[UpbitSource].Inserted != 0 {
+		t.Fatalf("upbit report %+v", reports[UpbitSource])
+	}
+	if reports[BithumbSource].Inserted != 1 || reports[BithumbSource].Error != nil {
+		t.Fatalf("bithumb report %+v", reports[BithumbSource])
+	}
+	if store.commits != 1 || store.rollbacks != 1 {
+		t.Fatalf("commits %d rollbacks %d", store.commits, store.rollbacks)
+	}
+	var parsed map[string]CursorEntry
+	if err := json.Unmarshal(cursor, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed[UpbitSource].LastError != KindStore || parsed[BithumbSource].NewestSourceEventID != "23001" || parsed[BithumbSource].LastSuccessAt == "" {
+		t.Fatalf("cursor %+v", parsed)
+	}
+	if len(fetcher.pagesCalled) != 0 {
+		t.Fatalf("upbit fetched despite setup error: %v", fetcher.pagesCalled)
+	}
+}
+
+type testBudgetClock struct{ now time.Time }
+
+func (c *testBudgetClock) Now() time.Time { return c.now }
+
+func TestHourLongUpbitCooldownDoesNotStallBithumb(t *testing.T) {
+	clock := &testBudgetClock{now: received}
+	limiter, err := newLimiter(clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter.Observe(upbitKey, ratebudget.Outcome{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Hour})
+	var transportCalls []string
+	httpClient := testClient(func(req *http.Request) (*http.Response, error) {
+		transportCalls = append(transportCalls, req.URL.Host+req.URL.Path)
+		switch req.URL.Host + req.URL.Path {
+		case "api.bithumb.com/v1/market/all":
+			return response(200, "application/json", `[{"market":"KRW-STABLE"}]`), nil
+		case "feed-api.bithumb.com/v1/notices":
+			return response(200, "application/json", string(readFixture(t, "bithumb_notices.json"))), nil
+		default:
+			t.Errorf("unexpected request during cooldown: %s", req.URL.String())
+			return response(500, "application/json", "{}"), nil
+		}
+	}, &BudgetPacer{Limiter: limiter, Sleep: func(context.Context, time.Duration) error {
+		t.Fatal("bounded pacing must not sleep through a long cooldown")
+		return nil
+	}})
+	state := newFakeState("STABLE")
+	store := &fakeStore{state: state}
+	src := NewSource(httpClient, store, 4, fixedClock(received), nil)
+	cursor, summary, err := src.Poll(context.Background(), nil)
+	if err == nil {
+		t.Fatal("expected Upbit rate limit error")
+	}
+	reports := providerReports(t, summary)
+	if reports[UpbitSource].Error == nil || *reports[UpbitSource].Error != KindTransport || reports[UpbitSource].Fetched != 0 {
+		t.Fatalf("upbit report %+v", reports[UpbitSource])
+	}
+	if reports[BithumbSource].Inserted != 1 || reports[BithumbSource].Error != nil {
+		t.Fatalf("bithumb report %+v", reports[BithumbSource])
+	}
+	for _, called := range transportCalls {
+		if called == "api-manager.upbit.com/api/v1/announcements" {
+			t.Fatalf("upbit HTTP request escaped the limiter: %v", transportCalls)
+		}
+	}
+	var parsed map[string]CursorEntry
+	if err := json.Unmarshal(cursor, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed[UpbitSource].LastError != KindTransport || parsed[BithumbSource].NewestSourceEventID != "23001" || parsed[BithumbSource].LastSuccessAt == "" {
+		t.Fatalf("cursor %+v", parsed)
+	}
+	var refusal *ratebudget.Refusal
+	if err := limiter.Acquire(upbitKey); !errors.As(err, &refusal) || refusal.RetryAfter < 50*time.Minute {
+		t.Fatalf("cooldown was not retained: %v", err)
 	}
 }
 

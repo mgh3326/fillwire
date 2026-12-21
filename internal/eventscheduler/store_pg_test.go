@@ -6,19 +6,20 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
-func sameJSON(a, b []byte) bool {
-	var av, bv any
-	if json.Unmarshal(a, &av) != nil || json.Unmarshal(b, &bv) != nil {
-		return false
+func jsonbEqual(t *testing.T, ctx context.Context, conn *pgx.Conn, a, b []byte) bool {
+	t.Helper()
+	var equal bool
+	if err := conn.QueryRow(ctx, `SELECT $1::jsonb = $2::jsonb`, string(a), string(b)).Scan(&equal); err != nil {
+		t.Fatal(err)
 	}
-	return reflect.DeepEqual(av, bv)
+	return equal
 }
 
 func checkpointMigration(t *testing.T) (up, down string) {
@@ -118,7 +119,7 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameJSON(cp.Cursor, []byte(`{}`)) || cp.ConsecutiveFailures != 0 || cp.LastError != "" || cp.LastAttemptAt != nil || cp.LastSuccessAt != nil {
+	if !jsonbEqual(t, ctx, scratch, cp.Cursor, []byte(`{}`)) || cp.ConsecutiveFailures != 0 || cp.LastError != "" || cp.LastAttemptAt != nil || cp.LastSuccessAt != nil {
 		t.Fatalf("empty checkpoint %+v", cp)
 	}
 	first := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
@@ -130,19 +131,19 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameJSON(cp.Cursor, cursor) || cp.ConsecutiveFailures != 0 || cp.LastError != "" ||
+	if !jsonbEqual(t, ctx, scratch, cp.Cursor, cursor) || cp.ConsecutiveFailures != 0 || cp.LastError != "" ||
 		cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(first) || cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(first) {
 		t.Fatalf("saved success %+v", cp)
 	}
 	second := first.Add(time.Minute)
-	if err := store.SaveFailure(ctx, "crypto_notices", nil, second, "http_5xx"); err != nil {
+	if err := store.SaveFailure(ctx, "crypto_notices", cp.Cursor, second, "http_5xx"); err != nil {
 		t.Fatal(err)
 	}
 	cp, err = store.Load(ctx, "crypto_notices")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameJSON(cp.Cursor, cursor) || cp.ConsecutiveFailures != 1 || cp.LastError != "http_5xx" ||
+	if !jsonbEqual(t, ctx, scratch, cp.Cursor, cursor) || cp.ConsecutiveFailures != 1 || cp.LastError != "http_5xx" ||
 		!cp.LastAttemptAt.Equal(second) || !cp.LastSuccessAt.Equal(first) {
 		t.Fatalf("saved failure %+v", cp)
 	}
@@ -153,8 +154,8 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameJSON(cp.Cursor, []byte(`{"x":1}`)) {
-		t.Fatalf("failure cursor %s", cp.Cursor)
+	if !jsonbEqual(t, ctx, scratch, cp.Cursor, []byte(`{"x":1}`)) {
+		t.Fatalf("replacement failure cursor %s", cp.Cursor)
 	}
 	if cp.ConsecutiveFailures != 2 {
 		t.Fatalf("failure count %d", cp.ConsecutiveFailures)
@@ -162,12 +163,16 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err := store.SaveFailure(ctx, "crypto_notices", json.RawMessage(`not-json`), second, "bad"); err == nil {
 		t.Fatal("invalid cursor accepted")
 	}
-	if err := store.SaveSuccess(ctx, "crypto_notices", cursor, second.Add(2*time.Minute)); err != nil {
+	numericCursor := json.RawMessage(`{"n":9007199254740993}`)
+	if err := store.SaveSuccess(ctx, "crypto_notices", numericCursor, second.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	cp, err = store.Load(ctx, "crypto_notices")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !jsonbEqual(t, ctx, scratch, cp.Cursor, numericCursor) || !strings.Contains(string(cp.Cursor), "9007199254740993") {
+		t.Fatalf("numeric cursor lost precision: %s", cp.Cursor)
 	}
 	if cp.ConsecutiveFailures != 0 || cp.LastError != "" {
 		t.Fatalf("success did not clear failure %+v", cp)

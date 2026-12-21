@@ -2,9 +2,11 @@ package cryptonotices
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +27,13 @@ func pgScratchDSN(t *testing.T, dsn, database string) string {
 	return u.String()
 }
 
-func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn, grantsOnlyInsert bool) (string, string, func()) {
+const (
+	grantFull          = "full"
+	grantLegacy        = "legacy"
+	grantNoEventUpdate = "no_event_update"
+)
+
+func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn, grantMode string) (string, string, func()) {
 	t.Helper()
 	database := fmt.Sprintf("crypto_notices_ci_%d", time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+database); err != nil {
@@ -55,12 +63,23 @@ func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn,
 		`GRANT USAGE ON SEQUENCE public.market_events_id_seq TO at_marketdata_writer`,
 		`GRANT SELECT ON public.upbit_symbol_universe TO at_marketdata_writer`,
 	}
-	if !grantsOnlyInsert {
+	switch grantMode {
+	case grantLegacy:
+		// hk 7715 grants only.
+	case grantNoEventUpdate:
+		statements = append(statements,
+			`GRANT SELECT, INSERT ON public.market_event_revisions TO at_marketdata_writer`,
+			`GRANT USAGE ON SEQUENCE public.market_event_revisions_id_seq TO at_marketdata_writer`,
+		)
+	case grantFull:
 		statements = append(statements,
 			`GRANT UPDATE (title, event_date, symbol, release_time_utc, release_time_local, source_timezone, time_hint, status, source_url, raw_payload_json, fetched_at, provider_created_at, provider_created_raw, provider_updated_at, provider_updated_raw, updated_at) ON public.market_events TO at_marketdata_writer`,
 			`GRANT SELECT, INSERT ON public.market_event_revisions TO at_marketdata_writer`,
 			`GRANT USAGE ON SEQUENCE public.market_event_revisions_id_seq TO at_marketdata_writer`,
 		)
+	default:
+		cleanup()
+		t.Fatalf("unknown grant mode %q", grantMode)
 	}
 	for _, statement := range statements {
 		if _, err := conn.Exec(ctx, statement); err != nil {
@@ -83,7 +102,7 @@ func TestPostgresCryptoNoticesAgainstAutoTraderTables(t *testing.T) {
 		t.Fatal("could not connect to CI Postgres")
 	}
 	defer admin.Close(ctx)
-	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, false)
+	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, grantFull)
 	defer cleanup()
 	adminScratch, err := pgx.Connect(ctx, scratchDSN)
 	if err != nil {
@@ -223,25 +242,188 @@ WHERE source = 'upbit_notice' AND source_event_id = '88001' ORDER BY revision_se
 		t.Fatalf("symbol not cleared: %q %v", symbol, err)
 	}
 
-	// The compare loader reads both rows and their revisions and reports parity.
+	// The compare loader reads both rows and their full revision histories under
+	// one REPEATABLE READ snapshot and reports coverage-gated parity.
 	acquired, err := store.Pool().Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer acquired.Release()
-	rows, err := LoadWindow(ctx, acquired.Conn(), []string{UpbitSource, BithumbSource}, Category, Market,
-		Window{From: received.Add(-time.Hour), To: received.Add(24 * time.Hour)})
+	sources := []string{UpbitSource, BithumbSource}
+	window := Window{From: received.Add(-time.Hour), To: received.Add(24 * time.Hour)}
+	reader, err := OpenWindowReader(ctx, acquired.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, counts, err := reader.EligibleKeys(ctx, sources, Category, Market, window)
+	if err != nil {
+		reader.Close(ctx)
+		t.Fatal(err)
+	}
+	rows, err := reader.LoadKeys(ctx, keys)
+	reader.Close(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 2 {
 		t.Fatalf("loaded rows %d", len(rows))
 	}
-	if report := Compare(rows, rows); !report.Parity {
-		t.Fatalf("self compare not parity: %+v", report)
+	byKey := map[string]Row{}
+	for _, row := range rows {
+		byKey[row.Key.Source] = row
+	}
+	upRevs := byKey[UpbitSource].Revisions
+	biRevs := byKey[BithumbSource].Revisions
+	if len(upRevs) != 1 || upRevs[0].RevisionSeq != 1 {
+		t.Fatalf("upbit revision sequences %+v", upRevs)
+	}
+	if len(biRevs) != 4 {
+		t.Fatalf("bithumb revision count %d", len(biRevs))
+	}
+	for i, rev := range biRevs {
+		if rev.RevisionSeq != i+1 {
+			t.Fatalf("bithumb revision sequences %+v", biRevs)
+		}
+	}
+	report := Compare(rows, rows)
+	ApplyCoverage(&report, sources, counts, counts)
+	if !report.Parity || !report.CoverageComplete || report.Inconclusive {
+		t.Fatalf("self compare not covered parity: %+v", report)
+	}
+	candidate := append([]Row(nil), rows...)
+	for i := range candidate {
+		if candidate[i].Key.Source == BithumbSource {
+			candidate[i].Revisions = append([]CompareRevision(nil), candidate[i].Revisions[:len(candidate[i].Revisions)-1]...)
+		}
+	}
+	revisionDiff := Compare(rows, candidate)
+	if revisionDiff.Parity {
+		t.Fatal("missing candidate revision reported parity")
+	}
+	foundMissing := false
+	for _, diff := range revisionDiff.PythonOnly {
+		if diff.Source == BithumbSource && diff.RevisionSeq != nil && *diff.RevisionSeq == 4 {
+			foundMissing = true
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("missing candidate revision 4 not reported: %+v", revisionDiff.PythonOnly)
 	}
 	if report := Compare(rows, nil); report.Parity || len(report.PythonOnly) != 2 {
 		t.Fatalf("empty candidate compare: %+v", report)
+	}
+
+	// Revision-only window: only Bithumb's seq 2 was observed in [later, later+1m);
+	// Upbit has no in-window observation, so coverage is incomplete/inconclusive.
+	revisionOnly := Window{From: later, To: later.Add(time.Minute)}
+	revReader, err := OpenWindowReader(ctx, acquired.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	revKeys, revCounts, err := revReader.EligibleKeys(ctx, sources, Category, Market, revisionOnly)
+	if err != nil {
+		revReader.Close(ctx)
+		t.Fatal(err)
+	}
+	revRows, err := revReader.LoadKeys(ctx, revKeys)
+	revReader.Close(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revKeys) != 1 || revKeys[0].Source != BithumbSource {
+		t.Fatalf("revision-only keys %+v", revKeys)
+	}
+	if revCounts[BithumbSource].Events != 0 || revCounts[BithumbSource].Revisions < 1 {
+		t.Fatalf("revision-only bithumb counts %+v", revCounts[BithumbSource])
+	}
+	if revCounts[UpbitSource].Events != 0 || revCounts[UpbitSource].Revisions != 0 {
+		t.Fatalf("revision-only upbit counts %+v", revCounts[UpbitSource])
+	}
+	if len(revRows) != 1 || len(revRows[0].Revisions) != 4 {
+		t.Fatalf("revision-only row/history %+v", revRows)
+	}
+	revisionOnlyReport := Compare(revRows, revRows)
+	ApplyCoverage(&revisionOnlyReport, sources, revCounts, revCounts)
+	if revisionOnlyReport.Parity || revisionOnlyReport.CoverageComplete || !revisionOnlyReport.Inconclusive {
+		t.Fatalf("revision-only gate %+v", revisionOnlyReport)
+	}
+
+	// Fully empty window is inconclusive, not parity.
+	emptyWindow := Window{From: received.Add(100 * time.Hour), To: received.Add(101 * time.Hour)}
+	emptyReader, err := OpenWindowReader(ctx, acquired.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyKeys, emptyCounts, err := emptyReader.EligibleKeys(ctx, sources, Category, Market, emptyWindow)
+	if err != nil {
+		emptyReader.Close(ctx)
+		t.Fatal(err)
+	}
+	emptyRows, err := emptyReader.LoadKeys(ctx, emptyKeys)
+	emptyReader.Close(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyKeys) != 0 || len(emptyRows) != 0 {
+		t.Fatalf("empty window returned keys %+v rows %d", emptyKeys, len(emptyRows))
+	}
+	emptyReport := Compare(emptyRows, emptyRows)
+	ApplyCoverage(&emptyReport, sources, emptyCounts, emptyCounts)
+	if emptyReport.Parity || emptyReport.CoverageComplete || !emptyReport.Inconclusive {
+		t.Fatalf("empty window gate %+v", emptyReport)
+	}
+}
+
+func TestPostgresCryptoNoticesUpsertFailureRollsBackAppendedRevision(t *testing.T) {
+	adminDSN, writerDSN := os.Getenv("CRYPTO_NOTICES_CI_ADMIN_DSN"), os.Getenv("CRYPTO_NOTICES_CI_WRITER_DSN")
+	if adminDSN == "" || writerDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal("could not connect to CI Postgres")
+	}
+	defer admin.Close(ctx)
+	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, grantNoEventUpdate)
+	defer cleanup()
+	adminScratch, err := pgx.Connect(ctx, scratchDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adminScratch.Close(ctx)
+	writerScratchDSN := pgScratchDSN(t, writerDSN, database)
+	store, err := OpenPG(ctx, writerScratchDSN, DefaultRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	fetcher := &fakeFetcher{
+		upbitPages:  map[int]UpbitPage{1: {Notices: []map[string]any{upbitFixtureRow(t)}, TotalPages: 1}},
+		bithumbRows: []map[string]any{bithumbFixtureRow(t)}, bithumbTickers: map[string]bool{"STABLE": true},
+	}
+	src := NewSource(fetcher, store, 1, fixedClock(received), nil)
+	_, summary, err := src.Poll(context.Background(), nil)
+	var noticeErr *Error
+	if !errors.As(err, &noticeErr) || noticeErr.Kind != KindStore ||
+		noticeErr.Message != "upsert market event failed" ||
+		strings.Contains(noticeErr.Message, "permission") || strings.Contains(noticeErr.Message, "market_events") {
+		t.Fatalf("expected sanitized upsert failure, got %v", err)
+	}
+	reports := providerReports(t, summary)
+	if reports[UpbitSource].Error == nil || *reports[UpbitSource].Error != KindStore || reports[UpbitSource].Inserted != 0 || reports[UpbitSource].Fetched != 1 {
+		t.Fatalf("upbit report %+v", reports[UpbitSource])
+	}
+	var events, revisions int
+	if err := adminScratch.QueryRow(ctx, `SELECT count(*) FROM public.market_events`).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if err := adminScratch.QueryRow(ctx, `SELECT count(*) FROM public.market_event_revisions`).Scan(&revisions); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 || revisions != 0 {
+		t.Fatalf("upsert failure left partial rows: events=%d revisions=%d", events, revisions)
 	}
 }
 
@@ -257,7 +439,7 @@ func TestPostgresCryptoNoticesMissingWriterGrantsFailClosed(t *testing.T) {
 		t.Fatal("could not connect to CI Postgres")
 	}
 	defer admin.Close(ctx)
-	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, true)
+	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, grantLegacy)
 	defer cleanup()
 	adminScratch, err := pgx.Connect(ctx, scratchDSN)
 	if err != nil {

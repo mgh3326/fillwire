@@ -104,7 +104,9 @@ func decodeCursor(previous json.RawMessage) (map[string]CursorEntry, error) {
 }
 
 // Poll runs one Upbit and one Bithumb collection, each in its own provider
-// transaction, then returns the merged cursor and per-provider report.
+// attempt (begin, provider setup, collect, commit/rollback), then returns the
+// merged cursor and per-provider report. A failing provider attempt records its
+// error and still lets the next provider run while the cycle context is live.
 func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMessage, any, error) {
 	reports := newReports()
 	cursor, err := decodeCursor(previous)
@@ -116,102 +118,33 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 		pages = 5
 	}
 
-	upTx, err := s.Store.Begin(ctx)
-	if err != nil {
-		return nil, summaryOf(reports), err
-	}
-	tickers, err := upTx.UpbitTickers(ctx)
-	if err != nil {
-		rollbackTx(upTx)
-		return nil, summaryOf(reports), err
-	}
-
 	var firstErr error
-	upEntry, upErr := s.collectUpbit(ctx, upTx, tickers, pages, reports[UpbitSource])
-	if upErr != nil && ctx.Err() != nil {
-		rollbackTx(upTx)
+	upEntry, upErr := s.pollUpbit(ctx, pages, reports[UpbitSource])
+	if ctx.Err() != nil {
 		return nil, summaryOf(reports), ctx.Err()
 	}
 	if upErr != nil {
-		rollbackTx(upTx)
 		markProviderFailure(reports[UpbitSource], upErr)
+		recordProviderError(cursor, UpbitSource, upErr)
 		if firstErr == nil {
 			firstErr = upErr
 		}
-		entry := cursor[UpbitSource]
-		entry.LastError = errorKind(upErr)
-		cursor[UpbitSource] = entry
 	} else {
-		if err := upTx.Commit(ctx); err != nil {
-			markProviderFailure(reports[UpbitSource], err)
-			if firstErr == nil {
-				firstErr = err
-			}
-			if ctx.Err() != nil {
-				return nil, summaryOf(reports), ctx.Err()
-			}
-			entry := cursor[UpbitSource]
-			entry.LastError = errorKind(err)
-			cursor[UpbitSource] = entry
-		} else {
-			entry := cursor[UpbitSource]
-			entry.LastSuccessAt = upEntry.LastSuccessAt
-			entry.LastError = ""
-			if upEntry.NewestSourceEventID != "" {
-				entry.NewestSourceEventID = upEntry.NewestSourceEventID
-				entry.NewestEventAt = upEntry.NewestEventAt
-			}
-			cursor[UpbitSource] = entry
-		}
+		recordProviderSuccess(cursor, UpbitSource, upEntry)
 	}
 
-	biTx, err := s.Store.Begin(ctx)
-	if err != nil {
-		markProviderFailure(reports[BithumbSource], err)
-		entry := cursor[BithumbSource]
-		entry.LastError = errorKind(err)
-		cursor[BithumbSource] = entry
+	biEntry, biErr := s.pollBithumb(ctx, reports[BithumbSource])
+	if ctx.Err() != nil {
+		return nil, summaryOf(reports), ctx.Err()
+	}
+	if biErr != nil {
+		markProviderFailure(reports[BithumbSource], biErr)
+		recordProviderError(cursor, BithumbSource, biErr)
 		if firstErr == nil {
-			firstErr = err
+			firstErr = biErr
 		}
 	} else {
-		biEntry, biErr := s.collectBithumb(ctx, biTx, reports[BithumbSource])
-		if biErr != nil && ctx.Err() != nil {
-			rollbackTx(biTx)
-			return nil, summaryOf(reports), ctx.Err()
-		}
-		if biErr != nil {
-			rollbackTx(biTx)
-			markProviderFailure(reports[BithumbSource], biErr)
-			if firstErr == nil {
-				firstErr = biErr
-			}
-			entry := cursor[BithumbSource]
-			entry.LastError = errorKind(biErr)
-			cursor[BithumbSource] = entry
-		} else {
-			if err := biTx.Commit(ctx); err != nil {
-				markProviderFailure(reports[BithumbSource], err)
-				if firstErr == nil {
-					firstErr = err
-				}
-				if ctx.Err() != nil {
-					return nil, summaryOf(reports), ctx.Err()
-				}
-				entry := cursor[BithumbSource]
-				entry.LastError = errorKind(err)
-				cursor[BithumbSource] = entry
-			} else {
-				entry := cursor[BithumbSource]
-				entry.LastSuccessAt = biEntry.LastSuccessAt
-				entry.LastError = ""
-				if biEntry.NewestSourceEventID != "" {
-					entry.NewestSourceEventID = biEntry.NewestSourceEventID
-					entry.NewestEventAt = biEntry.NewestEventAt
-				}
-				cursor[BithumbSource] = entry
-			}
-		}
+		recordProviderSuccess(cursor, BithumbSource, biEntry)
 	}
 
 	encoded, err := json.Marshal(cursor)
@@ -219,6 +152,62 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 		return nil, summaryOf(reports), storeError("encode cursor failed")
 	}
 	return encoded, summaryOf(reports), firstErr
+}
+
+func recordProviderSuccess(cursor map[string]CursorEntry, source string, entry cursorEntry) {
+	current := cursor[source]
+	current.LastSuccessAt = entry.LastSuccessAt
+	current.LastError = ""
+	if entry.NewestSourceEventID != "" {
+		current.NewestSourceEventID = entry.NewestSourceEventID
+		current.NewestEventAt = entry.NewestEventAt
+	}
+	cursor[source] = current
+}
+
+func recordProviderError(cursor map[string]CursorEntry, source string, err error) {
+	current := cursor[source]
+	current.LastError = errorKind(err)
+	cursor[source] = current
+}
+
+func (s *Source) pollUpbit(ctx context.Context, pages int, report *ProviderReport) (cursorEntry, error) {
+	tx, err := s.Store.Begin(ctx)
+	if err != nil {
+		return cursorEntry{}, err
+	}
+	tickers, err := tx.UpbitTickers(ctx)
+	if err != nil {
+		rollbackTx(tx)
+		return cursorEntry{}, err
+	}
+	entry, err := s.collectUpbit(ctx, tx, tickers, pages, report)
+	if err != nil {
+		rollbackTx(tx)
+		return cursorEntry{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		rollbackTx(tx)
+		return cursorEntry{}, err
+	}
+	return entry, nil
+}
+
+func (s *Source) pollBithumb(ctx context.Context, report *ProviderReport) (cursorEntry, error) {
+	tx, err := s.Store.Begin(ctx)
+	if err != nil {
+		return cursorEntry{}, err
+	}
+	entry, err := s.collectBithumb(ctx, tx, report)
+	if err != nil {
+		rollbackTx(tx)
+		return cursorEntry{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		rollbackTx(tx)
+		return cursorEntry{}, err
+	}
+	return entry, nil
 }
 
 type cursorEntry struct {

@@ -125,9 +125,16 @@ auto_trader `scripts/collect_crypto_notices.py`와
   저장 ID를 만나면 `stopped_at_known_id=1`이지만 순회는 계속합니다. 저장 ID 없이
   20행을 모두 받으면 가능한 누락 범위로 `truncated`, `page_cap=20`,
   `older_history_uncollected`를 보고합니다.
-* 업체별로 트랜잭션 하나를 열고 성공 시 커밋, 어느 오류든 롤백합니다. 한 업체
-  실패가 다른 업체 수집을 막지 않으며, 실패한 업체의 `inserted`/`revised`/
-  `stale_observations`는 0으로 보고합니다. `fetched` 등은 진행분을 남깁니다.
+* 업체별로 begin·업체별 설정(Upbit universe 조회 포함)·수집·commit·실패 처리를 하나의
+  provider 시도로 묶고, 성공 시 커밋, 어느 오류든 롤백합니다. 한 업체 실패(Upbit universe
+  조회 실패 포함)가 다른 업체 수집을 막지 않으며, 실패한 업체의 `inserted`/`revised`/
+  `stale_observations`는 0으로 보고하고 커서의 그 업체 `last_error`를 남깁니다.
+  `fetched` 등은 진행분을 남기고, 주기 context가 살아 있으면 다음 업체를 항상 시도합니다.
+* 호스트 대기(`ratebudget` refusal)는 한 요청당 최대 `MaxPacingWait`(10초)까지만
+  기다립니다. 정상 2초 페이싱은 통과하고, 429 `Retry-After` 같은 더 긴 cooldown은
+  기다리지 않고 그 provider에 `rate_limited` 실패로 보고한 뒤 다음 주기에 재개하며,
+  limiter의 원래 cooldown은 그대로 유지됩니다. 그래서 Upbit cooldown이 Bithumb 수집을
+  멈추지 않습니다.
 * 쓰기는 `pg_advisory_xact_lock`(auto_trader `lock_revision_identity`:
   `blake2b-8("source\0category\0market\0source_event_id")`, 부호 있는 big-endian) 아래에서
   합니다.
@@ -184,36 +191,66 @@ event-scheduler compare \
   -python-dsn-env AT_READ_DSN -go-dsn-env FILLWIRE_SHADOW_DSN
 ```
 
-* 두 DB에서 같은 수신 시각 창 `[from, to)`의 `market_events` 행(
-  `first_received_at` 기준)과 그 행들의 모든 `market_event_revisions`를 READ ONLY로 읽습니다.
-  기본 소스는 `upbit_notice,bithumb_notice`, 카테고리 `crypto_exchange_notice`, 시장 `crypto`이며
+* 각 DB는 **READ ONLY `REPEATABLE READ` 트랜잭션 하나**에서 읽어 `market_events`와
+  `market_event_revisions`가 같은 스냅샷을 봅니다.
+* 창 `[from, to)`은 **키 선택**입니다. 각 DB에서 `first_received_at`이 창 안인 이벤트 키와
+  `observed_at`이 창 안인 리비전 키를 모으고, 두 DB의 키 합집합에 대해 현재 이벤트 행과
+  **전체 리비전 이력**을 각 스냅샷에서 읽습니다. 그래서 창 전에 처음 본 공지에 창 중
+  추가된 리비전을 Go가 놓친 경우도 합집합 키로 비교에 잡힙니다.
+* 기본 소스는 `upbit_notice,bithumb_notice`, 카테고리 `crypto_exchange_notice`, 시장 `crypto`이며
   `-sources`, `-category`, `-market`, `-role`(기본 `at_marketdata_writer`), `-timeout`으로 바꿀 수 있습니다.
 * `market_events`에는 writer를 구분하는 열이 없고 두 writer가 같은 키·같은 행을
-  쓰므로, **한 DB만으로는 어느 쪽이 쓴 행인지 구분할 수 없습니다.** 그래서 비교는
-  Python 기준 DB/스냅샷(예: AT 읽기 전용 로컬 복제본)과 Go 후보 DB/스냅샷(예: Go가
-  별도 스키마·DB에 쓴 결과)을 각각 DSN으로 받습니다. 같은 DB를 양쪽에 주면 자동으로 parity가 됩니다.
-* 보고 JSON: `window`, `sources`, `reference_rows`, `candidate_rows`,
+  쓰므로, **한 DB만으로는 어느 쪽이 쓴 행인지 구분할 수 없습니다.** 비교는 서로 다른 두
+  PostgreSQL DB를 받습니다: Python 기준 DB/스냅샷(예: AT 읽기 전용 복제본)과 **별도 후보
+  DB**(또는 스냅샷을 복원한 DB)로, 후자는 자체 `public.market_events`·
+  `public.market_event_revisions` 테이블과 writer 권한을 가져야 합니다. 쿼리가
+  `public.*`로 스키마를 명시하므로 같은 DB의 `search_path`를 shadow schema로 바꾸는 방식은
+  기준 DB의 `public`을 다시 읽어 가짜 parity가 됩니다. 같은 DB를 양쪽에 주면 같은 행을
+  비교한 자동 parity가 되므로 cutover 근거로 쓰지 않습니다.
+* **coverage gate.** 보고 JSON의 `coverage`는 요청한 거래소별로 기준/후보 각각의
+  창 안 실제 관측 수(`reference_events`, `reference_revisions`, `candidate_events`,
+  `candidate_revisions`, `complete`)를 적고, `coverage_complete`는 모든 요청 거래소가
+  양쪽에서 창 안 이벤트 또는 리비전을 최소 하나 관측했을 때만 true입니다.
+  `parity`는 차이가 없고 `coverage_complete`일 때만 true이며, 차이는 없는데 coverage가
+  비면 `inconclusive: true`, `parity: false`입니다. 빈 창의 `Compare(nil, nil)`은
+  cutover 근거가 아닙니다.
+* 그 밖의 보고 JSON: `window`, `sources`, `reference_rows`, `candidate_rows`,
   `python_only`(Python에만 있는 이벤트·리비전 행), `go_only`(Go에만 있는 행),
-  `differences`(공통 키 행의 열·리비전 열 차이), `parity`.
+  `differences`(공통 키 행의 열·리비전 열 차이), `parity`, `coverage_complete`, `inconclusive`.
   비교 열은 제목·심볼·날짜·시각(UTC/KST)·timezone·hint·status·URL·provider 시각/원문·
-  `raw_payload_json`(JSON 의미 비교)·리비전 `revision_seq`/`content_hash`/provider 시각/
-  `raw_payload_json`입니다. 실제 수신 시계(`first_received_at`, `fetched_at`, `observed_at`)는
+  `raw_payload_json`·리비전 `revision_seq`/`content_hash`/provider 시각/
+  `raw_payload_json`입니다. `raw_payload_json`은 PostgreSQL JSONB 동등성으로 비교합니다:
+  객체 키 순서 무관, 배열 순서 유지, 숫자는 `UseNumber` + 정확한 10진 유리수 비교
+  (`1`=`1.0`, `1e2`=`100`, `1.00000000000000001`≠`1.00000000000000002`,
+  `9007199254740993`≠`9007199254740992`). 이 비교는 Python 호환 `content_hash` serializer와
+  별개입니다. 실제 수신 시계(`first_received_at`, `fetched_at`, `observed_at`)는
   실행마다 다르므로 값 차이로 세지 않고 존재 여부(NULL 여부)만 봅니다.
-* 종료 코드: 0 parity, 3 차이 보고, 1 DB 읽기 실패, 2 사용법, 78 설정/DSN/역할 거부.
+* 종료 코드: 0 parity(coverage 포함), 3 차이 또는 `inconclusive` 보고, 1 DB 읽기 실패,
+  2 사용법, 78 설정/DSN/역할 거부.
 
 ## 실행·전환 런북
 
 1. **마이그레이션.** `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을
    fillwire 소유 스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
-2. **권한.** AT hk 9607이 적용된 환경에서 `AT_MARKETDATA_WRITER_DSN`으로 writer를 켭니다.
-   기본값은 꺼짐이며 권한이 없으면 `store` 오류로 멈춥니다.
-3. **첫 실행은 끈 채.** 기본 설정(`enabled = false`)으로 기동해 `/healthz`가 200이고
-   `crypto_notices`가 `disabled`인지 확인합니다.
-4. **켜기.** `[sources.crypto_notices] enabled = true`, `interval`(기본 `5m`, 목표 `2m`는 부하 확인 뒤),
-   `pages`(기본 5)를 정합니다. Upbit·Bithumb DSN은 환경변수 이름으로만 받습니다.
-5. **비교.** Python DAG는 그대로 둔 채 Go를 별도 DB/스냅샷에 돌려 `compare`로
-   한 세션 창 이상 parity를 확인한 뒤 설계 세션이 Python DAG 중지를 결정합니다(이 PR은 Dagu를 건드리지 않음).
-6. **되돌리기.** `enabled = false`로 끄면 요청·쓰기가 멈춥니다. 이미 쓴 행은 지우지 않습니다.
+   shadow 실행은 격리된 체크포인트 store/schema를 씁니다.
+2. **권한.** AT hk 9607이 적용된 환경이며, 쓰기 모드 기본값은 계속 꺼짐(`enabled = false`)입니다.
+   권한이 없으면 `store` 오류로 fail-closed됩니다.
+3. **후보 DB와 shadow DSN 검증(켜기 전).** 별도 후보 PostgreSQL DB 또는 스냅샷 복원 DB를
+   만들고 자체 `public.market_events`·`public.market_event_revisions` 테이블과 writer 권한을
+   부여합니다. Go의 `writer_dsn_env`(`AT_MARKETDATA_WRITER_DSN` 등)와 격리된 체크포인트 DSN이
+   그 후보 DB를 가리키는지 확인합니다. 아직 `enabled = false`인 채 기동해 `/healthz`가 200이고
+   `crypto_notices`가 `disabled`인지 확인합니다. **writer DSN을 검증하기 전에는 폴링을 켜지 않습니다.**
+4. **shadow 켜기.** Python DAG는 계속 돌린 채 `[sources.crypto_notices] enabled = true`,
+   `interval`(기본 `5m`, 목표 `2m`는 부하 확인 뒤), `pages`(기본 5)로 후보 DB에만 수집합니다.
+   Upbit·Bithumb DSN은 환경변수 이름으로만 받습니다.
+5. **비교.** Python 기준 DB/스냅샷과 Go 후보 DB에 `compare`를 돌려, 모든 요청 거래소가
+   양쪽에서 창 안 관측을 가진 (`coverage_complete`) 한 세션 창 이상에서 `parity: true`를
+   확인합니다. coverage가 비면 `inconclusive`로 cutover 근거가 아닙니다. parity와 소유자
+   cutover 결정 뒤 shadow 인스턴스를 멈추고, 프로덕션 writer DSN 전환은 별도의 통제된
+   단계로 수행한 뒤 Python DAG 중지를 결정합니다(이 PR은 Dagu를 건드리지 않음).
+6. **되돌리기.** 설정 파일만 바꾸면 실행 중 프로세스는 다시 읽지 않으므로, 활성 Go
+   프로세스를 멈추고 `enabled = false` 설정으로 재시작한 뒤 `/healthz`에서 `crypto_notices`가
+   `disabled`인지 확인합니다. 이미 쓴 행은 지우지 않습니다.
 
 종료 코드: 0 정상 종료, 1 실행 중 리스너/연결 오류, 2 사용법, 78 설정·DSN·역할 거부.
 기본값에서 모든 소스가 꺼져 있으면 상태 포트만 열고 대기합니다(요청·DB 쓰기 없음).
@@ -227,13 +264,16 @@ GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptono
 * 기록한 픽스처 `internal/cryptonotices/testdata/{upbit_page,upbit_category_all_page,bithumb_notices}.json`은
   auto_trader `tests/fixtures/crypto_notices`에서 옮겼습니다. 정규화·ticker·kind·Python 호환
   canonical JSON 해시·리비전/오래된 관측/stale·심볼 지우기·clock 샘플링·페이지 상한/절단·
-  업체 독립 커밋·소스 오류·커서·compare·설정·health·체크포인트 가짜 스토어 시험이 있습니다.
+  provider 격리(Upbit universe 실패·긴 cooldown 뒤 Bithumb 커밋/커서)·소스 오류·커서·
+  JSONB 정확 10진 비교·coverage/inconclusive gate·compare·설정·health·체크포인트 가짜 스토어 시험이 있습니다.
 * PostgreSQL 시험은 CI의 일회용 서비스에서만 돕니다(로컬 DB 서버 금지):
   * `internal/cryptonotices`: `CRYPTO_NOTICES_CI_ADMIN_DSN`, `CRYPTO_NOTICES_CI_WRITER_DSN`.
     스키마 사본은 auto_trader 모델에서 옮긴 `testdata/{market_events,market_event_revisions}.sql`입니다.
-    부여된 권한으로 INSERT/리비전/stale/심볼/compare 로더를 증명하고, hk 7715 권한만 있을 때 fail-closed를 증명합니다.
+    부여된 권한으로 INSERT/리비전/stale/심볼/compare 로더(리비전 순서·리비전-only 창·빈 창·거래소별 coverage 누락 포함)를
+    증명하고, hk 7715 권한만 있을 때와 revision append 뒤 market_events UPDATE 권한만 없을 때의
+    fail-closed/롤백(두 테이블 0행)을 증명합니다.
   * `internal/eventscheduler`: `FILLWIRE_EVENT_SCHEDULER_CI_DSN`. `fillwire_scheduler` 마이그레이션 up/down과
-    체크포인트 Load/SaveSuccess/SaveFailure를 증명합니다.
+    체크포인트 Load/SaveSuccess/SaveFailure, PostgreSQL `jsonb` 동등성·`9007199254740993` 숫자 왕복을 증명합니다.
 * CI `upbit-minute-schema` job에 두 시험을 추가했습니다.
 
 ## 범위 밖

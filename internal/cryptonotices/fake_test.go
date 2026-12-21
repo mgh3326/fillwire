@@ -89,15 +89,16 @@ func newFakeState(tickers ...string) *fakeState {
 }
 
 type fakeStore struct {
-	state     *fakeState
-	begins    int
-	beginErr  error
-	commits   int
-	rollbacks int
-	locked    []int64
-	conflict  bool
-	appendErr error
-	upsertErr error
+	state      *fakeState
+	begins     int
+	beginErr   error
+	tickersErr error
+	commits    int
+	rollbacks  int
+	locked     []int64
+	conflict   bool
+	appendErr  error
+	upsertErr  error
 }
 
 func (s *fakeStore) Begin(context.Context) (Tx, error) {
@@ -142,6 +143,9 @@ type fakeTx struct {
 }
 
 func (t *fakeTx) UpbitTickers(context.Context) (map[string]bool, error) {
+	if t.store.tickersErr != nil {
+		return nil, t.store.tickersErr
+	}
 	return cloneBoolMap(t.tickers), nil
 }
 

@@ -36,13 +36,17 @@ var (
 	}
 )
 
-// NewLimiter configures the provider P budgets from
-// docs/collector-consolidation.md: one request per host every two seconds,
-// concurrency one. ResearchShare is 1 because the host budget is entirely this
-// process's; the ratebudget buckets pace every page and retry.
-func NewLimiter() (*ratebudget.Limiter, error) {
+// MaxPacingWait bounds how long one HTTP request may wait for its provider's
+// ratebudget token. Normal provider P pacing is two seconds; a longer cooldown
+// (for example a 429 with a long Retry-After) defers that provider with
+// rate_limited so the other exchange still gets its cycle while the limiter
+// keeps the cooldown.
+const MaxPacingWait = 10 * time.Second
+
+func newLimiter(clock ratebudget.Clock) (*ratebudget.Limiter, error) {
 	limit := ratebudget.Limit{Rate: 0.5, Burst: 1}
 	return ratebudget.New(ratebudget.Config{
+		Clock:         clock,
 		ResearchShare: 1,
 		Providers: []ratebudget.Provider{
 			{Name: "upbit_notice", AccountRef: "public", Limit: limit,
@@ -53,6 +57,14 @@ func NewLimiter() (*ratebudget.Limiter, error) {
 				Endpoints: []ratebudget.Endpoint{{Name: "NOTICE|/v1/notices", Limit: limit}}},
 		},
 	})
+}
+
+// NewLimiter configures the provider P budgets from
+// docs/collector-consolidation.md: one request per host every two seconds,
+// concurrency one. ResearchShare is 1 because the host budget is entirely this
+// process's; the ratebudget buckets pace every page and retry.
+func NewLimiter() (*ratebudget.Limiter, error) {
+	return newLimiter(nil)
 }
 
 // Pacer is the ratebudget surface the HTTP client uses.
@@ -84,6 +96,9 @@ func (b *BudgetPacer) Wait(ctx context.Context, key ratebudget.Key) error {
 		wait := refusal.RetryAfter
 		if wait <= 0 {
 			wait = 10 * time.Millisecond
+		}
+		if wait > MaxPacingWait {
+			return err
 		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait {
 			return err

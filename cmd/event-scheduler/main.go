@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -244,20 +245,75 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	defer goStore.Close()
 	window := cryptonotices.Window{From: from.UTC(), To: to.UTC()}
-	load := func(store *cryptonotices.PGStore) ([]cryptonotices.Row, error) {
-		acquired, err := store.Pool().Acquire(readCtx)
-		if err != nil {
-			return nil, errors.New("connection failed")
-		}
-		defer acquired.Release()
-		return cryptonotices.LoadWindow(readCtx, acquired.Conn(), sources, *category, *market, window)
+	pythonConn, err := pythonStore.Pool().Acquire(readCtx)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: python database connection failed")
+		return exitFailed
 	}
-	pythonRows, err := load(pythonStore)
+	pythonReader, err := cryptonotices.OpenWindowReader(readCtx, pythonConn.Conn())
+	if err != nil {
+		pythonConn.Release()
+		fmt.Fprintln(stderr, "event-scheduler compare: python database snapshot failed")
+		return exitFailed
+	}
+	goConn, err := goStore.Pool().Acquire(readCtx)
+	if err != nil {
+		pythonReader.Close(readCtx)
+		pythonConn.Release()
+		fmt.Fprintln(stderr, "event-scheduler compare: go database connection failed")
+		return exitFailed
+	}
+	goReader, err := cryptonotices.OpenWindowReader(readCtx, goConn.Conn())
+	if err != nil {
+		goConn.Release()
+		pythonReader.Close(readCtx)
+		pythonConn.Release()
+		fmt.Fprintln(stderr, "event-scheduler compare: go database snapshot failed")
+		return exitFailed
+	}
+	defer func() {
+		pythonReader.Close(readCtx)
+		goReader.Close(readCtx)
+		goConn.Release()
+		pythonConn.Release()
+	}()
+	pythonKeys, pythonCounts, err := pythonReader.EligibleKeys(readCtx, sources, *category, *market, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database read failed")
 		return exitFailed
 	}
-	goRows, err := load(goStore)
+	goKeys, goCounts, err := goReader.EligibleKeys(readCtx, sources, *category, *market, window)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: go database read failed")
+		return exitFailed
+	}
+	seen := map[cryptonotices.RowKey]bool{}
+	union := make([]cryptonotices.RowKey, 0, len(pythonKeys)+len(goKeys))
+	for _, key := range append(pythonKeys, goKeys...) {
+		if !seen[key] {
+			seen[key] = true
+			union = append(union, key)
+		}
+	}
+	sort.Slice(union, func(i, j int) bool {
+		a, b := union[i], union[j]
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		if a.Category != b.Category {
+			return a.Category < b.Category
+		}
+		if a.Market != b.Market {
+			return a.Market < b.Market
+		}
+		return a.SourceEventID < b.SourceEventID
+	})
+	pythonRows, err := pythonReader.LoadKeys(readCtx, union)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: python database read failed")
+		return exitFailed
+	}
+	goRows, err := goReader.LoadKeys(readCtx, union)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: go database read failed")
 		return exitFailed
@@ -265,6 +321,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	report := cryptonotices.Compare(pythonRows, goRows)
 	report.Window = window
 	report.Sources = sources
+	cryptonotices.ApplyCoverage(&report, sources, pythonCounts, goCounts)
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
