@@ -35,6 +35,10 @@ type Record struct {
 // decodeFrame consumes the documented DEFAULT format. A nil record with no
 // error is a known status frame or order update without an individual trade.
 func decodeFrame(raw []byte, receivedAt time.Time) (*Record, error) {
+	return decodeOrderFrame(raw, receivedAt, nil)
+}
+
+func decodeOrderFrame(raw []byte, receivedAt time.Time, onOrder func(id, state string)) (*Record, error) {
 	var frame struct {
 		Type    string          `json:"type"`
 		Status  string          `json:"status"`
@@ -71,7 +75,12 @@ func decodeFrame(raw []byte, receivedAt time.Time) (*Record, error) {
 		return nil, errMalformed
 	}
 	switch frame.State {
-	case "wait", "watch", "done", "cancel", "prevented":
+	case "done", "cancel":
+		if onOrder != nil {
+			onOrder(frame.OrderID, frame.State)
+		}
+		return nil, nil
+	case "wait", "watch", "prevented":
 		return nil, nil
 	case "trade":
 	default:
@@ -80,6 +89,9 @@ func decodeFrame(raw []byte, receivedAt time.Time) (*Record, error) {
 	// Keep the trade time within the range supported by RFC 3339 JSON.
 	if strings.TrimSpace(frame.TradeID) == "" || frame.Price <= 0 || frame.Volume <= 0 || frame.TradeMS <= 0 || frame.TradeMS >= 253402300800000 {
 		return nil, errMalformed
+	}
+	if onOrder != nil {
+		onOrder(frame.OrderID, frame.State)
 	}
 	currency, asset, _ := strings.Cut(frame.Market, "-")
 	symbol := frame.Market

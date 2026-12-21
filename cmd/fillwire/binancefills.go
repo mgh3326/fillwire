@@ -7,17 +7,26 @@ import (
 	"os"
 
 	"github.com/mgh3326/fillwire/internal/binancefills"
+	"github.com/mgh3326/fillwire/internal/holdingsrefresh"
 )
 
-func runBinanceFills(ctx context.Context, contents []byte, log *slog.Logger, observe func(func() bool)) error {
+func runBinanceFills(ctx context.Context, contents []byte, log *slog.Logger, observe func(func() bool), refresh func() (*holdingsrefresh.Sender, error)) error {
 	var cfg struct {
-		Enabled   bool   `toml:"enabled"`
-		Directory string `toml:"directory"`
+		Enabled         bool   `toml:"enabled"`
+		RefreshHoldings bool   `toml:"refresh_holdings"`
+		Directory       string `toml:"directory"`
 	}
 	if _, err := strictTable(contents, "binance_fills", &cfg); err != nil {
 		return err
 	}
+	var onOrder func(accountMode, market, orderID, event string)
+	if sender := orderRefreshIfEnabled(cfg.RefreshHoldings, refresh, log); sender != nil {
+		onOrder = func(accountMode, market, orderID, event string) {
+			sender.Order(ctx, accountMode, market, orderID, event)
+		}
+	}
 	recorder, err := binancefills.New(binancefills.Config{
+		OnOrder:      onOrder,
 		APIKey:       os.Getenv("BINANCE_FILLS_API_KEY"),
 		SecretKey:    os.Getenv("BINANCE_FILLS_API_SECRET"),
 		AccountAlias: os.Getenv("BINANCE_FILLS_ACCOUNT_ALIAS"),

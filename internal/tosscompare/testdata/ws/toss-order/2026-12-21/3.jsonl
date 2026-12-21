@@ -1,0 +1,7 @@
+{"kind":"resync_needed","received_at":"2026-12-21T00:00:00Z","session_id":"fixture-session","topic":"personal:order:3"}
+{"kind":"order","received_at":"2026-12-21T00:00:10Z","session_id":"fixture-session","topic":"personal:order:3","data":{"accountSeq":"3","event":"FILL","order":{"orderId":"same","symbol":"005930","execution":{"filledQuantity":"2.00"}}}}
+{"kind":"order","received_at":"2026-12-21T00:00:00Z","session_id":"fixture-session","topic":"personal:order:3","data":{"accountSeq":"3","event":"PARTIAL_FILL","order":{"orderId":"same","symbol":"005930","execution":{"filledQuantity":"1"}}}}
+{"kind":"order","received_at":"2026-12-21T00:00:20Z","session_id":"fixture-session","topic":"personal:order:3","data":{"accountSeq":"3","event":"PARTIAL_FILL","order":{"orderId":"mismatch","symbol":"005930","execution":{"filledQuantity":"1.001"}}}}
+{"kind":"order","received_at":"2026-12-21T00:00:30Z","session_id":"fixture-session","topic":"personal:order:3","data":{"accountSeq":"3","event":"FILL","order":{"orderId":"ws-only","symbol":"005930","execution":{"filledQuantity":"4"}}}}
+{"kind":"order","received_at":"2026-12-21T00:00:32Z","session_id":"fixture-session","topic":"personal:order:3","data":{"accountSeq":"3","event":"CANCELED","order":{"orderId":"ignored-cancel","symbol":"005930","execution":{"filledQuantity":"4"}}}}
+{"kind":"order","received_at":"2026-12-21T00:01:00Z","session_id":"fixture-session","topic":"personal:order:3","data":{"accountSeq":"3","event":"FILL","order":{"orderId":"out-of-window","symbol":"005930","execution":{"filledQuantity":"3"}}}}

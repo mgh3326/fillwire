@@ -143,7 +143,21 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 	budget := sharedSessionBudget(contents, tape, books, futures, kisDoc.Endpoint)
 	// One quote health outlives every toss_ws attempt the supervisor starts.
 	tossQuote := tossws.NewQuoteHealth()
+	refresh := serveHoldingsRefresh(contents, logger)
 	registry := map[string]func(context.Context, func()) error{
+		"holdings_refresh": func(ctx context.Context, ready func()) error {
+			periodic, err := resolveHoldingsPeriodic(contents)
+			if err != nil {
+				return err
+			}
+			sender, err := refresh()
+			if err != nil {
+				return err
+			}
+			ready()
+			periodic.run(ctx, sender)
+			return nil
+		},
 		"gatewayd": func(ctx context.Context, ready func()) error {
 			return runGatewaydModule(ctx, contents, ready)
 		},
@@ -193,7 +207,7 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 	}
 	modules := map[string]Module{
 		"binance_fills": &streamModule{name: "binance-fills", start: func(ctx context.Context, observe func(func() bool)) error {
-			return runBinanceFills(ctx, contents, logger, observe)
+			return runBinanceFills(ctx, contents, logger, observe, refresh)
 		}},
 		"binance_demo": &streamModule{name: "binance_demo", start: func(ctx context.Context, observe func(func() bool)) error {
 			settings, err := resolveBinanceDemoSettings(contents)
@@ -224,7 +238,8 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			if err != nil {
 				return err
 			}
-			return runUpbitFills(ctx, settings.Directory, observe)
+			return runUpbitFills(ctx, settings.Directory, observe,
+				orderRefreshIfEnabled(settings.RefreshHoldings, refresh, logger.With("lane", "upbit_fills")))
 		}},
 		"toss_ws": &streamModule{name: "toss_ws", start: func(ctx context.Context, observe func(func() bool)) error {
 			var input struct {
@@ -242,7 +257,9 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			if err != nil {
 				return err
 			}
-			return runTossWS(ctx, settings, logger, observe, tossWSDeps{quote: tossQuote})
+			deps := tossWSDeps{quote: tossQuote,
+				refresh: orderRefreshIfEnabled(settings.RefreshHoldings, refresh, logger.With("lane", "toss_ws"))}
+			return runTossWS(ctx, settings, logger, observe, deps)
 		}},
 	}
 	for name, start := range registry {
@@ -273,6 +290,27 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 		}
 		slots = append(slots, slot)
 		hasKISAuxiliary = hasKISAuxiliary || (slot.Module != nil && (name == "kis_quotes" || name == "kis_futures" || name == "kis_book_tape"))
+	}
+	// Validate opt-in signal configuration separately from the recorders so
+	// a connected stream cannot hide a failed refresh setup.
+	for _, section := range []string{"toss_ws", "upbit_fills", "binance_fills"} {
+		table, _ := doc[section].(map[string]any)
+		on, _ := table["enabled"].(bool)
+		signals, _ := table["refresh_holdings"].(bool)
+		if on && signals {
+			slots = append(slots, &moduleSlot{name: "order_refresh", Module: &serviceModule{
+				name: "order_refresh",
+				start: func(ctx context.Context, ready func()) error {
+					if _, err := refresh(); err != nil {
+						return errors.Join(errModuleStopped, err)
+					}
+					ready()
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}})
+			break
+		}
 	}
 	if needsKIS || hasKISAuxiliary {
 		interval, configErr := serveAlertInterval(contents)

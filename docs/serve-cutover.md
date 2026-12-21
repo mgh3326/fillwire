@@ -345,6 +345,8 @@ directory = "/data/binance-fills"
 | `BINANCE_FILLS_AT_ORIGIN` | AT ingest의 HTTPS origin. 루프백에서만 HTTP를 허용합니다. |
 | `BINANCE_FILLS_INGEST_TOKEN` | `X-Binance-Fills-Ingest-Token` 헤더에 쓰는 토큰 |
 
+주문 이벤트에서 AT 보유 갱신을 활성화하려면 공용 `[ingest]`에 execution-ledger ingest 설정을 추가합니다. [보유 갱신 설정](toss-ws-shadow.md#주문-이벤트로-보유-갱신)을 참고하세요.
+
 pi에서는 환경과 볼륨을 제공하는 기존 serve 실행 구성에서
 `fillwire serve -config /etc/fillwire/serve.toml`을 실행합니다.
 

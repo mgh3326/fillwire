@@ -21,6 +21,7 @@ type Config struct {
 	APIKey, SecretKey, AccountAlias string
 	ATOrigin, IngestToken           string
 	Directory                       string
+	OnOrder                         func(accountMode, market, orderID, event string)
 }
 
 type Recorder struct {
@@ -29,6 +30,7 @@ type Recorder struct {
 	dir         string
 	fingerprint string
 	logger      *slog.Logger
+	onOrder     func(accountMode, market, orderID, event string)
 	connected   [2]atomic.Bool
 }
 
@@ -49,7 +51,7 @@ func New(cfg Config, logger *slog.Logger) (*Recorder, error) {
 	return &Recorder{
 		exchange: exchange{client: directClient(10 * time.Second), key: cfg.APIKey, secret: cfg.SecretKey, now: time.Now},
 		delivery: delivery{client: directClient(10 * time.Second), endpoint: origin.String(), token: cfg.IngestToken},
-		dir:      cfg.Directory, fingerprint: sha([]byte(cfg.AccountAlias)), logger: logger,
+		dir:      cfg.Directory, fingerprint: sha([]byte(cfg.AccountAlias)), logger: logger, onOrder: cfg.OnOrder,
 	}, nil
 }
 
@@ -108,7 +110,7 @@ func (r *Recorder) capture(ctx context.Context, s *spool, runID string, p produc
 	for ctx.Err() == nil {
 		started := r.exchange.now()
 		err := r.session(ctx, p, func(raw []byte) error {
-			f, err := parseFrame(p, raw, s.fingerprint, r.exchange.now())
+			f, err := parseOrderFrame(p, raw, s.fingerprint, r.exchange.now(), r.onOrder)
 			if err != nil || f == nil {
 				return err
 			}

@@ -1,0 +1,6 @@
+{"order_id":"same","observed_at":"2026-12-21T00:00:02Z","filled_quantity":"2"}
+{"order_id":"same","observed_at":"2026-12-21T00:00:12Z","filled_quantity":"2.0"}
+{"order_id":"mismatch","observed_at":"2026-12-21T00:00:19Z","filled_quantity":"1.002"}
+{"order_id":"rest-only","observed_at":"2026-12-21T00:00:45Z","filled_quantity":"3"}
+{"order_id":"no-fill","observed_at":"2026-12-21T00:00:32Z","filled_quantity":"0"}
+{"order_id":"out-of-window","observed_at":"2026-12-21T00:01:00Z","filled_quantity":"3"}

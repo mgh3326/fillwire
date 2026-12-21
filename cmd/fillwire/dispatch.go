@@ -25,6 +25,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krdisclosure"
 	"github.com/mgh3326/fillwire/internal/krmoverscmd"
 	"github.com/mgh3326/fillwire/internal/markettapcmd"
+	"github.com/mgh3326/fillwire/internal/tosscompare"
 	"github.com/mgh3326/fillwire/internal/tossflows"
 	"github.com/mgh3326/fillwire/internal/upbitminute"
 )
@@ -32,7 +33,7 @@ import (
 const usage = `사용법: fillwire <명령> [옵션]
 명령: run (별칭 fillwire), serve, binance-demo, upbit, upbit-fills, alpaca, nhplug-ws, kis-mock-ws, coverage, bookrec, edge-canary,
       execmock, execsim, execupbit, gatewayd, kis-mock-edge, kis-mock-read, market-tap, chart-api, daily-candles,
-      binance-bars, kr-auction-compare, kr-disclosures, kr-movers, toss-flows,
+      binance-bars, kr-auction-compare, kr-disclosures, kr-movers, toss-flows, toss-ws-compare,
       kiwoom-kr, kiwoom-us, upbit-minute
 `
 
@@ -139,6 +140,8 @@ func dispatch(args []string) int {
 		return binancebarscmd.Run(options, os.Stdout, os.Stderr)
 	case "chart-api":
 		return chartapicmd.Run(options, os.Stdout, os.Stderr)
+	case "toss-ws-compare":
+		return tosscompare.Run(options, os.Stdout, os.Stderr)
 	case "toss-flows":
 		return tossflows.Run(options, os.Stdout, os.Stderr)
 	case "daily-candles":

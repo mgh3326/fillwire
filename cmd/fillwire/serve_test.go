@@ -25,7 +25,7 @@ func TestCommandHelp(t *testing.T) {
 	for _, command := range []string{
 		"fillwire", "run", "serve", "binance-demo", "upbit", "upbit-fills", "alpaca", "nhplug-ws", "coverage", "bookrec", "edge-canary",
 		"execmock", "execsim", "execupbit", "gatewayd", "kis-mock-edge", "kis-mock-read", "market-tap", "chart-api", "daily-candles",
-		"binance-bars", "kr-auction-compare", "kr-disclosures", "toss-flows",
+		"binance-bars", "kr-auction-compare", "kr-disclosures", "toss-flows", "toss-ws-compare",
 	} {
 		t.Run(command, func(t *testing.T) {
 			child := exec.Command(os.Args[0], "-test.run=^TestDispatchProcess$", "--", command, "--help")
@@ -73,11 +73,11 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 			t.Errorf("%s enabled by default", slot.name)
 		}
 	}
-	want := []string{"alpaca", "binance_demo", "binance_fills", "gatewayd", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "quotes", "toss_ws", "upbit", "upbit_fills"}
+	want := []string{"alpaca", "binance_demo", "binance_fills", "gatewayd", "holdings_refresh", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "quotes", "toss_ws", "upbit", "upbit_fills"}
 	if !reflect.DeepEqual(sections, want) {
 		t.Fatalf("serve registered %v, want %v", sections, want)
 	}
-	for _, section := range []string{"alpaca", "binance_demo", "binance_fills", "upbit_fills", "gatewayd", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
+	for _, section := range []string{"alpaca", "binance_demo", "binance_fills", "upbit_fills", "gatewayd", "holdings_refresh", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
 		t.Run(section, func(t *testing.T) {
 			slots, _, err := serveModules([]byte("["+section+"]\nenabled = true"), logger)
 			if err != nil {
@@ -97,7 +97,7 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 				expected = []string{"kis_quotes", "kis_session"}
 			case "binance_fills":
 				expected = []string{"binance-fills"}
-			case "alpaca", "binance_demo", "upbit_fills", "gatewayd", "quotes", "toss_ws", "upbit":
+			case "alpaca", "binance_demo", "upbit_fills", "gatewayd", "holdings_refresh", "quotes", "toss_ws", "upbit":
 				expected = []string{section}
 			}
 			if !reflect.DeepEqual(active, expected) {
@@ -568,5 +568,44 @@ func TestKISAuxiliarySharedGenerationExitRetriesWithoutAlert(t *testing.T) {
 		if len(fake.classes) != 0 {
 			t.Errorf("%s emitted alerts for a shared-generation exit: %v", name, fake.classes)
 		}
+	}
+}
+
+func TestServeReportsInvalidOrderRefreshSeparately(t *testing.T) {
+	cfg := []byte("[binance_fills]\nenabled = true\nrefresh_holdings = true\ndirectory = 'fixture'\n")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	slots, _, err := serveModules(cfg, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := newSupervisor(slots, logger)
+	var refreshSlot *moduleSlot
+	for _, slot := range slots {
+		switch slot.name {
+		case "binance_fills":
+			// Model an already connected recorder without opening a broker socket.
+			connected := func() bool { return true }
+			slot.Module.(*streamModule).health.Store(&connected)
+		case "order_refresh":
+			refreshSlot = slot
+		}
+	}
+	if refreshSlot == nil {
+		t.Fatal("explicit order refresh has no independent health status")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	sup.watch(ctx, refreshSlot)
+	w := httptest.NewRecorder()
+	sup.health(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var result struct {
+		Modules map[string]moduleStatus `json:"modules"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusServiceUnavailable || result.Modules["order_refresh"].State != "failed" ||
+		result.Modules["binance_fills"].State != "running" {
+		t.Fatalf("refresh configuration failure was hidden or stopped recorder health: HTTP %d %s", w.Code, w.Body)
 	}
 }
