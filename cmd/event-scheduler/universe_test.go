@@ -6,8 +6,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/symboluniverse"
@@ -98,6 +101,44 @@ func TestUniverseReplayCommand(t *testing.T) {
 				if result.Comparison == nil || len(result.Comparison.Mismatches) != 9 {
 					t.Fatalf("comparison %+v", result.Comparison)
 				}
+			}
+		})
+	}
+}
+
+func TestReplayQuarantinesShortAndStaleSnapshots(t *testing.T) {
+	captures := filepath.Join("..", "..", "internal", "symboluniverse", "testdata")
+	observed, err := time.Parse(time.RFC3339, "2026-12-21T06:15:01+09:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, code string
+		before     []symboluniverse.Row
+	}{
+		{"short valid Upbit response", "universe_coverage_drop", []symboluniverse.Row{
+			{Market: "BTC-OLD", QuoteCurrency: "BTC", Active: true, ObservedAt: &observed},
+		}},
+		{"stale Upbit response after prior deactivation", "universe_stale_observation", []symboluniverse.Row{
+			{Market: "KRW-OLD", QuoteCurrency: "KRW", Active: false, ObservedAt: new(observed.Add(time.Second))},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			before := filepath.Join(t.TempDir(), "before.json")
+			data, err := json.Marshal(test.before)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(before, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			got := run(t.Context(), []string{
+				"universe-replay", "-market", "upbit", "-captures", captures,
+				"-before", before, "-observed-at", observed.Format(time.RFC3339),
+			}, &stdout, &stderr)
+			if got != exitFailed || stdout.Len() != 0 || !strings.Contains(stderr.String(), test.code) {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", got, stdout.String(), stderr.String())
 			}
 		})
 	}

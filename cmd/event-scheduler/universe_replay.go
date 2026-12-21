@@ -89,6 +89,10 @@ func runUniverseReplay(ctx context.Context, args []string, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, err)
 		return exitFailed
 	}
+	if err := symboluniverse.ValidateSnapshot(market, snapshot, before); err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitFailed
+	}
 	result := symboluniverse.Replay(market, snapshot, before, after, from, to)
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")

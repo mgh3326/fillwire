@@ -48,6 +48,10 @@ func (s Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, a
 	}
 	counts, err := s.Store.Apply(ctx, s.Market, rows)
 	if err != nil {
+		var code failure
+		if errors.As(err, &code) {
+			return nil, nil, err
+		}
 		return nil, nil, errors.Join(failure("universe_store"), err)
 	}
 	return nil, counts, nil

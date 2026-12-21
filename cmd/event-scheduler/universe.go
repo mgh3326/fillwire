@@ -58,6 +58,11 @@ func buildUniverseSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig, m
 	store := symboluniverse.PGStore{Pool: pool}
 	specs := make([]eventscheduler.Spec, 0, len(markets))
 	for _, market := range markets {
+		if err := store.CheckPrivileges(ctx, market); err != nil {
+			pool.Close()
+			fmt.Fprintln(stderr, err)
+			return nil, nil, exitConfiguration
+		}
 		specs = append(specs, eventscheduler.Spec{
 			Name:   string(market) + "_symbol_universe",
 			Source: symboluniverse.Source{Market: market, Fetch: fetch, Store: store},

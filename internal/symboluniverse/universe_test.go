@@ -55,7 +55,9 @@ func masterFetcher(t *testing.T, files map[string]string) Fetch {
 }
 
 func krLine(symbol, name string, suffix int) string {
-	return fmt.Sprintf("%-9s%-12s%s%s\r\n", symbol, "STD000000000", name, strings.Repeat("0", suffix))
+	encoded, _ := korean.EUCKR.NewEncoder().Bytes([]byte(name))
+	return fmt.Sprintf("%-9s%-12s%s%s%s\r\n", symbol, "STD000000000", name,
+		strings.Repeat(" ", 39-len(encoded)), strings.Repeat("0", suffix))
 }
 
 func krFiles() map[string]string {
@@ -63,15 +65,20 @@ func krFiles() map[string]string {
 		"kospi_code.mst.zip":      krLine("005930", "삼성전자", 228) + krLine("F70100022", "특수코드", 228),
 		"kosdaq_code.mst.zip":     krLine("1234", "테스트", 222),
 		"nxt_kospi_code.mst.zip":  krLine("005930", "삼성전자", 228),
-		"nxt_kosdaq_code.mst.zip": "",
+		"nxt_kosdaq_code.mst.zip": krLine("1234", "테스트", 222),
 	}
+}
+
+func usLine(symbol, nameKR, nameEN string) string {
+	return strings.Join([]string{"0", "1", "2", "3", symbol, "5", nameKR, nameEN}, "\t") +
+		strings.Repeat("\t0", 16) + "\r\n"
 }
 
 func usFiles() map[string]string {
 	return map[string]string{
-		"nasmst.cod.zip": "0\t1\t2\t3\taapl\t5\t애플\tApple\r\n",
-		"nysmst.cod.zip": "0\t1\t2\t3\tbrk-b\t5\t버크셔\tBerkshire\r\n",
-		"amsmst.cod.zip": "0\t1\t2\t3\tbrk/b\t5\t버크셔 B\tBerkshire B\r\n0\t1\t2\t3\tSPY\t5\t\tSPDR\r\n",
+		"nasmst.cod.zip": usLine("aapl", "애플", "Apple"),
+		"nysmst.cod.zip": usLine("brk-b", "버크셔", "Berkshire"),
+		"amsmst.cod.zip": usLine("brk/b", "버크셔 B", "Berkshire B") + usLine("SPY", "", "SPDR"),
 	}
 }
 
@@ -92,7 +99,7 @@ func TestATFixtureParity(t *testing.T) {
 		}
 		after := map[string]Row{
 			"005930": {Symbol: "005930", Exchange: "KOSPI", Name: "삼성전자", Active: true, NXTEligible: true},
-			"001234": {Symbol: "001234", Exchange: "KOSDAQ", Name: "테스트", Active: true},
+			"001234": {Symbol: "001234", Exchange: "KOSDAQ", Name: "테스트", Active: true, NXTEligible: true},
 			"999999": {Symbol: "999999", Exchange: "KOSDAQ", Name: "이전종목", NXTEligible: true},
 			"888888": before["888888"],
 		}
@@ -217,5 +224,31 @@ func TestDailySlots(t *testing.T) {
 		if got := source.NextPoll(slot); !got.Equal(slot.Add(24 * time.Hour)) {
 			t.Fatalf("%s at slot: got %s want tomorrow", test.market, got)
 		}
+	}
+}
+
+func TestTruncatedMasterCannotReachStore(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		market  Market
+		file    string
+		content string
+	}{
+		{"empty NXT archive", KR, "nxt_kosdaq_code.mst.zip", " \r\n"},
+		{"one-byte-short KR record", KR, "kosdaq_code.mst.zip", strings.TrimSuffix(krLine("1234", "테스트", 222), "0\r\n") + "\r\n"},
+		{"US row truncated during English name", US, "amsmst.cod.zip", "0\t1\t2\t3\tSPY\t5\t\tSPD"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			files := krFiles()
+			if test.market == US {
+				files = usFiles()
+			}
+			files[test.file] = test.content
+			store := &recordingStore{}
+			source := Source{Market: test.market, Fetch: masterFetcher(t, files), Store: store}
+			if _, _, err := source.Poll(t.Context(), nil); err == nil || store.calls != 0 {
+				t.Fatalf("truncated master error %v, store calls %d", err, store.calls)
+			}
+		})
 	}
 }

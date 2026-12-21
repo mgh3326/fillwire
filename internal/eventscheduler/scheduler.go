@@ -33,16 +33,6 @@ type Spec struct {
 // market cadences while keeping one checkpoint loop.
 type adaptiveIntervalSource interface{ IntervalAfterPoll() time.Duration }
 
-// scheduledSource supplies absolute slots instead of polling on startup.
-type scheduledSource interface {
-	NextPoll(after time.Time) time.Time
-}
-
-func (s *Scheduler) scheduledDelay(source scheduledSource) time.Duration {
-	now := s.clock()
-	return source.NextPoll(now).Sub(now)
-}
-
 // Checkpoint is the fillwire_scheduler.checkpoints row for one source.
 type Checkpoint struct {
 	Source              string
@@ -165,12 +155,11 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 	}
 	s.mu.Unlock()
 
-	schedule, scheduled := spec.Source.(scheduledSource)
-	var initialDelay time.Duration
-	if scheduled {
-		initialDelay = s.scheduledDelay(schedule)
+	if schedule, ok := spec.Source.(dailyScheduledSource); ok {
+		s.runDaily(ctx, spec, schedule)
+		return
 	}
-	timer := time.NewTimer(initialDelay)
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
@@ -183,9 +172,7 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 			return
 		}
 		interval := spec.Interval
-		if scheduled {
-			interval = s.scheduledDelay(schedule)
-		} else if adaptive, ok := spec.Source.(adaptiveIntervalSource); ok && adaptive.IntervalAfterPoll() > 0 {
+		if adaptive, ok := spec.Source.(adaptiveIntervalSource); ok && adaptive.IntervalAfterPoll() > 0 {
 			interval = adaptive.IntervalAfterPoll()
 		}
 		timer.Reset(interval)
@@ -193,6 +180,10 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 }
 
 func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
+	s.runCycle(ctx, spec, nil)
+}
+
+func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) {
 	attemptAt := s.clock().UTC()
 	cp, err := s.store.Load(ctx, spec.Name)
 	if err != nil {
@@ -201,6 +192,16 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 		return
 	}
 	previous := cp.Cursor
+	if daily != nil {
+		if cp.LastSuccessAt != nil && !cp.LastSuccessAt.Before(daily.Slot) {
+			daily.Completed = true
+			return
+		}
+		var saved dailyState
+		if json.Unmarshal(previous, &saved) == nil && !saved.Slot.IsZero() {
+			previous = saved.SourceCursor
+		}
+	}
 	if len(previous) == 0 {
 		previous = json.RawMessage(`{}`)
 	}
@@ -211,6 +212,18 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 	cursor := next
 	if len(cursor) == 0 {
 		cursor = previous
+	}
+	if daily != nil {
+		daily.SourceCursor = cursor
+		daily.LastAttempt = s.clock().UTC()
+		daily.Completed = pollErr == nil
+		// The nested cursor is always valid JSON from the source contract.
+		encoded, err := json.Marshal(daily)
+		if err != nil {
+			s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_encode", summary)
+			return
+		}
+		cursor = encoded
 	}
 	if pollErr != nil {
 		code := errorCode(pollErr)

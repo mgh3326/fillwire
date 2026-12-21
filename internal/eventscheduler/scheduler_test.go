@@ -231,19 +231,28 @@ func TestHealthReportsDisabledRunningAndStopped(t *testing.T) {
 type scheduledTestSource struct {
 	scriptedSource
 	scheduleCalled chan struct{}
+	scheduleOnce   sync.Once
+	slot           time.Time
 }
 
 func (s *scheduledTestSource) NextPoll(after time.Time) time.Time {
-	close(s.scheduleCalled)
-	return after.Add(time.Hour)
+	s.scheduleOnce.Do(func() { close(s.scheduleCalled) })
+	day := 24 * time.Hour
+	wholeDays := after.UTC().Truncate(day).Sub(s.slot.UTC().Truncate(day)) / day
+	candidate := s.slot.Add(wholeDays * day)
+	if !candidate.After(after) {
+		candidate = candidate.Add(day)
+	}
+	return candidate
 }
 
 func TestScheduledSourceDoesNotPollAtStartup(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	store := newMemStore()
-	source := &scheduledTestSource{scheduleCalled: make(chan struct{})}
-	scheduler := NewScheduler(store, nil, nil)
+	now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	source := &scheduledTestSource{scheduleCalled: make(chan struct{}), slot: now.Add(time.Hour)}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -258,5 +267,33 @@ func TestScheduledSourceDoesNotPollAtStartup(t *testing.T) {
 	<-done
 	if source.polls != 0 || store.successes != 0 || store.failures != 0 {
 		t.Fatalf("startup ran a cycle: polls=%d successes=%d failures=%d", source.polls, store.successes, store.failures)
+	}
+}
+
+func TestScheduledSourceRecoversRecentlyMissedSlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	now := slot.Add(time.Minute)
+	store := newMemStore()
+	source := &scheduledTestSource{
+		slot: slot, scheduleCalled: make(chan struct{}),
+		scriptedSource: scriptedSource{onPoll: func(int) { cancel() }},
+	}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scheduler.Run(ctx, []Spec{{Name: "daily", Source: source}})
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("missed daily slot was not recovered")
+	}
+	if source.polls != 1 {
+		t.Fatalf("polls=%d, want one catch-up attempt", source.polls)
 	}
 }

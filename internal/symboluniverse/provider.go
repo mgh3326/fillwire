@@ -66,14 +66,14 @@ func readPayload(r io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func masterText(ctx context.Context, fetch Fetch, file string) (string, error) {
+func masterPayload(ctx context.Context, fetch Fetch, file string) ([]byte, error) {
 	data, err := fetch(ctx, file, masterURL+file)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	memberName := strings.TrimSuffix(file, ".zip")
 	extension := memberName[strings.LastIndexByte(memberName, '.'):]
@@ -90,17 +90,17 @@ func masterText(ctx context.Context, fetch Fetch, file string) (string, error) {
 		exact = fallback
 	}
 	if len(exact) != 1 {
-		return "", errors.New("missing or ambiguous master archive member")
+		return nil, errors.New("missing or ambiguous master archive member")
 	}
 	reader, err := exact[0].Open()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer reader.Close()
-	raw, err := readPayload(reader)
-	if err != nil {
-		return "", err
-	}
+	return readPayload(reader)
+}
+
+func decodeMaster(raw []byte) (string, error) {
 	decoded, err := korean.EUCKR.NewDecoder().Bytes(raw)
 	if err != nil || strings.ContainsRune(string(decoded), unicode.ReplacementChar) {
 		return "", errors.New("invalid CP949 master")
@@ -139,21 +139,27 @@ func krSnapshot(ctx context.Context, fetch Fetch) (map[string]Row, error) {
 		{"nxt_kospi_code.mst.zip", "KOSPI", 228, true},
 		{"nxt_kosdaq_code.mst.zip", "KOSDAQ", 222, true},
 	} {
-		content, err := masterText(ctx, fetch, feed.file)
+		content, err := masterPayload(ctx, fetch, feed.file)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", feed.file, err)
 		}
 		valid := 0
-		for line := range strings.SplitSeq(content, "\n") {
-			line = strings.TrimSuffix(line, "\r")
-			if strings.TrimSpace(line) == "" {
+		for line := range bytes.SplitSeq(content, []byte("\n")) {
+			line = bytes.TrimSuffix(line, []byte("\r"))
+			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
-			chars := []rune(line)
-			header := len(chars) - feed.suffix
-			if header < 9 || (!feed.nxt && header < 21) {
-				return nil, fmt.Errorf("%s: short master row", feed.file)
+			// KIS uses a 60-byte CP949 header followed by the exchange-specific suffix.
+			const headerWidth = 60
+			if len(line) != headerWidth+feed.suffix {
+				return nil, fmt.Errorf("%s: invalid master record width %d", feed.file, len(line))
 			}
+			head, err := decodeMaster(line[:headerWidth])
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", feed.file, err)
+			}
+			// The symbol and standard-code fields are ASCII.
+			chars := []rune(head)
 			symbol := strings.ToUpper(strings.TrimRightFunc(string(chars[:9]), unicode.IsSpace))
 			length := len([]rune(symbol))
 			if length == 0 || length > 6 || strings.IndexFunc(symbol, func(r rune) bool {
@@ -168,7 +174,7 @@ func krSnapshot(ctx context.Context, fetch Fetch) (map[string]Row, error) {
 				valid++
 				continue
 			}
-			name := strings.TrimSpace(string(chars[21:header]))
+			name := strings.TrimSpace(string(chars[21:]))
 			if name == "" || len([]rune(name)) > 100 {
 				return nil, fmt.Errorf("%s: invalid symbol name", feed.file)
 			}
@@ -178,12 +184,9 @@ func krSnapshot(ctx context.Context, fetch Fetch) (map[string]Row, error) {
 			rows[symbol] = Row{Symbol: symbol, Name: name, Exchange: feed.exchange, Active: true}
 			valid++
 		}
-		if valid == 0 && (!feed.nxt || strings.TrimSpace(content) != "") {
+		if valid == 0 {
 			return nil, fmt.Errorf("%s: no valid symbols", feed.file)
 		}
-	}
-	if len(nxt) == 0 {
-		return nil, errors.New("empty combined NXT universe")
 	}
 	for symbol := range nxt {
 		row, ok := rows[symbol]
@@ -203,20 +206,24 @@ func usSnapshot(ctx context.Context, fetch Fetch) (map[string]Row, error) {
 		{"nysmst.cod.zip", "NYSE"},
 		{"amsmst.cod.zip", "AMEX"},
 	} {
-		content, err := masterText(ctx, fetch, feed.file)
+		raw, err := masterPayload(ctx, fetch, feed.file)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", feed.file, err)
+		}
+		content, err := decodeMaster(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", feed.file, err)
 		}
 		reader := csv.NewReader(strings.NewReader(content))
 		reader.Comma = '\t'
-		reader.FieldsPerRecord = -1
+		reader.FieldsPerRecord = 24
 		valid := 0
 		for {
 			fields, err := reader.Read()
 			if err == io.EOF {
 				break
 			}
-			if err != nil || len(fields) < 8 {
+			if err != nil {
 				return nil, fmt.Errorf("%s: malformed master row", feed.file)
 			}
 			symbol := strings.NewReplacer("-", ".", "/", ".").Replace(strings.ToUpper(strings.TrimSpace(fields[4])))
