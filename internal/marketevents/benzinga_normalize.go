@@ -244,7 +244,6 @@ func normalizeBenzinga(category string, row map[string]any, observed time.Time) 
 		return nil
 	}
 	raw := bzBound(row).(map[string]any)
-	row = redact(row).(map[string]any)
 	e := &BenzingaEvent{Category: category, Date: bzDate(row["date"]), Status: "released", TimeHint: "unknown",
 		CreatedRaw: bzPtr(bzText(row["created"])), UpdatedRaw: bzPtr(bzText(row["updated"])),
 		Observed: observed.UTC(), Payload: redact(raw).(map[string]any), Hash: bzHash(raw), Values: []BenzingaValue{}}

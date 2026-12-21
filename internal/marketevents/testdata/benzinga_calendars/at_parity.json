@@ -1573,5 +1573,52 @@
         "values": []
       }
     ]
+  },
+  "wiim_authorization_regression.json": {
+    "category": "wiim",
+    "rows": [
+      {
+        "category": "wiim",
+        "company_name": null,
+        "content_hash": "75c8433eb7b29697edee0e386ae28bae9c5d794ed6f1460efeef97670cc3615f",
+        "currency": null,
+        "event_date": "2026-12-21",
+        "fiscal_quarter": null,
+        "fiscal_year": null,
+        "importance": null,
+        "observed_at": "2026-12-21T21:00:00Z",
+        "provider_created_at": "2026-12-21T15:00:00Z",
+        "provider_created_raw": "Mon, 21 Dec 2026 10:00:00 -0500",
+        "provider_updated_at": "2026-12-21T15:00:01Z",
+        "provider_updated_raw": "Mon, 21 Dec 2026 10:00:01 -0500",
+        "raw_payload_json": {
+          "author": "Benzinga Insights",
+          "channels": [
+            {
+              "name": "WIIM"
+            }
+          ],
+          "created": "Mon, 21 Dec 2026 10:00:00 -0500",
+          "stocks": [
+            {
+              "name": "AAPL"
+            }
+          ],
+          "title": "Share Repurchase Authorization [REDACTED] $500M",
+          "updated": "Mon, 21 Dec 2026 10:00:01 -0500",
+          "url": "https://www.benzinga.com/news/26/12/1/share-repurchase-authorization[REDACTED]"
+        },
+        "source_event_id": "benzinga:wiim:Share Repurchase Authorization Of $500M:2026-12-21",
+        "source_url": "https://www.benzinga.com/news/26/12/1/share-repurchase-authorization-for-500m",
+        "status": "released",
+        "symbol": "AAPL",
+        "symbols": [
+          "AAPL"
+        ],
+        "time_hint": "unknown",
+        "title": "Share Repurchase Authorization Of $500M",
+        "values": []
+      }
+    ]
   }
 }

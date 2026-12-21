@@ -353,3 +353,31 @@ func TestBenzingaWIIMTagsAndEveningDate(t *testing.T) {
 		t.Fatalf("unexpected WIIM normalization: %+v", event)
 	}
 }
+
+func TestBenzingaAuthorizationTextUsesUnredactedRow(t *testing.T) {
+	observed := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	title := "Share Repurchase Authorization Of $500M"
+	url := "https://www.benzinga.com/news/26/12/1/share-repurchase-authorization-for-500m"
+	wiim := normalizeBenzinga("wiim", map[string]any{
+		"title": title, "created": "Mon, 21 Dec 2026 10:00:00 -0500", "url": url,
+		"token": "fixture-credential",
+	}, observed)
+	if wiim == nil {
+		t.Fatal("WIIM row did not normalize")
+	}
+	if wiim.Title != title || wiim.URL == nil || *wiim.URL != url ||
+		wiim.SourceEventID != "benzinga:wiim:"+title+":2026-12-21" {
+		t.Fatalf("ordinary authorization text changed: title=%q url=%v id=%q", wiim.Title, wiim.URL, wiim.SourceEventID)
+	}
+	if wiim.Payload["token"] != "[REDACTED]" {
+		t.Fatalf("stored payload did not redact sensitive token: %v", wiim.Payload["token"])
+	}
+
+	company := "Buyback Authorization Holdings"
+	rating := normalizeBenzinga("analyst_rating", map[string]any{
+		"date": "2026-12-21", "ticker": "AAPL", "name": company, "analyst": "Fixture Research", "url": url,
+	}, observed)
+	if rating == nil || rating.Company == nil || *rating.Company != company || rating.URL == nil || *rating.URL != url {
+		t.Fatalf("ordinary authorization text changed in rating: %+v", rating)
+	}
+}
