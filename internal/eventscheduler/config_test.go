@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/krtradingflags"
 )
 
 func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
@@ -23,6 +25,15 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	}
 	if cfg.KRNews.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval {
 		t.Fatalf("KR news source defaults: %+v", cfg.KRNews)
+	}
+	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != DefaultKRTradingFlagsKISMasterInterval || DefaultKRTradingFlagsKISMasterInterval != 5*time.Minute {
+		t.Fatalf("KR trading flags KIS master defaults %+v", cfg.KRTradingFlagsKISMaster)
+	}
+	if cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != DefaultKRTradingFlagsNaverIntradayInterval || cfg.KRTradingFlagsNaverIntraday.PageSize != DefaultKRTradingFlagsNaverPageSize {
+		t.Fatalf("KR trading flags Naver intraday defaults %+v", cfg.KRTradingFlagsNaverIntraday)
+	}
+	if DefaultKRTradingFlagsNaverPageSize != krtradingflags.DefaultNaverPageSize || MaxKRTradingFlagsNaverPageSize != krtradingflags.MaxNaverPageSize {
+		t.Fatalf("KR trading flags page size constants drift from the source package")
 	}
 }
 
@@ -48,6 +59,14 @@ calendar_file = "calendar.json"
 enabled = true
 interval = "3m"
 
+[sources.kr_trading_flags_kis_master]
+enabled = true
+interval = "2m"
+
+[sources.kr_trading_flags_naver_intraday]
+enabled = true
+interval = "5m"
+page_size = 250
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -66,6 +85,12 @@ interval = "3m"
 	}
 	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute {
 		t.Fatalf("KR news source=%+v", cfg.KRNews)
+	}
+	if !cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != 2*time.Minute {
+		t.Fatalf("KR trading flags KIS master %+v", cfg.KRTradingFlagsKISMaster)
+	}
+	if !cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != 5*time.Minute || cfg.KRTradingFlagsNaverIntraday.PageSize != 250 {
+		t.Fatalf("KR trading flags Naver intraday %+v", cfg.KRTradingFlagsNaverIntraday)
 	}
 }
 
@@ -92,10 +117,50 @@ enabled = true`,
 interval = "29s"`,
 		`[sources.us_movers]
 interval = "29s"`,
+		`[sources.kr_trading_flags_kis_master]
+interval = "29s"`,
+		`[sources.kr_trading_flags_kis_master]
+interval = "soon"`,
+		`[sources.kr_trading_flags_naver_intraday]
+interval = "29s"`,
+		`[sources.kr_trading_flags_naver_intraday]
+page_size = 0`,
+		`[sources.kr_trading_flags_naver_intraday]
+page_size = -1`,
+		`[sources.kr_trading_flags_naver_intraday]
+page_size = 1001`,
+		`[sources.kr_trading_flags_naver_intraday]
+enabled = "yes"`,
 	}
 	for _, input := range cases {
 		if _, err := ParseConfig([]byte(input)); err == nil {
 			t.Errorf("accepted invalid config %q", strings.TrimSpace(input))
 		}
+	}
+}
+
+func TestParseConfigClampsKRTradingFlagsKISMasterInterval(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`[sources.kr_trading_flags_kis_master]
+enabled = true
+interval = "1h"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.KRTradingFlagsKISMaster.Interval != MaxKRTradingFlagsKISMasterInterval {
+		t.Fatalf("hourly KIS interval not clamped to the maximum: %+v", cfg.KRTradingFlagsKISMaster)
+	}
+	if cfg.KRTradingFlagsKISMaster.Interval != 5*time.Minute {
+		t.Fatalf("KIS maximum interval is not five minutes: %v", cfg.KRTradingFlagsKISMaster.Interval)
+	}
+	fast, err := ParseConfig([]byte(`[sources.kr_trading_flags_kis_master]
+enabled = true
+interval = "2m"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fast.KRTradingFlagsKISMaster.Interval != 2*time.Minute {
+		t.Fatalf("short KIS interval changed: %+v", fast.KRTradingFlagsKISMaster)
 	}
 }

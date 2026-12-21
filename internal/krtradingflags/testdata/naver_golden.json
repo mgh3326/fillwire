@@ -1,0 +1,140 @@
+{
+  "observations": [
+    {
+      "category": "management",
+      "effective_date": "2026-06-10",
+      "raw_code": "1",
+      "reason_code": "6045",
+      "source": "naver_intraday",
+      "state": "designated",
+      "symbol": "724900"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "01",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "caution",
+      "symbol": "724900"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724900"
+    },
+    {
+      "category": "management",
+      "effective_date": "2026-06-09",
+      "raw_code": "3",
+      "reason_code": "6014",
+      "source": "naver_intraday",
+      "state": "unmapped",
+      "symbol": "724901"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "00",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724901"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": "2026-06-08",
+      "raw_code": "Y",
+      "reason_code": "625",
+      "source": "naver_intraday",
+      "state": "halted",
+      "symbol": "724901"
+    },
+    {
+      "category": "management",
+      "effective_date": "2026-11-24",
+      "raw_code": "1",
+      "reason_code": "6060",
+      "source": "naver_intraday",
+      "state": "designated",
+      "symbol": "724902"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "01",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "caution",
+      "symbol": "724902"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724902"
+    },
+    {
+      "category": "management",
+      "effective_date": "2026-11-23",
+      "raw_code": "1",
+      "reason_code": "2008",
+      "source": "naver_intraday",
+      "state": "designated",
+      "symbol": "724903"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "00",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724903"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724903"
+    },
+    {
+      "category": "management",
+      "effective_date": "2026-11-23",
+      "raw_code": "1",
+      "reason_code": "2004",
+      "source": "naver_intraday",
+      "state": "designated",
+      "symbol": "724904"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "00",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724904"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "naver_intraday",
+      "state": "none",
+      "symbol": "724904"
+    }
+  ],
+  "skipped_items": 0
+}

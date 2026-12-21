@@ -28,6 +28,15 @@ type Spec struct {
 	Source   Source
 }
 
+// Skip is implemented by a Poll summary that reports a scheduled skip: the
+// source did not run because it is outside its window, it is a non-trading
+// day, or it already ran. A skipped cycle updates last_attempt_at and
+// last_summary only. It writes no checkpoint and keeps the cursor,
+// last_success_at, last_error and consecutive_failures of the last real cycle.
+type Skip interface {
+	SkipReason() string
+}
+
 // adaptiveIntervalSource may adjust the delay after each completed poll.
 // Session based collectors use it to match different pre/post and regular
 // market cadences while keeping one checkpoint loop.
@@ -220,6 +229,12 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 	if pollErr != nil && ctx.Err() != nil {
 		return
 	}
+	if daily == nil && pollErr == nil {
+		if skip, ok := summary.(Skip); ok {
+			s.recordSkip(spec.Name, attemptAt, summary, skip.SkipReason())
+			return
+		}
+	}
 	cursor := next
 	if len(cursor) == 0 {
 		cursor = previous
@@ -295,6 +310,16 @@ func (s *Scheduler) recordFailure(name string, attemptAt time.Time, cursor json.
 	if summary != nil {
 		st.LastSummary = summary
 	}
+}
+
+func (s *Scheduler) recordSkip(name string, attemptAt time.Time, summary any, reason string) {
+	s.mu.Lock()
+	if st := s.statuses[name]; st != nil {
+		st.LastAttemptAt = new(attemptAt)
+		st.LastSummary = summary
+	}
+	s.mu.Unlock()
+	s.logger.Info("source cycle skipped", "source", name, "reason", reason, "summary", summary)
 }
 
 // Health writes the JSON health document. It is 503 when an enabled source
