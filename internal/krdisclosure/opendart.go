@@ -202,7 +202,7 @@ func (c *listClient) request(ctx context.Context, params url.Values) ([]map[stri
 			}
 			return nil, 0, failure(codeQuota, "OpenDART status 020")
 		default:
-			return nil, 0, failure(statusCode(page.Status), "OpenDART status "+strconv.Quote(page.Status))
+			return nil, 0, failure(statusCode(page.Status), "OpenDART provider refusal")
 		}
 		if page.List == nil {
 			return nil, 0, failure(codeBadResponse, "OpenDART filing list has no list field")

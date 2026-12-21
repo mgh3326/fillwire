@@ -101,9 +101,10 @@ func parseReceiptPage(body []byte) (receiptPage, error) {
 
 // receiptReader reads the newest part of one day's dsac001 list.
 type receiptReader struct {
-	base  string
-	http  *http.Client
-	sleep func(context.Context, time.Duration) error
+	countOccurrences bool
+	base             string
+	http             *http.Client
+	sleep            func(context.Context, time.Duration) error
 }
 
 func newReceiptReader() *receiptReader {
@@ -160,6 +161,7 @@ func (r *receiptReader) fetchPage(ctx context.Context, day time.Time, page int) 
 // no filings yet.
 func (r *receiptReader) readNewest(ctx context.Context, day time.Time, known func(string) bool) ([]Receipt, error) {
 	var collected []Receipt
+	count := 0
 	seen := map[string]bool{}
 	declared := -1
 	for page := 1; page <= receiptCeilingPages; page++ {
@@ -193,7 +195,7 @@ func (r *receiptReader) readNewest(ctx context.Context, day time.Time, known fun
 				}
 				want = p.declared
 			}
-			if page > 1 && p.empty || !p.empty && len(p.rows) == 0 && len(seen) < want {
+			if page > 1 && p.empty || !p.empty && len(p.rows) == 0 && count < want {
 				lastErr = failure(codeBadResponse, "receipt list ended before its declared count")
 				continue
 			}
@@ -213,7 +215,11 @@ func (r *receiptReader) readNewest(ctx context.Context, day time.Time, known fun
 		for _, row := range parsed.rows {
 			seen[row.No] = true
 		}
-		if len(seen) >= declared || known(parsed.rows[len(parsed.rows)-1].No) {
+		count = len(seen)
+		if r.countOccurrences {
+			count = len(collected)
+		}
+		if count >= declared || known(parsed.rows[len(parsed.rows)-1].No) {
 			return collected, nil
 		}
 	}

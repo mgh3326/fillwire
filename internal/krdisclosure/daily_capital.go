@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"html"
 	"io"
 	"math/big"
 	"net/url"
@@ -119,7 +120,8 @@ func parseCapitalDate(raw string) string {
 }
 
 type dividendCell struct {
-	Text string `xml:",innerxml"`
+	XMLName xml.Name
+	Text    string `xml:",innerxml"`
 }
 
 type dividendRow struct {
@@ -169,6 +171,10 @@ func (c *DailyClient) dividend(ctx context.Context, event Event, code string, mo
 	return values, nil
 }
 
+func isDividendCell(cell dividendCell) bool {
+	return cell.XMLName.Local == "TD" || cell.XMLName.Local == "TH" || cell.XMLName.Local == "TU"
+}
+
 func dividendDate(document []byte, generic bool) (string, error) {
 	decoder := xml.NewDecoder(strings.NewReader(string(document)))
 	dates := map[string]bool{}
@@ -192,9 +198,12 @@ func dividendDate(document []byte, generic bool) (string, error) {
 			if i+1 == len(row.Cells) {
 				break
 			}
-			label := removeSpace(tagRE.ReplaceAllString(cell.Text, ""))
+			if !isDividendCell(cell) || !isDividendCell(row.Cells[i+1]) {
+				continue
+			}
+			label := removeSpace(html.UnescapeString(tagRE.ReplaceAllString(cell.Text, "")))
 			if dividendLabel.MatchString(label) || generic && genericLabel.MatchString(label) {
-				value := removeSpace(tagRE.ReplaceAllString(row.Cells[i+1].Text, ""))
+				value := removeSpace(html.UnescapeString(tagRE.ReplaceAllString(row.Cells[i+1].Text, "")))
 				value = strings.NewReplacer("년", "-", "월", "-", "일", "").Replace(value)
 				if date := parseCapitalDate(value); date != "" {
 					dates[date] = true
@@ -326,12 +335,12 @@ func normalizeCapital(endpoint string, detail map[string]any) []CapitalValue {
 			}
 			return r
 		}
-		var outstanding *big.Rat
+		var outstanding *capitalDecimal
 		if s, r := positive(shares), positive(ratio); s != nil && r != nil {
-			outstanding = s.Mul(s, big.NewRat(100, 1)).Quo(s, r)
+			outstanding = quotient(capitalDecimal{s, decimalScale(shares)}, capitalDecimal{r, decimalScale(ratio)}, 100)
 		}
 		add("implied_shares_outstanding", "shares", capitalRatio(outstanding))
-		var dilution *big.Rat
+		var dilution *capitalDecimal
 		reason := ""
 		switch a, b := positive(face), positive(floor); {
 		case a == nil:
@@ -341,17 +350,83 @@ func normalizeCapital(endpoint string, detail map[string]any) []CapitalValue {
 		case outstanding == nil:
 			reason = "missing_or_invalid_shares_outstanding"
 		default:
-			dilution = a.Quo(a, b).Quo(a, outstanding).Mul(a, big.NewRat(100, 1))
+			dilution = quotient(*quotient(capitalDecimal{a, decimalScale(face)}, capitalDecimal{b, decimalScale(floor)}, 1), *outstanding, 1)
+			dilution.value.Mul(dilution.value, big.NewRat(100, 1))
 		}
 		values = append(values, CapitalValue{Metric: "worst_case_dilution", Unit: "%", Actual: capitalRatio(dilution), Reason: reason})
 	}
 	return values
 }
 
-func capitalRatio(value *big.Rat) *string {
+type capitalDecimal struct {
+	value *big.Rat
+	scale int
+}
+
+func decimalScale(value *string) int {
+	_, fraction, _ := strings.Cut(*value, ".")
+	return len(fraction)
+}
+
+// quotient follows Decimal's preferred scale for exact results and rounds
+// repeating results to the 40-digit context used by the AT capital parser.
+func quotient(a, b capitalDecimal, multiplier int64) *capitalDecimal {
+	result := new(big.Rat).Quo(a.value, b.value)
+	result.Mul(result, big.NewRat(multiplier, 1))
+	scale := a.scale - b.scale
+	denominator := new(big.Int).Set(result.Denom())
+	var places [2]int
+	for i, divisor := range []int64{2, 5} {
+		factor := big.NewInt(divisor)
+		remainder := new(big.Int)
+		for remainder.Mod(denominator, factor).Sign() == 0 {
+			denominator.Quo(denominator, factor)
+			places[i]++
+		}
+	}
+	digits := len(result.Num().String()) - len(result.Denom().String())
+	threshold := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(digits, -digits))), nil))
+	if digits < 0 {
+		threshold.Inv(threshold)
+	}
+	if result.Cmp(threshold) < 0 {
+		digits--
+	}
+	maxScale := 39 - digits
+	if denominator.Cmp(big.NewInt(1)) == 0 {
+		minimum := max(places[0], places[1])
+		if minimum == 0 {
+			digits := result.Num().String()
+			minimum = len(strings.TrimRight(digits, "0")) - len(digits)
+		}
+		scale = max(scale, minimum)
+	} else {
+		scale = maxScale
+	}
+	scale = min(scale, maxScale)
+	rounded := roundCapital(result, scale)
+	return &capitalDecimal{rounded, scale}
+}
+
+func roundCapital(value *big.Rat, scale int) *big.Rat {
+	factor := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(scale, -scale))), nil))
+	if scale < 0 {
+		factor.Inv(factor)
+	}
+	scaled := new(big.Rat).Mul(value, factor)
+	integer, remainder := new(big.Int), new(big.Int)
+	integer.QuoRem(scaled.Num(), scaled.Denom(), remainder)
+	half := remainder.Lsh(remainder, 1).Cmp(scaled.Denom())
+	if half > 0 || half == 0 && integer.Bit(0) == 1 {
+		integer.Add(integer, big.NewInt(1))
+	}
+	return new(big.Rat).Quo(new(big.Rat).SetInt(integer), factor)
+}
+
+func capitalRatio(value *capitalDecimal) *string {
 	if value == nil {
 		return nil
 	}
-	text := strings.TrimRight(strings.TrimRight(value.FloatString(40), "0"), ".")
+	text := value.value.FloatString(max(0, value.scale))
 	return &text
 }

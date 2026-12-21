@@ -10,17 +10,22 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type DailyClient struct {
-	list     *listClient
-	receipts *receiptReader
+	list       *listClient
+	receipts   *receiptReader
+	registry   Registry
+	registryAt time.Time
 }
 
 func NewDailyClient(key string, spend func() error) *DailyClient {
-	return &DailyClient{list: newListClient(key, spend), receipts: newReceiptReader()}
+	reader := newReceiptReader()
+	reader.countOccurrences = true
+	return &DailyClient{list: newListClient(key, spend), receipts: reader}
 }
 
 func (c *DailyClient) List(ctx context.Context, day time.Time) ([]map[string]any, error) {
@@ -63,25 +68,15 @@ func (c *DailyClient) Times(ctx context.Context, day time.Time, official []map[s
 		return nil
 	}
 	times := map[string]string{}
-	seen := map[string]bool{}
-	ambiguous := map[string]bool{}
-	for _, receipt := range receipts {
-		seen[receipt.No] = true
-		if receipt.Time == "" {
-			continue
-		}
-		if prior := times[receipt.No]; prior != "" && prior != receipt.Time {
-			ambiguous[receipt.No] = true
-		}
+	for _, receipt := range receiptTimes(receipts) {
 		times[receipt.No] = receipt.Time
 	}
 	for _, row := range official {
-		if receipt := field(row, "rcept_no"); receipt != "" && !seen[receipt] {
-			return nil
+		if receipt := field(row, "rcept_no"); receipt != "" {
+			if _, seen := times[receipt]; !seen {
+				return nil
+			}
 		}
-	}
-	for receipt := range ambiguous {
-		delete(times, receipt)
 	}
 	return times
 }
@@ -95,6 +90,9 @@ type Corp struct {
 type Registry map[string][]Corp
 
 func (c *DailyClient) Registry(ctx context.Context) (Registry, error) {
+	if c.registry != nil && c.list.now().Sub(c.registryAt) < 7*24*time.Hour {
+		return c.registry, nil
+	}
 	body, err := c.request(ctx, "corpCode.xml", nil)
 	if err != nil || body == nil {
 		return nil, err
@@ -116,6 +114,7 @@ func (c *DailyClient) Registry(ctx context.Context) (Registry, error) {
 		corp.Symbol = strings.TrimSpace(corp.Symbol)
 		registry[name] = append(registry[name], corp)
 	}
+	c.registry, c.registryAt = registry, c.list.now()
 	return registry, nil
 }
 
@@ -147,7 +146,7 @@ func NormalizeDaily(row map[string]any, day time.Time, hhmm string, received tim
 		if krShortCode.MatchString(entry.Symbol) {
 			identity := entry.Code
 			if identity == "" {
-				identity = string(rune(i))
+				identity = "row:" + strconv.Itoa(i)
 			}
 			listed[identity] = entry.Symbol
 		}
@@ -209,6 +208,7 @@ func (c *DailyClient) request(ctx context.Context, endpoint string, params url.V
 			return nil, failure(codeBadResponse, "OpenDART request construction failed")
 		}
 		req.Header.Set("User-Agent", "auto-trader-opendart/1.0")
+		req.Header.Set("Accept", "application/json, application/zip, */*")
 		if err := c.list.spend(); err != nil {
 			return nil, err
 		}
