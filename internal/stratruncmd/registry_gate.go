@@ -95,6 +95,25 @@ func registryStagesFor(mode string) []string {
 }
 
 func newRegistryGate(opts options) (*registryGate, error) {
+	market := opts.planMarket()
+	if opts.planSource() == plansSourceDB {
+		if opts.strategyID == "" || opts.direct == nil || opts.strategyRegistry != "" || opts.strategyRegistryTokenEnv != "" {
+			return nil, errors.New("strategy registry requires -strategy-id with -plans-source db")
+		}
+		return &registryGate{
+			market: market, id: opts.strategyID, sha: binaryStrategySHA(), stages: registryStagesFor(opts.mode),
+			read: func(ctx context.Context) (registrySnapshot, error) {
+				snap, err := opts.direct.registryConfig(ctx, market)
+				if err != nil {
+					return registrySnapshot{}, err
+				}
+				if snap.Market != market {
+					return registrySnapshot{}, errors.New("invalid strategy registry response")
+				}
+				return normalizeRegistrySnapshot(snap), nil
+			},
+		}, nil
+	}
 	u, err := url.Parse(opts.strategyRegistry)
 	token := os.Getenv(opts.strategyRegistryTokenEnv)
 	if err != nil || opts.strategyID == "" || opts.strategyRegistryTokenEnv == "" || token == "" ||
@@ -102,7 +121,6 @@ func newRegistryGate(opts options) (*registryGate, error) {
 		return nil, errors.New("strategy registry requires -strategy-registry-url (path " + strategyRegistryPath +
 			"), -strategy-id and a set -strategy-registry-token-env")
 	}
-	market := opts.planMarket()
 	q := url.Values{"market": {market}}
 	u.RawQuery = q.Encode()
 	endpoint := u.String()
@@ -117,7 +135,7 @@ func newRegistryGate(opts options) (*registryGate, error) {
 			if json.Unmarshal(data, &snap) != nil || snap.Market != market {
 				return registrySnapshot{}, errors.New("invalid strategy registry response")
 			}
-			return snap, nil
+			return normalizeRegistrySnapshot(snap), nil
 		},
 	}, nil
 }
