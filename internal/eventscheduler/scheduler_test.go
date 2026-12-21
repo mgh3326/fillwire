@@ -227,3 +227,121 @@ func TestHealthReportsDisabledRunningAndStopped(t *testing.T) {
 		t.Fatalf("stopped health code %d", recorder.Code)
 	}
 }
+
+type scheduledTestSource struct {
+	scriptedSource
+	scheduleCalled chan struct{}
+	scheduleOnce   sync.Once
+	slot           time.Time
+}
+
+func (s *scheduledTestSource) NextPoll(after time.Time) time.Time {
+	s.scheduleOnce.Do(func() { close(s.scheduleCalled) })
+	day := 24 * time.Hour
+	wholeDays := after.UTC().Truncate(day).Sub(s.slot.UTC().Truncate(day)) / day
+	candidate := s.slot.Add(wholeDays * day)
+	if !candidate.After(after) {
+		candidate = candidate.Add(day)
+	}
+	return candidate
+}
+
+func TestScheduledSourceDoesNotPollAtStartup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := newMemStore()
+	now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	source := &scheduledTestSource{scheduleCalled: make(chan struct{}), slot: now.Add(time.Hour)}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scheduler.Run(ctx, []Spec{{Name: "daily", Source: source}})
+	}()
+	select {
+	case <-source.scheduleCalled:
+	case <-time.After(time.Second):
+		t.Fatal("scheduled slot was not requested")
+	}
+	cancel()
+	<-done
+	if source.polls != 0 || store.successes != 0 || store.failures != 0 {
+		t.Fatalf("startup ran a cycle: polls=%d successes=%d failures=%d", source.polls, store.successes, store.failures)
+	}
+}
+
+func TestScheduledSourceRecoversRecentlyMissedSlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	now := slot.Add(time.Minute)
+	store := newMemStore()
+	source := &scheduledTestSource{
+		slot: slot, scheduleCalled: make(chan struct{}),
+		scriptedSource: scriptedSource{onPoll: func(int) { cancel() }},
+	}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scheduler.Run(ctx, []Spec{{Name: "daily", Source: source}})
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("missed daily slot was not recovered")
+	}
+	if source.polls != 1 {
+		t.Fatalf("polls=%d, want one catch-up attempt", source.polls)
+	}
+}
+
+func TestDailyStartupRestoresHealthWithoutRepolling(t *testing.T) {
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	now := slot.Add(time.Minute)
+	for _, failed := range []bool{false, true} {
+		store := newMemStore()
+		cp := Checkpoint{
+			Source: "daily", LastAttemptAt: new(slot), LastSuccessAt: new(slot),
+			Cursor: json.RawMessage(`{"slot":"2026-12-21T21:15:00Z","attempts":1,"completed":true}`),
+		}
+		if failed {
+			cp.LastSuccessAt = new(slot.Add(-24 * time.Hour))
+			cp.LastError, cp.ConsecutiveFailures = "provider_failed", 2
+			cp.Cursor = json.RawMessage(`{"slot":"2026-12-21T21:15:00Z","attempts":2,"completed":false}`)
+		}
+		store.cps["daily"] = cp
+		ctx, cancel := context.WithCancel(t.Context())
+		source := &scheduledTestSource{slot: slot, scheduleCalled: make(chan struct{})}
+		scheduler := NewScheduler(store, nil, func() time.Time { return now })
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			scheduler.Run(ctx, []Spec{{Name: "daily", Source: source}})
+		}()
+		select {
+		case <-source.scheduleCalled:
+		case <-time.After(time.Second):
+			cancel()
+			<-done
+			t.Fatal("source did not load checkpoint")
+		}
+		cancel()
+		<-done
+		resp := httptest.NewRecorder()
+		scheduler.Health(resp, nil)
+		var document struct{ Sources map[string]SourceStatus }
+		if err := json.Unmarshal(resp.Body.Bytes(), &document); err != nil {
+			t.Fatal(err)
+		}
+		status := document.Sources["daily"]
+		if source.polls != 0 || status.LastSuccessAt == nil || !status.LastSuccessAt.Equal(*cp.LastSuccessAt) ||
+			status.LastAttemptAt == nil || !status.LastAttemptAt.Equal(*cp.LastAttemptAt) ||
+			status.LastError != cp.LastError || status.ConsecutiveFailures != cp.ConsecutiveFailures ||
+			string(status.Cursor) != string(cp.Cursor) {
+			t.Fatalf("failed=%v polls=%d health=%+v checkpoint=%+v", failed, source.polls, status, cp)
+		}
+	}
+}
