@@ -254,6 +254,29 @@ GRANT DELETE ON public.market_event_values TO at_marketdata_writer;`)
 		t.Fatalf("KSD accepted by guard without kis_ksd: %v", err)
 	}
 	setGuard(strings.Replace(dailyGuard(), "'finnhub'", "'finnhub','kis_ksd'", 1))
+	if err := store.CheckKSDWriter(ctx); !errors.Is(err, errKSDWriterNotReady) {
+		t.Fatalf("KSD accepted without the value-delete guard: %v", err)
+	}
+	exec(`CREATE FUNCTION public.ksd_value_delete_guard() RETURNS trigger LANGUAGE plpgsql AS $guard$
+BEGIN
+    IF current_user='at_marketdata_writer' AND NOT EXISTS (
+        SELECT 1 FROM public.market_events AS event
+         WHERE event.id = OLD.event_id AND event.source = 'kis_ksd') THEN
+        RAISE EXCEPTION 'at_marketdata_writer may delete only KIS KSD event values';
+    END IF;
+    RETURN OLD;
+END;
+$guard$;
+CREATE TRIGGER trg_market_event_values_writer_ksd_delete_guard BEFORE DELETE ON public.market_event_values
+FOR EACH ROW EXECUTE FUNCTION public.ksd_value_delete_guard();`)
+	if err := store.CheckKSDWriter(ctx); err != nil {
+		t.Fatalf("KSD rejected with the value-delete guard: %v", err)
+	}
+	exec(`ALTER TABLE public.market_event_values DISABLE TRIGGER trg_market_event_values_writer_ksd_delete_guard`)
+	if err := store.CheckKSDWriter(ctx); !errors.Is(err, errKSDWriterNotReady) {
+		t.Fatalf("KSD accepted with a disabled value-delete guard: %v", err)
+	}
+	exec(`ALTER TABLE public.market_event_values ENABLE TRIGGER trg_market_event_values_writer_ksd_delete_guard`)
 	if err := store.CheckKSDWriter(ctx); err != nil {
 		t.Fatal(err)
 	}

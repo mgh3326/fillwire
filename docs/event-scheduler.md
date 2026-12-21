@@ -26,6 +26,7 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 | 체크포인트 스키마 | `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql` | Goose 마이그레이션. fillwire 소유 스키마 `fillwire_scheduler.checkpoints` |
 | 첫 소스 | `internal/cryptonotices` | Upbit·Bithumb 공지 정규화·리비전·writer·비교 |
 | KR 거래 상태 플래그 | `internal/krtradingflags` | KIS master·Naver status 파서·writer·비교 (hk 9632) |
+| Toss 심볼 master | `internal/tosssymbolmaster` | KR·US 활성 유니버스의 Toss 종목 정보·시세 조회, AT master 갱신, market-cap gap-fill |
 | KRX 공식 일별 통계 | `internal/krxofficialdaily` | KRX Open API 읽기·엄격한 행 검증·기본 dry-run·같은 트랜잭션 기록 |
 | FnGuide 컨센서스 | `internal/fnguide` | CompanyInfo 파서·정확한 십진수 사실·append-only writer·비교 (hk 9671) |
 | 기록자 역할 | `at_marketdata_writer` | 시세 writer 계약(hk 7488)과 같은 전용 로그인. 모든 연결이 `SET ROLE` 후 `current_user`를 확인하고 아니면 기동 거부 |
@@ -85,6 +86,12 @@ write = false       # 기본 false. true일 때만 financial data append-only �
 [sources.krx_official_daily]
 enabled = false     # 기본 false. true일 때 KRX Open API 조회
 write = false       # 기본 false. true여야 AT 테이블에 insert-only 기록
+
+[sources.toss_symbol_master]
+enabled = false     # 기본 false. 평일 07:20 KST 수집
+write = false       # 기본 false. true일 때만 AT 종목 master와 valuation을 갱신
+gatewayd_url = "https://gatewayd.example" # Toss read token을 제공하는 gatewayd
+gatewayd_token_env = "GATEWAYD_FETCH_TOKEN" # gatewayd bearer 값이 담긴 환경변수 이름
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`, 1..1000 밖 `page_size`는 설정 거부(종료 코드 78)입니다.
@@ -146,6 +153,41 @@ relation_evidence, created_at`
 예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
 두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
 종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
+
+### Toss KR·US 심볼 master와 market cap
+
+`[sources.toss_symbol_master]`는 AT의 Toss 심볼 master 동기화 동작을
+fillwire로 옮긴 소스입니다. 평일 07:20 KST에 활성
+`kr_symbol_universe`와 `us_symbol_universe` 심볼을 각각 200개씩 나눠
+`GET /api/v1/stocks`와 `GET /api/v1/prices`로 조회합니다. gatewayd 토큰은
+기존 Toss read 경로로 가져옵니다. 이 요청은 Toss `STOCK`(최대 5 TPS)과
+`MARKET_DATA`(최대 15 TPS) 그룹을 각각 4 TPS·10 TPS로 제한합니다.
+마스터 갱신 열은 AT의 Toss master 서비스와 같고, US
+`is_common_stock`은 NULL일 때만 Toss의 `is_common_share` 값으로 채웁니다.
+
+`enabled`와 `write`는 기본 `false`입니다. 꺼져 있으면 provider 요청과 DB 연결을
+만들지 않습니다. `enabled = true`만 두면 상태 수집은 하지만 쓰지 않으며,
+`write = true`를 함께 켜야 AT writer role로 master와 valuation을 갱신합니다.
+쓰기 시작 전에 `at_marketdata_writer` role, `public` schema, KR·US universe의
+필요한 SELECT/UPDATE 열, valuation의 SELECT/INSERT/UPDATE/DELETE 열 권한과
+id sequence의 USAGE를 검사합니다. 필요한 권한이 없으면 provider 요청 전에
+시작을 거부합니다.
+
+market cap은 `shares_outstanding × lastPrice`를 정확한 십진수로 계산합니다.
+같은 market/date/symbol에 다른 source 행이 이미 있으면 해당 Toss valuation을
+건너뜁니다. 적격 Toss 행을 upsert한 뒤 같은 market/symbol/source의 더 오래된
+Toss 행만 삭제해 최신 행 하나를 유지합니다. master 갱신과 market-cap 쓰기는
+`write`가 명시된 경우에만 실행됩니다. scheduler cursor에는 마지막 수집 KST
+날짜를 저장해 재시작 후 같은 날 중복 실행을 막습니다.
+
+픽스처 parity 검사는 다음 명령으로 실행합니다.
+
+```sh
+GOMAXPROCS=4 go test -p 2 ./internal/tosssymbolmaster -run TestPollMatchesPythonParityFixture -v
+```
+
+독립 Python 기준 DB와 Go 후보 DB가 없어 실제 DB 비교는 `UNVERIFIED`입니다.
+이 PR은 Dagu 등록, 배포, write mode 활성화를 변경하지 않습니다.
 
 ### 한국 투자자 수급 snapshot
 
@@ -749,8 +791,12 @@ AT 수동 재실행이 성공해도 접수 시각이 저장됐다는 뜻은 아�
 
 DB 적재는 `write = true`를 함께 설정한 경우에만 실행됩니다. 시작 시
 `at_marketdata_writer`의 열별 권한, `market_event_values`의 DELETE 권한,
-활성 UPDATE 가드의 `kis_ksd` 허용을 확인합니다. 재수집은 같은 이벤트의
-`first_received_at`을 보존하고 이번 응답에서 사라진 지표를 제거합니다.
+활성 UPDATE 가드의 `kis_ksd` 허용을 확인하고, `market_event_values`의
+`trg_market_event_values_writer_ksd_delete_guard` BEFORE DELETE 트리거가
+활성이며 함수 본문이 주석이 아닌 코드에서 `kis_ksd`를 명명하는지도
+확인합니다. 어느 확인이든 실패하면 쓰기는 거부됩니다. 재수집은 같은
+이벤트의 `first_received_at`을 보존하고 이번 응답에서 사라진 지표를
+제거합니다.
 
 아래 명령은 KIS 조회 결과를 파일로 저장한 뒤 AT가 적재한 행과 비교합니다.
 `sources.kis_ksd.enabled = true`인 설정을 사용합니다. 조회 JSON의

@@ -40,8 +40,9 @@ This prevents a Bearer token or OAuth secret being sent to another authority.
 | `NewOAuthClient`, `OAuthClient.Issue` | OAuth2 client-credentials issue only |
 | `TokenProvider`, `NewClient` | Caller-owned usable-token retrieval |
 | `Client.Prices` | `GET /api/v1/prices` (1–200 symbols) |
+| `Client.Stocks` | `GET /api/v1/stocks` (1–200 symbols) |
 | `Client.MarketCalendar` | `GET /api/v1/market-calendar/KR` or `/US` |
-| `NewFlowClient`, `FlowClient` | Investor rankings, sectors, KR constituents, and KR 1d sector rankings for the gatewayd-backed collector |
+| `NewFlowClient`, `FlowClient` | Gatewayd-backed read boundary for investor rankings, sectors, KR constituents, KR 1d sector rankings, and the symbol-master stock and price reads |
 | `Limiter`, `WithLimiter` | Pre-request hook; default is no-op |
 | `ParseResponse`, `ResponseError`, `RateLimitError` | Toss envelope and non-JSON response errors |
 | `ErrUnsafeTransport` | Unsafe standard transport configuration rejection |

@@ -20,6 +20,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/naverresearch"
+	"github.com/mgh3326/fillwire/internal/tosssymbolmaster"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -36,6 +37,39 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 		t.Fatalf("code %d stderr %s", code, stderr.String())
 	}
 }
+
+func TestTossWriterConnectionFailureRequestsRestartButGrantRefusalIsSourceLocal(t *testing.T) {
+	if got := tossWriterOpenExit(errors.New("grant refusal")); got != exitOK {
+		t.Fatalf("grant refusal exit=%d, want source-local disable", got)
+	}
+	if got := tossWriterOpenExit(errors.Join(errors.New("pool ping"), tosssymbolmaster.ErrWriterConnection)); got != exitFailed {
+		t.Fatalf("connection outage exit=%d, want restartable failure", got)
+	}
+}
+
+func TestTossProviderSetupFailureDisablesOnlyThatSource(t *testing.T) {
+	disabled, code := tossSourceSetupDisposition(errors.New("gatewayd token config unavailable"))
+	if !disabled || code != exitOK {
+		t.Fatalf("disabled=%v process exit=%d, want source disabled and process running", disabled, code)
+	}
+}
+
+func TestTossTokenSourceForwardsRejectedToken(t *testing.T) {
+	fake := &fakeRejectedToken{}
+	source := tossTokenSource{token: fake}
+	if got, err := source.AccessToken(context.Background()); err != nil || got != "cached-token" {
+		t.Fatalf("AccessToken() = %q, %v", got, err)
+	}
+	source.TokenRejected("cached-token")
+	if fake.rejected != "cached-token" {
+		t.Fatalf("rejected token=%q", fake.rejected)
+	}
+}
+
+type fakeRejectedToken struct{ rejected string }
+
+func (f *fakeRejectedToken) Token(context.Context) (string, error) { return "cached-token", nil }
+func (f *fakeRejectedToken) TokenRejected(token string)            { f.rejected = token }
 
 func TestNaverResearchAndIntradayClientsShareHostGate(t *testing.T) {
 	research := naverresearch.NewHTTPClient()
@@ -109,6 +143,20 @@ func TestKRInvestorFlowDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) 
 	}
 	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
 	if code != exitOK || scheduler == nil || scheduler.KRInvestorFlow != nil {
+		t.Fatalf("code=%d source=%v", code, scheduler)
+	}
+	cleanup()
+}
+
+func TestTossSymbolMasterDefaultOffDoesNotOpenWriterOrProvider(t *testing.T) {
+	t.Setenv("AT_MARKETDATA_WRITER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	cfg, err := eventscheduler.ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitOK || scheduler == nil || scheduler.TossSymbolMaster != nil {
 		t.Fatalf("code=%d source=%v", code, scheduler)
 	}
 	cleanup()

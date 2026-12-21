@@ -1,0 +1,14 @@
+{
+  "summary": {
+    "markets": 2,
+    "symbols": 2,
+    "stocks_matched": 2,
+    "master_updated": 2,
+    "valuation_written": 1,
+    "valuation_skipped_existing": 1,
+    "pruned": 1
+  },
+  "market_caps": [
+    {"market": "kr", "symbol": "005930", "snapshot_date": "2026-12-21", "market_cap": "70000500"}
+  ]
+}

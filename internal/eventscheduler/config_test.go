@@ -83,6 +83,26 @@ func TestKRInvestorFlowIsDefaultOffAndWriteRequiresEnable(t *testing.T) {
 	}
 }
 
+func TestTossSymbolMasterIsDefaultOffAndWriteRequiresEnable(t *testing.T) {
+	cfg, err := ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TossSymbolMaster.Enabled || cfg.TossSymbolMaster.Write {
+		t.Fatalf("Toss symbol master defaults: %+v", cfg.TossSymbolMaster)
+	}
+	if _, err := ParseConfig([]byte("[sources.toss_symbol_master]\nwrite=true\n")); err == nil {
+		t.Fatal("write without enable accepted")
+	}
+	if _, err := ParseConfig([]byte("[sources.toss_symbol_master]\nenabled=true\n")); err == nil {
+		t.Fatal("enabled source without gatewayd config accepted")
+	}
+	cfg, err = ParseConfig([]byte("[sources.toss_symbol_master]\nenabled=true\ngatewayd_url='http://127.0.0.1:8794'\ngatewayd_token_env='GW_TOKEN'\n"))
+	if err != nil || !cfg.TossSymbolMaster.Enabled || cfg.TossSymbolMaster.Write {
+		t.Fatalf("config=%+v err=%v", cfg.TossSymbolMaster, err)
+	}
+}
+
 func TestParseConfigReadsSourceSettings(t *testing.T) {
 	cfg, err := ParseConfig([]byte(`
 health_listen = "127.0.0.1:9999"
