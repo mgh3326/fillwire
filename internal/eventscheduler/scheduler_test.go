@@ -77,21 +77,51 @@ func (e *codedError) Code() string  { return e.code }
 type scriptedSource struct {
 	mu      sync.Mutex
 	polls   int
+	input   json.RawMessage
 	cursor  json.RawMessage
 	summary any
 	err     error
 	onPoll  func(polls int)
 }
 
-func (s *scriptedSource) Poll(_ context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
+func (s *scriptedSource) Poll(_ context.Context, cursor json.RawMessage) (json.RawMessage, any, error) {
 	s.mu.Lock()
 	s.polls++
+	s.input = append(json.RawMessage(nil), cursor...)
 	count := s.polls
 	s.mu.Unlock()
 	if s.onPoll != nil {
 		s.onPoll(count)
 	}
 	return s.cursor, s.summary, s.err
+}
+
+func TestRunCycleCarriesDailySourceCursorAcrossSlots(t *testing.T) {
+	oldSlot := time.Date(2026, 12, 21, 7, 0, 0, 0, time.UTC)
+	newSlot := oldSlot.Add(24 * time.Hour)
+	oldSourceCursor := json.RawMessage(`{"position":2000}`)
+	oldRecord := dailyState{Slot: oldSlot, Attempts: 2, Completed: true, SourceCursor: oldSourceCursor}
+	encoded, err := json.Marshal(oldRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemStore()
+	store.cps["daily"] = Checkpoint{Source: "daily", Cursor: encoded}
+	scheduler := NewScheduler(store, nil, func() time.Time { return newSlot })
+	state := nextDailyState(oldRecord, newSlot)
+	source := &scriptedSource{cursor: json.RawMessage(`{"position":4000}`)}
+	scheduler.runCycle(t.Context(), Spec{Name: "daily", Source: source}, &state)
+	if string(source.input) != string(oldSourceCursor) {
+		t.Fatalf("second slot poll cursor=%s, want %s", source.input, oldSourceCursor)
+	}
+	checkpoint, err := store.Load(t.Context(), "daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved dailyState
+	if err := json.Unmarshal(checkpoint.Cursor, &saved); err != nil || !saved.Slot.Equal(newSlot) || !saved.Completed || string(saved.SourceCursor) != string(source.cursor) {
+		t.Fatalf("second slot checkpoint=%+v err=%v", saved, err)
+	}
 }
 
 func TestCycleSavesCursorOnSuccessAndFailure(t *testing.T) {
