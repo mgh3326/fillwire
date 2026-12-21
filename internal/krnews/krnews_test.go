@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -68,6 +71,16 @@ func TestRecordedNaverItemNewsFixture(t *testing.T) {
 	}
 }
 
+func TestCanonicalNewsIdentityDropsNaverSid(t *testing.T) {
+	canonical, variants, err := CanonicalURL("https://n.news.naver.com/mnews/article/001/0001234?sid=101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canonical != "https://n.news.naver.com/article/001/0001234" || len(variants) != 3 {
+		t.Fatalf("canonical=%q variants=%v", canonical, variants)
+	}
+}
+
 func TestRelevanceHintsFollowATTermRules(t *testing.T) {
 	hints := relevanceHints("005930", "삼전전자와 반도체 코스피 기사", nil)
 	if len(hints["alias_match"]) != 1 || hints["alias_match"][0] != "삼전" || len(hints["invest_keywords"]) != 1 || hints["invest_keywords"][0] != "반도체" || len(hints["market_terms"]) != 1 || hints["market_terms"][0] != "코스피" {
@@ -75,6 +88,24 @@ func TestRelevanceHintsFollowATTermRules(t *testing.T) {
 	}
 	if got := relevanceHints("005930", "Tether 뉴스", nil); got["alias_match"] != nil {
 		t.Fatalf("ASCII alias matched substring: %v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHTTPClientUsesFixedNaverAggregateRequestAndJSON(t *testing.T) {
+	var seen *http.Request
+	client := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		seen = r
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"flashNews":[],"mainNews":[],"rankingNews":[],"newsFocus":[]}`)), Request: r}, nil
+	})}}
+	if _, err := client.Aggregate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if seen.URL.Host != "stock.naver.com" || seen.URL.Path != "/api/domestic/news/aggregate/home" || seen.URL.Query().Get("mainNewsSize") != "100" {
+		t.Fatalf("request=%v", seen.URL)
 	}
 }
 func TestSourceKeepsAggregateAndContinuesAfterOneSymbolFailure(t *testing.T) {

@@ -3,8 +3,12 @@ package naverdisclosures
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -63,6 +67,42 @@ func TestRecordedDisclosureFixture(t *testing.T) {
 	}
 	if d.ID != "naver-20261221-1" || d.EventDate() != "2026-12-21" {
 		t.Fatalf("%+v", d)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNaverClientRejectsNonJSONAndPacesRequests(t *testing.T) {
+	client := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/html"}}, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})}}
+	if _, err := client.Page(context.Background(), "005930", 1); err == nil || !strings.Contains(err.Error(), "non-JSON") {
+		t.Fatalf("err=%v", err)
+	}
+	var mu sync.Mutex
+	times := []time.Time{}
+	paced := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
+	})}}
+	if _, err := paced.Page(context.Background(), "005930", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := paced.Page(context.Background(), "005930", 2); err != nil {
+		t.Fatal(err)
+	}
+	if len(times) != 2 || times[1].Sub(times[0]) < 450*time.Millisecond {
+		t.Fatalf("request spacing=%v", times)
+	}
+}
+
+func TestTitleNormalizationMatchesAT(t *testing.T) {
+	if got := normTitle("  ＡＢＣ\t분기 보고서  "); got != "ABC 분기 보고서" {
+		t.Fatalf("normalized=%q", got)
 	}
 }
 func TestPaginationStopsAtStoredFrontierAndOnlyLinksUniqueDARTTitle(t *testing.T) {
