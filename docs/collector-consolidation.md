@@ -96,11 +96,22 @@ KRX after는 Naver의 상승·하락·거래대금 세 표면을 기록한다. �
 1. 한 거래일 전체의 예정 슬롯에서 Python과 Go를 같은 슬롯에 병행 실행한다. 두 경로가
    각자 원천을 읽으며, 원천별 호출 예산에 양쪽 조회와 재시도를 함께 차감한다.
 2. `shadow` JSONL을 `fillwire kr-movers compare`로 AT의 해당 기간 행과 대조한다.
-   모든 필수 표면·예정 스냅샷과 행 키, 순위, 값이 일치해야 한다. NXT fallback 출처,
-   빈 결과, 오류 status 및 시간 경계도 검토하고 비교 보고서를 보존한다.
-3. 모든 표면의 한 거래일 비교가 통과하고 AT 소비자 인수 및 Go write 권한이 준비된 뒤,
-   별도 운영 절차에서 Python Dagu 잡을 중지하고 종료를 확인한다. 마지막 커서부터
-   Go 기록을 인수한다. 이 PR은 스케줄을 바꾸거나 write 모드를 활성화하지 않는다.
+   이 명령의 paired verdict는 surface status 동등성, symbol-set Jaccard 0.9 이상,
+   top-10 symbol overlap 9 이상만 강제한다. `rank_equal`, `rank_max_diff`,
+   `change_rate_equal`, `trade_value_equal`, `market_cap_equal`은 보고 지표이며 verdict에
+   포함되지 않고, `price`와 `volume`은 비교하지 않는다. 따라서 exit 0은 parity 승인이
+   아니다. 승인용 보고서는 manifest의 각 예정 slot × surface를 shadow와 AT의
+   `invest_momentum_event_runs` 양쪽에서 확인하고, 누락·중복·예상 밖 기록이 0개인지,
+   status와 reason이 일치하는지 검증해야 한다. 그 뒤 `invest_momentum_event_snapshots`의
+   모든 row key와 rank, price, change amount/rate, volume, trade value, market cap, name,
+   source, first-receipt 존재 및 slim raw payload를 직접 대조한다. 빈/error surface도
+   runs 행으로 비교하며 snapshot 행 부재만으로 상태를 추정하지 않는다. NXT fallback
+   출처와 시간 경계도 확인해 이 체크리스트와 비교 보고서를 함께 보존한다.
+3. AT에 Go write가 활성화되어 있고 세 개의 연속 예정 slot이 실제로 저장된 것을 확인하기
+   전에는 Python Dagu 잡을 중지하지 않는다. 관측은 point-in-time ranking이라 cursor나
+   backfill이 없다. 어느 경로의 slot이 빠졌거나 write 검증을 못 하면 Python을 유지하며,
+   별도 운영 절차에서 다음 예정 slot 경계에 맞춰 인계한다. 이 PR은 스케줄을 바꾸거나
+   write 모드를 활성화하지 않는다.
 
 이 저장소에는 실제 AT run과 snapshot 행의 비교 fixture가 없어 이 변경만으로 한 거래일
 실측 parity를 주장할 수 없다. 허용된 로컬 증거는 fakes·fixture 기반 경계, 정규화, SQL
