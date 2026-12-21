@@ -76,3 +76,36 @@ func TestConfirmationCompareIncludesReferencedRevisionPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestCompareCoverageRejectsMatchingPartialObservations(t *testing.T) {
+	const date = "2026-11-25"
+	const symbol = "005930"
+	window := CompareWindow{FromDate: date, ToDate: "2026-11-26"}
+	partial := map[string]string{}
+	spec := compareSpec(t, "collection_observations")
+	complete := map[string]string{}
+	for _, page := range Pages {
+		key := rowKey([]any{StorageSource, DatasetOf(page), page, symbol, date}, spec.keyIndexes)
+		complete[key] = "observation"
+		if page != "Invest" {
+			partial[key] = "observation"
+		}
+	}
+	if completeObservationCoverage(window, complete, complete) {
+		t.Error("accepted results without an independent universe")
+	}
+	window.ExpectedSymbols = map[string][]string{date: {symbol}}
+	if completeObservationCoverage(window, partial, partial) {
+		t.Error("accepted matching observations with a shared missing page")
+	}
+	if completeObservationCoverage(window, complete, partial) {
+		t.Error("accepted a missing candidate observation")
+	}
+	if !completeObservationCoverage(window, complete, complete) {
+		t.Fatal("rejected both complete observation sets")
+	}
+	window.ToDate = "2026-11-27"
+	if completeObservationCoverage(window, complete, complete) {
+		t.Fatal("accepted a weekday without an expected universe")
+	}
+}

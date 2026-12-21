@@ -16,8 +16,9 @@ import (
 )
 
 type CompareWindow struct {
-	FromDate string `json:"from"`
-	ToDate   string `json:"to"`
+	FromDate        string              `json:"from"`
+	ToDate          string              `json:"to"`
+	ExpectedSymbols map[string][]string `json:"-"`
 }
 
 type TableCompare struct {
@@ -69,7 +70,7 @@ ORDER BY source,symbol,category,account_code,account_name,account_group,qualifie
 	},
 	{
 		name: "financial_statement_confirmations",
-		query: `SELECT o.source,o.dataset,o.page,o.symbol,o.observed_date::text,v.source,v.symbol,v.category,v.account_code,v.account_name,v.account_group,v.qualifier,v.period_end::text,v.period_scope,v.revision_seq,c.legacy_cell_proven,v.period_label,v.value::text,v.value_reason,v.unit,v.digit,v.line_level,v.parent_account_code,v.line_seq,v.observed_date::text,v.backfilled
+		query: `SELECT o.source,o.dataset,o.page,o.symbol,o.observed_date::text,v.source,v.symbol,v.category,v.account_code,v.account_name,v.account_group,v.qualifier,v.period_end::text,v.period_scope,v.revision_seq,c.legacy_cell_proven,v.period_label,v.value::text,v.value_reason,v.unit,v.digit,v.line_level,v.parent_account_code,v.line_seq,v.observed_date::text,v.backfilled,v.market
 FROM public.financial_statement_confirmations c
 JOIN public.collection_observations o ON o.id=c.observation_id
 JOIN public.financial_statement_values v ON v.id=c.value_id
@@ -291,6 +292,40 @@ func compareRowMaps(reference, candidate map[string]string, sampleLimit int) Tab
 	return result
 }
 
+// completeObservationCoverage requires a date-specific universe independent of
+// either database's observed rows. Matching rows alone only establish agreement.
+func completeObservationCoverage(window CompareWindow, reference, candidate map[string]string) bool {
+	from, fromErr := time.Parse(time.DateOnly, window.FromDate)
+	to, toErr := time.Parse(time.DateOnly, window.ToDate)
+	if fromErr != nil || toErr != nil {
+		return false
+	}
+	hasExpected := false
+	for day := from; day.Before(to); day = day.AddDate(0, 0, 1) {
+		if day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+			continue
+		}
+		date := day.Format(time.DateOnly)
+		symbols := window.ExpectedSymbols[date]
+		if len(symbols) == 0 {
+			return false
+		}
+		for _, symbol := range symbols {
+			for _, page := range Pages {
+				values := []any{StorageSource, DatasetOf(page), page, symbol, date}
+				key := rowPayload(values)
+				_, inReference := reference[key]
+				_, inCandidate := candidate[key]
+				if !inReference || !inCandidate {
+					return false
+				}
+				hasExpected = true
+			}
+		}
+	}
+	return hasExpected
+}
+
 // CompareDBs compares only rows attributable to this collector. Statement,
 // estimate, confirmation and observation rows are selected by their KST
 // observed_date window; analyst_reports has no observation link or observation
@@ -311,7 +346,8 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	}
 	defer candidateTx.Rollback(ctx)
 
-	report := CompareReport{Window: window, Tables: map[string]TableCompare{}, Coverage: "complete"}
+	reportWindow := CompareWindow{FromDate: window.FromDate, ToDate: window.ToDate}
+	report := CompareReport{Window: reportWindow, Tables: map[string]TableCompare{}, Coverage: "complete"}
 	for _, spec := range compareTables {
 		referenceRows, err := loadCompareRows(ctx, referenceTx, spec, window)
 		if err != nil {
@@ -322,11 +358,10 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 			return report, fmt.Errorf("fnguide: candidate %s read failed", spec.name)
 		}
 		report.Tables[spec.name] = compareRowMaps(referenceRows, candidateRows, 5)
-	}
-	observations := report.Tables["collection_observations"]
-	if observations.ReferenceRows == 0 || observations.CandidateRows == 0 {
-		report.Coverage = "inconclusive"
-		report.Inconclusive = true
+		if spec.name == "collection_observations" && !completeObservationCoverage(window, referenceRows, candidateRows) {
+			report.Coverage = "inconclusive"
+			report.Inconclusive = true
+		}
 	}
 	for _, table := range report.Tables {
 		if table.Missing+table.Unexpected+table.Changed != 0 {

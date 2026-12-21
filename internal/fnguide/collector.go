@@ -14,6 +14,11 @@ const (
 	DefaultPageTimeout            = 60 * time.Second
 )
 
+type PageKey struct {
+	Symbol string
+	Page   string
+}
+
 type Fetcher interface {
 	FetchPage(context.Context, string, string) (FetchResult, error)
 }
@@ -50,9 +55,10 @@ type PageSummary struct {
 }
 
 type CollectResult struct {
-	Summaries []PageSummary `json:"parsed"`
-	Failures  []PageFailure `json:"failures"`
-	Aborted   string        `json:"aborted,omitempty"`
+	Summaries         []PageSummary `json:"parsed"`
+	Failures          []PageFailure `json:"failures"`
+	Aborted           string        `json:"aborted,omitempty"`
+	existingDailyKeys int
 }
 
 func SummarizePage(parsed ParsedPage) PageSummary {
@@ -127,6 +133,10 @@ type collectCompletion struct {
 }
 
 func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages []string, observedDate time.Time, onParsed PageSink, pageTimeout time.Duration, maxInFlight int) (CollectResult, error) {
+	return collectPages(ctx, client, symbols, pages, observedDate, onParsed, pageTimeout, maxInFlight, nil)
+}
+
+func collectPages(ctx context.Context, client Fetcher, symbols, pages []string, observedDate time.Time, onParsed PageSink, pageTimeout time.Duration, maxInFlight int, completed map[PageKey]struct{}) (CollectResult, error) {
 	if pageTimeout <= 0 {
 		return CollectResult{}, errors.New("page_timeout must be finite and > 0")
 	}
@@ -137,6 +147,18 @@ func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages [
 	if err != nil {
 		return CollectResult{}, err
 	}
+	var result CollectResult
+	pending := make([]PageKey, 0, len(symbols)*len(validated))
+	for _, symbol := range symbols {
+		for _, page := range validated {
+			key := PageKey{Symbol: symbol, Page: page}
+			if _, ok := completed[key]; ok {
+				result.existingDailyKeys++
+				continue
+			}
+			pending = append(pending, key)
+		}
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	completions := make(chan collectCompletion, maxInFlight)
@@ -146,17 +168,15 @@ func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages [
 	}
 	var workMu sync.Mutex
 	workIndex := 0
-	nextWork := func() (string, string, bool) {
+	nextWork := func() (PageKey, bool) {
 		workMu.Lock()
 		defer workMu.Unlock()
-		total := len(symbols) * len(validated)
-		if workIndex >= total {
-			return "", "", false
+		if workIndex >= len(pending) {
+			return PageKey{}, false
 		}
-		symbolIndex := workIndex / len(validated)
-		pageIndex := workIndex % len(validated)
+		key := pending[workIndex]
 		workIndex++
-		return symbols[symbolIndex], validated[pageIndex], true
+		return key, true
 	}
 	var workers sync.WaitGroup
 	for workerID := 0; workerID < maxInFlight; workerID++ {
@@ -164,7 +184,7 @@ func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages [
 		go func(workerID int) {
 			defer workers.Done()
 			for {
-				symbol, page, ok := nextWork()
+				key, ok := nextWork()
 				if !ok {
 					select {
 					case completions <- collectCompletion{worker: workerID, done: true}:
@@ -172,7 +192,7 @@ func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages [
 					}
 					return
 				}
-				parsed, failure := collectOne(runCtx, client, symbol, page, observedDate, pageTimeout)
+				parsed, failure := collectOne(runCtx, client, key.Symbol, key.Page, observedDate, pageTimeout)
 				select {
 				case completions <- collectCompletion{worker: workerID, parsed: parsed, failure: failure}:
 				case <-runCtx.Done():
@@ -186,7 +206,6 @@ func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages [
 			}
 		}(workerID)
 	}
-	var result CollectResult
 	consecutiveNetworkFailures := 0
 	workersDone := 0
 	for workersDone < maxInFlight && result.Aborted == "" {

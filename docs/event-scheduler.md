@@ -252,8 +252,8 @@ Python DAG 중지를 검토합니다.
 60초 마감을 두고, transport/timeout이 연속 5건이면 남은 수집을 중단합니다.
 실패한 페이지는 저장하지 않습니다. write mode에서 일부 페이지만 실패하면 그날 수집을
 완료로 기록하지 않고 `collection_incomplete`로 실패시키며, 스케줄러는 6시간 복구 창
-안에서 같은 slot을 다시 시도합니다. 재시도는 이미 저장된 page-day 키를 no-op으로
-건너뛰고 실패한 페이지만 새로 저장할 수 있게 합니다.
+안에서 같은 slot을 다시 시도합니다. write mode는 그날 저장된 page-day 키를 먼저 읽고
+누락된 페이지만 요청합니다. 요청 대상이 모두 저장되어 있으면 공급자 호출 없이 완료합니다.
 
 파서는 embedded JavaScript chart object와 flat consensus/report object만 읽고
 원본 HTML이나 embedded JSON을 저장하지 않습니다. 숫자는 페이지의 정확한 십진수
@@ -267,7 +267,11 @@ Python DAG 중지를 검토합니다.
 `enabled`와 `write`는 모두 기본 `false`입니다. `enabled = true`만 있으면 읽기
 전용 수집과 상태 요약은 하지만 financial data 테이블에 쓰지 않습니다.
 `write = true`일 때만 시작 시 `at_marketdata_writer`의 필요한 열별 INSERT/SELECT와
-ID sequence USAGE를 확인하고, 부족하면 깨끗하게 기동을 거부합니다. 같은 날 같은
+ID sequence USAGE를 확인하고, 부족하면 기동을 거부합니다. 이름을 지정한
+`ON CONFLICT`에 필요한 SELECT 열은 `collection_observations`의
+`source,dataset,page,symbol,observed_date` (`RETURNING`에 `id`도 필요),
+`consensus_estimates`의 `source,symbol,metric,lookback,observed_date,revision_seq`,
+`analyst_reports`의 `source,symbol,report_hash`입니다. 같은 날 같은
 페이지의 `collection_observations` 키가 이미 있으면 그 페이지는 아무 행도 추가하지
 않습니다. 첫 기록은 실제 fetch 시각을 남기고, statement revision은 관측일에
 유효한 값과 달라진 경우에만 넣습니다. accepted page의 모든 statement fact는
@@ -297,11 +301,15 @@ surrogate id와 `first_received_at`/`created_at` 같은 수신 시계는 비교 
 event-scheduler compare-fnguide-consensus \
   -from YYYY-MM-DDT00:00:00+09:00 -to NEXT-DAYT00:00:00+09:00 \
   -python-dsn-env AT_COMPARE_DSN -go-dsn-env FILLWIRE_CANDIDATE_DSN \
-  -role fnguide_compare_reader
+  -role fnguide_compare_reader -expected-universe expected-universe.json
 ```
 
-비교 role에는 위 다섯 테이블의 SELECT 권한이 필요합니다. 양쪽 중 한쪽이라도 창 안
-observation이 없으면 `coverage=inconclusive`이고 parity는 false입니다. 종료 코드는
+비교 role에는 위 다섯 테이블의 SELECT 권한이 필요합니다.
+`-expected-universe`는 수집 전에 결정한 날짜별 종목 목록을 담은 JSON 객체입니다
+(예: `{"2026-12-21":["005930","000660"]}`). 창 안 평일마다 해당 날짜의 전체 유니버스를
+기록합니다. 두 DB 모두 각 예상 종목의 세 페이지 관측을 가지고 있어야 coverage가 완전합니다.
+파일이나 평일 목록이 없거나 양쪽 중 한쪽이라도 예상 관측이 누락되면
+`coverage=inconclusive`이고 parity는 false입니다. 종료 코드는
 parity 0, 차이·inconclusive 3, DB 읽기 실패 1, 사용법 2, 설정·역할·동일 DB 78입니다.
 Python 기준과 Go 후보의 live compare는 아직 검증되지 않았습니다.
 

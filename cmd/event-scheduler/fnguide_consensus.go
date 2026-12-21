@@ -89,7 +89,7 @@ func fnGuideConsensusDryRunExit(summary any, err error) int {
 	return exitOK
 }
 
-const compareFnGuideConsensusUsage = `usage: event-scheduler compare-fnguide-consensus -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE`
+const compareFnGuideConsensusUsage = `usage: event-scheduler compare-fnguide-consensus -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [-expected-universe FILE]`
 
 // runCompareFnGuideConsensus compares two database snapshots. The role must
 // be read-only and granted the comparison columns; unlike the writer path it
@@ -102,6 +102,7 @@ func runCompareFnGuideConsensus(ctx context.Context, args []string, stdout, stde
 	pythonEnv := flags.String("python-dsn-env", "", "environment variable containing the auto_trader reference DSN")
 	goEnv := flags.String("go-dsn-env", "", "environment variable containing the Go candidate DSN")
 	role := flags.String("role", "", "AT read-only role")
+	expectedPath := flags.String("expected-universe", "", "JSON mapping each KST collection date to expected symbols")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -112,6 +113,14 @@ func runCompareFnGuideConsensus(ctx context.Context, args []string, stdout, stde
 	if flags.NArg() != 0 || windowErr != nil || strings.TrimSpace(*pythonEnv) == "" || strings.TrimSpace(*goEnv) == "" || strings.TrimSpace(*role) == "" {
 		fmt.Fprintln(stderr, compareFnGuideConsensusUsage)
 		return exitUsage
+	}
+	window := fnguide.CompareWindow{FromDate: fromDate, ToDate: toDate}
+	if *expectedPath != "" {
+		data, err := os.ReadFile(*expectedPath)
+		if err != nil || json.Unmarshal(data, &window.ExpectedSymbols) != nil {
+			fmt.Fprintln(stderr, "event-scheduler compare-fnguide-consensus: invalid expected universe file")
+			return exitConfiguration
+		}
 	}
 	pythonDSN := os.Getenv(*pythonEnv)
 	if strings.TrimSpace(pythonDSN) == "" {
@@ -139,7 +148,7 @@ func runCompareFnGuideConsensus(ctx context.Context, args []string, stdout, stde
 		fmt.Fprintln(stderr, err)
 		return compareIdentityExit(err)
 	}
-	report, err := fnguide.CompareDBs(ctx, reference, candidate, fnguide.CompareWindow{FromDate: fromDate, ToDate: toDate})
+	report, err := fnguide.CompareDBs(ctx, reference, candidate, window)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitFailed

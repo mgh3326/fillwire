@@ -160,3 +160,25 @@ func TestInsertRowsAffectedCountsOnlyInsertedRows(t *testing.T) {
 		t.Fatalf("conflict count=%d", got)
 	}
 }
+
+func TestWriterPreflightIncludesNamedConflictColumns(t *testing.T) {
+	for table, want := range map[string][]string{
+		"collection_observations": {"id", "source", "dataset", "page", "symbol", "observed_date"},
+		"consensus_estimates":     {"source", "symbol", "metric", "lookback", "observed_date", "revision_seq"},
+		"analyst_reports":         {"source", "symbol", "report_hash"},
+	} {
+		selected := map[string]bool{}
+		for _, entry := range RequiredWriterPrivileges()[table] {
+			if columns, ok := strings.CutPrefix(entry, "SELECT:"); ok {
+				for _, column := range strings.Split(columns, ",") {
+					selected[column] = true
+				}
+			}
+		}
+		for _, column := range want {
+			if !selected[column] {
+				t.Errorf("%s.%s is missing SELECT in preflight", table, column)
+			}
+		}
+	}
+}

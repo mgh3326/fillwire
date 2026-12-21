@@ -171,3 +171,58 @@ func TestSourceUniverseFailureAndNothingParsedAreClosedFailures(t *testing.T) {
 		t.Fatalf("universe err=%v", err)
 	}
 }
+
+type checkpointWriter struct {
+	completed map[PageKey]struct{}
+	err       error
+}
+
+func (w *checkpointWriter) LoadCompletedPages(_ context.Context, observed time.Time) (map[PageKey]struct{}, error) {
+	if !observed.Equal(testObserved) {
+		return nil, errors.New("unexpected observation date")
+	}
+	return w.completed, w.err
+}
+
+func (w *checkpointWriter) WritePage(_ context.Context, page ParsedPage) (WriteOutcome, error) {
+	w.completed[PageKey{Symbol: page.Symbol, Page: page.Page}] = struct{}{}
+	return WriteOutcome{Inserted: true}, nil
+}
+
+func TestSourceRetryFetchesOnlyMissingPageDayKeys(t *testing.T) {
+	bodies := map[string]string{
+		"724900": loadFixture(t, "005930_consensus.html"),
+		"724901": loadFixture(t, "000660_consensus.html"),
+	}
+	writer := &checkpointWriter{completed: map[PageKey]struct{}{}}
+	attempt := 1
+	source := &Source{
+		Store: &fakeUniverse{symbols: []string{"724900", "724901"}},
+		Pages: []string{"Consensus"}, Write: true, Writer: writer,
+		Now: func() time.Time { return testObserved },
+		Fetcher: fetcherFunc(func(_ context.Context, page, symbol string) (FetchResult, error) {
+			if (symbol == "724901" && attempt == 1) || (symbol == "724900" && attempt > 1) || attempt > 2 {
+				return FetchResult{}, context.DeadlineExceeded
+			}
+			url, _ := BuildURL(page, symbol)
+			return FetchResult{URL: url, Text: bodies[symbol], FetchedAt: testFetched}, nil
+		}),
+	}
+	if _, _, err := source.Poll(sourceContext(), nil); err == nil {
+		t.Fatal("first attempt completed with a missing page")
+	}
+	for attempt = 2; attempt <= 3; attempt++ {
+		_, raw, err := source.Poll(sourceContext(), nil)
+		if err != nil {
+			t.Fatalf("attempt %d returned %v", attempt, err)
+		}
+		summary := raw.(Summary)
+		if summary.ExistingDailyKeys != attempt-1 || summary.WrittenPages != 3-attempt || summary.FailureCount != 0 {
+			t.Fatalf("attempt %d: %+v", attempt, summary)
+		}
+	}
+	writer.err = errors.New("checkpoint read failed")
+	if _, _, err := source.Poll(sourceContext(), nil); err != (sourceError{code: "completed_pages_read_failed"}) {
+		t.Fatalf("checkpoint read error = %v", err)
+	}
+}

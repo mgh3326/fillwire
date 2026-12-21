@@ -82,3 +82,7 @@ func TestRetryingSinkAbortsAfterFiveConsecutiveFailures(t *testing.T) {
 		t.Fatalf("errors=%#v", sink.WriteErrors)
 	}
 }
+
+func (*fakeWriter) LoadCompletedPages(context.Context, time.Time) (map[PageKey]struct{}, error) {
+	return nil, nil
+}

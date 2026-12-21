@@ -28,10 +28,15 @@ type UniverseLoader interface {
 	LoadUniverse(context.Context, int) ([]string, int, error)
 }
 
+type ScheduledPageWriter interface {
+	PageWriter
+	LoadCompletedPages(context.Context, time.Time) (map[PageKey]struct{}, error)
+}
+
 type Source struct {
 	Store       UniverseLoader
 	Fetcher     Fetcher
-	Writer      PageWriter
+	Writer      ScheduledPageWriter
 	Write       bool
 	Pages       []string
 	Limit       int
@@ -121,12 +126,17 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	var sink *RetryingSink
 	var pageSink PageSink
 	mode := "dry-run"
+	var completed map[PageKey]struct{}
 	if s.Write {
 		mode = "write"
+		completed, err = s.Writer.LoadCompletedPages(ctx, observed)
+		if err != nil {
+			return nil, nil, sourceError{code: "completed_pages_read_failed"}
+		}
 		sink = NewRetryingSink(s.Writer)
 		pageSink = sink.Sink
 	}
-	collected, err := CollectPages(ctx, s.Fetcher, symbols, validated, observed, pageSink, pageTimeout, MaxConcurrency)
+	collected, err := collectPages(ctx, s.Fetcher, symbols, validated, observed, pageSink, pageTimeout, MaxConcurrency, completed)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -134,7 +144,7 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	if collected.Aborted != "" || (sink != nil && len(sink.WriteErrors) > 0) {
 		return nil, summary, sourceError{code: "collection_write_failed"}
 	}
-	if len(collected.Summaries) == 0 {
+	if len(collected.Summaries) == 0 && collected.existingDailyKeys == 0 {
 		return nil, summary, sourceError{code: "nothing_parsed"}
 	}
 	if s.Write && len(collected.Failures) > 0 {
@@ -148,6 +158,7 @@ func summarizeCollection(slot, observed time.Time, mode string, symbols, exclude
 		Slot: slot.UTC(), ObservedDate: observed.Format(time.DateOnly), Mode: mode, Universe: "kr_symbol_universe",
 		UniverseExcludedNonNumeric: excluded, Symbols: symbols, PagesRequested: append([]string(nil), pages...),
 		ParsedPages: len(collected.Summaries), ParsedStatus: map[string]int{}, FailureCount: len(collected.Failures), Aborted: collected.Aborted,
+		ExistingDailyKeys: collected.existingDailyKeys,
 	}
 	for _, parsed := range collected.Summaries {
 		summary.ParsedStatus[parsed.Status]++

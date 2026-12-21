@@ -35,13 +35,15 @@ var requiredWriterPrivileges = map[string][]string{
 	},
 	"collection_observations": {
 		"INSERT:source,dataset,page,symbol,observed_date,fetched_at,source_url,company_name,status,reason,row_count",
-		"SELECT:id,observed_date",
+		"SELECT:id,source,dataset,page,symbol,observed_date",
 	},
 	"consensus_estimates": {
 		"INSERT:source,market,symbol,metric,lookback,source_label,value,value_reason,unit,digit,revision_seq,observed_date,first_received_at",
+		"SELECT:source,symbol,metric,lookback,observed_date,revision_seq",
 	},
 	"analyst_reports": {
 		"INSERT:source,symbol,report_hash,report_date,broker,analyst,title,source_report_id,first_received_at",
+		"SELECT:source,symbol,report_hash",
 	},
 }
 
@@ -231,6 +233,29 @@ func (s *PGStore) LoadUniverse(ctx context.Context, limit int) ([]string, int, e
 		return nil, 0, err
 	}
 	return symbols, excluded, nil
+}
+
+const completedPagesSQL = `SELECT symbol,page,dataset FROM public.collection_observations
+WHERE source=$1 AND observed_date=$2`
+
+func (s *PGStore) LoadCompletedPages(ctx context.Context, observed time.Time) (map[PageKey]struct{}, error) {
+	rows, err := s.pool.Query(ctx, completedPagesSQL, StorageSource, dateOnly(observed))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	completed := map[PageKey]struct{}{}
+	for rows.Next() {
+		var key PageKey
+		var dataset string
+		if err := rows.Scan(&key.Symbol, &key.Page, &dataset); err != nil {
+			return nil, err
+		}
+		if dataset == DatasetOf(key.Page) {
+			completed[key] = struct{}{}
+		}
+	}
+	return completed, rows.Err()
 }
 
 type WriteOutcome struct {

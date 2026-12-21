@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -318,8 +319,27 @@ func TestConsensusLookbackLabelsAreValidated(t *testing.T) {
 func TestInvalidReportCalendarDateIsRejected(t *testing.T) {
 	html := `<html><head><title>테스트(724900) | Consensus</title></head><body><script>cnsTrend: {"header":[{"ID":"VAL1","NM":"2026/11/25"}],"data":[{"NAME":"EPS","VAL1":"1"}]};
 {"RPT_TITLE":"전망 점검","DT":"2026/02/30","BRK_NM_KOR":"가상증권","ANL_NM_KOR":"홍길동","RPT_ID":"700003"}</script></body></html>`
+	for _, date := range []string{"2026/02/30", "0000/01/01"} {
+		parsed, err := ParsePage(strings.Replace(html, "2026/02/30", date, 1), "724900", "Consensus", testObserved, testFetched, "https://wcomp.fnguide.com/x")
+		if err == nil {
+			t.Errorf("invalid provider date %s was accepted: %#v", date, parsed.Reports)
+		}
+	}
+}
+
+func TestFlatObjectsPreserveBracesAndEscapedQuotes(t *testing.T) {
+	html := `<html><head><title>테스트(724900) | Consensus</title></head><body><script>
+	{"ACC_NM":"EPS","VAL1":"42","COMMENT":"가정 {A}와 \"인용\""}
+	{"RPT_TITLE":"전망 {B} \"점검\"","COMMENT":"가정 }{"}
+	</script></body></html>`
 	parsed, err := ParsePage(html, "724900", "Consensus", testObserved, testFetched, "https://wcomp.fnguide.com/x")
-	if err == nil {
-		t.Fatalf("invalid provider date was accepted: %#v", parsed.Reports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Reports) != 1 || parsed.Reports[0].Title == nil || *parsed.Reports[0].Title != `전망 {B} "점검"` {
+		t.Errorf("reports = %#v", parsed.Reports)
+	}
+	if len(parsed.Values) != 1 || parsed.Values[0].ItemName != "EPS" || parsed.Values[0].ValueText == nil || *parsed.Values[0].ValueText != "42" {
+		t.Errorf("values = %#v", parsed.Values)
 	}
 }

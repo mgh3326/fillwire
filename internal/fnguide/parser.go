@@ -18,8 +18,7 @@ var (
 	identifierPattern  = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 	headerSuffix       = regexp.MustCompile(`^\s*:\s*\{\s*"header"\s*:\s*\[`)
 	dataSuffix         = regexp.MustCompile(`^\s*:\s*\{\s*"data"\s*:\s*\[`)
-	accountObjectPat   = regexp.MustCompile(`\{[^{}]*"ACC_NM"\s*:\s*"[^"]+"[^{}]*\}`)
-	reportObjectPat    = regexp.MustCompile(`\{[^{}]*"RPT_TITLE"\s*:[^{}]*\}`)
+	flatObjectPat      = regexp.MustCompile(`\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\}`)
 	betweenMembersPat  = regexp.MustCompile(`^\s*,\s*$`)
 	decimalPattern     = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?$`)
 	integerPattern     = regexp.MustCompile(`^-?[0-9]+$`)
@@ -365,16 +364,29 @@ func reportHash(reportDate, broker, analyst, title string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func flatObjectsWithKey(text, key string) []string {
+	var objects []string
+	for _, fragment := range flatObjectPat.FindAllString(text, -1) {
+		if strings.Contains(fragment, key) {
+			objects = append(objects, fragment)
+		}
+	}
+	return objects
+}
+
 func parseReports(text string) ([]ReportRow, error) {
 	seen := map[string]bool{}
 	var reports []ReportRow
-	for _, fragment := range reportObjectPat.FindAllString(text, -1) {
+	for _, fragment := range flatObjectsWithKey(text, `"RPT_TITLE"`) {
 		decoded, err := decodeJSON(fragment)
 		if err != nil {
 			continue
 		}
 		object, ok := decoded.(map[string]any)
 		if !ok {
+			continue
+		}
+		if _, exists := object["RPT_TITLE"]; !exists {
 			continue
 		}
 		rawDate := stringValue(object["DT"])
@@ -386,7 +398,7 @@ func parseReports(text string) ([]ReportRow, error) {
 			year, _ := parseInt(match[1])
 			month, _ := parseInt(match[2])
 			day, _ := parseInt(match[3])
-			if month < 1 || month > 12 || day < 1 || day > daysInMonth(year, time.Month(month)) {
+			if year < 1 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, time.Month(month)) {
 				return nil, fmt.Errorf("fnguide: invalid report calendar date")
 			}
 			parsed := CivilDate(year, time.Month(month), day)
@@ -486,7 +498,7 @@ func ParsePage(text string, symbol, page string, observedDate, fetchedAt time.Ti
 
 	consensusRows := map[string]map[string]any{}
 	var consensusOrder []string
-	for _, fragment := range accountObjectPat.FindAllString(text, -1) {
+	for _, fragment := range flatObjectsWithKey(text, `"ACC_NM"`) {
 		decoded, err := decodeJSON(fragment)
 		if err != nil {
 			unparsed++
@@ -497,7 +509,7 @@ func ParsePage(text string, symbol, page string, observedDate, fetchedAt time.Ti
 			continue
 		}
 		item, ok := object["ACC_NM"].(string)
-		if !ok {
+		if !ok || item == "" {
 			continue
 		}
 		if _, exists := consensusRows[item]; !exists {
