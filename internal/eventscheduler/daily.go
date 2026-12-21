@@ -11,6 +11,13 @@ type dailyScheduledSource interface {
 	NextPoll(after time.Time) time.Time
 }
 
+// recoverableDailySource may expose multiple slots per day and a longer
+// catch-up window than the single-slot default.
+type recoverableDailySource interface {
+	dailyScheduledSource
+	RecoveryWindow() time.Duration
+}
+
 const (
 	dailyRetryDelay     = 5 * time.Minute
 	dailyRecoveryWindow = 15 * time.Minute
@@ -35,6 +42,11 @@ func ScheduledSlot(ctx context.Context) (time.Time, bool) {
 	return slot, ok
 }
 
+// WithScheduledSlot associates a source poll with its scheduler slot.
+func WithScheduledSlot(ctx context.Context, slot time.Time) context.Context {
+	return context.WithValue(ctx, scheduledSlotKey{}, slot)
+}
+
 type successfulPoll struct {
 	attemptAt time.Time
 	cursor    json.RawMessage
@@ -43,6 +55,44 @@ type successfulPoll struct {
 
 func nextDailyAttempt(source dailyScheduledSource, now time.Time, saved dailyState, lastSuccess *time.Time) (slot, runAt time.Time) {
 	upcoming := source.NextPoll(now)
+	if recoverable, ok := source.(recoverableDailySource); ok {
+		window := recoverable.RecoveryWindow()
+		if window <= 0 {
+			window = dailyRecoveryWindow
+		}
+		candidate := source.NextPoll(now.Add(-window))
+		if !saved.Slot.IsZero() {
+			if saved.Completed || saved.Attempts >= 2 {
+				candidate = source.NextPoll(saved.Slot)
+			} else {
+				candidate = saved.Slot
+			}
+		} else if lastSuccess != nil {
+			candidate = source.NextPoll(*lastSuccess)
+		}
+		for !candidate.After(now) {
+			deadline := candidate.Add(window)
+			if now.Before(deadline) {
+				if saved.Slot.Equal(candidate) && !saved.Completed && (saved.Attempts > 0 || !saved.checkpointRetryAt.IsZero()) {
+					retryAt := saved.LastAttempt.Add(dailyRetryDelay)
+					if saved.checkpointRetryAt.After(retryAt) {
+						retryAt = saved.checkpointRetryAt
+					}
+					if !retryAt.Before(deadline) {
+						candidate = source.NextPoll(candidate)
+						continue
+					}
+					if retryAt.Before(now) {
+						retryAt = now
+					}
+					return candidate, retryAt
+				}
+				return candidate, now
+			}
+			candidate = source.NextPoll(candidate)
+		}
+		return upcoming, upcoming
+	}
 	latest := source.NextPoll(now.Add(-24 * time.Hour))
 	deadline := latest.Add(dailyRecoveryWindow)
 	if latest.After(now) || !now.Before(deadline) ||
@@ -106,7 +156,11 @@ func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailySchedul
 			return
 		}
 		now = s.clock()
-		if now.Before(slot) || !now.Before(slot.Add(dailyRecoveryWindow)) {
+		window := dailyRecoveryWindow
+		if recoverable, ok := source.(recoverableDailySource); ok && recoverable.RecoveryWindow() > 0 {
+			window = recoverable.RecoveryWindow()
+		}
+		if now.Before(slot) || !now.Before(slot.Add(window)) {
 			continue
 		}
 		if !state.Slot.Equal(slot) {

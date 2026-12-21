@@ -49,6 +49,62 @@ func TestDailyAttemptRecoversAndRetriesOnce(t *testing.T) {
 	}
 }
 
+type twoSlotSource struct{ zone *time.Location }
+
+func (s twoSlotSource) RecoveryWindow() time.Duration { return 24 * time.Hour }
+
+func (s twoSlotSource) NextPoll(after time.Time) time.Time {
+	local := after.In(s.zone)
+	for offset := 0; offset < 9; offset++ {
+		day := time.Date(local.Year(), local.Month(), local.Day()+offset, 0, 0, 0, 0, s.zone)
+		if day.Weekday() < time.Tuesday || day.Weekday() > time.Saturday {
+			continue
+		}
+		for _, hour := range []int{8, 10} {
+			slot := time.Date(day.Year(), day.Month(), day.Day(), hour, 30, 0, 0, s.zone)
+			if slot.After(after) {
+				return slot
+			}
+		}
+	}
+	return after.Add(24 * time.Hour)
+}
+
+func TestMultiSlotRecoveryRunsBothMissedSlotsIndependently(t *testing.T) {
+	zone := time.FixedZone("KST", 9*60*60)
+	source := twoSlotSource{zone: zone}
+	first := time.Date(2026, 12, 22, 8, 30, 0, 0, zone)
+	second := time.Date(2026, 12, 22, 10, 30, 0, 0, zone)
+	now := second.Add(5 * time.Minute)
+	slot, runAt := nextDailyAttempt(source, now, dailyState{}, nil)
+	if !slot.Equal(first) || !runAt.Equal(now) {
+		t.Fatalf("first recovered slot=%s runAt=%s", slot, runAt)
+	}
+	firstState := dailyState{Slot: first, Completed: true}
+	completedAt := now
+	slot, runAt = nextDailyAttempt(source, now, firstState, &completedAt)
+	if !slot.Equal(second) || !runAt.Equal(now) {
+		t.Fatalf("second recovered slot=%s runAt=%s", slot, runAt)
+	}
+	secondState := dailyState{Slot: second, Completed: true}
+	completedAt = now.Add(time.Minute)
+	slot, runAt = nextDailyAttempt(source, now.Add(time.Minute), secondState, &completedAt)
+	if !slot.Equal(source.NextPoll(completedAt)) || !runAt.Equal(slot) {
+		t.Fatalf("next future slot=%s runAt=%s", slot, runAt)
+	}
+}
+
+func TestMultiSlotCheckpointFailureRetriesBeforeTheNextSlot(t *testing.T) {
+	zone := time.FixedZone("KST", 9*60*60)
+	source := twoSlotSource{zone: zone}
+	first := time.Date(2026, 12, 22, 8, 30, 0, 0, zone)
+	saved := dailyState{Slot: first, checkpointRetryAt: first.Add(5 * time.Minute)}
+	slot, runAt := nextDailyAttempt(source, first, saved, nil)
+	if !slot.Equal(first) || !runAt.Equal(first.Add(5*time.Minute)) {
+		t.Fatalf("checkpoint retry slot=%s runAt=%s", slot, runAt)
+	}
+}
+
 func TestScheduledCyclePersistsAttemptBeforeRetry(t *testing.T) {
 	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
 	now := slot.Add(time.Minute)

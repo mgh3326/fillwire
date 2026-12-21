@@ -205,22 +205,24 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 	}
 	previous := cp.Cursor
 	if daily != nil {
-		if cp.LastSuccessAt != nil && !cp.LastSuccessAt.Before(daily.Slot) {
-			daily.Completed = true
-			s.restoreDailyHealth(spec.Name, cp)
-			return
-		}
 		var saved dailyState
-		if json.Unmarshal(previous, &saved) == nil && !saved.Slot.IsZero() {
+		if json.Unmarshal(previous, &saved) == nil && saved.Slot.Equal(daily.Slot) {
+			if saved.Completed {
+				daily.Completed = true
+				s.restoreDailyHealth(spec.Name, cp)
+				return
+			}
 			previous = saved.SourceCursor
+		} else if len(previous) > 0 {
+			previous = json.RawMessage(`{}`)
 		}
 		attemptAt = s.clock().UTC()
-		if attemptAt.Before(daily.Slot) || !attemptAt.Before(daily.Slot.Add(dailyRecoveryWindow)) {
+		if attemptAt.Before(daily.Slot) {
 			return
 		}
 		daily.Attempts++
 		daily.checkpointRetryAt = time.Time{}
-		ctx = context.WithValue(ctx, scheduledSlotKey{}, daily.Slot)
+		ctx = WithScheduledSlot(ctx, daily.Slot)
 	}
 	if len(previous) == 0 {
 		previous = json.RawMessage(`{}`)

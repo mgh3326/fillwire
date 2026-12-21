@@ -26,6 +26,9 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.KRNews.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval {
 		t.Fatalf("KR news source defaults: %+v", cfg.KRNews)
 	}
+	if cfg.KRXOfficialDaily.Enabled || cfg.KRXOfficialDaily.Write {
+		t.Fatalf("KRX official daily defaults: %+v", cfg.KRXOfficialDaily)
+	}
 	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != DefaultKRTradingFlagsKISMasterInterval || DefaultKRTradingFlagsKISMasterInterval != 5*time.Minute {
 		t.Fatalf("KR trading flags KIS master defaults %+v", cfg.KRTradingFlagsKISMaster)
 	}
@@ -67,6 +70,10 @@ interval = "2m"
 enabled = true
 interval = "5m"
 page_size = 250
+
+[sources.krx_official_daily]
+enabled = true
+write = true
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +99,9 @@ page_size = 250
 	if !cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != 5*time.Minute || cfg.KRTradingFlagsNaverIntraday.PageSize != 250 {
 		t.Fatalf("KR trading flags Naver intraday %+v", cfg.KRTradingFlagsNaverIntraday)
 	}
+	if !cfg.KRXOfficialDaily.Enabled || !cfg.KRXOfficialDaily.Write {
+		t.Fatalf("KRX official daily=%+v", cfg.KRXOfficialDaily)
+	}
 }
 
 func TestParseConfigRejectsUnknownKeysAndInvalidValues(t *testing.T) {
@@ -115,6 +125,8 @@ enabled = "yes"`,
 enabled = true`,
 		`[sources.kr_news]
 interval = "29s"`,
+		`[sources.krx_official_daily]
+write = true`,
 		`[sources.us_movers]
 interval = "29s"`,
 		`[sources.kr_trading_flags_kis_master]
