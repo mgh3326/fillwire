@@ -19,8 +19,9 @@ type recoverableDailySource interface {
 }
 
 const (
-	dailyRetryDelay     = 5 * time.Minute
-	dailyRecoveryWindow = 15 * time.Minute
+	checkpointRetryDelay = time.Minute
+	dailyRetryDelay      = 5 * time.Minute
+	dailyRecoveryWindow  = 15 * time.Minute
 )
 
 type dailyState struct {
@@ -125,7 +126,21 @@ func nextDailyState(previous dailyState, slot time.Time) dailyState {
 	return dailyState{Slot: slot.UTC(), SourceCursor: append(json.RawMessage(nil), previous.SourceCursor...)}
 }
 
-func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailyScheduledSource) {
+func (spec Spec) checkpointRetryDelay() time.Duration {
+	if spec.OrderedDailyCheckpoint {
+		return checkpointRetryDelay
+	}
+	return dailyRetryDelay
+}
+
+func recoveryWindow(source dailyScheduledSource) time.Duration {
+	if recoverable, ok := source.(recoverableDailySource); ok && recoverable.RecoveryWindow() > 0 {
+		return recoverable.RecoveryWindow()
+	}
+	return dailyRecoveryWindow
+}
+
+func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailyScheduledSource, wait func(context.Context, time.Duration) bool) {
 	var state dailyState
 	var lastSuccess *time.Time
 	for {
@@ -142,28 +157,33 @@ func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailySchedul
 		}
 		s.recordFailure(spec.Name, s.clock().UTC(), nil, "checkpoint_load", nil)
 		s.logger.Error("checkpoint load failed", "source", spec.Name, "code", "checkpoint_load")
-		if !waitDaily(ctx, dailyRetryDelay) {
+		if !wait(ctx, spec.checkpointRetryDelay()) {
 			return
 		}
 	}
+	window := recoveryWindow(source)
 	for ctx.Err() == nil {
 		now := s.clock()
 		if state.pending != nil {
-			if !waitDaily(ctx, state.checkpointRetryAt.Sub(now)) {
-				return
+			deadline := state.Slot.Add(window)
+			if !spec.OrderedDailyCheckpoint || (now.Before(deadline) && state.checkpointRetryAt.Before(deadline)) {
+				if !wait(ctx, state.checkpointRetryAt.Sub(now)) {
+					return
+				}
+				if !spec.OrderedDailyCheckpoint || s.clock().Before(deadline) {
+					s.retryDailySuccess(ctx, spec, &state)
+					continue
+				}
+				now = s.clock()
 			}
-			s.retryDailySuccess(ctx, spec.Name, &state)
-			continue
+			state.pending = nil
+			state.Completed = true
 		}
 		slot, runAt := nextDailyAttempt(source, now, state, lastSuccess)
-		if !waitDaily(ctx, runAt.Sub(now)) {
+		if !wait(ctx, runAt.Sub(now)) {
 			return
 		}
 		now = s.clock()
-		window := dailyRecoveryWindow
-		if recoverable, ok := source.(recoverableDailySource); ok && recoverable.RecoveryWindow() > 0 {
-			window = recoverable.RecoveryWindow()
-		}
 		if now.Before(slot) || !now.Before(slot.Add(window)) {
 			continue
 		}
@@ -185,13 +205,36 @@ func waitDaily(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (s *Scheduler) retryDailySuccess(ctx context.Context, name string, state *dailyState) {
-	if s.saveSuccessfulPoll(ctx, name, *state.pending) {
+func (s *Scheduler) retryDailySuccess(ctx context.Context, spec Spec, state *dailyState) {
+	if s.saveSuccessfulPoll(ctx, spec, state, *state.pending) {
 		state.Completed = true
 		state.pending = nil
 		return
 	}
-	state.checkpointRetryAt = s.clock().Add(dailyRetryDelay)
+	state.checkpointRetryAt = s.clock().Add(spec.checkpointRetryDelay())
+}
+
+func (s *Scheduler) restoreSupersedingDaily(ctx context.Context, name string, state *dailyState) {
+	cp, err := s.store.Load(ctx, name)
+	if err != nil {
+		s.recordFailure(name, s.clock().UTC(), nil, "checkpoint_load", nil)
+		s.logger.Error("superseding checkpoint load failed", "source", name, "code", "checkpoint_load")
+		return
+	}
+	s.restoreDailyHealth(name, cp)
+	var saved dailyState
+	if json.Unmarshal(cp.Cursor, &saved) == nil && !saved.Slot.Before(state.Slot) {
+		state.SourceCursor = saved.SourceCursor
+		if saved.Slot.Equal(state.Slot) {
+			state.Attempts = max(state.Attempts, saved.Attempts)
+			if saved.LastAttempt.After(state.LastAttempt) {
+				state.LastAttempt = saved.LastAttempt
+			}
+		}
+	}
+	if cp.LastSuccessAt != nil && !cp.LastSuccessAt.Before(state.Slot) {
+		state.Completed = true
+	}
 }
 
 func (s *Scheduler) restoreDailyHealth(name string, cp Checkpoint) {

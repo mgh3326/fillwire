@@ -146,3 +146,37 @@ ON CONFLICT (source) DO UPDATE SET
 	}
 	return nil
 }
+
+// SaveDaily records a daily attempt unless another attempt has already superseded it.
+func (s *PGStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (bool, error) {
+	encoded, err := normalizeCursor(cursor)
+	if err != nil {
+		return false, err
+	}
+	if len(code) > 200 {
+		code = code[:200]
+	}
+	tag, err := s.pool.Exec(ctx, `
+INSERT INTO fillwire_scheduler.checkpoints AS stored
+  (source, cursor, last_attempt_at, last_success_at, last_error, consecutive_failures, updated_at)
+VALUES ($1, $2::jsonb, $3::timestamptz,
+  CASE WHEN $4 = '' THEN $3::timestamptz ELSE NULL END, $4,
+  CASE WHEN $4 = '' THEN 0 ELSE 1 END, now())
+ON CONFLICT (source) DO UPDATE SET
+  cursor = EXCLUDED.cursor,
+  last_attempt_at = EXCLUDED.last_attempt_at,
+  last_success_at = COALESCE(EXCLUDED.last_success_at, stored.last_success_at),
+  last_error = EXCLUDED.last_error,
+  consecutive_failures = CASE
+    WHEN EXCLUDED.last_error = '' THEN 0
+    WHEN stored.last_attempt_at = EXCLUDED.last_attempt_at AND stored.last_error <> '' THEN stored.consecutive_failures
+    ELSE stored.consecutive_failures + 1
+  END,
+  updated_at = now()
+WHERE stored.last_attempt_at IS NULL OR stored.last_attempt_at <= EXCLUDED.last_attempt_at`,
+		source, encoded, attemptAt.UTC(), code)
+	if err != nil {
+		return false, errors.New("event-scheduler: checkpoint write failed")
+	}
+	return tag.RowsAffected() != 0, nil
+}

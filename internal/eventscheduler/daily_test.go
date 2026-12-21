@@ -1,6 +1,7 @@
 package eventscheduler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -144,21 +145,21 @@ func TestCheckpointReadFailureDoesNotUseProviderAttempt(t *testing.T) {
 	store.loadErr = errors.New("temporary checkpoint failure")
 	source := &scheduledTestSource{slot: slot, scheduleCalled: make(chan struct{}), scriptedSource: scriptedSource{err: errors.New("provider failure")}}
 	scheduler := NewScheduler(store, nil, func() time.Time { return now })
-	spec := Spec{Name: "daily", Source: source}
+	spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
 	state := dailyState{Slot: slot}
 	scheduler.runCycle(t.Context(), spec, &state)
 	if state.Attempts != 0 || source.polls != 0 {
 		t.Fatalf("checkpoint failure spent a provider attempt: %+v", state)
 	}
 	_, runAt := nextDailyAttempt(source, now, state, nil)
-	if !runAt.Equal(slot.Add(5 * time.Minute)) {
+	if !runAt.Equal(slot.Add(time.Minute)) {
 		t.Fatalf("checkpoint retry scheduled at %s", runAt)
 	}
 	store.loadErr = nil
 	now = runAt
 	scheduler.runCycle(t.Context(), spec, &state)
 	_, runAt = nextDailyAttempt(source, now, state, nil)
-	if state.Attempts != 1 || source.polls != 1 || !runAt.Equal(slot.Add(10*time.Minute)) {
+	if state.Attempts != 1 || source.polls != 1 || !runAt.Equal(slot.Add(6*time.Minute)) {
 		t.Fatalf("first provider failure did not leave a retry: %+v, next=%s", state, runAt)
 	}
 }
@@ -171,15 +172,15 @@ func TestSuccessfulPollRetriesOnlyCheckpoint(t *testing.T) {
 	store.saveErr = errors.New("temporary checkpoint failure")
 	scheduler := NewScheduler(store, nil, func() time.Time { return now })
 	source := &scriptedSource{cursor: json.RawMessage(`{"position":1}`)}
-	spec := Spec{Name: "daily", Source: source}
+	spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
 	state := dailyState{Slot: slot}
 	scheduler.runCycle(t.Context(), spec, &state)
 	if state.Completed || state.pending == nil || source.polls != 1 {
 		t.Fatalf("failed save lost pending completion: %+v", state)
 	}
 	store.saveErr = nil
-	now = now.Add(dailyRetryDelay)
-	scheduler.retryDailySuccess(t.Context(), spec.Name, &state)
+	now = now.Add(7 * time.Minute)
+	scheduler.retryDailySuccess(t.Context(), spec, &state)
 	got, err := store.Load(t.Context(), spec.Name)
 	if err != nil || !state.Completed || source.polls != 1 || got.LastSuccessAt == nil ||
 		!got.LastSuccessAt.Equal(attemptAt) || !strings.Contains(string(got.Cursor), `"source_cursor":{"position":1}`) {
@@ -205,5 +206,86 @@ func TestNextDailySlotPreservesSourceCursorAndResetsCompletion(t *testing.T) {
 	next := nextDailyState(previous, previous.Slot.Add(24*time.Hour))
 	if next.Slot.Equal(previous.Slot) || next.Attempts != 0 || next.Completed || string(next.SourceCursor) != string(previous.SourceCursor) {
 		t.Fatalf("next slot state=%+v", next)
+	}
+}
+
+func TestCheckpointOutageDoesNotBlockNextUniverseSlot(t *testing.T) {
+	for _, mode := range []string{"writes down", "reads and writes recover at 06:27"} {
+		t.Run(mode, func(t *testing.T) {
+			first := time.Date(2026, 12, 21, 6, 15, 0, 0, time.FixedZone("KST", 9*60*60))
+			second := first.Add(24 * time.Hour)
+			now := first
+			store := newMemStore()
+			outage := errors.New("checkpoint unavailable")
+			store.saveErr = outage
+			source := &scheduledTestSource{slot: first, scheduleCalled: make(chan struct{})}
+			scheduler := NewScheduler(store, nil, func() time.Time { return now })
+			spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
+			var polls []time.Time
+			source.onPoll = func(int) { polls = append(polls, now) }
+			scheduler.runDaily(t.Context(), spec, source, func(_ context.Context, delay time.Duration) bool {
+				now = now.Add(delay)
+				if mode == "reads and writes recover at 06:27" {
+					if !now.Before(second.Add(12 * time.Minute)) {
+						store.loadErr, store.saveErr = nil, nil
+					} else if !now.Before(second) {
+						store.loadErr = outage
+					}
+				}
+				return now.Before(second.Add(dailyRecoveryWindow))
+			})
+			wantSecond := second
+			if mode == "reads and writes recover at 06:27" {
+				wantSecond = second.Add(12 * time.Minute)
+			}
+			if len(polls) != 2 || !polls[0].Equal(first) || !polls[1].Equal(wantSecond) {
+				t.Fatalf("polls %v, want %v and %v", polls, first, wantSecond)
+			}
+		})
+	}
+}
+
+func TestSupersededDailyWritesRestoreHealth(t *testing.T) {
+	for _, winnerCode := range []string{"", "newer_provider_failure"} {
+		for _, delayedFailure := range []bool{false, true} {
+			slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+			now := slot
+			store := newMemStore()
+			scheduler := NewScheduler(store, nil, func() time.Time { return now })
+			scheduler.statuses["daily"] = &SourceStatus{}
+			source := &scriptedSource{}
+			spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
+			state := dailyState{Slot: slot}
+			winnerAt := slot.Add(30 * time.Second)
+			winnerCursor := json.RawMessage(`{"slot":"2026-12-21T21:15:00Z","source_cursor":{"winner":true}}`)
+			writeWinner := func() {
+				if written, err := store.SaveDaily(t.Context(), spec.Name, winnerCursor, winnerAt, winnerCode); !written || err != nil {
+					t.Fatalf("write winner = %v, %v", written, err)
+				}
+			}
+			if delayedFailure {
+				source.err = errors.New("late provider failure")
+				source.onPoll = func(int) { writeWinner() }
+				scheduler.runCycle(t.Context(), spec, &state)
+			} else {
+				store.saveErr = errors.New("temporary save error")
+				scheduler.runCycle(t.Context(), spec, &state)
+				store.saveErr = nil
+				writeWinner()
+				now = now.Add(checkpointRetryDelay)
+				scheduler.retryDailySuccess(t.Context(), spec, &state)
+			}
+			cp, err := store.Load(t.Context(), spec.Name)
+			health := scheduler.statuses[spec.Name]
+			if err != nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(winnerAt) || cp.LastError != winnerCode ||
+				health.LastAttemptAt == nil || !health.LastAttemptAt.Equal(winnerAt) ||
+				health.LastError != winnerCode || health.ConsecutiveFailures != cp.ConsecutiveFailures ||
+				string(health.Cursor) != string(winnerCursor) ||
+				(health.LastSuccessAt != nil) != (winnerCode == "") ||
+				state.Completed != (!delayedFailure || winnerCode == "") || state.pending != nil {
+				t.Fatalf("winner error %q, delayed failure %v: checkpoint=%+v health=%+v state=%+v err=%v",
+					winnerCode, delayedFailure, cp, health, state, err)
+			}
+		}
 	}
 }
