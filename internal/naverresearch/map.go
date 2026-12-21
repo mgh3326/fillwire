@@ -132,14 +132,14 @@ func decimalText(s string) (*string, string, error) {
 		return nil, "not_provided", nil
 	}
 	if len(s) > 64 {
-		return nil, "", errors.New("invalid_goal_price")
+		return nil, "invalid_format", nil
 	}
 	n, ok := new(big.Rat).SetString(s)
 	if !ok || n.Sign() <= 0 {
-		return nil, "", errors.New("invalid_goal_price")
+		return nil, "invalid_format", nil
 	} // Preserve decimal spelling exactly while validating its numeric form.
 	if strings.ContainsAny(s, "eE/") {
-		return nil, "", errors.New("invalid_goal_price")
+		return nil, "invalid_format", nil
 	}
 	return stringPtr(s), "", nil
 }

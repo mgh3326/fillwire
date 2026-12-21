@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
@@ -41,12 +42,14 @@ func (*SourceCollector) NextPoll(after time.Time) time.Time {
 }
 
 type categoryResult struct {
-	Category  string `json:"category"`
-	Fetched   int    `json:"fetched"`
-	Reports   int    `json:"reports"`
-	Pages     int    `json:"pages"`
-	Truncated bool   `json:"truncated"`
-	Error     string `json:"error,omitempty"`
+	Category      string   `json:"category"`
+	Fetched       int      `json:"fetched"`
+	Reports       int      `json:"reports"`
+	Pages         int      `json:"pages"`
+	Truncated     bool     `json:"truncated"`
+	Skipped       int      `json:"skipped"`
+	SkippedErrors []string `json:"skipped_errors,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 // PreviewResult is a DB-write-free capture produced from the public API and
@@ -96,6 +99,9 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 		truncated[r.Category] = r.Truncated
 		if r.Error != "" {
 			errs[r.Category] = r.Error
+			if len(r.SkippedErrors) > 0 {
+				errs[r.Category] += ":" + strings.Join(r.SkippedErrors, ",")
+			}
 		}
 		if r.Truncated {
 			pageCaps[r.Category] = min(max(pageCaps[r.Category], MaxPages)*2, 500)
@@ -176,6 +182,9 @@ func (s *SourceCollector) previewWithCaps(ctx context.Context, pageCaps map[stri
 		} else if r.Truncated {
 			r.Error = "page_cap"
 			anyErr = true
+		} else if r.Skipped > 0 {
+			r.Error = "skipped_items"
+			anyErr = true
 		}
 		rows = append(rows, r.rows...)
 		results = append(results, r.categoryResult)
@@ -217,13 +226,19 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 		if page.Index != index {
 			return categoryCollection{categoryResult: out.categoryResult}, errors.New("list_index_mismatch")
 		}
-		if len(page.Items) == 0 {
+		pageCount := page.Count
+		if pageCount == 0 {
+			pageCount = len(page.Items) + len(page.Errors)
+		}
+		if pageCount == 0 {
 			if page.HasNext {
 				return categoryCollection{categoryResult: out.categoryResult}, errors.New("empty_page_with_has_next")
 			}
 			return out, nil
 		}
-		out.Fetched += len(page.Items)
+		out.Fetched += pageCount
+		out.SkippedErrors = append(out.SkippedErrors, page.Errors...)
+		out.Skipped += len(page.Errors)
 		stop := false
 		for _, item := range page.Items {
 			if _, ok := known[item.NID]; ok {
@@ -235,11 +250,15 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 			}
 			detail, e := s.Client.Detail(ctx, category, item.NID)
 			if e != nil {
-				return categoryCollection{categoryResult: out.categoryResult}, e
+				out.Skipped++
+				out.SkippedErrors = append(out.SkippedErrors, errorCode(e))
+				continue
 			}
 			report, e := MapReport(category, item, detail)
 			if e != nil {
-				return categoryCollection{categoryResult: out.categoryResult}, e
+				out.Skipped++
+				out.SkippedErrors = append(out.SkippedErrors, errorCode(e))
+				continue
 			}
 			seen[item.NID] = struct{}{}
 			out.rows = append(out.rows, report)
@@ -253,7 +272,7 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 			out.Reports = len(out.rows)
 			return out, nil
 		}
-		index += len(page.Items)
+		index += pageCount
 	}
 	return out, nil
 }

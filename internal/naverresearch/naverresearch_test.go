@@ -126,6 +126,16 @@ func TestHTTPClientUsesOffsetIndexAndAcceptsFlatDetail(t *testing.T) {
 	}
 }
 
+func TestHTTPListSkipsMalformedItemsAndAcceptsMissingOptionalCounts(t *testing.T) {
+	client := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(r, `{"hasNext":false,"index":0,"items":[{"nid":"1","title":42},{"nid":"2","title":"usable"}]}`), nil
+	})}, Gate: naverbudget.New(time.Nanosecond)}
+	page, err := client.List(context.Background(), "market", 20, 0)
+	if err != nil || page.Count != 2 || len(page.Items) != 1 || page.Items[0].NID != "2" || len(page.Errors) != 1 || page.Errors[0] != "invalid_list_item" {
+		t.Fatalf("page=%+v err=%v", page, err)
+	}
+}
+
 func TestHTTPClientRejectsNIDMismatch(t *testing.T) {
 	c := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return response(r, `{"researchContent":{"nid":"42"}}`), nil
@@ -346,6 +356,28 @@ func TestCappedCategoryIsNotWrittenUntilBoundaryIsReached(t *testing.T) {
 	}
 	if len(store.reports) != 2 || len(store.reports[1]) != 6 {
 		t.Fatalf("complete rows=%+v", store.reports)
+	}
+}
+
+func TestSourceIngestsUsableRowsAroundMalformedItem(t *testing.T) {
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Count: 3, Errors: []string{"invalid_title"}, Items: []Item{{NID: "bad", ItemCode: "invalid"}, {NID: "good", Title: "good"}}}}}, details: map[string]Detail{"bad": {NID: "bad"}, "good": {NID: "good"}}}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	_, summary, err := (&SourceCollector{Client: client, Store: store, PageSize: 3}).Poll(context.Background(), json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatal("partial category failure was hidden")
+	}
+	if len(store.reports) != 1 || len(store.reports[0]) != 1 || store.reports[0][0].SourceReportID != "good" {
+		t.Fatalf("reports=%+v", store.reports)
+	}
+	if !strings.Contains(string(mustJSON(summary)), "skipped_items") || len(store.runs[0].Errors) == 0 {
+		t.Fatalf("summary=%s run=%+v", mustJSON(summary), store.runs[0])
+	}
+}
+
+func TestInvalidGoalPriceIsPreservedAsReason(t *testing.T) {
+	row, err := MapReport("company", Item{NID: "1", ItemCode: "005930", GoalPrice: "N/A"}, Detail{NID: "1"})
+	if err != nil || !strings.Contains(string(row.SymbolCandidates), `"goal_price_reason":"invalid_format"`) {
+		t.Fatalf("row=%+v err=%v", row, err)
 	}
 }
 

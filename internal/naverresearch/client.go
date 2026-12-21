@@ -122,21 +122,24 @@ func (c *HTTPClient) List(ctx context.Context, category string, size, index int)
 	if err != nil || got != index {
 		return Page{}, errors.New("list_index_mismatch")
 	}
-	if _, err = jsonInt(raw.Size); err != nil {
-		return Page{}, errors.New("invalid_list_response")
-	}
-	if _, err = jsonInt(raw.Total); err != nil {
-		return Page{}, errors.New("invalid_list_response")
+	for _, optional := range []json.RawMessage{raw.Size, raw.Total} {
+		if len(optional) > 0 && string(optional) != "null" {
+			if _, err = jsonInt(optional); err != nil {
+				return Page{}, errors.New("invalid_list_response")
+			}
+		}
 	}
 	items := make([]Item, 0, len(raw.Items))
+	itemErrors := make([]string, 0)
 	for _, row := range raw.Items {
 		item, err := parseItem(row)
 		if err != nil {
-			return Page{}, err
+			itemErrors = append(itemErrors, err.Error())
+			continue
 		}
 		items = append(items, item)
 	}
-	return Page{Items: items, HasNext: *raw.HasNext, Index: got}, nil
+	return Page{Items: items, Errors: itemErrors, Count: len(raw.Items), HasNext: *raw.HasNext, Index: got}, nil
 }
 
 func (c *HTTPClient) Detail(ctx context.Context, category, id string) (Detail, error) {

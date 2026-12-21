@@ -75,6 +75,8 @@ type IngestionRun struct {
 
 type Page struct {
 	Items   []Item
+	Errors  []string
+	Count   int
 	HasNext bool
 	Index   int
 }
