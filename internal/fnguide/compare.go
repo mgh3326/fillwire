@@ -326,6 +326,15 @@ func completeObservationCoverage(window CompareWindow, reference, candidate map[
 	return hasExpected
 }
 
+// setCompareDateStyle pins the transaction's DateStyle so every ::text date
+// projection is YYYY-MM-DD. Row keys and the expected-universe lookup are built
+// from ISO dates; a session configured with SQL, DMY would otherwise render
+// 21/12/2026 and make complete captures look inconclusive.
+func setCompareDateStyle(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SET LOCAL DateStyle = 'ISO, YMD'")
+	return err
+}
+
 // CompareDBs compares only rows attributable to this collector. Statement,
 // estimate, confirmation and observation rows are selected by their KST
 // observed_date window; analyst_reports has no observation link or observation
@@ -340,11 +349,17 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 		return CompareReport{}, errors.New("fnguide: reference snapshot failed")
 	}
 	defer referenceTx.Rollback(ctx)
+	if err := setCompareDateStyle(ctx, referenceTx); err != nil {
+		return CompareReport{}, errors.New("fnguide: reference snapshot failed")
+	}
 	candidateTx, err := candidate.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return CompareReport{}, errors.New("fnguide: candidate snapshot failed")
 	}
 	defer candidateTx.Rollback(ctx)
+	if err := setCompareDateStyle(ctx, candidateTx); err != nil {
+		return CompareReport{}, errors.New("fnguide: candidate snapshot failed")
+	}
 
 	reportWindow := CompareWindow{FromDate: window.FromDate, ToDate: window.ToDate}
 	report := CompareReport{Window: reportWindow, Tables: map[string]TableCompare{}, Coverage: "complete"}

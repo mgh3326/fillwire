@@ -161,6 +161,11 @@ jobs:
           KR_TRADING_FLAGS_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_TRADING_FLAGS_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krtradingflags -run '^TestPostgresKRTradingFlags'
+      # hk 9676: FnGuide compare must not depend on the session DateStyle.
+      - name: Verify FnGuide compare under a non-ISO session DateStyle
+        env:
+          FNGUIDE_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/fnguide -run '^TestPostgresFnGuideCompareIgnoresSessionDateStyle$'
       - name: Verify event scheduler checkpoint migration
         env:
           FILLWIRE_EVENT_SCHEDULER_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable

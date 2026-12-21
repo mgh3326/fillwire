@@ -117,7 +117,10 @@ func runCompareFnGuideConsensus(ctx context.Context, args []string, stdout, stde
 	window := fnguide.CompareWindow{FromDate: fromDate, ToDate: toDate}
 	if *expectedPath != "" {
 		data, err := os.ReadFile(*expectedPath)
-		if err != nil || json.Unmarshal(data, &window.ExpectedSymbols) != nil {
+		if err == nil {
+			window.ExpectedSymbols, err = fnguide.ParseExpectedUniverse(data)
+		}
+		if err != nil {
 			fmt.Fprintln(stderr, "event-scheduler compare-fnguide-consensus: invalid expected universe file")
 			return exitConfiguration
 		}
