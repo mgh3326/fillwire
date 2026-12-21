@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -20,13 +21,15 @@ import (
 	"github.com/mgh3326/fillwire/internal/kismockedge"
 	"github.com/mgh3326/fillwire/internal/kismockread"
 	"github.com/mgh3326/fillwire/internal/kisread"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 type sendJournal struct {
 	*bracketjournal.Journal
-	db   *pgx.Conn
-	list planList
-	now  func() time.Time
+	db     *pgx.Conn
+	list   planList
+	now    func() time.Time
+	digest string
 }
 
 func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, target uuid.UUID, sha string, validUntil time.Time, payload json.RawMessage) (bracketjournal.Claim, error) {
@@ -59,7 +62,11 @@ func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, t
 	if !allowed {
 		return claim, bracketjournal.ErrIneligibleClaim
 	}
-	store := bracketjournal.NewStore(tx)
+	bound := bracketjournal.NewJournal(tx)
+	if err := bound.BindAccount(ctx, j.digest); err != nil {
+		return claim, err
+	}
+	store := bound.Store
 	if key.Leg == bracketjournal.Cancel {
 		claim, err = store.InsertCancelClaim(ctx, key.Plan, key.Sequence, target, payload)
 	} else {
@@ -138,20 +145,32 @@ func (j sendJournal) approved(ctx context.Context, list planList, now func() tim
 	return bracketexec.ApprovedList{Decisions: decisions, Listed: listed}, err
 }
 
-func runSend(ctx context.Context, cfg bracketConfig, list planList, now func() time.Time, out io.Writer) error {
+type reconciliation struct {
+	claim  uuid.UUID
+	number string
+}
+
+func runSend(ctx context.Context, cfg bracketConfig, list planList, recovery *reconciliation, now func() time.Time, out io.Writer) error {
 	if !cfg.Enabled || !cfg.SendEnabled || cfg.Account != bracketplan.MockAccount {
-		return errors.New("-send에는 kis_mock의 [bracket] enabled = true와 send_enabled = true가 필요합니다")
+		return errors.New("모의 실행 저널에는 kis_mock의 [bracket] enabled = true와 send_enabled = true가 필요합니다")
 	}
-	if cfg.JournalDSNEnv == "" || cfg.CalendarFile == "" {
-		return errors.New("-send에는 [bracket] journal_dsn_env와 calendar_file이 필요합니다")
+	if cfg.JournalDSNEnv == "" {
+		return errors.New("[bracket] journal_dsn_env가 필요합니다")
+	}
+	var calendar *marketminute.Calendar
+	if recovery == nil {
+		if cfg.CalendarFile == "" {
+			return errors.New("-send에는 [bracket] calendar_file이 필요합니다")
+		}
+		var err error
+		calendar, err = cfg.calendar()
+		if err != nil {
+			return err
+		}
 	}
 	mock, configErr := kismockread.ConfigFromEnv(os.Getenv)
 	if configErr != nil {
 		return errors.New("KIS 모의 주문 설정이 없거나 올바르지 않습니다")
-	}
-	calendar, err := cfg.calendar()
-	if err != nil {
-		return err
 	}
 	// Quotes and order history share the app-key-specific mock access-token
 	// cache and GET budget. Send mode has no websocket approval-key dependency.
@@ -178,30 +197,36 @@ func runSend(ctx context.Context, cfg bracketConfig, list planList, now func() t
 	if err := bracketjournal.Lock(setup, db); err != nil {
 		return err
 	}
-	journal := sendJournal{Journal: bracketjournal.NewJournal(db), db: db, list: list, now: now}
 	accountHash := sha256.Sum256([]byte("kis_mock:" + account + "-" + product))
-	if err := journal.BindAccount(setup, hex.EncodeToString(accountHash[:])); err != nil {
+	journal := sendJournal{Journal: bracketjournal.NewJournal(db), db: db, list: list, now: now, digest: hex.EncodeToString(accountHash[:])}
+	if err := journal.CheckAccount(setup, journal.digest); err != nil {
 		return err
 	}
 	logger := slog.New(slog.NewTextHandler(out, nil))
+	runner := bracketexec.Runner{Journal: journal, Now: now, Logger: logger,
+		Orders: bracketexec.NewOrderReader(reader, account, product)}
+	if recovery != nil {
+		if err := runner.Reconcile(ctx, recovery.claim, recovery.number); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "KIS 주문 조회 결과를 미확정 클레임에 연결했습니다.")
+		return nil
+	}
 	logger.Info("KIS 모의 브래킷 전송을 시작합니다", "account", bracketplan.MockAccount)
-	runner := bracketexec.Runner{
-		Journal: journal, Now: now, Logger: logger,
-		Plans: func(ctx context.Context) (bracketexec.ApprovedList, error) {
-			return journal.approved(ctx, list, now)
-		},
-		Quote: reader.MockOrderbook, Orders: bracketexec.NewOrderReader(reader, account, product),
-		Broker: kismockedge.KISMockBroker{
-			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
-			Tokens:     kismockedge.RedisCachedTokenLoader{},
-		},
-		Session: func(at time.Time) bracketexec.Session {
-			open, closeAt, ok := calendar.KRRegularBounds(at)
-			if !ok {
-				return bracketexec.Session{}
-			}
-			return bracketexec.Session{Open: open, Close: closeAt}
-		},
+	runner.Plans = func(ctx context.Context) (bracketexec.ApprovedList, error) {
+		return journal.approved(ctx, list, now)
+	}
+	runner.Quote = reader.MockOrderbook
+	runner.Broker = kismockedge.KISMockBroker{
+		LoadConfig: func() (kismockread.Config, string) { return mock, "" },
+		Tokens:     kismockedge.RedisCachedTokenLoader{},
+	}
+	runner.Session = func(at time.Time) bracketexec.Session {
+		open, closeAt, ok := calendar.KRRegularBounds(at)
+		if !ok {
+			return bracketexec.Session{}
+		}
+		return bracketexec.Session{Open: open, Close: closeAt}
 	}
 	return runner.Run(ctx)
 }

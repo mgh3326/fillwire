@@ -176,3 +176,25 @@ func TestSendRevalidatesApprovalBeforeClaim(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileModeUsesMockGateWithoutPlanCredentials(t *testing.T) {
+	cfg := writeConfig(t, "account = \"kis_mock\"\nenabled = true\n")
+	claim := "6f8656e0-9960-4541-a719-d3696f5994bf"
+	for _, tc := range []struct {
+		options []string
+		code    int
+		want    string
+	}{
+		{[]string{"-reconcile", claim, "-order-number", "123"}, 1, "send_enabled"},
+		{[]string{"-reconcile", claim, "-order-number", "abc"}, 2, "숫자 -order-number"},
+		{[]string{"-reconcile", claim, "-order-number", "123", "-send"}, 2, "-reconcile CLAIM"},
+		{[]string{"-order-number", "123"}, 2, "-reconcile CLAIM"},
+		{[]string{"-reconcile", "", "-send"}, 2, "-reconcile CLAIM"},
+	} {
+		var stderr bytes.Buffer
+		args := append([]string{"-config", cfg}, tc.options...)
+		if got := run(t.Context(), args, &bytes.Buffer{}, &stderr, fixtureTime); got != tc.code || !strings.Contains(stderr.String(), tc.want) {
+			t.Fatalf("args %v: exit %d, want %d: %s", tc.options, got, tc.code, &stderr)
+		}
+	}
+}

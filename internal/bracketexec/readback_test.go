@@ -78,3 +78,33 @@ func TestMockDailyReadbackFollowsContinuation(t *testing.T) {
 		t.Fatalf("pages=%d orders=%+v error=%v", calls, rows, err)
 	}
 }
+
+func TestFlagOnlyCancellationClosesPartialEntry(t *testing.T) {
+	at := decisionNoon
+	order := Order{ClaimedAt: at, BrokerID: "123", Symbol: "005930", Side: "buy", Qty: 10, Price: 71000}
+	for _, tc := range []struct {
+		name, count string
+		kind        bracketjournal.OutcomeKind
+	}{
+		{"absent", "", bracketjournal.Cancelled},
+		{"matching", "8", bracketjournal.Cancelled},
+		{"explicit zero", "0", bracketjournal.Partial},
+		{"conflicting", "7", bracketjournal.Partial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := map[string]any{"odno": "123", "ord_dt": order.day(), "pdno": "005930", "sll_buy_dvsn_cd": "02",
+				"ord_qty": "10", "ord_unpr": "71000", "tot_ccld_qty": "2", "avg_prvs": "71000", "cncl_yn": "Y"}
+			if tc.count != "" {
+				row["cncl_cfrm_qty"] = tc.count
+			}
+			parsed, err := parseRow(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := observe(order, parsed, at)
+			if err != nil || got != tc.kind {
+				t.Fatalf("outcome=%s error=%v want=%s", got, err, tc.kind)
+			}
+		})
+	}
+}

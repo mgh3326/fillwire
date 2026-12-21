@@ -27,6 +27,7 @@ type BrokerOrder struct {
 	Remaining         *int64
 	CancelFlag        bool
 	Canceled, Refused int64
+	CancelCountKnown  bool
 }
 
 // OrderReader is a complete read of the matching orders, or an error.
@@ -126,6 +127,13 @@ func parseRow(row map[string]any) (BrokerOrder, error) {
 		}
 		*field.dst = value
 	}
+	if raw := row["cncl_cfrm_qty"]; raw != nil {
+		count, ok := raw.(string)
+		if !ok {
+			return o, bad
+		}
+		o.CancelCountKnown = strings.TrimSpace(count) != ""
+	}
 	if raw := text("rmn_qty"); raw != "" {
 		value, ok := exactWhole(raw)
 		if !ok {
@@ -206,7 +214,7 @@ func observe(o Order, row BrokerOrder, now time.Time) (bracketjournal.OutcomeKin
 	if row.Remaining != nil && *row.Remaining > unfilled {
 		return "", errors.New("주문 조회의 잔량이 주문 수량과 일치하지 않습니다")
 	}
-	closed := row.CancelFlag && row.Canceled == unfilled ||
+	closed := row.CancelFlag && (!row.CancelCountKnown || row.Canceled == unfilled) ||
 		row.Remaining != nil && *row.Remaining == 0 && row.Canceled+row.Refused == unfilled
 	switch {
 	case unfilled == 0:

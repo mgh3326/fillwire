@@ -121,8 +121,8 @@ FROM fillwire_exec.outcomes ORDER BY observation_id`)
 }
 
 // BindAccount ties the journal to one broker account, given as a digest, and
-// refuses any other. Only a journal without claims can be bound: the account
-// of an existing claim is unknown.
+// refuses any other. Call inside the transaction that inserts the first
+// claim, so the binding and its first order commit or roll back together.
 func (j *Journal) BindAccount(ctx context.Context, digest string) error {
 	if _, err := j.conn.Exec(ctx, `
 INSERT INTO fillwire_exec.journal_account (account_sha256)
@@ -130,17 +130,28 @@ SELECT $1::text WHERE NOT EXISTS (SELECT 1 FROM fillwire_exec.claims)
 ON CONFLICT DO NOTHING`, digest); err != nil {
 		return fmt.Errorf("실행 저널 계좌 연결 실패: %w", err)
 	}
-	rows, err := j.conn.Query(ctx, `SELECT account_sha256 FROM fillwire_exec.journal_account`)
+	return j.CheckAccount(ctx, digest)
+}
+
+// CheckAccount permits an empty journal with no account binding. It never writes.
+func (j *Journal) CheckAccount(ctx context.Context, digest string) error {
+	rows, err := j.conn.Query(ctx, `
+SELECT (SELECT account_sha256 FROM fillwire_exec.journal_account),
+       EXISTS (SELECT 1 FROM fillwire_exec.claims)`)
 	if err != nil {
 		return fmt.Errorf("실행 저널 계좌 조회 실패: %w", err)
 	}
-	bound, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	var bound *string
+	var claimed bool
+	_, err = pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (struct{}, error) {
+		return struct{}{}, row.Scan(&bound, &claimed)
+	})
 	switch {
 	case err != nil:
 		return fmt.Errorf("실행 저널 계좌 조회 실패: %w", err)
-	case len(bound) == 0:
+	case bound == nil && claimed:
 		return ErrAccountUnbound
-	case bound[0] != digest:
+	case bound != nil && *bound != digest:
 		return ErrAccountMismatch
 	}
 	return nil

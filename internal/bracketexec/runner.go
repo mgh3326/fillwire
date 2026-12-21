@@ -59,11 +59,6 @@ type Runner struct {
 }
 
 func (r *Runner) Pass(ctx context.Context) error {
-	if r.lastRead == nil {
-		r.lastRead = make(map[uuid.UUID]time.Time)
-		r.proven = make(map[uuid.UUID]time.Time)
-		r.noted = make(map[bracketjournal.PlanKey]Reason)
-	}
 	snapshot, err := r.Journal.Load(ctx)
 	if err != nil {
 		return err
@@ -71,6 +66,21 @@ func (r *Runner) Pass(ctx context.Context) error {
 	active, err := episodes(snapshot)
 	if err != nil {
 		return err
+	}
+	if r.lastRead == nil {
+		r.lastRead = make(map[uuid.UUID]time.Time)
+		r.proven = make(map[uuid.UUID]time.Time)
+		r.noted = make(map[bracketjournal.PlanKey]Reason)
+		// Persisted orders may have been polled just before a restart,
+		// including inquiries that did not produce a journal observation.
+		started := r.Now()
+		for _, e := range active {
+			for _, o := range e.Orders {
+				if o.Leg != bracketjournal.Cancel && !o.terminal() && o.BrokerID != "" {
+					r.lastRead[o.Claim] = started
+				}
+			}
+		}
 	}
 	if err := r.readOne(ctx, active); err != nil {
 		return err
@@ -275,7 +285,11 @@ func (r *Runner) prepareCancel(ctx context.Context, o Order) (func(context.Conte
 	return func(ctx context.Context) (bracketjournal.OutcomeKind, string, evidence) {
 		res := prepared.SendCancel(ctx)
 		d := evidence{Source: "cancel_response", Reason: res.ErrorCode}
-		return responseKind(&d, res.State == kismockedge.CancelStateCancelled, res.Rejection), "", d
+		kind := responseKind(&d, res.State == kismockedge.CancelStateCancelled, res.Rejection)
+		if res.State == kismockedge.CancelStateRejectedThrottled {
+			kind = bracketjournal.Rejected
+		}
+		return kind, "", d
 	}, ""
 }
 

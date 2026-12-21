@@ -288,3 +288,102 @@ func TestStopFollowsApprovedPlanAndConfirmedCancel(t *testing.T) {
 		})
 	}
 }
+
+func TestThrottledCancelRetriesOnlyAfterBoundReadback(t *testing.T) {
+	h := newSendHarness(t, new(true))
+	r := h.runner()
+	h.pass(r, 0)
+	h.history["101"] = BrokerOrder{Number: "101", Day: day(h.now), Symbol: "005930", Side: "buy", Qty: 10, Price: 71000, Filled: 10, Average: "71000"}
+	h.placeResult.BrokerOrderID = "102"
+	h.pass(r, time.Second)
+	h.book.Bid, h.book.Ask = 69000, 69100
+	h.cancelResult = kismockedge.CancelBrokerResult{State: kismockedge.CancelStateRejectedThrottled,
+		Rejection: &contracts.BrokerRejectionV1{HTTPStatus: 500, RtCd: "1", MsgCd: "EGW00201"}}
+	h.pass(r, time.Second)
+	got := h.snapshot.Claims[2].Outcomes[0].Kind
+	if got != rejected {
+		t.Fatalf("throttled cancel outcome=%s, want rejected", got)
+	}
+	h.pass(r, readEvery)
+	if len(h.posts) != 3 {
+		t.Fatalf("retried without an exact row: %v", h.posts)
+	}
+	h.history["102"] = BrokerOrder{Number: "102", Day: day(h.now), Symbol: "005930", Side: "sell", Qty: 10, Price: 75000}
+	h.cancelResult = kismockedge.CancelBrokerResult{State: kismockedge.CancelStateCancelled}
+	h.pass(r, readEvery)
+	if !slices.Equal(h.posts, []bracketjournal.Leg{entry, target, cancelLeg, cancelLeg}) {
+		t.Fatalf("bound read did not unlock one retry: %v", h.posts)
+	}
+}
+
+func TestReadbackCooldownSurvivesRestartAfterEmptyInquiry(t *testing.T) {
+	h := newSendHarness(t, nil)
+	r := h.runner()
+	h.pass(r, 0)
+	h.pass(r, readEvery) // No row was returned or appended.
+	reads := h.reads
+	r = h.runner()
+	h.pass(r, time.Second)
+	if h.reads != reads {
+		t.Fatalf("restarted before cooldown: reads=%d want=%d", h.reads, reads)
+	}
+	h.pass(r, readEvery)
+	if h.reads != reads+1 {
+		t.Fatalf("did not resume inquiry: reads=%d want=%d", h.reads, reads+1)
+	}
+}
+
+func TestReconcileExactMockOrderResumesTargetWithoutReplayingEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(*sendHarness, *BrokerOrder)
+		wantErr bool
+	}{
+		{"exact fill", func(*sendHarness, *BrokerOrder) {}, false},
+		{"empty history", func(_ *sendHarness, row *BrokerOrder) { row.Number = "999" }, true},
+		{"different price", func(_ *sendHarness, row *BrokerOrder) { row.Price++ }, true},
+		{"different symbol", func(_ *sendHarness, row *BrokerOrder) { row.Symbol = "000000" }, true},
+		{"older matching order", func(_ *sendHarness, row *BrokerOrder) { row.Clock = "115900" }, true},
+		{"later manual order", func(h *sendHarness, row *BrokerOrder) { h.now = h.now.Add(time.Minute); row.Clock = "120059" }, true},
+		{"cancel child", func(_ *sendHarness, row *BrokerOrder) { row.Original = "42" }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSendHarness(t, nil)
+			h.placeResult = kismockedge.BrokerResult{}
+			h.pass(h.runner(), 0)
+			claim := h.snapshot.Claims[0]
+			row := BrokerOrder{Number: "0000000101", Day: day(h.now), Clock: "120000", Symbol: "005930", Side: "buy",
+				Qty: 10, Price: 71000, Filled: 10, Average: "71000"}
+			tc.change(h, &row)
+			h.history["0000000101"] = row
+			recovery := h.runner()
+			recovery.Broker = nil // reconciliation cannot prepare either POST
+			err := recovery.Reconcile(t.Context(), claim.ID, "101")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("reconcile error=%v, want error=%t", err, tc.wantErr)
+			}
+			if !slices.Equal(h.posts, []bracketjournal.Leg{entry}) {
+				t.Fatalf("reconciliation placed orders: %v", h.posts)
+			}
+			if tc.wantErr {
+				if len(h.snapshot.Claims[0].Outcomes) != 1 {
+					t.Fatal("mismatch appended evidence")
+				}
+				return
+			}
+			got := h.snapshot.Claims[0].Outcomes[1]
+			if got.Kind != filled || got.BrokerOrderID == nil || *got.BrokerOrderID != row.Number ||
+				got.FilledQty == nil || *got.FilledQty != "10" {
+				t.Fatalf("readback evidence = %+v", got)
+			}
+			if err := recovery.Reconcile(t.Context(), claim.ID, "101"); err == nil {
+				t.Fatal("reused a bound claim")
+			}
+			h.placeResult = kismockedge.BrokerResult{Accepted: true, BrokerOrderID: "102"}
+			h.pass(h.runner(), time.Second)
+			if !slices.Equal(h.posts, []bracketjournal.Leg{entry, target}) {
+				t.Fatalf("expected one entry and one target: %v", h.posts)
+			}
+		})
+	}
+}

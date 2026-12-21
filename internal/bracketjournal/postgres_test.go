@@ -79,6 +79,29 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 			t.Fatalf("different account: %v", err)
 		}
 	})
+	t.Run("StartupCheckLeavesEmptyJournalUnbound", func(t *testing.T) {
+		first, correct := strings.Repeat("c", 64), strings.Repeat("d", 64)
+		j := NewJournal(tx)
+		if err := j.CheckAccount(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.CheckAccount(ctx, correct); err != nil {
+			t.Fatalf("empty journal when configuration is corrected: %v", err)
+		}
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := NewJournal(sp).BindAccount(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		if err := sp.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.CheckAccount(ctx, correct); err != nil {
+			t.Fatalf("failed first claim left an account binding: %v", err)
+		}
+	})
 	store := NewStore(tx)
 	hash := strings.Repeat("a", 64)
 	if err := store.RecordPlan(ctx, testPlan, hash, testDeadline); err != nil {
