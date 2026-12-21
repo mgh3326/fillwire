@@ -81,6 +81,7 @@ func errorCode(err error) string {
 
 // SourceStatus is one source's health snapshot.
 type SourceStatus struct {
+	DisabledReason      string          `json:"disabled_reason,omitempty"`
 	Enabled             bool            `json:"enabled"`
 	State               string          `json:"state"`
 	LastAttemptAt       *time.Time      `json:"last_attempt_at,omitempty"`
@@ -115,12 +116,17 @@ func NewScheduler(store Store, logger *slog.Logger, clock func() time.Time) *Sch
 
 // SetDisabled registers a source name whose health entry is always disabled.
 func (s *Scheduler) SetDisabled(name string) {
+	s.SetDisabledWithReason(name, "")
+}
+
+// SetDisabledWithReason includes the reason in the disabled health entry.
+func (s *Scheduler) SetDisabledWithReason(name, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.statuses[name]; !ok {
 		s.order = append(s.order, name)
 	}
-	s.statuses[name] = &SourceStatus{Enabled: false, State: "disabled", Cursor: json.RawMessage(`{}`)}
+	s.statuses[name] = &SourceStatus{Enabled: false, State: "disabled", DisabledReason: reason, Cursor: json.RawMessage(`{}`)}
 }
 
 // Run starts one goroutine per spec and blocks until every loop stops (ctx is
