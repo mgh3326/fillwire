@@ -109,12 +109,14 @@ func TestKSDRetriesRateLimitAndTransportFailureWithinBound(t *testing.T) {
 		name           string
 		failures       int
 		transportError bool
+		rateStatus     int
 		wantCalls      int
 		wantErr        bool
 	}{
-		{"rate limit then success", 2, false, 3, false},
-		{"transport failure then success", 1, true, 2, false},
-		{"persistent rate limit stops at bound", 3, false, 3, true},
+		{"HTTP 500 EGW00201 then success", 2, false, http.StatusInternalServerError, 3, false},
+		{"transport failure then success", 1, true, 0, 2, false},
+		{"persistent HTTP 200 EGW00201 stops at bound", 3, false, http.StatusOK, 3, true},
+		{"HTTP 429 then success", 1, false, http.StatusTooManyRequests, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newKSDFakeClock()
@@ -128,7 +130,7 @@ func TestKSDRetriesRateLimitAndTransportFailureWithinBound(t *testing.T) {
 					if tc.transportError {
 						return nil, errors.New("slow network")
 					}
-					return ksdJSONResponse(`{"rt_cd":"1","msg_cd":"EGW00201","msg1":"throttled"}`), nil
+					return ksdJSONResponseStatus(tc.rateStatus, `{"rt_cd":"1","msg_cd":"EGW00201","msg1":"throttled"}`), nil
 				}
 				return ksdJSONResponse(`{"rt_cd":"0","output1":[]}`), nil
 			}))
@@ -225,7 +227,11 @@ func ksdTestClient(clock *ksdFakeClock, transport http.RoundTripper) *Client {
 }
 
 func ksdJSONResponse(body string) *http.Response {
-	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+	return ksdJSONResponseStatus(http.StatusOK, body)
+}
+
+func ksdJSONResponseStatus(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
 }
 
 type ksdBlockingBody struct{ ctx context.Context }

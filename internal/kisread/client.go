@@ -143,15 +143,23 @@ func (c *Client) doRead(ctx context.Context, path, tr string, query map[string]s
 		return "", errReadTransport
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", errors.New("kisread: read HTTP failure")
-	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if resp.StatusCode != 200 {
+			return "", errors.New("kisread: read HTTP failure")
+		}
 		return "", errReadResponseUnreadable
 	}
 	var envelope kis.Envelope
-	if json.Unmarshal(data, &envelope) != nil || envelope.RTCD != "0" {
+	envelopeValid := json.Unmarshal(data, &envelope) == nil
+	if resp.StatusCode != 200 {
+		if resp.StatusCode == http.StatusTooManyRequests ||
+			(envelopeValid && envelope.RTCD != "" && envelope.RTCD != "0" && envelope.MsgCD == "EGW00201") {
+			return "", errReadRateLimited
+		}
+		return "", errors.New("kisread: read HTTP failure")
+	}
+	if !envelopeValid || envelope.RTCD != "0" {
 		if envelope.MsgCD == "EGW00201" {
 			return "", errReadRateLimited
 		}
