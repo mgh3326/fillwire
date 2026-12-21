@@ -58,6 +58,18 @@ func TestKRXDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
 	cleanup()
 }
 
+func TestNaverResearchEnabledRequiresSchedulerDatabase(t *testing.T) {
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "")
+	cfg, err := eventscheduler.ParseConfig([]byte("[sources.naver_research]\nenabled=true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitConfiguration || scheduler != nil || cleanup != nil {
+		t.Fatalf("code=%d scheduler=%v", code, scheduler)
+	}
+}
+
 func TestNaverResearchDefaultOffDoesNotOpenWriterOrSchedulerDB(t *testing.T) {
 	t.Setenv("AT_MARKETDATA_WRITER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
 	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")

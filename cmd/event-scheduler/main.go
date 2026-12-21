@@ -208,7 +208,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KRMarketDaily.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
