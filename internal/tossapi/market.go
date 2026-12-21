@@ -24,6 +24,20 @@ func (client *Client) Prices(ctx context.Context, symbols []string) (json.RawMes
 	return client.get(ctx, "/api/v1/prices", url.Values{"symbols": {strings.Join(symbols, ",")}})
 }
 
+// Stocks returns the API result for GET /api/v1/stocks. symbols must contain
+// one through 200 Toss symbols.
+func (client *Client) Stocks(ctx context.Context, symbols []string) (json.RawMessage, error) {
+	if len(symbols) < 1 || len(symbols) > 200 {
+		return nil, fmt.Errorf("toss: symbols must contain 1..200 values")
+	}
+	for _, symbol := range symbols {
+		if strings.TrimSpace(symbol) == "" || strings.ContainsAny(symbol, ", \t\r\n") {
+			return nil, fmt.Errorf("toss: symbol must be a non-empty comma-free value")
+		}
+	}
+	return client.get(ctx, "/api/v1/stocks", url.Values{"symbols": {strings.Join(symbols, ",")}})
+}
+
 // MarketCalendar returns the API result for GET /api/v1/market-calendar/{KR|US}.
 // market must be KR or US; date, when non-empty, is sent as the date query field.
 func (client *Client) MarketCalendar(ctx context.Context, market, date string) (json.RawMessage, error) {

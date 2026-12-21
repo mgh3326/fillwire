@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 )
 
 const responseBodyLimit = 128 * 1024
@@ -39,7 +42,10 @@ func (error *ResponseError) Error() string {
 }
 
 // RateLimitError is returned for HTTP 429 responses.
-type RateLimitError struct{ *ResponseError }
+type RateLimitError struct {
+	*ResponseError
+	RetryAfter time.Duration
+}
 
 // ParseResponse implements the Python parse_toss_response contract:
 //
@@ -78,9 +84,25 @@ func parseResponse(response *http.Response, bodyLimit int64) (json.RawMessage, e
 func responseError(response *http.Response, envelope ErrorEnvelope) error {
 	error := &ResponseError{StatusCode: response.StatusCode, Envelope: envelope}
 	if response.StatusCode == http.StatusTooManyRequests {
-		return &RateLimitError{ResponseError: error}
+		return &RateLimitError{ResponseError: error, RetryAfter: parseRetryAfter(response.Header.Get("Retry-After"))}
 	}
 	return error
+}
+
+func parseRetryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		if seconds > 60 {
+			return 61 * time.Second
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(at); wait > 0 {
+			return wait
+		}
+	}
+	return 0
 }
 
 func nonJSONEnvelope(response *http.Response, body []byte) ErrorEnvelope {

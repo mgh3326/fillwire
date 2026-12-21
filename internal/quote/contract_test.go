@@ -205,6 +205,7 @@ func TestTossAPIRestrictedToFlowReads(t *testing.T) {
 	flowUses := map[string][]string{
 		"collector.go":      {"FlowClient"},
 		"main.go":           {"FlowClient", "NewFlowClient", "TokenProvider", "WithLimiter"},
+		"symbol_master.go":  {"FlowClient", "NewFlowClient", "Stocks", "Prices", "TokenProvider", "Limiter", "WithLimiter", "ErrTransportFailure"},
 		"collector_test.go": {"NewFlowClient", "WithHTTPClient"},
 	}
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {

@@ -48,3 +48,13 @@ func (c *FlowClient) SectorRankings(ctx context.Context, kind string) (json.RawM
 	}
 	return c.client.get(ctx, "/api/v1/sectors/rankings", url.Values{"type": {kind}, "marketCountry": {"KR"}, "duration": {"1d"}})
 }
+
+// Stocks reads the stock master rows used by the symbol collector.
+func (c *FlowClient) Stocks(ctx context.Context, symbols []string) (json.RawMessage, error) {
+	return c.client.Stocks(ctx, symbols)
+}
+
+// Prices reads quote rows used by the symbol collector.
+func (c *FlowClient) Prices(ctx context.Context, symbols []string) (json.RawMessage, error) {
+	return c.client.Prices(ctx, symbols)
+}
