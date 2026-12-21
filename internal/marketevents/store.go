@@ -17,9 +17,13 @@ var errCommit = errors.New("market event commit failed")
 type PGStore struct{ Pool *pgxpool.Pool }
 
 func (s PGStore) Succeeded(ctx context.Context, from, to string) (map[string]bool, error) {
+	return s.succeeded(ctx, "finnhub", "earnings", from, to)
+}
+
+func (s PGStore) succeeded(ctx context.Context, source, category, from, to string) (map[string]bool, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT partition_date::text FROM public.market_event_ingestion_partitions
-WHERE source='finnhub' AND category='earnings' AND market='us' AND status='succeeded'
-AND partition_date BETWEEN $1::text::date AND $2::text::date`, from, to)
+WHERE source=$1 AND category=$2 AND market='us' AND status='succeeded'
+AND partition_date BETWEEN $3::text::date AND $4::text::date`, source, category, from, to)
 	if err != nil {
 		return nil, errors.New("market event partition read failed")
 	}
@@ -53,7 +57,7 @@ func (s PGStore) Save(ctx context.Context, source string, p Partition, skipSucce
 	if err == nil || ctx.Err() != nil || !p.Started || errors.Is(err, errCommit) {
 		return err
 	}
-	failed := Partition{Date: p.Date, Status: "failed", Error: "bad_response"}
+	failed := Partition{Date: p.Date, Category: p.Category, Status: "failed", Error: "bad_response"}
 	return errors.Join(err, s.save(ctx, source, failed, skipSucceeded))
 }
 
@@ -64,6 +68,9 @@ func (s PGStore) save(ctx context.Context, source string, p Partition, skipSucce
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 	provider, category, market := sourceKey(source)
+	if source == Benzinga {
+		provider, category, market = Benzinga, p.Category, "us"
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO public.market_event_ingestion_partitions(source,category,market,partition_date)
 VALUES ($1,$2,$3,$4::text::date) ON CONFLICT (source,category,market,partition_date) DO NOTHING`, provider, category, market, p.Date)
 	if err != nil {
@@ -71,8 +78,9 @@ VALUES ($1,$2,$3,$4::text::date) ON CONFLICT (source,category,market,partition_d
 	}
 	var id int64
 	var previous string
-	err = tx.QueryRow(ctx, `SELECT id,status FROM public.market_event_ingestion_partitions
-WHERE source=$1 AND category=$2 AND market=$3 AND partition_date=$4::text::date FOR UPDATE`, provider, category, market, p.Date).Scan(&id, &previous)
+	var previousCount int
+	err = tx.QueryRow(ctx, `SELECT id,status,event_count FROM public.market_event_ingestion_partitions
+WHERE source=$1 AND category=$2 AND market=$3 AND partition_date=$4::text::date FOR UPDATE`, provider, category, market, p.Date).Scan(&id, &previous, &previousCount)
 	if err != nil {
 		return errors.New("market event partition claim failed")
 	}
@@ -97,13 +105,22 @@ WHERE source=$1 AND category=$2 AND market=$3 AND partition_date=$4::text::date 
 			return errors.New("DART value write failed")
 		}
 	}
+	count := p.EventCount()
+	if source == Benzinga {
+		if err := saveBenzingaEvents(ctx, tx, p.BenzingaEvents); err != nil {
+			return err
+		}
+		if previous == "succeeded" && p.Status != "failed" {
+			p.Status, count = "succeeded", previousCount
+		}
+	}
 	_, err = tx.Exec(ctx, `UPDATE public.market_event_ingestion_partitions SET status=$2,
 started_at=CASE WHEN $3 THEN now() ELSE started_at END,
 finished_at=CASE WHEN $2 IN ('succeeded','failed') THEN now() ELSE finished_at END,
 event_count=CASE WHEN $2='succeeded' THEN $4 WHEN $2='pending' THEN 0 ELSE event_count END,
 last_error=CASE WHEN $2='failed' THEN $5 ELSE NULL END,
 retry_count=retry_count+CASE WHEN $2='failed' THEN 1 ELSE 0 END,
-updated_at=now() WHERE id=$1`, id, p.Status, p.Started, p.EventCount(), p.Error)
+updated_at=now() WHERE id=$1`, id, p.Status, p.Started, count, p.Error)
 	if err != nil {
 		return errors.New("market event partition update failed")
 	}
