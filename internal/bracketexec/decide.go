@@ -21,19 +21,13 @@ type Order struct {
 	Claim     uuid.UUID
 	Leg       bracketjournal.Leg
 	Seq       int64
-	Symbol    string
-	Side      string
-	Qty       int64
 	Price     int64
 	ClaimedAt time.Time
 	// Status is the latest outcome. Empty means the claim has no outcome: the
 	// process may have stopped between the claim and the answer.
-	Status    bracketjournal.OutcomeKind
-	BrokerID  string
-	OrgNo     string
-	Filled    int64
-	CancelOf  uuid.UUID
-	UpdatedAt time.Time // last observation
+	Status   bracketjournal.OutcomeKind
+	Filled   int64
+	CancelOf uuid.UUID
 	// Unsent marks a claim that became ineligible before its only POST.
 	Unsent bool
 }
@@ -192,11 +186,7 @@ type Action struct {
 	Price  int64
 	Target Order // CancelOrder
 	Event  Reason
-	Quote  kisread.Orderbook // RecordEvent: the book that reached the stop
 	Reason Reason
-	// QuoteAt is the book that authorized a Place, zero when none was needed.
-	// This records the book that authorized the hypothetical action.
-	QuoteAt time.Time
 }
 
 // TickDecision is the next actions, or the reason there are none.
@@ -223,10 +213,10 @@ func Decide(e Episode, in Input) TickDecision {
 	fresh := problem == "" && in.Session.Contains(in.Now)
 	if e.Position() > 0 && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
 		if in.AutoStop && !e.Latched {
-			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: StopLatched, Quote: *in.Quote})
+			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: StopLatched})
 			e.Latched = true
 		} else if !in.AutoStop && !e.ManualStop {
-			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: StopManual, Quote: *in.Quote})
+			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: StopManual})
 		}
 	}
 	for _, o := range e.Orders {
@@ -286,7 +276,7 @@ func decideArmed(p Plan, in Input) TickDecision {
 		return TickDecision{Reason: BidAtStop}
 	}
 	buy := Action{Kind: Place, Leg: bracketjournal.Entry, Side: "buy", Qty: p.Quantity, Price: p.Entry,
-		Reason: EntryReady, QuoteAt: in.Quote.At}
+		Reason: EntryReady}
 	return TickDecision{Actions: []Action{buy}, Reason: EntryReady}
 }
 
@@ -396,6 +386,6 @@ func (d TickDecision) stop(e Episode, in Input, entry Order, problem Reason) Tic
 		return d.hold(problem)
 	}
 	d.Actions = append(d.Actions, Action{Kind: Place, Leg: bracketjournal.Stop, Seq: int64(len(stops)), Side: "sell",
-		Qty: position, Price: price, Reason: StopReady, QuoteAt: in.Quote.At})
+		Qty: position, Price: price, Reason: StopReady})
 	return d.hold(StopReady)
 }

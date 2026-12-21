@@ -52,12 +52,9 @@ func quote(bid, ask int64) *kisread.Orderbook {
 
 type orderOption func(*Order)
 
-func order(leg bracketjournal.Leg, seq int64, status bracketjournal.OutcomeKind, qty, filled, price int64, options ...orderOption) Order {
-	o := Order{Claim: uuid.New(), Leg: leg, Seq: seq, Symbol: "005930", Side: "sell", Qty: qty, Price: price,
-		ClaimedAt: decisionNoon.Add(-time.Minute), Status: status, BrokerID: "0000000001", Filled: filled}
-	if leg == bracketjournal.Entry {
-		o.Side = "buy"
-	}
+func order(leg bracketjournal.Leg, seq int64, status bracketjournal.OutcomeKind, filled, price int64, options ...orderOption) Order {
+	o := Order{Claim: uuid.New(), Leg: leg, Seq: seq, Price: price,
+		ClaimedAt: decisionNoon.Add(-time.Minute), Status: status, Filled: filled}
 	for _, option := range options {
 		option(&o)
 	}
@@ -165,18 +162,18 @@ func TestDecideEntryAfterClaim(t *testing.T) {
 		block  string
 		expect []want
 	}{
-		{name: "duplicate trigger sends nothing", orders: []Order{order(entry, 0, accepted, 10, 0, 71000)}},
-		{name: "refused entry is not sent again", orders: []Order{order(entry, 0, rejected, 10, 0, 71000)}},
-		{name: "unfilled expired entry is not sent again", orders: []Order{order(entry, 0, expired, 10, 0, 71000, yesterday)}},
-		{name: "claim without an answer blocks", orders: []Order{order(entry, 0, "", 10, 0, 71000)}, block: "cancelled"},
-		{name: "uncertain entry blocks", orders: []Order{order(entry, 0, uncertain, 10, 0, 71000)}, block: "cancelled"},
-		{name: "expiry cancels a working entry", plan: expiredPlan, orders: []Order{order(entry, 0, accepted, 10, 0, 71000)}, expect: []want{cancelEntry}},
-		{name: "cancelled plan cancels a working entry", block: "cancelled", orders: []Order{order(entry, 0, partial, 10, 3, 71000)}, expect: []want{cancelEntry}},
-		{name: "newer version cancels a working entry", block: "superseded", orders: []Order{order(entry, 0, accepted, 10, 0, 71000)}, expect: []want{cancelEntry}},
-		{name: "yesterday's DAY entry waits for a readback", block: "cancelled", orders: []Order{order(entry, 0, accepted, 10, 0, 71000, yesterday)}},
-		{name: "expiry keeps the target", plan: expiredPlan, orders: []Order{order(entry, 0, filled, 10, 10, 71000), order(target, 0, accepted, 10, 0, 75000)}},
-		{name: "cancelled plan keeps the target", block: "cancelled", orders: []Order{order(entry, 0, filled, 10, 10, 71000), order(target, 0, accepted, 10, 0, 75000)}},
-		{name: "cancelled plan still places the target", block: "cancelled", orders: []Order{order(entry, 0, cancelled, 10, 4, 71000)},
+		{name: "duplicate trigger sends nothing", orders: []Order{order(entry, 0, accepted, 0, 71000)}},
+		{name: "refused entry is not sent again", orders: []Order{order(entry, 0, rejected, 0, 71000)}},
+		{name: "unfilled expired entry is not sent again", orders: []Order{order(entry, 0, expired, 0, 71000, yesterday)}},
+		{name: "claim without an answer blocks", orders: []Order{order(entry, 0, "", 0, 71000)}, block: "cancelled"},
+		{name: "uncertain entry blocks", orders: []Order{order(entry, 0, uncertain, 0, 71000)}, block: "cancelled"},
+		{name: "expiry cancels a working entry", plan: expiredPlan, orders: []Order{order(entry, 0, accepted, 0, 71000)}, expect: []want{cancelEntry}},
+		{name: "cancelled plan cancels a working entry", block: "cancelled", orders: []Order{order(entry, 0, partial, 3, 71000)}, expect: []want{cancelEntry}},
+		{name: "newer version cancels a working entry", block: "superseded", orders: []Order{order(entry, 0, accepted, 0, 71000)}, expect: []want{cancelEntry}},
+		{name: "yesterday's DAY entry waits for a readback", block: "cancelled", orders: []Order{order(entry, 0, accepted, 0, 71000, yesterday)}},
+		{name: "expiry keeps the target", plan: expiredPlan, orders: []Order{order(entry, 0, filled, 10, 71000), order(target, 0, accepted, 0, 75000)}},
+		{name: "cancelled plan keeps the target", block: "cancelled", orders: []Order{order(entry, 0, filled, 10, 71000), order(target, 0, accepted, 0, 75000)}},
+		{name: "cancelled plan still places the target", block: "cancelled", orders: []Order{order(entry, 0, cancelled, 4, 71000)},
 			expect: []want{{kind: Place, leg: target, side: "sell", qty: 4, price: 75000}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -187,16 +184,16 @@ func TestDecideEntryAfterClaim(t *testing.T) {
 	}
 
 	t.Run("one open cancel at a time, three refusals at most", func(t *testing.T) {
-		working := order(entry, 0, accepted, 10, 0, 71000)
+		working := order(entry, 0, accepted, 0, 71000)
 		e := Episode{Plan: testPlan(t, expiredPlan), Orders: []Order{working}}
 		for seq := range int64(MaxCancels) {
 			check(t, e, input(nil), want{kind: CancelOrder, leg: entry, seq: seq})
 			open := e
-			open.Orders = append(slices.Clone(e.Orders), order(cancelLeg, seq, accepted, 10, 0, 71000, cancelOf(working)))
+			open.Orders = append(slices.Clone(e.Orders), order(cancelLeg, seq, accepted, 0, 71000, cancelOf(working)))
 			check(t, open, input(nil))
 			open.Orders[len(open.Orders)-1].Status = uncertain
 			check(t, open, input(nil))
-			e.Orders = append(e.Orders, order(cancelLeg, seq, rejected, 10, 0, 71000, cancelOf(working)))
+			e.Orders = append(e.Orders, order(cancelLeg, seq, rejected, 0, 71000, cancelOf(working)))
 		}
 		check(t, e, input(nil))
 	})
@@ -206,22 +203,22 @@ func TestDecideTarget(t *testing.T) {
 	sell := func(seq, qty int64) want {
 		return want{kind: Place, leg: target, seq: seq, side: "sell", qty: qty, price: 75000}
 	}
-	entryDone := order(entry, 0, filled, 10, 10, 71000, yesterday)
+	entryDone := order(entry, 0, filled, 10, 71000, yesterday)
 	for _, tc := range []struct {
 		name   string
 		plan   func(*bracketplan.Plan)
 		orders []Order
 		expect []want
 	}{
-		{name: "waits while the entry is partly filled and working", orders: []Order{order(entry, 0, partial, 10, 4, 71000)}},
-		{name: "filled entry", orders: []Order{order(entry, 0, filled, 10, 10, 71000)}, expect: []want{sell(0, 10)}},
-		{name: "partial fill then expired", orders: []Order{order(entry, 0, expired, 10, 4, 71000, yesterday)}, expect: []want{sell(0, 4)}},
+		{name: "waits while the entry is partly filled and working", orders: []Order{order(entry, 0, partial, 4, 71000)}},
+		{name: "filled entry", orders: []Order{order(entry, 0, filled, 10, 71000)}, expect: []want{sell(0, 10)}},
+		{name: "partial fill then expired", orders: []Order{order(entry, 0, expired, 4, 71000, yesterday)}, expect: []want{sell(0, 4)}},
 		{name: "off-tick target rounds up", plan: func(p *bracketplan.Plan) { p.TargetPrice = "74900.5" },
-			orders: []Order{order(entry, 0, filled, 10, 10, 71000)}, expect: []want{sell(0, 10)}},
-		{name: "expired target gets a new leg next session", orders: []Order{entryDone, order(target, 0, expired, 10, 3, 75000, yesterday)}, expect: []want{sell(1, 7)}},
-		{name: "refused target waits for the next session", orders: []Order{entryDone, order(target, 0, rejected, 10, 0, 75000)}},
-		{name: "filled target ends the plan", orders: []Order{entryDone, order(target, 0, filled, 10, 10, 75000)}},
-		{name: "uncertain target blocks", orders: []Order{entryDone, order(target, 0, uncertain, 10, 0, 75000, yesterday)}},
+			orders: []Order{order(entry, 0, filled, 10, 71000)}, expect: []want{sell(0, 10)}},
+		{name: "expired target gets a new leg next session", orders: []Order{entryDone, order(target, 0, expired, 3, 75000, yesterday)}, expect: []want{sell(1, 7)}},
+		{name: "refused target waits for the next session", orders: []Order{entryDone, order(target, 0, rejected, 0, 75000)}},
+		{name: "filled target ends the plan", orders: []Order{entryDone, order(target, 0, filled, 10, 75000)}},
+		{name: "uncertain target blocks", orders: []Order{entryDone, order(target, 0, uncertain, 0, 75000, yesterday)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check(t, Episode{Plan: testPlan(t, tc.plan), Orders: tc.orders}, input(quote(72000, 72100)), tc.expect...)
@@ -235,10 +232,10 @@ func TestDecideStop(t *testing.T) {
 		return want{kind: Place, leg: stop, seq: seq, side: "sell", qty: qty, price: price}
 	}
 	closeOrder := func(leg bracketjournal.Leg, seq int64) want { return want{kind: CancelOrder, leg: leg, seq: seq} }
-	held := order(entry, 0, filled, 10, 10, 71000)
-	working := order(target, 0, accepted, 10, 0, 75000)
-	gone := order(target, 0, cancelled, 10, 4, 75000)
-	restingStop := order(stop, 0, accepted, 6, 0, 69000)
+	held := order(entry, 0, filled, 10, 71000)
+	working := order(target, 0, accepted, 0, 75000)
+	gone := order(target, 0, cancelled, 4, 75000)
+	restingStop := order(stop, 0, accepted, 0, 69000)
 	for _, tc := range []struct {
 		name    string
 		orders  []Order
@@ -248,25 +245,25 @@ func TestDecideStop(t *testing.T) {
 		expect  []want
 	}{
 		{name: "bid above the stop", orders: []Order{held, working}, quote: quote(69100, 69200)},
-		{name: "no proven fill, no watch", orders: []Order{order(entry, 0, accepted, 10, 0, 71000)}, quote: quote(68000, 68100)},
+		{name: "no proven fill, no watch", orders: []Order{order(entry, 0, accepted, 0, 71000)}, quote: quote(68000, 68100)},
 		{name: "trigger latches and cancels the target first", orders: []Order{held, working}, quote: quote(69000, 69100), expect: []want{latch, closeOrder(target, 0)}},
-		{name: "partial entry latches and cancels the entry first", orders: []Order{order(entry, 0, partial, 10, 4, 71000)}, quote: quote(68900, 69000), expect: []want{latch, closeOrder(entry, 0)}},
-		{name: "partial entry sells only the proven quantity", latched: true, orders: []Order{order(entry, 0, cancelled, 10, 4, 71000)}, quote: quote(68900, 69000), expect: []want{sell(0, 4, 68900)}},
-		{name: "cancel not confirmed yet", latched: true, orders: []Order{held, working, order(cancelLeg, 0, accepted, 10, 0, 75000, cancelOf(working))}, quote: quote(68900, 69000)},
+		{name: "partial entry latches and cancels the entry first", orders: []Order{order(entry, 0, partial, 4, 71000)}, quote: quote(68900, 69000), expect: []want{latch, closeOrder(entry, 0)}},
+		{name: "partial entry sells only the proven quantity", latched: true, orders: []Order{order(entry, 0, cancelled, 4, 71000)}, quote: quote(68900, 69000), expect: []want{sell(0, 4, 68900)}},
+		{name: "cancel not confirmed yet", latched: true, orders: []Order{held, working, order(cancelLeg, 0, accepted, 0, 75000, cancelOf(working))}, quote: quote(68900, 69000)},
 		{name: "remainder after target fills, at the bid", latched: true, orders: []Order{held, gone}, quote: quote(68950, 69000), expect: []want{sell(0, 6, 68900)}},
 		{name: "recovered bid stays latched and sells at the stop", latched: true, orders: []Order{held, gone}, quote: quote(70000, 70100), expect: []want{sell(0, 6, 69000)}},
 		{name: "stale book never prices a stop", latched: true, orders: []Order{held, gone}, quote: &kisread.Orderbook{Bid: 68900, Ask: 69000, At: decisionNoon.Add(-6 * time.Second)}},
 		{name: "stale book never latches", orders: []Order{held, working}, quote: &kisread.Orderbook{Bid: 68900, Ask: 69000, At: decisionNoon.Add(-6 * time.Second)}},
 		{name: "unfilled leg below the market is cancelled first", latched: true, orders: []Order{held, gone, restingStop}, quote: quote(68500, 68600), expect: []want{closeOrder(stop, 0)}},
 		{name: "marketable leg is left to fill", latched: true, orders: []Order{held, gone, restingStop}, quote: quote(69000, 69100)},
-		{name: "next leg needs a newer book", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 2, 69000, func(o *Order) { o.ClaimedAt = decisionNoon })}, quote: quote(68500, 68600)},
-		{name: "next leg sells the new remainder", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 2, 69000)}, quote: quote(68500, 68600), expect: []want{sell(1, 4, 68500)}},
-		{name: "third leg keeps resting", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 0, 69000), order(stop, 1, cancelled, 6, 0, 68900), order(stop, 2, accepted, 6, 0, 68800)}, quote: quote(68000, 68100)},
-		{name: "three legs at most", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 0, 69000), order(stop, 1, cancelled, 6, 0, 68900), order(stop, 2, expired, 6, 0, 68800, yesterday)}, quote: quote(68000, 68100)},
-		{name: "an unsent claim does not spend a stop leg", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 0, 69000), order(stop, 1, cancelled, 6, 0, 68900), order(stop, 2, rejected, 6, 0, 68800, func(o *Order) { o.Unsent = true })}, quote: quote(68000, 68100), expect: []want{sell(3, 6, 68000)}},
-		{name: "uncertain stop is never followed", latched: true, orders: []Order{held, gone, order(stop, 0, uncertain, 6, 0, 69000)}, quote: quote(68000, 68100)},
-		{name: "trigger is recorded while an order is unresolved", orders: []Order{held, order(target, 0, uncertain, 10, 0, 75000)}, quote: quote(69000, 69100), expect: []want{latch}},
-		{name: "sold out", latched: true, orders: []Order{held, gone, order(stop, 0, filled, 6, 6, 69000)}, quote: quote(68000, 68100)},
+		{name: "next leg needs a newer book", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 2, 69000, func(o *Order) { o.ClaimedAt = decisionNoon })}, quote: quote(68500, 68600)},
+		{name: "next leg sells the new remainder", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 2, 69000)}, quote: quote(68500, 68600), expect: []want{sell(1, 4, 68500)}},
+		{name: "third leg keeps resting", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 0, 69000), order(stop, 1, cancelled, 0, 68900), order(stop, 2, accepted, 0, 68800)}, quote: quote(68000, 68100)},
+		{name: "three legs at most", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 0, 69000), order(stop, 1, cancelled, 0, 68900), order(stop, 2, expired, 0, 68800, yesterday)}, quote: quote(68000, 68100)},
+		{name: "an unsent claim does not spend a stop leg", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 0, 69000), order(stop, 1, cancelled, 0, 68900), order(stop, 2, rejected, 0, 68800, func(o *Order) { o.Unsent = true })}, quote: quote(68000, 68100), expect: []want{sell(3, 6, 68000)}},
+		{name: "uncertain stop is never followed", latched: true, orders: []Order{held, gone, order(stop, 0, uncertain, 0, 69000)}, quote: quote(68000, 68100)},
+		{name: "trigger is recorded while an order is unresolved", orders: []Order{held, order(target, 0, uncertain, 0, 75000)}, quote: quote(69000, 69100), expect: []want{latch}},
+		{name: "sold out", latched: true, orders: []Order{held, gone, order(stop, 0, filled, 6, 69000)}, quote: quote(68000, 68100)},
 		{name: "auto_stop off records and sends nothing", orders: []Order{held, working}, quote: quote(68000, 68100),
 			input: func(in *Input) { in.AutoStop = false }, expect: []want{{kind: RecordEvent, event: StopManual}}},
 		{name: "auto_stop turned off after a latch sends nothing", latched: true, orders: []Order{held, gone}, quote: quote(70000, 70100),
@@ -303,10 +300,10 @@ func TestParsePlanRefusesPricesThatCollapseOnATick(t *testing.T) {
 }
 
 func TestClosedDecisionReasons(t *testing.T) {
-	held := order(entry, 0, filled, 10, 10, 71000)
-	restingTarget := order(target, 0, accepted, 10, 0, 75000)
-	restingStop := order(stop, 0, accepted, 10, 0, 69000)
-	oldStop := order(stop, 0, cancelled, 10, 0, 69000, func(o *Order) { o.ClaimedAt = decisionNoon })
+	held := order(entry, 0, filled, 10, 71000)
+	restingTarget := order(target, 0, accepted, 0, 75000)
+	restingStop := order(stop, 0, accepted, 0, 69000)
+	oldStop := order(stop, 0, cancelled, 0, 69000, func(o *Order) { o.ClaimedAt = decisionNoon })
 	exit := func(orders ...Order) func(*Episode, *Input) {
 		return func(e *Episode, _ *Input) { e.Orders = orders }
 	}
@@ -324,7 +321,7 @@ func TestClosedDecisionReasons(t *testing.T) {
 		{EntryExpired, func(e *Episode, in *Input) { e.Plan.ValidUntil = in.Now }},
 		{ExpirySkew, func(e *Episode, in *Input) { e.Plan.ValidUntil = in.Now.Add(kisread.BookClockSkew) }},
 		{EntryBlocked, func(_ *Episode, in *Input) { in.EntryBlock = true }},
-		{EntryWorking, exit(order(entry, 0, accepted, 10, 0, 71000))},
+		{EntryWorking, exit(order(entry, 0, accepted, 0, 71000))},
 		{SessionClosed, func(_ *Episode, in *Input) { in.Session = Session{} }},
 		{UnknownTrigger, func(e *Episode, _ *Input) { e.Plan.Trigger = "other" }},
 		{QuoteReadFailed, bookErr(errors.New("upstream"))},
@@ -339,23 +336,23 @@ func TestClosedDecisionReasons(t *testing.T) {
 		{CrossedBook, bookErr(kisread.ErrBookCrossed)},
 		{AskAboveLimit, func(_ *Episode, in *Input) { in.Quote.Ask = 71100 }},
 		{BidAtStop, func(_ *Episode, in *Input) { in.Quote.Bid = 69000 }},
-		{OrderUnresolved, exit(order(entry, 0, uncertain, 10, 0, 71000))},
+		{OrderUnresolved, exit(order(entry, 0, uncertain, 0, 71000))},
 		{CancelPending, func(e *Episode, in *Input) {
-			e.Orders = []Order{order(entry, 0, accepted, 10, 0, 71000)}
+			e.Orders = []Order{order(entry, 0, accepted, 0, 71000)}
 			in.EntryBlock = true
 		}},
 		{CancelLimit, func(e *Episode, in *Input) {
-			working := order(entry, 0, accepted, 10, 0, 71000)
+			working := order(entry, 0, accepted, 0, 71000)
 			e.Orders = []Order{working}
 			for seq := range int64(MaxCancels) {
-				e.Orders = append(e.Orders, order(cancelLeg, seq, rejected, 10, 0, 71000, cancelOf(working)))
+				e.Orders = append(e.Orders, order(cancelLeg, seq, rejected, 0, 71000, cancelOf(working)))
 			}
 			in.EntryBlock = true
 		}},
-		{NoPosition, exit(order(entry, 0, rejected, 10, 0, 71000))},
+		{NoPosition, exit(order(entry, 0, rejected, 0, 71000))},
 		{TargetReady, exit(held)},
 		{TargetWorking, exit(held, restingTarget)},
-		{TargetNextSession, exit(held, order(target, 0, rejected, 10, 0, 75000))},
+		{TargetNextSession, exit(held, order(target, 0, rejected, 0, 75000))},
 		{StopReady, func(e *Episode, in *Input) { e.Orders = []Order{held}; in.Quote.Bid = 69000 }},
 		{StopManual, func(e *Episode, in *Input) { e.Orders = []Order{held}; in.Quote.Bid = 69000; in.AutoStop = false }},
 		{StopDisabled, func(e *Episode, in *Input) { latched(held)(e, in); in.AutoStop = false }},
