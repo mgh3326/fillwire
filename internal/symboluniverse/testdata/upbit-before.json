@@ -1,0 +1,33 @@
+[
+  {
+    "market": "KRW-BTC",
+    "quote_currency": "KRW",
+    "base_currency": "BTC",
+    "korean_name": "비트코인",
+    "english_name": "Bitcoin",
+    "market_warning": "NONE",
+    "market_event": {
+      "caution": {
+        "CONCENTRATION_OF_SMALL_ACCOUNTS": false,
+        "DEPOSIT_AMOUNT_SOARING": false,
+        "GLOBAL_PRICE_DIFFERENCES": false,
+        "PRICE_FLUCTUATIONS": false,
+        "TRADING_VOLUME_SOARING": false
+      },
+      "warning": false
+    },
+    "market_event_observed_at": "2026-12-20T06:15:01+09:00",
+    "is_active": true
+  },
+  {
+    "market": "KRW-OLD",
+    "quote_currency": "KRW",
+    "base_currency": "OLD",
+    "korean_name": "이전종목",
+    "english_name": "Old",
+    "market_warning": "UNKNOWN",
+    "market_event": null,
+    "market_event_observed_at": "2026-12-20T06:15:01+09:00",
+    "is_active": true
+  }
+]
