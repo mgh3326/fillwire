@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
 )
 
 func fixture(t *testing.T, name string) json.RawMessage {
@@ -90,9 +93,30 @@ func (f fakeFetcher) Fetch(_ context.Context, market string, _ time.Time) (json.
 
 type fakeStore struct{ calls int }
 
-func (s *fakeStore) Save(context.Context, time.Time, time.Time, map[string]MarketResult) (int, error) {
+func (s *fakeStore) Save(context.Context, time.Time, map[string]MarketResult) (int, error) {
 	s.calls++
 	return 2, nil
+}
+
+type captureStore struct {
+	fakeStore
+	markets map[string]MarketResult
+}
+
+func (s *captureStore) Save(_ context.Context, _ time.Time, markets map[string]MarketResult) (int, error) {
+	s.calls++
+	s.markets = markets
+	return 0, nil
+}
+
+type advancingFetcher struct {
+	now  time.Time
+	data map[string]json.RawMessage
+}
+
+func (f *advancingFetcher) Fetch(_ context.Context, market string, _ time.Time) (json.RawMessage, error) {
+	f.now = f.now.Add(20 * time.Second)
+	return f.data[market], nil
 }
 
 func TestDefaultDryRunDoesNotCallStore(t *testing.T) {
@@ -102,7 +126,9 @@ func TestDefaultDryRunDoesNotCallStore(t *testing.T) {
 		"kosdaq": fixture(t, "ksq_bydd_trd_captured_20261125.json"),
 	}
 	source := &Source{Fetcher: fetcher, Store: store, Now: func() time.Time { return time.Date(2026, 11, 26, 8, 30, 0, 0, time.FixedZone("KST", 9*60*60)) }}
-	_, summaryRaw, err := source.Poll(context.Background(), nil)
+	slot := time.Date(2026, 11, 26, 8, 30, 0, 0, time.FixedZone("KST", 9*60*60))
+	ctx := eventscheduler.WithScheduledSlot(context.Background(), slot)
+	_, summaryRaw, err := source.Poll(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +140,7 @@ func TestDefaultDryRunDoesNotCallStore(t *testing.T) {
 		t.Fatalf("dry-run called store %d times", store.calls)
 	}
 	source.Write = true
-	_, writeRaw, err := source.Poll(context.Background(), nil)
+	_, writeRaw, err := source.Poll(ctx, nil)
 	if err != nil || store.calls != 1 || writeRaw.(Summary).Inserted == nil || *writeRaw.(Summary).Inserted != 2 {
 		t.Fatalf("explicit write calls=%d summary=%+v err=%v", store.calls, writeRaw, err)
 	}
@@ -132,7 +158,7 @@ func (tx *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandT
 	if tx.failAt > 0 && len(tx.sql) == tx.failAt {
 		return pgconn.CommandTag{}, errors.New("write failed")
 	}
-	return pgconn.NewCommandTag("INSERT 0 1"), nil
+	return pgconn.NewCommandTag("INSERT 0 " + strconv.Itoa(strings.Count(sql, "),(")+1)), nil
 }
 func (tx *fakeTx) Commit(context.Context) error   { tx.commits++; return nil }
 func (tx *fakeTx) Rollback(context.Context) error { tx.rollbacks++; return nil }
@@ -145,15 +171,16 @@ func TestWriterUsesOneInsertOnlyTransactionForRowsAndCompletions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		parsed.ReceivedAt = time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 		markets[market] = parsed
 	}
 	tx := &fakeTx{}
-	inserted, err := saveTx(context.Background(), tx, session, time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC), markets)
+	inserted, err := saveTx(context.Background(), tx, session, markets)
 	if err != nil || inserted != 6 || tx.commits != 1 || tx.rollbacks != 0 {
 		t.Fatalf("inserted=%d commits=%d rollbacks=%d err=%v", inserted, tx.commits, tx.rollbacks, err)
 	}
-	if len(tx.sql) != 8 {
-		t.Fatalf("executed %d statements, want 6 rows and 2 completions", len(tx.sql))
+	if len(tx.sql) != 4 {
+		t.Fatalf("executed %d statements, want 2 batched row inserts and 2 completions", len(tx.sql))
 	}
 	daily, completions := 0, 0
 	for _, statement := range tx.sql {
@@ -169,7 +196,7 @@ func TestWriterUsesOneInsertOnlyTransactionForRowsAndCompletions(t *testing.T) {
 			}
 		}
 	}
-	if daily != 6 || completions != 2 {
+	if daily != 2 || completions != 2 {
 		t.Fatalf("daily=%d completion=%d", daily, completions)
 	}
 }
@@ -182,10 +209,11 @@ func TestWriterRollsBackRowsWhenCompletionInsertFails(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		parsed.ReceivedAt = time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 		markets[market] = parsed
 	}
-	tx := &fakeTx{failAt: 4}
-	if _, err := saveTx(context.Background(), tx, session, time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC), markets); err == nil || tx.commits != 0 || tx.rollbacks != 1 {
+	tx := &fakeTx{failAt: 2}
+	if _, err := saveTx(context.Background(), tx, session, markets); err == nil || tx.commits != 0 || tx.rollbacks != 1 {
 		t.Fatalf("err=%v commits=%d rollbacks=%d", err, tx.commits, tx.rollbacks)
 	}
 }
@@ -201,9 +229,30 @@ func TestWriterOmitsCompletionUntilAfterSessionDay(t *testing.T) {
 		markets[market] = parsed
 	}
 	tx := &fakeTx{}
-	_, err := saveTx(context.Background(), tx, session, time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC), markets)
-	if err != nil || tx.commits != 1 || len(tx.sql) != 6 {
+	for market, result := range markets {
+		result.ReceivedAt = time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+		markets[market] = result
+	}
+	_, err := saveTx(context.Background(), tx, session, markets)
+	if err != nil || tx.commits != 1 || len(tx.sql) != 2 {
 		t.Fatalf("statements=%d commits=%d err=%v", len(tx.sql), tx.commits, err)
+	}
+}
+
+func TestWriterBatchesFullMarketResponse(t *testing.T) {
+	session := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	received := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	rows := make([]Row, 2800)
+	for i := range rows {
+		rows[i] = Row{Symbol: fmt.Sprintf("%06d", i), Market: "kospi", SessionDate: session}
+	}
+	markets := map[string]MarketResult{
+		"kospi": {Status: "ok", Rows: rows, ReceivedAt: received},
+	}
+	tx := &fakeTx{}
+	inserted, err := saveTx(context.Background(), tx, session, markets)
+	if err != nil || inserted != len(rows) || tx.commits != 1 || len(tx.sql) != 13 {
+		t.Fatalf("inserted=%d statements=%d commits=%d err=%v", inserted, len(tx.sql), tx.commits, err)
 	}
 }
 
@@ -212,12 +261,13 @@ func TestEmptyAndAllRejectedAreDistinctAndNeverWrite(t *testing.T) {
 	store := &fakeStore{}
 	base := fakeFetcher{"kospi": json.RawMessage(`{"OutBlock_1":[]}`), "kosdaq": fixture(t, "ksq_bydd_trd_captured_20261125.json")}
 	source := &Source{Fetcher: base, Store: store, Write: true, Now: func() time.Time { return day }}
-	_, _, err := source.Poll(context.Background(), nil)
+	ctx := eventscheduler.WithScheduledSlot(context.Background(), day)
+	_, _, err := source.Poll(ctx, nil)
 	if code(err) != "not_published_yet" || store.calls != 0 {
 		t.Fatalf("empty list code=%q writes=%d", code(err), store.calls)
 	}
 	base["kospi"] = json.RawMessage(`{"OutBlock_1":[{"BAS_DD":"20261125","ISU_CD":"bad"}]}`)
-	_, _, err = source.Poll(context.Background(), nil)
+	_, _, err = source.Poll(ctx, nil)
 	if code(err) != "all_rows_rejected" || store.calls != 0 {
 		t.Fatalf("rejected list code=%q writes=%d", code(err), store.calls)
 	}
@@ -233,20 +283,50 @@ func code(err error) string {
 
 func TestScheduleUsesTuesdayThroughSaturdayAndPreviousDate(t *testing.T) {
 	for _, test := range []struct {
-		at  string
-		due bool
+		at   string
+		next string
 	}{
-		{"2026-12-22T08:30:20+09:00", true}, {"2026-12-26T10:30:00+09:00", true},
-		{"2026-12-21T08:30:00+09:00", false}, {"2026-12-27T08:30:00+09:00", false}, {"2026-12-22T08:29:59+09:00", false},
+		{"2026-12-22T08:30:20+09:00", "2026-12-22T10:30:00+09:00"}, {"2026-12-26T10:30:00+09:00", "2026-12-29T08:30:00+09:00"},
+		{"2026-12-21T08:30:00+09:00", "2026-12-22T08:30:00+09:00"}, {"2026-12-27T08:30:00+09:00", "2026-12-29T08:30:00+09:00"}, {"2026-12-22T08:29:59+09:00", "2026-12-22T08:30:00+09:00"},
 	} {
 		at, _ := time.Parse(time.RFC3339, test.at)
-		if got := scheduledSlot(at); got != test.due {
-			t.Errorf("scheduledSlot(%s)=%v want %v", test.at, got, test.due)
+		if got := (&Source{}).NextPoll(at); got.Format(time.RFC3339) != test.next {
+			t.Errorf("NextPoll(%s)=%s want %s", test.at, got.Format(time.RFC3339), test.next)
 		}
 	}
 	date := time.Date(2026, 12, 22, 8, 30, 0, 0, time.FixedZone("KST", 9*60*60))
 	if date.AddDate(0, 0, -1).Format("2006-01-02") != "2026-12-21" {
 		t.Fatal("previous session date mismatch")
+	}
+}
+
+func TestPollRequiresSchedulerSlotAndRecordsPerMarketReceipt(t *testing.T) {
+	slot := time.Date(2026, 11, 26, 8, 30, 0, 0, time.FixedZone("KST", 9*60*60))
+	fetcher := &advancingFetcher{now: slot, data: fakeFetcher{
+		"kospi":  fixture(t, "stk_bydd_trd_captured_20261125.json"),
+		"kosdaq": fixture(t, "ksq_bydd_trd_captured_20261125.json"),
+	}}
+	store := &captureStore{}
+	source := &Source{Fetcher: fetcher, Store: store, Write: true, Now: func() time.Time { return fetcher.now }}
+	if _, _, err := source.Poll(context.Background(), nil); code(err) != "scheduled_slot_missing" {
+		t.Fatalf("poll without slot code=%q", code(err))
+	}
+	ctx := eventscheduler.WithScheduledSlot(context.Background(), slot)
+	if _, _, err := source.Poll(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	first, second := store.markets["kospi"].ReceivedAt, store.markets["kosdaq"].ReceivedAt
+	if !first.Equal(slot.Add(20*time.Second).UTC()) || !second.Equal(slot.Add(40*time.Second).UTC()) {
+		t.Fatalf("market receipt times kospi=%s kosdaq=%s", first, second)
+	}
+}
+
+func TestOpenPingErrorCodePreservesWrongRole(t *testing.T) {
+	if got := openPingErrorCode(coded("wrong_role")); got != "wrong_role" {
+		t.Fatalf("wrong role mapped to %q", got)
+	}
+	if got := openPingErrorCode(errors.New("offline")); got != "database_connect" {
+		t.Fatalf("transport mapped to %q", got)
 	}
 }
 

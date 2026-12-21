@@ -13,12 +13,14 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 )
@@ -48,6 +50,14 @@ func (e *CodeError) Code() string  { return e.code }
 func (e *CodeError) Unwrap() error { return e.err }
 
 func coded(code string) error { return &CodeError{code: code} }
+
+func openPingErrorCode(err error) string {
+	var codeErr interface{ Code() string }
+	if errors.As(err, &codeErr) && codeErr.Code() == "wrong_role" {
+		return "wrong_role"
+	}
+	return "database_connect"
+}
 
 type HTTPDoer interface {
 	Do(*http.Request) (*http.Response, error)
@@ -157,9 +167,10 @@ type Row struct {
 }
 
 type MarketResult struct {
-	Status   string         `json:"status"`
-	Rows     []Row          `json:"rows,omitempty"`
-	Rejected map[string]int `json:"rejected,omitempty"`
+	Status     string         `json:"status"`
+	Rows       []Row          `json:"rows,omitempty"`
+	Rejected   map[string]int `json:"rejected,omitempty"`
+	ReceivedAt time.Time      `json:"received_at,omitempty"`
 }
 
 type Summary struct {
@@ -181,7 +192,7 @@ type Fetcher interface {
 }
 
 type Store interface {
-	Save(context.Context, time.Time, time.Time, map[string]MarketResult) (int, error)
+	Save(context.Context, time.Time, map[string]MarketResult) (int, error)
 }
 
 type Source struct {
@@ -189,22 +200,37 @@ type Source struct {
 	Store   Store
 	Write   bool
 	Now     func() time.Time
-	next    time.Duration
 }
 
-func (s *Source) IntervalAfterPoll() time.Duration { return s.next }
+func (*Source) RecoveryWindow() time.Duration { return 24 * time.Hour }
+
+func (*Source) NextPoll(after time.Time) time.Time {
+	local := after.In(kst.Zone)
+	for offset := 0; offset < 9; offset++ {
+		day := time.Date(local.Year(), local.Month(), local.Day()+offset, 0, 0, 0, 0, kst.Zone)
+		if day.Weekday() < time.Tuesday || day.Weekday() > time.Saturday {
+			continue
+		}
+		for _, hour := range []int{8, 10} {
+			slot := time.Date(day.Year(), day.Month(), day.Day(), hour, 30, 0, 0, kst.Zone)
+			if slot.After(after) {
+				return slot
+			}
+		}
+	}
+	return after.Add(24 * time.Hour)
+}
 
 func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
+	slot, ok := eventscheduler.ScheduledSlot(ctx)
+	if !ok {
+		return nil, nil, coded("scheduled_slot_missing")
+	}
 	nowFn := s.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	now := nowFn().In(kst.Zone)
-	s.next = untilNextSlot(now)
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, kst.Zone)
-	if !scheduledSlot(now) {
-		return json.RawMessage(`{}`), Summary{SessionDate: day.AddDate(0, 0, -1).Format("2006-01-02"), Status: "waiting", Markets: map[string]MarketSummary{}}, nil
-	}
+	day := slot.In(kst.Zone)
 	session := day.AddDate(0, 0, -1)
 	if s.Fetcher == nil {
 		return nil, nil, coded("source_unconfigured")
@@ -220,10 +246,12 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 			}
 			return nil, Summary{SessionDate: session.Format("2006-01-02"), Status: "failed", ErrorCode: code, Markets: summarizeMarkets(results)}, coded(code)
 		}
+		receivedAt := nowFn().UTC()
 		parsed, err := Parse(payload, market, session)
 		if err != nil {
 			return nil, Summary{SessionDate: session.Format("2006-01-02"), Status: "failed", ErrorCode: "malformed", Markets: summarizeMarkets(results)}, coded("malformed")
 		}
+		parsed.ReceivedAt = receivedAt
 		results[market] = parsed
 	}
 	for _, market := range []string{"kospi", "kosdaq"} {
@@ -245,10 +273,12 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	summary := Summary{SessionDate: session.Format("2006-01-02"), Status: "ok", Markets: summarizeMarkets(results)}
 	if s.Write {
 		if s.Store == nil {
+			summary.Status, summary.ErrorCode = "failed", "writer_unconfigured"
 			return nil, summary, coded("writer_unconfigured")
 		}
-		inserted, err := s.Store.Save(ctx, session, now.UTC(), results)
+		inserted, err := s.Store.Save(ctx, session, results)
 		if err != nil {
+			summary.Status, summary.ErrorCode = "failed", "store_failed"
 			return nil, summary, coded("store_failed")
 		}
 		summary.Inserted = &inserted
@@ -266,31 +296,6 @@ func summarizeMarkets(results map[string]MarketResult) map[string]MarketSummary 
 		out[market] = MarketSummary{Status: result.Status, Rows: len(result.Rows), Rejected: rejected}
 	}
 	return out
-}
-
-func scheduledSlot(at time.Time) bool {
-	local := at.In(kst.Zone)
-	if local.Weekday() < time.Tuesday || local.Weekday() > time.Saturday {
-		return false
-	}
-	return (local.Hour() == 8 && local.Minute() == 30) || (local.Hour() == 10 && local.Minute() == 30)
-}
-
-func untilNextSlot(now time.Time) time.Duration {
-	local := now.In(kst.Zone)
-	for offset := 0; offset < 8; offset++ {
-		day := time.Date(local.Year(), local.Month(), local.Day()+offset, 0, 0, 0, 0, kst.Zone)
-		if day.Weekday() < time.Tuesday || day.Weekday() > time.Saturday {
-			continue
-		}
-		for _, hour := range []int{8, 10} {
-			slot := time.Date(day.Year(), day.Month(), day.Day(), hour, 30, 0, 0, kst.Zone)
-			if slot.After(now) {
-				return slot.Sub(now)
-			}
-		}
-	}
-	return 24 * time.Hour
 }
 
 var fieldMap = []struct{ api, field string }{
@@ -497,7 +502,7 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, coded("database_connect")
+		return nil, coded(openPingErrorCode(err))
 	}
 	return NewPGStore(pool), nil
 }
@@ -508,7 +513,7 @@ func (s *PGStore) Close() {
 	}
 }
 
-func (s *PGStore) Save(ctx context.Context, session, received time.Time, markets map[string]MarketResult) (int, error) {
+func (s *PGStore) Save(ctx context.Context, session time.Time, markets map[string]MarketResult) (int, error) {
 	if s.pool == nil {
 		return 0, errors.New("writer unavailable")
 	}
@@ -516,10 +521,10 @@ func (s *PGStore) Save(ctx context.Context, session, received time.Time, markets
 	if err != nil {
 		return 0, err
 	}
-	return saveTx(ctx, tx, session, received, markets)
+	return saveTx(ctx, tx, session, markets)
 }
 
-func saveTx(ctx context.Context, tx transaction, session, received time.Time, markets map[string]MarketResult) (int, error) {
+func saveTx(ctx context.Context, tx transaction, session time.Time, markets map[string]MarketResult) (int, error) {
 	committed := false
 	defer func() {
 		if !committed {
@@ -529,17 +534,36 @@ func saveTx(ctx context.Context, tx transaction, session, received time.Time, ma
 	inserted := 0
 	for _, market := range []string{"kospi", "kosdaq"} {
 		result := markets[market]
-		for _, row := range result.Rows {
-			tag, err := tx.Exec(ctx, `INSERT INTO public.krx_official_daily
-(symbol, session_date, market, name, open_price, high_price, low_price, close_price, volume, trade_value, market_cap, listed_shares, full_day_zero_volume, field_reasons, source, first_received_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-ON CONFLICT (symbol, session_date) DO NOTHING`, row.Symbol, session, row.Market, row.Name, row.OpenPrice, row.HighPrice, row.LowPrice, row.ClosePrice, row.Volume, row.TradeValue, row.MarketCap, row.ListedShares, row.FullDayZero, row.FieldReasons, row.Source, received)
+		for start := 0; start < len(result.Rows); start += 250 {
+			end := min(start+250, len(result.Rows))
+			var query strings.Builder
+			query.WriteString(`INSERT INTO public.krx_official_daily
+(symbol, session_date, market, name, open_price, high_price, low_price, close_price, volume, trade_value, market_cap, listed_shares, full_day_zero_volume, field_reasons, source, first_received_at) VALUES `)
+			args := make([]any, 0, (end-start)*16)
+			for index, row := range result.Rows[start:end] {
+				if index > 0 {
+					query.WriteByte(',')
+				}
+				query.WriteByte('(')
+				base := len(args)
+				for column := 1; column <= 16; column++ {
+					if column > 1 {
+						query.WriteByte(',')
+					}
+					query.WriteByte('$')
+					query.WriteString(strconv.Itoa(base + column))
+				}
+				query.WriteByte(')')
+				args = append(args, row.Symbol, session, row.Market, row.Name, row.OpenPrice, row.HighPrice, row.LowPrice, row.ClosePrice, row.Volume, row.TradeValue, row.MarketCap, row.ListedShares, row.FullDayZero, row.FieldReasons, row.Source, result.ReceivedAt)
+			}
+			query.WriteString(` ON CONFLICT (symbol, session_date) DO NOTHING`)
+			tag, err := tx.Exec(ctx, query.String(), args...)
 			if err != nil {
 				return 0, err
 			}
 			inserted += int(tag.RowsAffected())
 		}
-		if received.In(kst.Zone).Format("2006-01-02") > session.In(kst.Zone).Format("2006-01-02") && len(result.Rows) > 0 {
+		if result.ReceivedAt.In(kst.Zone).Format("2006-01-02") > session.In(kst.Zone).Format("2006-01-02") && len(result.Rows) > 0 {
 			rejected := 0
 			for _, n := range result.Rejected {
 				rejected += n
@@ -547,7 +571,7 @@ ON CONFLICT (symbol, session_date) DO NOTHING`, row.Symbol, session, row.Market,
 			_, err := tx.Exec(ctx, `INSERT INTO public.krx_official_daily_market_completions
 (session_date, market, first_received_at, row_count, rejected_count)
 VALUES ($1,$2,$3,$4,$5)
-ON CONFLICT (session_date, market, first_received_at) DO NOTHING`, session, market, received, len(result.Rows), rejected)
+ON CONFLICT (session_date, market, first_received_at) DO NOTHING`, session, market, result.ReceivedAt, len(result.Rows), rejected)
 			if err != nil {
 				return 0, err
 			}
