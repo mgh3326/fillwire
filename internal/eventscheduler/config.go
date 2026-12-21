@@ -28,6 +28,9 @@ type Config struct {
 type SourcesConfig struct {
 	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
 	USMovers      USMoversConfig      `toml:"us_movers"`
+	KRUniverse    UniverseConfig      `toml:"kr_symbol_universe"`
+	USUniverse    UniverseConfig      `toml:"us_symbol_universe"`
+	UpbitUniverse UniverseConfig      `toml:"upbit_symbol_universe"`
 }
 
 // CryptoNoticesConfig is the first source (Upbit and Bithumb notices).
@@ -44,6 +47,12 @@ type USMoversConfig struct {
 	CalendarFile string `toml:"calendar_file"`
 }
 
+type UniverseConfig struct {
+	Enabled                bool   `toml:"enabled"`
+	ApprovedSlot           string `toml:"approved_slot"`
+	ApprovedSnapshotSHA256 string `toml:"approved_snapshot_sha256"`
+}
+
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
 	HealthListen     string
@@ -52,6 +61,9 @@ type RuntimeConfig struct {
 	CheckpointDSNEnv string
 	CryptoNotices    CryptoNoticesRuntime
 	USMovers         USMoversRuntime
+	KRUniverse       UniverseConfig
+	USUniverse       UniverseConfig
+	UpbitUniverse    UniverseConfig
 }
 
 // CryptoNoticesRuntime holds the resolved crypto notices settings.
@@ -109,7 +121,10 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
-		USMovers: USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRUniverse:    cfg.Sources.KRUniverse,
+		USUniverse:    cfg.Sources.USUniverse,
+		UpbitUniverse: cfg.Sources.UpbitUniverse,
+		USMovers:      USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
 	}
 	if raw := strings.TrimSpace(cfg.Sources.CryptoNotices.Interval); raw != "" {
 		d, err := time.ParseDuration(raw)

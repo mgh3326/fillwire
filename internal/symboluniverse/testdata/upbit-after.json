@@ -1,0 +1,138 @@
+[
+  {
+    "market": "KRW-BTC",
+    "english_name": "Bitcoin",
+    "korean_name": "비트코인",
+    "quote_currency": "KRW",
+    "base_currency": "BTC",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": {
+      "caution": {
+        "CONCENTRATION_OF_SMALL_ACCOUNTS": false,
+        "DEPOSIT_AMOUNT_SOARING": false,
+        "GLOBAL_PRICE_DIFFERENCES": false,
+        "PRICE_FLUCTUATIONS": false,
+        "TRADING_VOLUME_SOARING": false
+      },
+      "warning": false
+    },
+    "market_warning": "NONE"
+  },
+  {
+    "market": "KRW-WAVES",
+    "english_name": "Waves",
+    "korean_name": "웨이브",
+    "quote_currency": "KRW",
+    "base_currency": "WAVES",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": {
+      "caution": {
+        "CONCENTRATION_OF_SMALL_ACCOUNTS": false,
+        "DEPOSIT_AMOUNT_SOARING": false,
+        "GLOBAL_PRICE_DIFFERENCES": false,
+        "PRICE_FLUCTUATIONS": false,
+        "TRADING_VOLUME_SOARING": false
+      },
+      "warning": true
+    },
+    "market_warning": "CAUTION"
+  },
+  {
+    "market": "KRW-KAVA",
+    "english_name": "Kava",
+    "korean_name": "카바",
+    "quote_currency": "KRW",
+    "base_currency": "KAVA",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": {
+      "caution": {
+        "CONCENTRATION_OF_SMALL_ACCOUNTS": false,
+        "DEPOSIT_AMOUNT_SOARING": false,
+        "GLOBAL_PRICE_DIFFERENCES": true,
+        "PRICE_FLUCTUATIONS": true,
+        "TRADING_VOLUME_SOARING": false
+      },
+      "warning": false
+    },
+    "market_warning": "NONE"
+  },
+  {
+    "market": "KRW-XRP",
+    "english_name": "XRP",
+    "korean_name": "리플",
+    "quote_currency": "KRW",
+    "base_currency": "XRP",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": {
+      "caution": {
+        "CONCENTRATION_OF_SMALL_ACCOUNTS": false,
+        "DEPOSIT_AMOUNT_SOARING": true,
+        "GLOBAL_PRICE_DIFFERENCES": false,
+        "PRICE_FLUCTUATIONS": false,
+        "TRADING_VOLUME_SOARING": false,
+        "UPSTREAM_NEW_TYPE": true
+      },
+      "warning": false
+    },
+    "market_warning": "NONE"
+  },
+  {
+    "market": "KRW-DOGE",
+    "english_name": "Dogecoin",
+    "korean_name": "도지코인",
+    "quote_currency": "KRW",
+    "base_currency": "DOGE",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": null,
+    "market_warning": "UNKNOWN"
+  },
+  {
+    "market": "KRW-SOL",
+    "english_name": "Solana",
+    "korean_name": "솔라나",
+    "quote_currency": "KRW",
+    "base_currency": "SOL",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": null,
+    "market_warning": "UNKNOWN"
+  },
+  {
+    "market": "KRW-ADA",
+    "english_name": "Cardano",
+    "korean_name": "에이다",
+    "quote_currency": "KRW",
+    "base_currency": "ADA",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": null,
+    "market_warning": "UNKNOWN"
+  },
+  {
+    "market": "KRW-TRX",
+    "english_name": "Tron",
+    "korean_name": "트론",
+    "quote_currency": "KRW",
+    "base_currency": "TRX",
+    "is_active": true,
+    "market_event_observed_at": "2026-12-21T06:15:01+09:00",
+    "market_event": null,
+    "market_warning": "UNKNOWN"
+  },
+  {
+    "market": "KRW-OLD",
+    "quote_currency": "KRW",
+    "base_currency": "OLD",
+    "korean_name": "이전종목",
+    "english_name": "Old",
+    "market_warning": "UNKNOWN",
+    "market_event": null,
+    "market_event_observed_at": "2026-12-20T06:15:01+09:00",
+    "is_active": false
+  }
+]
