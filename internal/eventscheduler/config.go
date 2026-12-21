@@ -29,6 +29,7 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
+	KISKSD                      DailyMarketEventConfig            `toml:"kis_ksd"`
 	KRMarketDaily               KRMarketDailyConfig               `toml:"kr_market_daily"`
 	DARTDaily                   DailyMarketEventConfig            `toml:"dart_daily"`
 	FinnhubEarnings             DailyMarketEventConfig            `toml:"finnhub_earnings"`
@@ -108,6 +109,7 @@ type UniverseConfig struct {
 
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
+	KISKSD                      DailyMarketEventConfig
 	KRMarketDaily               KRMarketDailyConfig
 	DARTDaily                   DailyMarketEventConfig
 	FinnhubEarnings             DailyMarketEventConfig
@@ -223,6 +225,7 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Pages:    DefaultCryptoPages,
 		},
 		KRMarketDaily:    cfg.Sources.KRMarketDaily,
+		KISKSD:           cfg.Sources.KISKSD,
 		DARTDaily:        cfg.Sources.DARTDaily,
 		FinnhubEarnings:  cfg.Sources.FinnhubEarnings,
 		KRUniverse:       cfg.Sources.KRUniverse,
@@ -244,7 +247,7 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 	for _, source := range []struct {
 		name   string
 		config DailyMarketEventConfig
-	}{{"dart_daily", out.DARTDaily}, {"finnhub_earnings", out.FinnhubEarnings}} {
+	}{{"dart_daily", out.DARTDaily}, {"finnhub_earnings", out.FinnhubEarnings}, {"kis_ksd", out.KISKSD}} {
 		if source.config.Write && !source.config.Enabled {
 			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.%s.write requires enabled = true", source.name)
 		}

@@ -46,6 +46,9 @@ func sourceKey(source string) (string, string, string) {
 }
 
 func (s PGStore) Save(ctx context.Context, source string, p Partition, skipSucceeded bool) error {
+	if source == KISKSD {
+		return s.saveKSD(ctx, p.KSDEvents)
+	}
 	err := s.save(ctx, source, p, skipSucceeded)
 	if err == nil || ctx.Err() != nil || !p.Started || errors.Is(err, errCommit) {
 		return err
@@ -221,10 +224,18 @@ func clonePayload(payload map[string]any) map[string]any {
 }
 
 func saveValues(ctx context.Context, tx pgx.Tx, id int64, values []Value) error {
+	return saveEventValues(ctx, tx, id, values, false)
+}
+
+func saveEventValues(ctx context.Context, tx pgx.Tx, id int64, values []Value, emptyUnitIsNull bool) error {
 	for _, v := range values {
 		var details []byte
 		if v.Details != nil {
 			details, _ = json.Marshal(v.Details)
+		}
+		var unit any = v.Unit
+		if emptyUnitIsNull && v.Unit == "" {
+			unit = nil
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO public.market_event_values(event_id,metric_name,period,actual,forecast,unit,value_details)
 VALUES ($1,$2,$3,$4::text::numeric,$5::text::numeric,$6,$7)
@@ -232,7 +243,7 @@ ON CONFLICT (event_id,metric_name,(coalesce(period,''))) DO UPDATE SET
 actual=CASE WHEN excluded.value_details IS NULL THEN excluded.actual ELSE market_event_values.actual END,
 forecast=CASE WHEN excluded.value_details IS NULL THEN excluded.forecast ELSE market_event_values.forecast END,
 unit=excluded.unit,value_details=coalesce(excluded.value_details,market_event_values.value_details),updated_at=now()`,
-			id, v.Metric, v.Period, v.Actual, v.Forecast, v.Unit, details)
+			id, v.Metric, v.Period, v.Actual, v.Forecast, unit, details)
 		if err != nil {
 			return err
 		}
