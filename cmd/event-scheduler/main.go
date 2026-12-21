@@ -429,7 +429,6 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
