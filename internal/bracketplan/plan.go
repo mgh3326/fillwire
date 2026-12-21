@@ -47,6 +47,7 @@ type Plan struct {
 	Side        string    `json:"side"`
 	Quantity    string    `json:"quantity"`
 	Entry       Entry     `json:"entry"`
+	AutoStop    *bool     `json:"auto_stop,omitzero"`
 	StopPrice   string    `json:"stop_price"`
 	TargetPrice string    `json:"target_price"`
 	ValidUntil  string    `json:"valid_until"`

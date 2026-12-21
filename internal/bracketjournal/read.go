@@ -13,6 +13,9 @@ import (
 // version never enters afterwards.
 type EventKind string
 
+// EvaluationLock serializes execution claims with plan-end evaluation.
+const EvaluationLock int64 = 9561
+
 const (
 	EntryCancelled  EventKind = "entry_cancelled"
 	EntrySuperseded EventKind = "entry_superseded"
