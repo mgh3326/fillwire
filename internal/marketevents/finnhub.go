@@ -17,12 +17,12 @@ import (
 const dateLayout = "2006-01-02"
 
 type Value struct {
-	Metric   string            `json:"metric_name"`
-	Period   *string           `json:"period"`
-	Actual   *string           `json:"actual"`
-	Forecast *string           `json:"forecast"`
-	Unit     string            `json:"unit"`
-	Details  map[string]string `json:"value_details,omitempty"`
+	Metric   string             `json:"metric_name"`
+	Period   *string            `json:"period"`
+	Actual   *string            `json:"actual"`
+	Forecast *string            `json:"forecast"`
+	Unit     string             `json:"unit"`
+	Details  map[string]*string `json:"value_details,omitempty"`
 }
 
 type Earnings struct {

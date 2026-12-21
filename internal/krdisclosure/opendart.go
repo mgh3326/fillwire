@@ -27,8 +27,9 @@ const (
 // Failure is a provider failure with a closed code. Its message never carries a
 // URL, so it can never carry the OpenDART key.
 type Failure struct {
-	Code    string
-	Message string
+	Code       string
+	Message    string
+	Credential bool
 }
 
 func (f *Failure) Error() string { return f.Code + ": " + f.Message }
@@ -164,6 +165,7 @@ func (c *listClient) request(ctx context.Context, params url.Values) ([]map[stri
 			return nil, 0, errors.New("build OpenDART request")
 		}
 		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "auto-trader-opendart/1.0")
 		resp, err := c.http.Do(req)
 		c.last = c.now()
 		if err != nil {
