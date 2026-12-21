@@ -1,5 +1,5 @@
 # 모든 source는 기본 비활성화 상태입니다. 활성화는 별도 운영 결정 후에만 합니다.
-health_listen = "127.0.0.1:8793"
+health_listen = "127.0.0.1:8794"
 writer_dsn_env = "AT_MARKETDATA_WRITER_DSN"
 writer_role = "at_marketdata_writer"
 checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"

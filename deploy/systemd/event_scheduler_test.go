@@ -15,8 +15,9 @@ func TestEventSchedulerUnitExample(t *testing.T) {
 	for _, required := range []string{
 		"EnvironmentFile=/etc/fillwire/event-scheduler.image",
 		"/usr/bin/infisical run",
-		"/usr/bin/docker run --rm --name event-scheduler --network host",
+		"/usr/bin/docker run --rm --name event-scheduler --network host --entrypoint /usr/local/bin/event-scheduler",
 		"-e FILLWIRE_EVENT_SCHEDULER_DSN",
+		"-e AT_MARKETDATA_WRITER_DSN",
 		"--volume /etc/fillwire/event-scheduler.toml:/etc/fillwire/event-scheduler.toml:ro",
 		"--volume /etc/fillwire/market-calendar.json:/etc/fillwire/market-calendar.json:ro",
 		"${IMAGE} -config /etc/fillwire/event-scheduler.toml",

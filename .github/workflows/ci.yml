@@ -176,7 +176,7 @@ jobs:
         env:
           FILLWIRE_EVENT_SCHEDULER_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: |
-          GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler -run '^Test(CheckpointStore|ApplyCheckpointMigration)AgainstPostgres$'
+          GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler -run '^Test(CheckpointStore|ApplyCheckpointMigration.*)AgainstPostgres$'
           GOMAXPROCS=4 go test -p 2 -count=1 ./internal/symboluniverse -run '^TestPostgresUniverseRefreshSerializesBeforeFetch$'
       - name: Verify chart history reads against the research snapshots
         env:

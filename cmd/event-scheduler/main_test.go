@@ -75,6 +75,9 @@ func TestDeployExampleParsesWithEverySourceDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.HealthListen != "127.0.0.1:8794" {
+		t.Fatalf("deployment example health listen=%q", cfg.HealthListen)
+	}
 	if cfg.KISKSD.Enabled || cfg.KRMarketDaily.Enabled || cfg.DARTDaily.Enabled || cfg.FinnhubEarnings.Enabled ||
 		cfg.CryptoNotices.Enabled || cfg.USMovers.Enabled || cfg.KRNews.Enabled || cfg.NaverResearch.Enabled ||
 		cfg.KRXOfficialDaily.Enabled || cfg.KRUniverse.Enabled || cfg.USUniverse.Enabled || cfg.UpbitUniverse.Enabled ||

@@ -20,7 +20,14 @@ func ApplyCheckpointMigration(ctx context.Context, dsn string) (bool, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return false, errors.New("event-scheduler: checkpoint migration DSN is required")
 	}
-	conn, err := pgx.Connect(ctx, dsn)
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return false, errors.New("event-scheduler: checkpoint migration DSN refused")
+	}
+	if err := validateCheckpointTLS(config); err != nil {
+		return false, errors.New("event-scheduler: checkpoint migration DSN refused")
+	}
+	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		return false, errors.New("event-scheduler: checkpoint migration connection failed")
 	}
@@ -34,8 +41,14 @@ func ApplyCheckpointMigration(ctx context.Context, dsn string) (bool, error) {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(9687, 1)`); err != nil {
 		return false, errors.New("event-scheduler: checkpoint migration lock failed")
 	}
-	if _, err := tx.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS fillwire_scheduler`); err != nil {
-		return false, errors.New("event-scheduler: checkpoint schema setup failed")
+	var schemaExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'fillwire_scheduler')`).Scan(&schemaExists); err != nil {
+		return false, errors.New("event-scheduler: checkpoint schema check failed")
+	}
+	if !schemaExists {
+		if _, err := tx.Exec(ctx, `CREATE SCHEMA fillwire_scheduler`); err != nil {
+			return false, errors.New("event-scheduler: checkpoint schema setup failed")
+		}
 	}
 	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS fillwire_scheduler.event_scheduler_schema_version (
 		version_id bigint PRIMARY KEY,

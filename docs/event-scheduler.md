@@ -655,7 +655,9 @@ docker run --rm --network host \
 `fillwire_scheduler.event_scheduler_schema_version` 안에 버전을 기록합니다. 반복 실행은 이미 적용됨을
 알리고 변경하지 않습니다. 운영 유닛은 `-e FILLWIRE_EVENT_SCHEDULER_DSN`처럼 이름만
 전달합니다. 호스트 측 Infisical wrapper가 환경을 채우며, 비밀값을 unit이나 TOML에
-기록하지 않습니다. 프로세스 health는 `http://127.0.0.1:8793/healthz`에서 확인합니다.
+기록하지 않습니다. 앱 기본 health 주소는 `127.0.0.1:8793`입니다. Pi에서는 chart-api가
+이미 `8793`을 사용하므로 예시 설정은 `127.0.0.1:8794`로 덮어씁니다. 이 unit의 health는
+`http://127.0.0.1:8794/healthz`에서 확인합니다.
 `WantedBy=multi-user.target`로 활성화한 unit은 호스트 재부팅 때 시작하고, 프로세스가
 실패하면 5초 뒤 재시작합니다.
 
@@ -668,7 +670,8 @@ docker run --rm --network host \
 3. **후보 DB와 shadow DSN 검증(켜기 전).** 별도 후보 PostgreSQL DB 또는 스냅샷 복원 DB를
    만들고 자체 `public.market_events`·`public.market_event_revisions` 테이블과 writer 권한을
    부여합니다. Go의 `writer_dsn_env`(`AT_MARKETDATA_WRITER_DSN` 등)와 격리된 체크포인트 DSN이
-   그 후보 DB를 가리키는지 확인합니다. 아직 `enabled = false`인 채 기동해 `/healthz`가 200이고
+   그 후보 DB를 가리키는지 확인합니다. 아직 `enabled = false`인 채 기동해
+   `127.0.0.1:8794/healthz`가 200이고
    `crypto_notices`가 `disabled`인지 확인합니다. **writer DSN을 검증하기 전에는 폴링을 켜지 않습니다.**
 4. **shadow 켜기.** Python DAG는 계속 돌린 채 `[sources.crypto_notices] enabled = true`,
    `interval`(기본 `5m`, 목표 `2m`는 부하 확인 뒤), `pages`(기본 5)로 후보 DB에만 수집합니다.
