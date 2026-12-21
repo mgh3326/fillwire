@@ -3,14 +3,19 @@ package investorflow
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 func TestProviderFixtureMatchesATCloseAndFields(t *testing.T) {
@@ -37,6 +42,17 @@ func TestProviderFixtureMatchesATCloseAndFields(t *testing.T) {
 	}
 	if trends[3].ChangeRate != nil {
 		t.Fatalf("oldest window row change_rate=%v, want NULL", trends[3].ChangeRate)
+	}
+}
+
+func TestParseAcceptsNativeJSONNumbersLikeAT(t *testing.T) {
+	body := []byte(`[{"bizdate":"20260928","foreignerPureBuyQuant":4513767,"organPureBuyQuant":"+1,234,567","individualPureBuyQuant":-5748334,"closePrice":75500.0,"accumulatedTradingVolume":12345678,"foreignerHoldRatio":46.64},{"bizdate":"20260925","foreignerPureBuyQuant":"-500,000","organPureBuyQuant":-200000.0,"individualPureBuyQuant":"+700,000","closePrice":"75,000"}]`)
+	rows, skipped, err := Parse(body, 5)
+	if err != nil || len(rows) != 2 || len(skipped) != 0 {
+		t.Fatalf("rows=%+v skipped=%v err=%v", rows, skipped, err)
+	}
+	if rows[0].ForeignNet == nil || *rows[0].ForeignNet != 4513767 || rows[0].Close == nil || *rows[0].Close != 75500 || rows[0].Volume == nil || *rows[0].Volume != 12345678 {
+		t.Fatalf("native numeric fields lost: %+v", rows[0])
 	}
 }
 
@@ -96,6 +112,35 @@ func TestBuildReportsMissingSymbolsAndRanksStreaks(t *testing.T) {
 	}
 }
 
+func TestBuildBatchesRanksWithinEachHundredSymbols(t *testing.T) {
+	day := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	fetch := fakeFetcher{}
+	for i := 1; i <= 101; i++ {
+		amount := int64(1001 - i)
+		if i == 101 {
+			amount = 500
+		}
+		symbol := fmt.Sprintf("%06d", i)
+		fetch[symbol] = []Trend{{Date: day, ForeignNet: &amount}}
+	}
+	rows, _ := BuildBatches(context.Background(), func() []string {
+		symbols := make([]string, 101)
+		for i := range symbols {
+			symbols[i] = fmt.Sprintf("%06d", i+1)
+		}
+		return symbols
+	}(), fetch, 5, day, 4, 100)
+	for _, row := range rows {
+		if row.Symbol == "000101" {
+			if row.ForeignNetBuyRank == nil || *row.ForeignNetBuyRank != 1 {
+				t.Fatalf("second batch rank=%v, want 1", row.ForeignNetBuyRank)
+			}
+			return
+		}
+	}
+	t.Fatal("second-batch symbol missing")
+}
+
 type fakeStore struct{ writes int }
 
 func (s *fakeStore) ActiveSymbols(context.Context) ([]string, error) { return []string{"000001"}, nil }
@@ -119,10 +164,71 @@ func TestSourceDoesNotWriteWithoutWriteFlag(t *testing.T) {
 	}
 }
 
+func TestSourceZeroRowsReturnsErrorWithCoverageSummary(t *testing.T) {
+	store := &fakeStore{}
+	day := time.Date(2026, 12, 21, 18, 10, 0, 0, kst.Zone)
+	source := &Source{Store: store, Fetcher: fakeFetcher{}, Write: true}
+	_, summary, err := source.Poll(eventscheduler.WithScheduledSlot(context.Background(), day), json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatal("zero-row write poll reported success")
+	}
+	if store.writes != 0 {
+		t.Fatalf("wrote %d rows", store.writes)
+	}
+	if got := summary.(Summary); got.Rows != 0 || len(got.Missing) != 1 || got.Missing[0] != "000001" {
+		t.Fatalf("summary=%+v", got)
+	}
+}
+
+type fakeRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f fakeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestClientUsesSharedNaverBudgetWithFakeTransport(t *testing.T) {
+	gate := naverbudget.New(25 * time.Millisecond)
+	var active, maxActive atomic.Int32
+	starts := make(chan time.Time, 2)
+	httpClient := &http.Client{Transport: fakeRoundTripper(func(*http.Request) (*http.Response, error) {
+		now := time.Now()
+		starts <- now
+		current := active.Add(1)
+		for seen := maxActive.Load(); current > seen && !maxActive.CompareAndSwap(seen, current); seen = maxActive.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+		active.Add(-1)
+		body := io.NopCloser(strings.NewReader(`[]`))
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}, nil
+	})}
+	client := &Client{HTTP: httpClient, BaseURL: "https://m.stock.naver.com/api/stock", Gate: gate}
+	done := make(chan error, 2)
+	for _, symbol := range []string{"005930", "000660"} {
+		go func(symbol string) { _, _, err := client.Fetch(context.Background(), symbol, 5); done <- err }(symbol)
+	}
+	first, second := <-starts, <-starts
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if second.Sub(first) < 20*time.Millisecond || maxActive.Load() != 1 {
+		t.Fatalf("start spacing=%s max concurrency=%d", second.Sub(first), maxActive.Load())
+	}
+}
+
 func TestNextPollIsWeekday1810KST(t *testing.T) {
 	after := time.Date(2026, 12, 25, 18, 10, 0, 0, kst.Zone)
 	if got := (&Source{}).NextPoll(after); got.Format("2006-01-02 15:04 MST") != "2026-12-28 18:10 KST" {
 		t.Fatalf("next poll=%s", got)
+	}
+}
+
+func TestDryRunAndWriteModesHaveDifferentCheckpointNames(t *testing.T) {
+	if CheckpointName(false) == CheckpointName(true) {
+		t.Fatal("dry-run and write mode share daily completion state")
+	}
+	if RecoveryWindow < 4*time.Hour {
+		t.Fatalf("recovery window %s is shorter than a paced universe sweep", RecoveryWindow)
 	}
 }
 
