@@ -183,9 +183,6 @@ func scanOutcome(row pgx.CollectableRow) (Outcome, error) {
 // evaluation. Entry also checks the recorded body, newer versions, older
 // claims and the database clock immediately before inserting its claim.
 func MayClaim(ctx context.Context, tx Conn, key ClaimKey, sha string, validUntil time.Time) (bool, error) {
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", EvaluationLock); err != nil {
-		return false, fmt.Errorf("실행 저널을 잠글 수 없습니다: %w", err)
-	}
 	rows, err := tx.Query(ctx, `
 SELECT NOT EXISTS (
     SELECT 1 FROM fillwire_exec.plan_events e WHERE e.plan_id = $1 AND e.version = $2

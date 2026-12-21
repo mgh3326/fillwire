@@ -36,12 +36,8 @@ func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, t
 		return claim, err
 	}
 	defer rollbackJournal(ctx, tx)
-	allowed, err := bracketjournal.MayClaim(ctx, tx, key, sha, validUntil)
-	if err != nil {
-		return claim, err
-	}
-	if !allowed {
-		return claim, bracketjournal.ErrIneligibleClaim
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", bracketjournal.EvaluationLock); err != nil {
+		return claim, errors.New("실행 저널을 잠글 수 없습니다")
 	}
 	if key.Leg == bracketjournal.Entry {
 		// A pass can spend time on many other plans. Re-read the full approval
@@ -55,6 +51,13 @@ func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, t
 		if !stillApproved(response, key.Plan, sha, j.now()) {
 			return claim, bracketjournal.ErrIneligibleClaim
 		}
+	}
+	allowed, err := bracketjournal.MayClaim(ctx, tx, key, sha, validUntil)
+	if err != nil {
+		return claim, err
+	}
+	if !allowed {
+		return claim, bracketjournal.ErrIneligibleClaim
 	}
 	store := bracketjournal.NewStore(tx)
 	if key.Leg == bracketjournal.Cancel {
