@@ -19,6 +19,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
@@ -133,6 +134,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled(krtradingflags.SourceNameKISMaster)
 	scheduler.SetDisabled(krtradingflags.SourceNameNaverIntraday)
 	scheduler.SetDisabled("krx_official_daily")
+	scheduler.SetDisabled(investorflow.SourceName)
 	configuredUniverses(cfg, scheduler.Scheduler)
 	scheduler.SetDisabled("dart_daily")
 	scheduler.SetDisabled("finnhub_earnings")
@@ -163,6 +165,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.KRXOfficialDaily.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "krx_official_daily", Interval: 24 * time.Hour, Source: scheduler.KRXOfficialDaily})
+	}
+	if cfg.KRInvestorFlow.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: investorflow.SourceName, Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
 	}
 	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
@@ -202,6 +207,7 @@ type wiredScheduler struct {
 	KRTradingFlagsKISMaster     eventscheduler.Source
 	KRTradingFlagsNaverIntraday eventscheduler.Source
 	KRXOfficialDaily            eventscheduler.Source
+	KRInvestorFlow              eventscheduler.Source
 	UniverseSpecs               []eventscheduler.Spec
 	MarketEventSpecs            []eventscheduler.Spec
 }
@@ -225,7 +231,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource eventscheduler.Source
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -398,6 +404,26 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		cleanupFns = append(cleanupFns, writer.Close)
 		naverResearchSource = &naverresearch.SourceCollector{Client: naverresearch.NewHTTPClient(), Store: writer}
 	}
+	if cfg.KRInvestorFlow.Enabled {
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the KR investor-flow source\n", cfg.WriterDSNEnv)
+			return nil, nil, exitConfiguration
+		}
+		pool, err := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, err)
+			return nil, nil, writerOpenExit(err)
+		}
+		investorFlowSource = &investorflow.Source{Store: investorflow.NewPGStore(pool), Fetcher: investorflow.NewClient(), Write: cfg.KRInvestorFlow.Write}
+		cleanupFns = append(cleanupFns, pool.Close)
+	}
 	cleanup = func() {
 		for _, fn := range cleanupFns {
 			fn()
@@ -426,7 +452,8 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
+	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
