@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/text/unicode/norm"
 	"io"
 	"mime"
 	"net/http"
@@ -13,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krcandles"
@@ -73,20 +73,7 @@ func Parse(symbol string, row map[string]any) (Disclosure, error) {
 }
 
 func normTitle(s string) string {
-	var b strings.Builder
-	space := false
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			space = true
-			continue
-		}
-		if space && b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		space = false
-		b.WriteRune(r)
-	}
-	return strings.ToLower(strings.TrimSpace(b.String()))
+	return strings.Join(strings.Fields(norm.NFKC.String(s)), " ")
 }
 
 func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {

@@ -73,11 +73,21 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	if refIdentity == candidateIdentity {
 		return CompareReport{}, errors.New("kr_news: reference and candidate must be separate databases")
 	}
-	refKeys, err := eligibleKeys(ctx, reference, window)
+	refTx, err := reference.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return CompareReport{}, errors.New("kr_news: compare reference snapshot failed")
+	}
+	defer refTx.Rollback(ctx)
+	candidateTx, err := candidate.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return CompareReport{}, errors.New("kr_news: compare candidate snapshot failed")
+	}
+	defer candidateTx.Rollback(ctx)
+	refKeys, err := eligibleKeys(ctx, refTx, window)
 	if err != nil {
 		return CompareReport{}, err
 	}
-	candidateKeys, err := eligibleKeys(ctx, candidate, window)
+	candidateKeys, err := eligibleKeys(ctx, candidateTx, window)
 	if err != nil {
 		return CompareReport{}, err
 	}
@@ -93,13 +103,19 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 		union = append(union, key)
 	}
 	sort.Strings(union)
-	a, err := loadSnapshot(ctx, reference, union)
+	a, err := loadSnapshot(ctx, refTx, union)
 	if err != nil {
 		return CompareReport{}, err
 	}
-	b, err := loadSnapshot(ctx, candidate, union)
+	b, err := loadSnapshot(ctx, candidateTx, union)
 	if err != nil {
 		return CompareReport{}, err
+	}
+	if err := refTx.Commit(ctx); err != nil {
+		return CompareReport{}, errors.New("kr_news: compare reference snapshot failed")
+	}
+	if err := candidateTx.Commit(ctx); err != nil {
+		return CompareReport{}, errors.New("kr_news: compare candidate snapshot failed")
 	}
 	report := CompareReport{Window: window, ReferenceRows: len(a), CandidateRows: len(b), ReferenceObserved: len(refKeys), CandidateObserved: len(candidateKeys), PythonOnly: []string{}, GoOnly: []string{}, Differences: []RowDifference{}}
 	keys := map[string]bool{}
@@ -182,12 +198,8 @@ func databaseIdentity(ctx context.Context, pool *pgxpool.Pool) (string, error) {
 	return fmt.Sprintf("%s|%v|%v", name, addr, port), nil
 }
 
-func eligibleKeys(ctx context.Context, pool *pgxpool.Pool, w CompareWindow) (map[string]bool, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, errors.New("kr_news: compare snapshot failed")
-	}
-	defer tx.Rollback(ctx)
+func eligibleKeys(ctx context.Context, tx pgx.Tx, w CompareWindow) (map[string]bool, error) {
+	var err error
 	rows, err := tx.Query(ctx, `SELECT url FROM public.news_articles WHERE (first_received_at >= $1 AND first_received_at < $2) OR (revised_at >= $1 AND revised_at < $2)`, w.From.UTC(), w.To.UTC())
 	if err != nil {
 		return nil, errors.New("kr_news: compare key read failed")
@@ -204,21 +216,13 @@ func eligibleKeys(ctx context.Context, pool *pgxpool.Pool, w CompareWindow) (map
 	if err := rows.Err(); err != nil {
 		return nil, errors.New("kr_news: compare key read failed")
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, errors.New("kr_news: compare snapshot failed")
-	}
 	return keys, nil
 }
 
-func loadSnapshot(ctx context.Context, pool *pgxpool.Pool, keys []string) (map[string]NewsSnapshot, error) {
+func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]NewsSnapshot, error) {
 	if len(keys) == 0 {
 		return map[string]NewsSnapshot{}, nil
 	}
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, errors.New("kr_news: compare snapshot failed")
-	}
-	defer tx.Rollback(ctx)
 	rows, err := tx.Query(ctx, `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.url=ANY($1) GROUP BY a.id`, keys)
 	if err != nil {
 		return nil, errors.New("kr_news: compare read failed")
@@ -248,9 +252,6 @@ func loadSnapshot(ctx context.Context, pool *pgxpool.Pool, keys []string) (map[s
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errors.New("kr_news: compare read failed")
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, errors.New("kr_news: compare snapshot failed")
 	}
 	return out, nil
 }

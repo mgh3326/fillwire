@@ -56,12 +56,14 @@ func (s *PGStore) Upsert(ctx context.Context, articles []Article) (int, int, err
 	added, links := 0, 0
 	for _, a := range articles {
 		var id int64
-		_, candidates, canonErr := CanonicalURL(a.URL)
+		canonical, candidates, canonErr := CanonicalURL(a.URL)
 		if canonErr != nil {
 			return 0, 0, canonErr
 		}
+		mobilePrefix := strings.Replace(canonical, "/article/", "/mnews/article/", 1)
 		var priorPrecision *string
-		err := tx.QueryRow(ctx, `SELECT id,published_precision FROM public.news_articles WHERE url=ANY($1) ORDER BY CASE WHEN url=$2 THEN 0 ELSE 1 END LIMIT 1`, candidates, a.URL).Scan(&id, &priorPrecision)
+		findSQL := `SELECT id,published_precision FROM public.news_articles WHERE url=ANY($1) OR url LIKE $2 || '%' OR url LIKE $3 || '%' ORDER BY CASE WHEN url=$4 THEN 0 ELSE 1 END LIMIT 1`
+		err := tx.QueryRow(ctx, findSQL, candidates, canonical, mobilePrefix, a.URL).Scan(&id, &priorPrecision)
 		found := err == nil
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = tx.QueryRow(ctx, `INSERT INTO public.news_articles
@@ -69,7 +71,7 @@ func (s *PGStore) Upsert(ctx context.Context, articles []Article) (int, int, err
 VALUES ($1,$2,$3,$4,'kr',$5::timestamptz AT TIME ZONE 'Asia/Seoul',$6,$5,$7,$8,$9,$10,$11,now(),now(),now())
 		ON CONFLICT (url) DO NOTHING RETURNING id`, a.URL, a.Title, a.Source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID), a.FeedSource, a.ReceivedAt).Scan(&id)
 			if errors.Is(err, pgx.ErrNoRows) {
-				err = tx.QueryRow(ctx, `SELECT id,published_precision FROM public.news_articles WHERE url=ANY($1) ORDER BY CASE WHEN url=$2 THEN 0 ELSE 1 END LIMIT 1`, candidates, a.URL).Scan(&id, &priorPrecision)
+				err = tx.QueryRow(ctx, findSQL, candidates, canonical, mobilePrefix, a.URL).Scan(&id, &priorPrecision)
 				found = err == nil
 			} else if err == nil {
 				added++

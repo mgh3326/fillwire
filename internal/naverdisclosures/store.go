@@ -57,18 +57,20 @@ func (s *PGStore) Newest(ctx context.Context, symbol string) (*time.Time, error)
 	return &value, nil
 }
 func (s *PGStore) DART(ctx context.Context, symbol, day, title string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT source_event_id FROM public.market_events WHERE source='dart' AND category='disclosure' AND market='kr' AND symbol=$1 AND event_date=$2::date AND lower(regexp_replace(btrim(title), '\s+', ' ', 'g'))=$3`, symbol, day, title)
+	rows, err := s.pool.Query(ctx, `SELECT source_event_id,COALESCE(title,'') FROM public.market_events WHERE source='dart' AND category='disclosure' AND market='kr' AND symbol=$1 AND event_date=$2::date`, symbol, day)
 	if err != nil {
 		return nil, dbErr(err)
 	}
 	defer rows.Close()
 	out := []string{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, existingTitle string
+		if err := rows.Scan(&id, &existingTitle); err != nil {
 			return nil, dbErr(err)
 		}
-		out = append(out, id)
+		if normTitle(existingTitle) == title {
+			out = append(out, id)
+		}
 	}
 	return out, dbErr(rows.Err())
 }
