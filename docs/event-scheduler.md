@@ -26,6 +26,7 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 | 체크포인트 스키마 | `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql` | Goose 마이그레이션. fillwire 소유 스키마 `fillwire_scheduler.checkpoints` |
 | 첫 소스 | `internal/cryptonotices` | Upbit·Bithumb 공지 정규화·리비전·writer·비교 |
 | KR 거래 상태 플래그 | `internal/krtradingflags` | KIS master·Naver status 파서·writer·비교 (hk 9632) |
+| KRX 공식 일별 통계 | `internal/krxofficialdaily` | KRX Open API 읽기·엄격한 행 검증·기본 dry-run·같은 트랜잭션 기록 |
 | 기록자 역할 | `at_marketdata_writer` | 시세 writer 계약(hk 7488)과 같은 전용 로그인. 모든 연결이 `SET ROLE` 후 `current_user`를 확인하고 아니면 기동 거부 |
 | 공급자 예산 | `internal/ratebudget` | 호스트별 `0.5 req/s`, burst 1, `ResearchShare=1`. Upbit `api-manager.upbit.com`, Bithumb `api.bithumb.com`, Bithumb `feed-api.bithumb.com` 각각 별도 공급자 키 |
 
@@ -71,6 +72,10 @@ interval = "5m"     # 폴링 주기. 5분을 넘게 설정해도 5분으로 낮�
 enabled = false     # 기본 false. 평일 09:00–15:59 KST 10분 간격 보조
 interval = "10m"
 page_size = 500     # 1..1000, Naver status pageSize
+
+[sources.krx_official_daily]
+enabled = false     # 기본 false. true일 때 KRX Open API 조회
+write = false       # 기본 false. true여야 AT 테이블에 insert-only 기록
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`, 1..1000 밖 `page_size`는 설정 거부(종료 코드 78)입니다.
