@@ -21,6 +21,9 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.USMovers.Enabled || cfg.USMovers.Interval != DefaultUSMoversInterval || cfg.USMovers.CalendarFile != "" {
 		t.Fatalf("US movers defaults %+v", cfg.USMovers)
 	}
+	if cfg.KRNews.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval {
+		t.Fatalf("KR news source defaults: %+v", cfg.KRNews)
+	}
 }
 
 func TestParseConfigReadsSourceSettings(t *testing.T) {
@@ -29,6 +32,7 @@ health_listen = "127.0.0.1:9999"
 writer_dsn_env = "W_DSN"
 writer_role = "writer"
 checkpoint_dsn_env = "C_DSN"
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets"
 
 [sources.crypto_notices]
 enabled = true
@@ -39,6 +43,11 @@ pages = 3
 enabled = true
 interval = "2m"
 calendar_file = "calendar.json"
+
+[sources.kr_news]
+enabled = true
+interval = "3m"
+
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +60,12 @@ calendar_file = "calendar.json"
 	}
 	if !cfg.USMovers.Enabled || cfg.USMovers.Interval != 2*time.Minute || cfg.USMovers.CalendarFile != "calendar.json" {
 		t.Fatalf("US movers %+v", cfg.USMovers)
+	}
+	if cfg.KRTargetsURL != "https://at.example/trading/api/research-minutes/targets" || cfg.KRTargetsTokenEnv != "RESEARCH_MINUTES_INGEST_TOKEN" || cfg.KRTargetsTokenHeader != "X-Research-Minutes-Ingest-Token" {
+		t.Fatalf("target API config %+v", cfg)
+	}
+	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute {
+		t.Fatalf("KR news source=%+v", cfg.KRNews)
 	}
 }
 
@@ -73,6 +88,8 @@ pages = -1`,
 enabled = "yes"`,
 		`[sources.us_movers]
 enabled = true`,
+		`[sources.kr_news]
+interval = "29s"`,
 		`[sources.us_movers]
 interval = "29s"`,
 	}
