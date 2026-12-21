@@ -1,0 +1,166 @@
+package eventscheduler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func checkpointMigration(t *testing.T) (up, down string) {
+	t.Helper()
+	raw, err := os.ReadFile("migrations/20261221000100_event_scheduler.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "-- +goose Down"
+	parts := splitMarker(string(raw), marker)
+	if len(parts) != 2 {
+		t.Fatal("migration missing goose Down marker")
+	}
+	up = parts[0]
+	down = parts[1]
+	return up, down
+}
+
+func splitMarker(text, marker string) []string {
+	idx := 0
+	for {
+		pos := indexOf(text[idx:], marker)
+		if pos < 0 {
+			return []string{text}
+		}
+		pos += idx
+		return []string{text[:pos], text[pos+len(marker):]}
+	}
+}
+
+func indexOf(haystack, needle string) int {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
+}
+
+func scratchDSN(t *testing.T, dsn, database string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		t.Fatal("FILLWIRE_EVENT_SCHEDULER_CI_DSN must be a postgres:// URL")
+	}
+	q := u.Query()
+	q.Del("dbname")
+	q.Del("database")
+	u.RawQuery = q.Encode()
+	u.Path = "/" + database
+	return u.String()
+}
+
+// TestCheckpointStoreAgainstPostgres runs only in the CI job's throwaway
+// PostgreSQL service (FILLWIRE_EVENT_SCHEDULER_CI_DSN).
+func TestCheckpointStoreAgainstPostgres(t *testing.T) {
+	adminDSN := os.Getenv("FILLWIRE_EVENT_SCHEDULER_CI_DSN")
+	if adminDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal("could not connect to CI Postgres")
+	}
+	defer admin.Close(ctx)
+	database := fmt.Sprintf("event_scheduler_ci_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+database); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+database+" WITH (FORCE)")
+	scratchDSN := scratchDSN(t, adminDSN, database)
+	scratch, err := pgx.Connect(ctx, scratchDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scratch.Close(ctx)
+	up, down := checkpointMigration(t)
+	if _, err := scratch.Exec(ctx, up); err != nil {
+		t.Fatalf("up migration: %v", err)
+	}
+	if _, err := scratch.Exec(ctx, down); err != nil {
+		t.Fatalf("down migration: %v", err)
+	}
+	if _, err := scratch.Exec(ctx, up); err != nil {
+		t.Fatalf("second up migration: %v", err)
+	}
+
+	store, err := OpenCheckpointStore(ctx, scratchDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cp, err := store.Load(ctx, "crypto_notices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cp.Cursor) != `{}` || cp.ConsecutiveFailures != 0 || cp.LastError != "" || cp.LastAttemptAt != nil || cp.LastSuccessAt != nil {
+		t.Fatalf("empty checkpoint %+v", cp)
+	}
+	first := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	cursor := json.RawMessage(`{"upbit_notice":{"newest_source_event_id":"88001"}}`)
+	if err := store.SaveSuccess(ctx, "crypto_notices", cursor, first); err != nil {
+		t.Fatal(err)
+	}
+	cp, err = store.Load(ctx, "crypto_notices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cp.Cursor) != string(cursor) || cp.ConsecutiveFailures != 0 || cp.LastError != "" ||
+		cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(first) || cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(first) {
+		t.Fatalf("saved success %+v", cp)
+	}
+	second := first.Add(time.Minute)
+	if err := store.SaveFailure(ctx, "crypto_notices", nil, second, "http_5xx"); err != nil {
+		t.Fatal(err)
+	}
+	cp, err = store.Load(ctx, "crypto_notices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cp.Cursor) != string(cursor) || cp.ConsecutiveFailures != 1 || cp.LastError != "http_5xx" ||
+		!cp.LastAttemptAt.Equal(second) || !cp.LastSuccessAt.Equal(first) {
+		t.Fatalf("saved failure %+v", cp)
+	}
+	if err := store.SaveFailure(ctx, "crypto_notices", json.RawMessage(`{"x":1}`), second.Add(time.Minute), "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	cp, err = store.Load(ctx, "crypto_notices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cp.Cursor) != `{"x": 1}` && string(cp.Cursor) != `{"x":1}` {
+		t.Fatalf("failure cursor %s", cp.Cursor)
+	}
+	if cp.ConsecutiveFailures != 2 {
+		t.Fatalf("failure count %d", cp.ConsecutiveFailures)
+	}
+	if err := store.SaveFailure(ctx, "crypto_notices", json.RawMessage(`not-json`), second, "bad"); err == nil {
+		t.Fatal("invalid cursor accepted")
+	}
+	if err := store.SaveSuccess(ctx, "crypto_notices", cursor, second.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	cp, err = store.Load(ctx, "crypto_notices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.ConsecutiveFailures != 0 || cp.LastError != "" {
+		t.Fatalf("success did not clear failure %+v", cp)
+	}
+}

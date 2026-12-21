@@ -1,0 +1,281 @@
+package eventscheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Source is one polled collector. Poll receives the cursor stored by the
+// previous successful or failed cycle (a JSON object, "{}" initially) and
+// returns the next cursor plus a small JSON-serializable summary. Returning an
+// error records a failed cycle; any non-nil next cursor is still persisted with
+// the failure so provider-level progress is not lost.
+type Source interface {
+	Poll(ctx context.Context, previous json.RawMessage) (next json.RawMessage, summary any, err error)
+}
+
+// Spec binds one source to its poll interval.
+type Spec struct {
+	Name     string
+	Interval time.Duration
+	Source   Source
+}
+
+// Checkpoint is the fillwire_scheduler.checkpoints row for one source.
+type Checkpoint struct {
+	Source              string
+	Cursor              json.RawMessage
+	LastAttemptAt       *time.Time
+	LastSuccessAt       *time.Time
+	LastError           string
+	ConsecutiveFailures int
+}
+
+// Store persists checkpoints. SaveFailure keeps the supplied cursor (the
+// caller passes the previous cursor when the source returned none).
+type Store interface {
+	Load(ctx context.Context, source string) (Checkpoint, error)
+	SaveSuccess(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time) error
+	SaveFailure(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) error
+}
+
+// errorCoder is the closed failure code a source error exposes for the
+// checkpoint and health endpoint.
+type errorCoder interface {
+	Code() string
+}
+
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var coded errorCoder
+	if errors.As(err, &coded) {
+		if c := coded.Code(); c != "" {
+			return c
+		}
+	}
+	return "error"
+}
+
+// SourceStatus is one source's health snapshot.
+type SourceStatus struct {
+	Enabled             bool            `json:"enabled"`
+	State               string          `json:"state"`
+	LastAttemptAt       *time.Time      `json:"last_attempt_at,omitempty"`
+	LastSuccessAt       *time.Time      `json:"last_success_at,omitempty"`
+	LastError           string          `json:"last_error,omitempty"`
+	ConsecutiveFailures int             `json:"consecutive_failures"`
+	Cursor              json.RawMessage `json:"cursor"`
+	LastSummary         any             `json:"last_summary,omitempty"`
+}
+
+// Scheduler runs enabled sources and keeps their health state.
+type Scheduler struct {
+	store  Store
+	logger *slog.Logger
+	clock  func() time.Time
+
+	mu       sync.Mutex
+	statuses map[string]*SourceStatus
+	order    []string
+}
+
+// NewScheduler builds a scheduler. clock nil uses time.Now; logger nil discards.
+func NewScheduler(store Store, logger *slog.Logger, clock func() time.Time) *Scheduler {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	return &Scheduler{store: store, logger: logger, clock: clock, statuses: map[string]*SourceStatus{}}
+}
+
+// SetDisabled registers a source name whose health entry is always disabled.
+func (s *Scheduler) SetDisabled(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.statuses[name]; !ok {
+		s.order = append(s.order, name)
+	}
+	s.statuses[name] = &SourceStatus{Enabled: false, State: "disabled", Cursor: json.RawMessage(`{}`)}
+}
+
+// Run starts one goroutine per spec and blocks until every loop stops (ctx is
+// canceled or a loop returns). A source cycle error does not stop the loop.
+func (s *Scheduler) Run(ctx context.Context, specs []Spec) {
+	var wg sync.WaitGroup
+	for _, spec := range specs {
+		s.register(spec.Name)
+		wg.Add(1)
+		go func(spec Spec) {
+			defer wg.Done()
+			s.loop(ctx, spec)
+		}(spec)
+	}
+	wg.Wait()
+}
+
+func (s *Scheduler) register(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.statuses[name]; !ok {
+		s.order = append(s.order, name)
+	}
+	s.statuses[name] = &SourceStatus{Enabled: true, State: "starting", Cursor: json.RawMessage(`{}`)}
+}
+
+func (s *Scheduler) loop(ctx context.Context, spec Spec) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("source loop panicked", "source", spec.Name, "panic", fmt.Sprint(r))
+		}
+		s.mu.Lock()
+		if st := s.statuses[spec.Name]; st != nil {
+			st.State = "stopped"
+		}
+		s.mu.Unlock()
+	}()
+	s.mu.Lock()
+	if st := s.statuses[spec.Name]; st != nil {
+		st.State = "running"
+	}
+	s.mu.Unlock()
+
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		s.cycle(ctx, spec)
+		if ctx.Err() != nil {
+			return
+		}
+		timer.Reset(spec.Interval)
+	}
+}
+
+func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
+	attemptAt := s.clock().UTC()
+	cp, err := s.store.Load(ctx, spec.Name)
+	if err != nil {
+		s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_load", nil)
+		s.logger.Error("checkpoint load failed", "source", spec.Name, "code", "checkpoint_load")
+		return
+	}
+	previous := cp.Cursor
+	if len(previous) == 0 {
+		previous = json.RawMessage(`{}`)
+	}
+	next, summary, pollErr := spec.Source.Poll(ctx, previous)
+	if pollErr != nil && ctx.Err() != nil {
+		return
+	}
+	cursor := next
+	if len(cursor) == 0 {
+		cursor = previous
+	}
+	if pollErr != nil {
+		code := errorCode(pollErr)
+		if saveErr := s.store.SaveFailure(ctx, spec.Name, cursor, attemptAt, code); saveErr != nil {
+			s.logger.Error("checkpoint save failed", "source", spec.Name, "code", "checkpoint_save")
+			code = "checkpoint_save"
+		}
+		s.recordFailure(spec.Name, attemptAt, cursor, code, summary)
+		s.logger.Warn("source cycle failed", "source", spec.Name, "code", code, "summary", summary)
+		return
+	}
+	if saveErr := s.store.SaveSuccess(ctx, spec.Name, cursor, attemptAt); saveErr != nil {
+		s.recordFailure(spec.Name, attemptAt, cursor, "checkpoint_save", summary)
+		s.logger.Error("checkpoint save failed", "source", spec.Name, "code", "checkpoint_save")
+		return
+	}
+	s.mu.Lock()
+	if st := s.statuses[spec.Name]; st != nil {
+		st.LastAttemptAt = new(attemptAt)
+		st.LastSuccessAt = new(attemptAt)
+		st.LastError = ""
+		st.ConsecutiveFailures = 0
+		st.Cursor = append(json.RawMessage(nil), cursor...)
+		st.LastSummary = summary
+	}
+	s.mu.Unlock()
+	s.logger.Info("source cycle", "source", spec.Name, "summary", summary)
+}
+
+func (s *Scheduler) recordFailure(name string, attemptAt time.Time, cursor json.RawMessage, code string, summary any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.statuses[name]
+	if st == nil {
+		return
+	}
+	st.LastAttemptAt = new(attemptAt)
+	st.LastError = code
+	st.ConsecutiveFailures++
+	if len(cursor) > 0 {
+		st.Cursor = append(json.RawMessage(nil), cursor...)
+	}
+	if summary != nil {
+		st.LastSummary = summary
+	}
+}
+
+// Health writes the JSON health document. It is 503 when an enabled source
+// loop is not running; disabled sources are reported and do not affect status.
+func (s *Scheduler) Health(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	statuses := make(map[string]SourceStatus, len(s.statuses))
+	code := http.StatusOK
+	for name, st := range s.statuses {
+		cp := *st
+		if len(cp.Cursor) > 0 {
+			cp.Cursor = append(json.RawMessage(nil), cp.Cursor...)
+		}
+		statuses[name] = cp
+		if cp.Enabled && cp.State != "running" {
+			code = http.StatusServiceUnavailable
+		}
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(struct {
+		Sources map[string]SourceStatus `json:"sources"`
+	}{Sources: statuses})
+}
+
+// ServeHealth listens on addr and serves GET /healthz until ctx is canceled.
+func (s *Scheduler) ServeHealth(ctx context.Context, addr string) error {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return errors.New("event-scheduler: health listen failed")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.Health)
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+		_ = server.Close()
+		err = <-done
+	case err = <-done:
+		_ = server.Close()
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return errors.New("event-scheduler: health server failed")
+}

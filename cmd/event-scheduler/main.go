@@ -1,0 +1,277 @@
+// cmd/event-scheduler is the resident event-source poller and its offline
+// parity compare command. See docs/event-scheduler.md.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/cryptonotices"
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
+)
+
+const usage = `usage: event-scheduler [-config FILE]
+       event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
+`
+
+const (
+	exitOK            = 0
+	exitFailed        = 1
+	exitUsage         = 2
+	exitDifference    = 3
+	exitConfiguration = 78
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "compare" {
+		return runCompare(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
+		fmt.Fprint(stdout, usage)
+		return exitOK
+	}
+	flags := flag.NewFlagSet("event-scheduler", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "event-scheduler.toml", "event-scheduler TOML configuration")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	contents, err := os.ReadFile(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler: configuration file unreadable")
+		return exitConfiguration
+	}
+	cfg, err := eventscheduler.ParseConfig(contents)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitConfiguration
+	}
+	logger := slog.New(slog.NewJSONHandler(stderr, nil))
+	scheduler, closeStores, code := buildScheduler(ctx, cfg, logger, stderr)
+	if code != exitOK {
+		return code
+	}
+	defer closeStores()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	scheduler.SetDisabled("crypto_notices")
+	var specs []eventscheduler.Spec
+	if cfg.CryptoNotices.Enabled {
+		specs = append(specs, eventscheduler.Spec{
+			Name:     "crypto_notices",
+			Interval: cfg.CryptoNotices.Interval,
+			Source:   scheduler.CryptoNotices,
+		})
+		// The disabled entry is replaced by register when Run starts.
+	}
+	healthDone := make(chan error, 1)
+	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		scheduler.Scheduler.Run(runCtx, specs)
+	}()
+	select {
+	case <-ctx.Done():
+		cancel()
+		<-runDone
+		if err := <-healthDone; err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitFailed
+		}
+		return exitOK
+	case err := <-healthDone:
+		cancel()
+		<-runDone
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitFailed
+		}
+		return exitOK
+	}
+}
+
+// wiredScheduler keeps the scheduler and the crypto source together.
+type wiredScheduler struct {
+	*eventscheduler.Scheduler
+	CryptoNotices eventscheduler.Source
+}
+
+func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
+	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
+	cleanup := func() {}
+	if !cfg.CryptoNotices.Enabled {
+		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
+	}
+	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
+	if strings.TrimSpace(checkpointDSN) == "" {
+		fmt.Fprintf(stderr, "event-scheduler: %s is required for the checkpoint schema\n", cfg.CheckpointDSNEnv)
+		return nil, nil, exitConfiguration
+	}
+	checkpointStore, err := eventscheduler.OpenCheckpointStore(ctx, checkpointDSN)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return nil, nil, exitConfiguration
+	}
+	writerDSN := os.Getenv(cfg.WriterDSNEnv)
+	if strings.TrimSpace(writerDSN) == "" {
+		checkpointStore.Close()
+		fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
+		return nil, nil, exitConfiguration
+	}
+	writer, err := cryptonotices.OpenPG(ctx, writerDSN, cfg.WriterRole)
+	if err != nil {
+		checkpointStore.Close()
+		fmt.Fprintln(stderr, err)
+		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
+			return nil, nil, exitConfiguration
+		}
+		return nil, nil, exitFailed
+	}
+	client, err := cryptonotices.NewClient()
+	if err != nil {
+		writer.Close()
+		checkpointStore.Close()
+		fmt.Fprintln(stderr, "event-scheduler: provider rate budget configuration failed")
+		return nil, nil, exitConfiguration
+	}
+	source := cryptonotices.NewSource(client, writer, cfg.CryptoNotices.Pages, nil, logger)
+	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
+	cleanup = func() {
+		writer.Close()
+		checkpointStore.Close()
+	}
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: source}, cleanup, exitOK
+}
+
+func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("event-scheduler compare", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	fromRaw := flags.String("from", "", "window start (RFC3339, inclusive)")
+	toRaw := flags.String("to", "", "window end (RFC3339, exclusive)")
+	pythonEnv := flags.String("python-dsn-env", "", "environment variable holding the Python-side PostgreSQL DSN")
+	goEnv := flags.String("go-dsn-env", "", "environment variable holding the Go-side PostgreSQL DSN")
+	role := flags.String("role", cryptonotices.DefaultRole, "database group role every connection runs as (SET ROLE)")
+	sourcesRaw := flags.String("sources", cryptonotices.UpbitSource+","+cryptonotices.BithumbSource, "comma-separated notice sources")
+	category := flags.String("category", cryptonotices.Category, "market_events category")
+	market := flags.String("market", cryptonotices.Market, "market_events market")
+	timeout := flags.Duration("timeout", 2*time.Minute, "compare read timeout")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if flags.NArg() != 0 || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *timeout <= 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	from, err := time.Parse(time.RFC3339Nano, *fromRaw)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: -from must be RFC3339")
+		return exitUsage
+	}
+	to, err := time.Parse(time.RFC3339Nano, *toRaw)
+	if err != nil || !to.After(from) {
+		fmt.Fprintln(stderr, "event-scheduler compare: -to must be RFC3339 after -from")
+		return exitUsage
+	}
+	var sources []string
+	seenSource := map[string]bool{}
+	for _, raw := range strings.Split(*sourcesRaw, ",") {
+		source := strings.TrimSpace(raw)
+		if source != "" && !seenSource[source] {
+			seenSource[source] = true
+			sources = append(sources, source)
+		}
+	}
+	if len(sources) == 0 || *category == "" || *market == "" {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	pythonDSN := os.Getenv(*pythonEnv)
+	if strings.TrimSpace(pythonDSN) == "" {
+		fmt.Fprintf(stderr, "event-scheduler compare: %s is unset\n", *pythonEnv)
+		return exitConfiguration
+	}
+	goDSN := os.Getenv(*goEnv)
+	if strings.TrimSpace(goDSN) == "" {
+		fmt.Fprintf(stderr, "event-scheduler compare: %s is unset\n", *goEnv)
+		return exitConfiguration
+	}
+	readCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	pythonStore, err := cryptonotices.OpenPG(readCtx, pythonDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: python database connection failed")
+		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
+			return exitConfiguration
+		}
+		return exitFailed
+	}
+	defer pythonStore.Close()
+	goStore, err := cryptonotices.OpenPG(readCtx, goDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: go database connection failed")
+		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
+			return exitConfiguration
+		}
+		return exitFailed
+	}
+	defer goStore.Close()
+	window := cryptonotices.Window{From: from.UTC(), To: to.UTC()}
+	load := func(store *cryptonotices.PGStore) ([]cryptonotices.Row, error) {
+		acquired, err := store.Pool().Acquire(readCtx)
+		if err != nil {
+			return nil, errors.New("connection failed")
+		}
+		defer acquired.Release()
+		return cryptonotices.LoadWindow(readCtx, acquired.Conn(), sources, *category, *market, window)
+	}
+	pythonRows, err := load(pythonStore)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: python database read failed")
+		return exitFailed
+	}
+	goRows, err := load(goStore)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare: go database read failed")
+		return exitFailed
+	}
+	report := cryptonotices.Compare(pythonRows, goRows)
+	report.Window = window
+	report.Sources = sources
+	encoder := json.NewEncoder(stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(report); err != nil {
+		return exitFailed
+	}
+	if report.Parity {
+		return exitOK
+	}
+	return exitDifference
+}

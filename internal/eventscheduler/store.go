@@ -1,0 +1,144 @@
+package eventscheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/netpolicy"
+)
+
+// PGStore keeps checkpoints in fillwire_scheduler.checkpoints. It uses
+// fillwire's own database login (the checkpoint DSN), not the market-data
+// writer role.
+type PGStore struct{ pool *pgxpool.Pool }
+
+var (
+	// ErrCheckpointDSN is a missing or refused checkpoint DSN.
+	ErrCheckpointDSN = errors.New("event-scheduler: checkpoint DSN refused")
+)
+
+// OpenCheckpointStore connects the checkpoint pool. Remote hosts need TLS.
+func OpenCheckpointStore(ctx context.Context, dsn string) (*PGStore, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("%w: empty", ErrCheckpointDSN)
+	}
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%w: not a valid DSN", ErrCheckpointDSN)
+	}
+	conn := config.ConnConfig
+	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
+	attempts = append(attempts, conn.Fallbacks...)
+	for _, attempt := range attempts {
+		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
+			continue
+		}
+		if attempt.TLSConfig == nil {
+			return nil, fmt.Errorf("%w: a remote host needs sslmode=require, verify-ca or verify-full", ErrCheckpointDSN)
+		}
+	}
+	config.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, errors.New("event-scheduler: checkpoint database connect failed")
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, errors.New("event-scheduler: checkpoint database connect failed")
+	}
+	return &PGStore{pool: pool}, nil
+}
+
+// Close closes the pool.
+func (s *PGStore) Close() { s.pool.Close() }
+
+// Pool exposes the underlying pool for tests.
+func (s *PGStore) Pool() *pgxpool.Pool { return s.pool }
+
+func (s *PGStore) Load(ctx context.Context, source string) (Checkpoint, error) {
+	var cursorText, lastError string
+	var attempt, success pgtype.Timestamptz
+	var failures int
+	err := s.pool.QueryRow(ctx, `
+SELECT cursor::text, last_attempt_at, last_success_at, COALESCE(last_error, ''), consecutive_failures
+FROM fillwire_scheduler.checkpoints WHERE source = $1`, source).
+		Scan(&cursorText, &attempt, &success, &lastError, &failures)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Checkpoint{Source: source, Cursor: json.RawMessage(`{}`)}, nil
+	}
+	if err != nil {
+		return Checkpoint{}, errors.New("event-scheduler: checkpoint read failed")
+	}
+	cp := Checkpoint{Source: source, Cursor: json.RawMessage(cursorText), LastError: lastError, ConsecutiveFailures: failures}
+	if attempt.Valid {
+		cp.LastAttemptAt = new(attempt.Time.UTC())
+	}
+	if success.Valid {
+		cp.LastSuccessAt = new(success.Time.UTC())
+	}
+	return cp, nil
+}
+
+func normalizeCursor(cursor json.RawMessage) (string, error) {
+	if len(cursor) == 0 {
+		return `{}`, nil
+	}
+	if !json.Valid(cursor) {
+		return "", errors.New("event-scheduler: checkpoint cursor is not valid JSON")
+	}
+	return string(cursor), nil
+}
+
+func (s *PGStore) SaveSuccess(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time) error {
+	encoded, err := normalizeCursor(cursor)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+INSERT INTO fillwire_scheduler.checkpoints
+  (source, cursor, last_attempt_at, last_success_at, last_error, consecutive_failures, updated_at)
+VALUES ($1, $2::jsonb, $3::timestamptz, $3::timestamptz, '', 0, now())
+ON CONFLICT (source) DO UPDATE SET
+  cursor = EXCLUDED.cursor,
+  last_attempt_at = EXCLUDED.last_attempt_at,
+  last_success_at = EXCLUDED.last_success_at,
+  last_error = '',
+  consecutive_failures = 0,
+  updated_at = now()`, source, encoded, attemptAt.UTC())
+	if err != nil {
+		return errors.New("event-scheduler: checkpoint write failed")
+	}
+	return nil
+}
+
+func (s *PGStore) SaveFailure(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) error {
+	encoded, err := normalizeCursor(cursor)
+	if err != nil {
+		return err
+	}
+	if len(code) > 200 {
+		code = code[:200]
+	}
+	_, err = s.pool.Exec(ctx, `
+INSERT INTO fillwire_scheduler.checkpoints
+  (source, cursor, last_attempt_at, last_error, consecutive_failures, updated_at)
+VALUES ($1, $2::jsonb, $3::timestamptz, $4, 1, now())
+ON CONFLICT (source) DO UPDATE SET
+  cursor = EXCLUDED.cursor,
+  last_attempt_at = EXCLUDED.last_attempt_at,
+  last_error = EXCLUDED.last_error,
+  consecutive_failures = fillwire_scheduler.checkpoints.consecutive_failures + 1,
+  updated_at = now()`, source, encoded, attemptAt.UTC(), code)
+	if err != nil {
+		return errors.New("event-scheduler: checkpoint write failed")
+	}
+	return nil
+}

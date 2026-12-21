@@ -45,7 +45,7 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 | `at-us-intraday-movers` | 04:00–20:10 ET 지정 창 5분 → 정규장 2분, 그 밖의 기존 창 5분 | 이벤트 스케줄러의 US 순위 수집 추가 | Alpaca·KIS·Toss (A/K/T·W), 원천·세션별 | `KEEP` 확인 후 포트 |
 | `at-kr-news-timing` | 07:00–20:00 5분 → 검색 API 2분, Finance 표면 5분 | 이벤트 스케줄러의 KR 뉴스 수집 추가 | Naver 검색·Finance (S/N), 질의군별 | `KEEP` 확인 후 포트 |
 | `at-naver-disclosures` | 07:30–20:00 5분 → 기존 창 5분 | 이벤트 스케줄러의 Naver 공시 수집 추가 | Naver Finance (N), 페이지 커서 | `KEEP` 확인 후 포트 |
-| `at-crypto-notices` | 24시간 5분 → 24시간 2분, 정책·부하 확인 후 적용 | 이벤트 스케줄러의 거래소 공지 수집 추가 | Upbit·Bithumb 공지 (P), 거래소별 커서 | `KEEP` 확인 후 포트 |
+| `at-crypto-notices` | 24시간 5분 → 24시간 2분, 정책·부하 확인 후 적용 | 이벤트 스케줄러의 거래소 공지 수집 추가 — 골격·`crypto_notices` Go 구현(hk 9599, 기본 꺼짐; [event-scheduler.md](event-scheduler.md); `at_marketdata_writer`의 `market_events` UPDATE·`market_event_revisions` SELECT/INSERT/sequence grant 대기 ESC) | Upbit·Bithumb 공지 (P), 거래소별 커서 | `KEEP` 확인 후 포트 |
 | `official-events` (`official-events-kr-0700`, `official-events-kr-1830`, `official-events-us`, `official-events-crypto`) | KR 07:00/18:30, US 07:30, 코인 06:30 → 동일한 재조회 창과 체크포인트 | 이벤트 스케줄러 공식 이벤트 수집 추가 | DART·SEC·Finnhub·Upbit/Bithumb (D/E/J/P), 출처별 커서 | `KEEP` 확인 후 포트 |
 | `at-batch1-dart-0700`, `at-batch1-dart-1830` | 매일 07:00/18:30 → 기존 재조회 + 평일 07:00–20:00 5분 증분 | 같은 DART 수집기 추가, 중복 조회 공유 | DART (D), 기간·페이지별 | `KEEP` 확인 후 포트 |
 | `at-batch1-market-events-daily` (인접 DART 호출) | 매일 15:41 → 같은 창 | DART 결과 재사용, Finnhub 실적 원천 수집 추가 | DART·Finnhub (D/J), 출처별 | `KEEP` 확인 후 포트 |
