@@ -741,7 +741,8 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 }
 
 func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, stderr io.Writer) error {
-	if (opts.plansURL == "") == (opts.plansFixture == "") || opts.plansRefresh <= 0 ||
+	source := opts.planSource()
+	if (source != plansSourceHTTP && source != plansSourceDB) || !opts.hasPlanSource() || opts.plansRefresh <= 0 ||
 		opts.registry != "" || opts.fixture != "" || opts.mandate != "" || (opts.allowLive && opts.mode != "live") || opts.accountLimit != 0 {
 		return errors.New("level_plan requires one level plan source and a positive refresh interval")
 	}
@@ -798,7 +799,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 			return errors.New("level_plan -confirm requires -mode mock")
 		}
 	case "mock", "live":
-		if !opts.confirm || (opts.redisURL == "" && !upbit && !us) || opts.plansURL == "" || opts.journal == "" {
+		if !opts.confirm || (opts.redisURL == "" && !upbit && !us) || !opts.hasPlanSource() || opts.journal == "" {
 			feed := "Redis, "
 			if upbit || us {
 				feed = ""
@@ -831,11 +832,11 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		next = time.Now().Add(opts.plansRefresh)
 		plans = make(map[Instrument]v3LevelPlan)
 		r.statusLoad(nil, nil, false)
-		data, err := readLevelPlanRows(ctx, opts)
+		resp, err := levelPlansResponse(ctx, opts)
 		if err != nil {
 			return err
 		}
-		rows, _, err := decodeLevelPlanRows(data, opts.planMarket())
+		rows, _, err := planRowsFromResponse(resp, opts.planMarket())
 		if errors.Is(err, errNoBatch) {
 			streams = nil
 			r.statusLoad(nil, plans, true)
