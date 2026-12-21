@@ -135,6 +135,19 @@ jobs:
           KR_DISCLOSURES_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_DISCLOSURES_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krdisclosure -run 'Test(PostgresInsertAgainstAutoTraderMarketEvents|ColumnsMatchSnapshotWhenExported)$'
+      # hk 9599: crypto notices write market_events + market_event_revisions as
+      # at_marketdata_writer; the fixture database simulates the AT grants this
+      # PR requests (UPDATE on market_events; SELECT/INSERT + sequence on
+      # market_event_revisions) and checks the missing-grant path fails closed.
+      - name: Verify crypto notices writer against Auto Trader market event tables
+        env:
+          CRYPTO_NOTICES_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          CRYPTO_NOTICES_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/cryptonotices -run '^TestPostgresCryptoNotices'
+      - name: Verify event scheduler checkpoint migration
+        env:
+          FILLWIRE_EVENT_SCHEDULER_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler -run '^TestCheckpointStoreAgainstPostgres$'
       - name: Verify chart history reads against the research snapshots
         env:
           CHART_HISTORY_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable

@@ -1,0 +1,229 @@
+package eventscheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+)
+
+type memStore struct {
+	mu        sync.Mutex
+	cps       map[string]Checkpoint
+	loadErr   error
+	saveErr   error
+	successes int
+	failures  int
+}
+
+func newMemStore() *memStore { return &memStore{cps: map[string]Checkpoint{}} }
+
+func (m *memStore) Load(_ context.Context, source string) (Checkpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.loadErr != nil {
+		return Checkpoint{}, m.loadErr
+	}
+	cp, ok := m.cps[source]
+	if !ok {
+		return Checkpoint{Source: source, Cursor: json.RawMessage(`{}`)}, nil
+	}
+	cp.Cursor = append(json.RawMessage(nil), cp.Cursor...)
+	return cp, nil
+}
+
+func (m *memStore) SaveSuccess(_ context.Context, source string, cursor json.RawMessage, attemptAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	m.successes++
+	m.cps[source] = Checkpoint{Source: source, Cursor: append(json.RawMessage(nil), cursor...),
+		LastAttemptAt: new(attemptAt), LastSuccessAt: new(attemptAt)}
+	return nil
+}
+
+func (m *memStore) SaveFailure(_ context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	m.failures++
+	cp := m.cps[source]
+	cp.Source = source
+	cp.Cursor = append(json.RawMessage(nil), cursor...)
+	cp.LastAttemptAt = new(attemptAt)
+	cp.LastError = code
+	cp.ConsecutiveFailures++
+	m.cps[source] = cp
+	return nil
+}
+
+type codedError struct{ code string }
+
+func (e *codedError) Error() string { return "coded: " + e.code }
+func (e *codedError) Code() string  { return e.code }
+
+type scriptedSource struct {
+	mu      sync.Mutex
+	polls   int
+	cursor  json.RawMessage
+	summary any
+	err     error
+	onPoll  func(polls int)
+}
+
+func (s *scriptedSource) Poll(_ context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
+	s.mu.Lock()
+	s.polls++
+	count := s.polls
+	s.mu.Unlock()
+	if s.onPoll != nil {
+		s.onPoll(count)
+	}
+	return s.cursor, s.summary, s.err
+}
+
+func TestCycleSavesCursorOnSuccessAndFailure(t *testing.T) {
+	store := newMemStore()
+	clockTime := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	scheduler := NewScheduler(store, nil, func() time.Time { return clockTime })
+	scheduler.register("crypto_notices")
+	source := &scriptedSource{cursor: json.RawMessage(`{"newest":"88001"}`), summary: map[string]int{"inserted": 2}}
+	spec := Spec{Name: "crypto_notices", Interval: time.Minute, Source: source}
+	scheduler.cycle(context.Background(), spec)
+	if store.successes != 1 || store.failures != 0 {
+		t.Fatalf("successes %d failures %d", store.successes, store.failures)
+	}
+	cp, _ := store.Load(context.Background(), "crypto_notices")
+	if string(cp.Cursor) != `{"newest":"88001"}` {
+		t.Fatalf("cursor %s", cp.Cursor)
+	}
+	scheduler.mu.Lock()
+	status := *scheduler.statuses["crypto_notices"]
+	scheduler.mu.Unlock()
+	if status.LastError != "" || status.ConsecutiveFailures != 0 || status.LastSuccessAt == nil || !status.LastSuccessAt.Equal(clockTime) {
+		t.Fatalf("status %+v", status)
+	}
+
+	source.err = &codedError{code: "http_5xx"}
+	source.cursor = json.RawMessage(`{"newest":"88002"}`)
+	clockTime = clockTime.Add(time.Minute)
+	scheduler.cycle(context.Background(), spec)
+	if store.failures != 1 {
+		t.Fatalf("failures %d", store.failures)
+	}
+	cp, _ = store.Load(context.Background(), "crypto_notices")
+	if cp.ConsecutiveFailures != 1 || cp.LastError != "http_5xx" || string(cp.Cursor) != `{"newest":"88002"}` {
+		t.Fatalf("failure checkpoint %+v", cp)
+	}
+	if cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(clockTime.Add(-time.Minute)) {
+		t.Fatalf("last success changed %+v", cp.LastSuccessAt)
+	}
+	scheduler.mu.Lock()
+	status = *scheduler.statuses["crypto_notices"]
+	scheduler.mu.Unlock()
+	if status.LastError != "http_5xx" || status.ConsecutiveFailures != 1 {
+		t.Fatalf("failure status %+v", status)
+	}
+}
+
+func TestCycleKeepsPreviousCursorWhenFailureReturnsNone(t *testing.T) {
+	store := newMemStore()
+	store.cps["crypto_notices"] = Checkpoint{Source: "crypto_notices", Cursor: json.RawMessage(`{"keep":"yes"}`)}
+	scheduler := NewScheduler(store, nil, nil)
+	scheduler.register("crypto_notices")
+	source := &scriptedSource{err: &codedError{code: "timeout"}}
+	scheduler.cycle(context.Background(), Spec{Name: "crypto_notices", Interval: time.Minute, Source: source})
+	cp := store.cps["crypto_notices"]
+	if string(cp.Cursor) != `{"keep":"yes"}` {
+		t.Fatalf("cursor lost %s", cp.Cursor)
+	}
+}
+
+func TestCycleCheckpointLoadAndSaveFailures(t *testing.T) {
+	store := newMemStore()
+	scheduler := NewScheduler(store, nil, nil)
+	scheduler.register("crypto_notices")
+	source := &scriptedSource{cursor: json.RawMessage(`{"a":1}`)}
+	store.loadErr = errors.New("read failed")
+	scheduler.cycle(context.Background(), Spec{Name: "crypto_notices", Interval: time.Minute, Source: source})
+	if source.polls != 0 {
+		t.Fatal("polled without a checkpoint read")
+	}
+	scheduler.mu.Lock()
+	status := *scheduler.statuses["crypto_notices"]
+	scheduler.mu.Unlock()
+	if status.LastError != "checkpoint_load" || status.ConsecutiveFailures != 1 {
+		t.Fatalf("load failure status %+v", status)
+	}
+	store.loadErr = nil
+	store.saveErr = errors.New("write failed")
+	scheduler.cycle(context.Background(), Spec{Name: "crypto_notices", Interval: time.Minute, Source: source})
+	if source.polls != 1 {
+		t.Fatalf("polls %d", source.polls)
+	}
+	scheduler.mu.Lock()
+	status = *scheduler.statuses["crypto_notices"]
+	scheduler.mu.Unlock()
+	if status.LastError != "checkpoint_save" || status.ConsecutiveFailures != 2 {
+		t.Fatalf("save failure status %+v", status)
+	}
+}
+
+func TestHealthReportsDisabledRunningAndStopped(t *testing.T) {
+	store := newMemStore()
+	scheduler := NewScheduler(store, nil, nil)
+	scheduler.SetDisabled("crypto_notices")
+	recorder := httptest.NewRecorder()
+	scheduler.Health(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("disabled health code %d", recorder.Code)
+	}
+	var body struct {
+		Sources map[string]SourceStatus `json:"sources"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Sources["crypto_notices"].State != "disabled" || body.Sources["crypto_notices"].Enabled {
+		t.Fatalf("disabled body %+v", body)
+	}
+
+	polled := make(chan struct{}, 1)
+	source := &scriptedSource{onPoll: func(int) {
+		select {
+		case polled <- struct{}{}:
+		default:
+		}
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		scheduler.Run(ctx, []Spec{{Name: "crypto_notices", Interval: 5 * time.Millisecond, Source: source}})
+		close(done)
+	}()
+	select {
+	case <-polled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("source did not poll")
+	}
+	recorder = httptest.NewRecorder()
+	scheduler.Health(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("running health code %d body %s", recorder.Code, recorder.Body.String())
+	}
+	cancel()
+	<-done
+	recorder = httptest.NewRecorder()
+	scheduler.Health(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stopped health code %d", recorder.Code)
+	}
+}

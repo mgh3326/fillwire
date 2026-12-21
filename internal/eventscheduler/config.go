@@ -1,0 +1,112 @@
+// Package eventscheduler is the resident poll framework for fillwire's
+// event collectors. Each source has its own poll interval, provider rate
+// budget, checkpoint row in fillwire_scheduler.checkpoints, and DB writer; see
+// docs/event-scheduler.md.
+package eventscheduler
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+// Config is one event-scheduler TOML file. Unknown keys are refused.
+type Config struct {
+	HealthListen     string        `toml:"health_listen"`
+	WriterDSNEnv     string        `toml:"writer_dsn_env"`
+	WriterRole       string        `toml:"writer_role"`
+	CheckpointDSNEnv string        `toml:"checkpoint_dsn_env"`
+	Sources          SourcesConfig `toml:"sources"`
+}
+
+// SourcesConfig names every configurable source. A source is off unless its
+// section sets enabled = true.
+type SourcesConfig struct {
+	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
+}
+
+// CryptoNoticesConfig is the first source (Upbit and Bithumb notices).
+type CryptoNoticesConfig struct {
+	Enabled  bool   `toml:"enabled"`
+	Interval string `toml:"interval"`
+	Pages    *int   `toml:"pages"`
+}
+
+// RuntimeConfig is the validated form.
+type RuntimeConfig struct {
+	HealthListen     string
+	WriterDSNEnv     string
+	WriterRole       string
+	CheckpointDSNEnv string
+	CryptoNotices    CryptoNoticesRuntime
+}
+
+// CryptoNoticesRuntime holds the resolved crypto notices settings.
+type CryptoNoticesRuntime struct {
+	Enabled  bool
+	Interval time.Duration
+	Pages    int
+}
+
+const (
+	DefaultHealthListen     = "127.0.0.1:8793"
+	DefaultWriterDSNEnv     = "AT_MARKETDATA_WRITER_DSN"
+	DefaultWriterRole       = "at_marketdata_writer"
+	DefaultCheckpointDSNEnv = "FILLWIRE_EVENT_SCHEDULER_DSN"
+	DefaultCryptoInterval   = 5 * time.Minute
+	DefaultCryptoPages      = 5
+	minInterval             = 30 * time.Second
+)
+
+// ParseConfig parses and validates one TOML configuration. Defaults keep every
+// source off.
+func ParseConfig(contents []byte) (RuntimeConfig, error) {
+	var cfg Config
+	dec := toml.NewDecoder(bytes.NewReader(contents))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return RuntimeConfig{}, errors.New("event-scheduler: invalid TOML or unknown key")
+	}
+	if strings.TrimSpace(cfg.HealthListen) == "" {
+		cfg.HealthListen = DefaultHealthListen
+	}
+	if strings.TrimSpace(cfg.WriterDSNEnv) == "" {
+		cfg.WriterDSNEnv = DefaultWriterDSNEnv
+	}
+	if strings.TrimSpace(cfg.WriterRole) == "" {
+		cfg.WriterRole = DefaultWriterRole
+	}
+	if strings.TrimSpace(cfg.CheckpointDSNEnv) == "" {
+		cfg.CheckpointDSNEnv = DefaultCheckpointDSNEnv
+	}
+	out := RuntimeConfig{
+		HealthListen:     cfg.HealthListen,
+		WriterDSNEnv:     cfg.WriterDSNEnv,
+		WriterRole:       cfg.WriterRole,
+		CheckpointDSNEnv: cfg.CheckpointDSNEnv,
+		CryptoNotices: CryptoNoticesRuntime{
+			Enabled:  cfg.Sources.CryptoNotices.Enabled,
+			Interval: DefaultCryptoInterval,
+			Pages:    DefaultCryptoPages,
+		},
+	}
+	if raw := strings.TrimSpace(cfg.Sources.CryptoNotices.Interval); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < minInterval {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.crypto_notices.interval must be a duration of at least %s", minInterval)
+		}
+		out.CryptoNotices.Interval = d
+	}
+	if cfg.Sources.CryptoNotices.Pages != nil {
+		pages := *cfg.Sources.CryptoNotices.Pages
+		if pages < 1 || pages > 20 {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.crypto_notices.pages must be between 1 and 20")
+		}
+		out.CryptoNotices.Pages = pages
+	}
+	return out, nil
+}
