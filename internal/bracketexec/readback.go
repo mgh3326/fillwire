@@ -203,7 +203,11 @@ func observe(o Order, row BrokerOrder, now time.Time) (bracketjournal.OutcomeKin
 		return "", errors.New("주문 조회의 누적 수량이 저널과 일치하지 않습니다")
 	}
 	unfilled := row.Qty - row.Filled
-	closed := row.CancelFlag && row.Canceled == unfilled || row.Remaining != nil && *row.Remaining == 0
+	if row.Remaining != nil && *row.Remaining > unfilled {
+		return "", errors.New("주문 조회의 잔량이 주문 수량과 일치하지 않습니다")
+	}
+	closed := row.CancelFlag && row.Canceled == unfilled ||
+		row.Remaining != nil && *row.Remaining == 0 && row.Canceled+row.Refused == unfilled
 	switch {
 	case unfilled == 0:
 		return bracketjournal.Filled, nil

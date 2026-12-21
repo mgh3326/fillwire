@@ -36,8 +36,9 @@ const (
 )
 
 var (
-	ErrDuplicateClaim = errors.New("이 계획 버전, 주문 단계 및 순번의 클레임이 이미 있습니다")
-	ErrPlanSeen       = errors.New("이 계획 버전이 이미 기록되었습니다")
+	ErrDuplicateClaim  = errors.New("이 계획 버전, 주문 단계 및 순번의 클레임이 이미 있습니다")
+	ErrIneligibleClaim = errors.New("계획 버전에 주문 클레임을 추가할 수 없습니다")
+	ErrPlanSeen        = errors.New("이 계획 버전이 이미 기록되었습니다")
 )
 
 type Execer interface {

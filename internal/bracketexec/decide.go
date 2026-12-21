@@ -49,6 +49,7 @@ func day(at time.Time) string { return at.In(kst.Zone).Format("20060102") }
 // Episode is one plan version with its journal.
 type Episode struct {
 	Plan   Plan
+	SHA256 string
 	Orders []Order // claim order
 	// Latched: an automatic stop started. ManualStop: a stop condition was
 	// recorded while automatic stops were off.

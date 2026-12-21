@@ -28,20 +28,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 	flags := flag.NewFlagSet("bracketrun", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dryRun := flags.Bool("dry-run", false, "계획과 호가를 검증하고 주문 없이 판정을 출력합니다")
+	send := flags.Bool("send", false, "승인된 KIS 모의 브래킷을 전송하고 조회합니다")
 	plans := flags.String("plans", "", "Factortrail 응답 형식의 로컬 JSON 파일")
 	loop := flags.Bool("loop", false, "Factortrail 조회와 모의 판정을 반복합니다")
 	config := flags.String("config", "", "TOML 설정 파일 (Factortrail 조회 기본값 fillwire.toml)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		flags.SetOutput(stdout)
 		fmt.Fprintln(stdout, "사용법: bracketrun -dry-run [-plans FILE | -loop] [-config FILE]")
+		fmt.Fprintln(stdout, "        bracketrun -send [-config FILE]")
 		flags.PrintDefaults()
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "명령줄 옵션이 올바르지 않습니다. -h로 도움말을 확인하세요.")
 		return 2
 	}
-	if !*dryRun {
-		fmt.Fprintln(stderr, "이 버전에서는 -dry-run이 필요합니다.")
+	if *dryRun == *send {
+		fmt.Fprintln(stderr, "-dry-run과 -send 중 하나가 필요합니다.")
 		return 2
 	}
 
@@ -49,11 +51,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		fmt.Fprintln(stderr, "-loop와 -plans는 함께 지정할 수 없습니다.")
 		return 2
 	}
+	if *send && (*plans != "" || *loop) {
+		fmt.Fprintln(stderr, "-send는 -plans 또는 -loop와 함께 지정할 수 없습니다.")
+		return 2
+	}
 	list, cfg, err := planSource(*plans, *config)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	if *send {
+		if err := runSend(ctx, cfg, list, now, stdout); err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+
 	var read quoteReader
 	var calendar *marketminute.Calendar
 	if *plans == "" {

@@ -1,0 +1,178 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/mgh3326/fillwire/internal/bracketexec"
+	"github.com/mgh3326/fillwire/internal/bracketjournal"
+	"github.com/mgh3326/fillwire/internal/bracketplan"
+	"github.com/mgh3326/fillwire/internal/kismockedge"
+	"github.com/mgh3326/fillwire/internal/kismockread"
+	"github.com/mgh3326/fillwire/internal/kisread"
+)
+
+type sendJournal struct {
+	*bracketjournal.Journal
+	db *pgx.Conn
+}
+
+func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, target uuid.UUID, sha string, validUntil time.Time, payload json.RawMessage) (bracketjournal.Claim, error) {
+	var claim bracketjournal.Claim
+	tx, err := beginJournal(ctx, j.db)
+	if err != nil {
+		return claim, err
+	}
+	defer rollbackJournal(ctx, tx)
+	allowed, err := bracketjournal.MayClaim(ctx, tx, key, sha, validUntil)
+	if err != nil {
+		return claim, err
+	}
+	if !allowed {
+		return claim, bracketjournal.ErrIneligibleClaim
+	}
+	store := bracketjournal.NewStore(tx)
+	if key.Leg == bracketjournal.Cancel {
+		claim, err = store.InsertCancelClaim(ctx, key.Plan, key.Sequence, target, payload)
+	} else {
+		claim, err = store.InsertClaim(ctx, key, payload)
+	}
+	if err != nil {
+		return bracketjournal.Claim{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return bracketjournal.Claim{}, errors.New("주문 클레임 커밋을 확인할 수 없습니다")
+	}
+	return claim, nil
+}
+
+func (j sendJournal) Load(ctx context.Context) (bracketjournal.Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, journalTimeout)
+	defer cancel()
+	return j.Journal.Load(ctx)
+}
+
+func (j sendJournal) approved(ctx context.Context, list planList, now func() time.Time) (bracketexec.ApprovedList, error) {
+	ctx, cancel := context.WithTimeout(ctx, journalTimeout)
+	defer cancel()
+	tx, err := beginJournal(ctx, j.db)
+	if err != nil {
+		return bracketexec.ApprovedList{}, err
+	}
+	listed := make(map[bracketjournal.PlanKey]string)
+	decisions, _, err := evaluateRecorded(ctx, tx, func(ctx context.Context) (bracketplan.Response, error) {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		result, err := list(ctx)
+		if err != nil {
+			return result, err
+		}
+		for _, wire := range result.Plans {
+			plan, err := bracketexec.ParsePlan(wire)
+			if err != nil || wire.Refusal(now()) != nil {
+				continue
+			}
+			sha, err := wire.SHA256()
+			if err != nil {
+				return result, err
+			}
+			if prev, exists := listed[plan.Key]; exists && prev != sha {
+				listed[plan.Key] = ""
+			} else {
+				listed[plan.Key] = sha
+			}
+		}
+		return result, nil
+	}, now)
+	// An approved superseding version blocks the old entry but leaves exits active.
+	newest := make(map[uuid.UUID]int64)
+	for key := range listed {
+		newest[key.ID] = max(newest[key.ID], key.Version)
+	}
+	for key := range listed {
+		if newest[key.ID] != key.Version {
+			delete(listed, key)
+		}
+	}
+	return bracketexec.ApprovedList{Decisions: decisions, Listed: listed}, err
+}
+
+func runSend(ctx context.Context, cfg bracketConfig, list planList, now func() time.Time, out io.Writer) error {
+	if !cfg.Enabled || !cfg.SendEnabled || cfg.Account != bracketplan.MockAccount {
+		return errors.New("-send에는 kis_mock의 [bracket] enabled = true와 send_enabled = true가 필요합니다")
+	}
+	if cfg.JournalDSNEnv == "" || cfg.CalendarFile == "" {
+		return errors.New("-send에는 [bracket] journal_dsn_env와 calendar_file이 필요합니다")
+	}
+	mock, configErr := kismockread.ConfigFromEnv(os.Getenv)
+	if configErr != nil {
+		return errors.New("KIS 모의 주문 설정이 없거나 올바르지 않습니다")
+	}
+	calendar, err := cfg.calendar()
+	if err != nil {
+		return err
+	}
+	// Quotes and order history share the app-key-specific mock access-token
+	// cache and GET budget. Send mode has no websocket approval-key dependency.
+	reader, err := kisread.NewMockOrderbookClient(mock.AppKey, mock.AppSecret, mock.RedisURL)
+	if err != nil {
+		return err
+	}
+	account := strings.Replace(strings.TrimSpace(mock.AccountNo), "-", "", 1)
+	product := "01"
+	if len(account) == 10 {
+		account, product = account[:8], account[8:]
+	}
+	if len(account) != 8 {
+		return errors.New("KIS 모의 계좌번호 형식이 올바르지 않습니다")
+	}
+
+	setup, cancel := context.WithTimeout(ctx, journalTimeout)
+	defer cancel()
+	db, err := openJournal(setup, os.Getenv(cfg.JournalDSNEnv))
+	if err != nil {
+		return err
+	}
+	defer closeJournal(ctx, db)
+	if err := bracketjournal.Lock(setup, db); err != nil {
+		return err
+	}
+	journal := sendJournal{Journal: bracketjournal.NewJournal(db), db: db}
+	accountHash := sha256.Sum256([]byte("kis_mock:" + account + "-" + product))
+	if err := journal.BindAccount(setup, hex.EncodeToString(accountHash[:])); err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewTextHandler(out, nil))
+	logger.Info("KIS 모의 브래킷 전송을 시작합니다", "account", bracketplan.MockAccount)
+	runner := bracketexec.Runner{
+		Journal: journal, Now: now, Logger: logger,
+		Plans: func(ctx context.Context) (bracketexec.ApprovedList, error) {
+			return journal.approved(ctx, list, now)
+		},
+		Quote: reader.MockOrderbook, Orders: bracketexec.NewOrderReader(reader, account, product),
+		Broker: kismockedge.KISMockBroker{
+			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
+			Tokens:     kismockedge.RedisCachedTokenLoader{},
+		},
+		Session: func(at time.Time) bracketexec.Session {
+			open, closeAt, ok := calendar.KRRegularBounds(at)
+			if !ok {
+				return bracketexec.Session{}
+			}
+			return bracketexec.Session{Open: open, Close: closeAt}
+		},
+	}
+	return runner.Run(ctx)
+}
+
+var _ bracketexec.ExecutionJournal = sendJournal{}

@@ -20,7 +20,7 @@ const (
 	// closeTimeout bounds rollback and close on a connection that may be dead.
 	closeTimeout = 5 * time.Second
 	// evaluationLock is held to the end of the transaction.
-	evaluationLock int64 = 9561
+	evaluationLock = bracketjournal.EvaluationLock
 )
 
 // planList returns every approved plan or an error, never a part.
@@ -41,12 +41,7 @@ type journalTx interface {
 // The lock comes before the list. Otherwise a slower run could hold an older
 // list and record a version that another run just added as cancelled.
 func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func() time.Time) ([]bracketexec.Decision, []bracketexec.End, error) {
-	defer func() {
-		// The caller's deadline may be gone; the lock must still be released.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
-		defer cancel()
-		tx.Rollback(ctx)
-	}()
+	defer rollbackJournal(ctx, tx)
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", evaluationLock); err != nil {
 		return nil, nil, errors.New("실행 저널을 잠글 수 없습니다")
 	}
@@ -95,25 +90,13 @@ func journalPlans(ctx context.Context, dsn string, list planList, read quoteRead
 	calendar *marketminute.Calendar, now func() time.Time) ([]bracketexec.Decision, []bracketexec.End, []bracketjournal.Preview, error) {
 	journalCtx, cancel := context.WithTimeout(ctx, journalTimeout)
 	defer cancel()
-	config, err := pgx.ParseConfig(dsn)
-	if err != nil || dsn == "" {
-		return nil, nil, nil, errors.New("실행 저널 DSN이 없거나 올바르지 않습니다")
-	}
-	config.RuntimeParams["application_name"] = "fillwire-bracketrun"
-	db, err := pgx.ConnectConfig(journalCtx, config)
+	db, err := openJournal(journalCtx, dsn)
 	if err != nil {
-		return nil, nil, nil, errors.New("실행 저널 DB에 연결할 수 없습니다")
+		return nil, nil, nil, err
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
-		defer cancel()
-		db.Close(ctx)
-	}()
-	tx, err := db.Begin(journalCtx)
+	defer closeJournal(ctx, db)
+	tx, err := beginJournal(journalCtx, db)
 	if err != nil {
-		return nil, nil, nil, errors.New("실행 저널 트랜잭션을 시작할 수 없습니다")
-	}
-	if err := bracketjournal.LimitTransaction(journalCtx, tx); err != nil {
 		return nil, nil, nil, err
 	}
 	decisions, ends, err := evaluateRecorded(journalCtx, tx, list, now)
@@ -131,4 +114,41 @@ func journalPlans(ctx context.Context, dsn string, list planList, read quoteRead
 		return nil, nil, nil, err
 	}
 	return decisions, ends, previews, nil
+}
+
+func openJournal(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil || dsn == "" {
+		return nil, errors.New("실행 저널 DSN이 없거나 올바르지 않습니다")
+	}
+	config.RuntimeParams["application_name"] = "fillwire-bracketrun"
+	db, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		return nil, errors.New("실행 저널 DB에 연결할 수 없습니다")
+	}
+	return db, nil
+}
+
+func beginJournal(ctx context.Context, db *pgx.Conn) (pgx.Tx, error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return nil, errors.New("실행 저널 트랜잭션을 시작할 수 없습니다")
+	}
+	if err := bracketjournal.LimitTransaction(ctx, tx); err != nil {
+		rollbackJournal(ctx, tx)
+		return nil, err
+	}
+	return tx, nil
+}
+
+func rollbackJournal(ctx context.Context, tx journalTx) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	tx.Rollback(cleanup)
+}
+
+func closeJournal(ctx context.Context, conn *pgx.Conn) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	conn.Close(cleanup)
 }

@@ -182,7 +182,7 @@ func scanOutcome(row pgx.CollectableRow) (Outcome, error) {
 // MayClaim is called after taking the same transaction lock as dry-run
 // evaluation. Entry also checks the recorded body, newer versions, older
 // claims and the database clock immediately before inserting its claim.
-func MayClaim(ctx context.Context, tx Conn, key ClaimKey, sha string) (bool, error) {
+func MayClaim(ctx context.Context, tx Conn, key ClaimKey, sha string, validUntil time.Time) (bool, error) {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", EvaluationLock); err != nil {
 		return false, fmt.Errorf("실행 저널을 잠글 수 없습니다: %w", err)
 	}
@@ -192,10 +192,10 @@ SELECT NOT EXISTS (
 ) AND ($3 <> 'entry' OR (
     EXISTS (SELECT 1 FROM fillwire_exec.plans_seen p
         WHERE p.plan_id = $1 AND p.version = $2 AND p.sha256 = $4
-          AND (p.valid_until IS NULL OR p.valid_until > clock_timestamp() + interval '2 seconds'))
+          AND $5::timestamptz > clock_timestamp() + interval '2 seconds')
     AND NOT EXISTS (SELECT 1 FROM fillwire_exec.plans_seen p WHERE p.plan_id = $1 AND p.version > $2)
     AND NOT EXISTS (SELECT 1 FROM fillwire_exec.claims c WHERE c.plan_id = $1)
-))`, key.Plan.ID, key.Plan.Version, string(key.Leg), sha)
+))`, key.Plan.ID, key.Plan.Version, string(key.Leg), sha, validUntil)
 	if err == nil {
 		return pgx.CollectExactlyOneRow(rows, pgx.RowTo[bool])
 	}
