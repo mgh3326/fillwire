@@ -110,6 +110,37 @@ func TestDailyFixtureParity(t *testing.T) {
 	}
 }
 
+func TestDailyWriteSkipsBreadthWithoutGrant(t *testing.T) {
+	client := fixtureClient(t, func(req *http.Request) string {
+		switch req.URL.Path {
+		case trendPath + "/daily":
+			return "investor_groups"
+		case trendPath + "Deposit":
+			return "deposit_credit"
+		default:
+			t.Fatalf("unexpected provider request: %s", req.URL)
+			return ""
+		}
+	})
+	now := kstAt(t, "2026-11-25 18:30:00")
+	writer := &captureWriter{}
+	source := Source{
+		Mode: Daily, Calendar: testCalendar(t), Provider: client,
+		Enabled: true, Write: true, Writer: writer, SkipBreadth: true,
+		Clock: func() time.Time { return now },
+	}
+	if _, err := source.Collect(context.Background(), now, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.saved) != 1 {
+		t.Fatalf("Save calls = %d, want 1", len(writer.saved))
+	}
+	saved := writer.saved[0]
+	if len(saved.Breadth) != 0 || len(saved.Investors) != 4 || len(saved.Deposits) != 1 {
+		t.Fatalf("unexpected rows sent to writer: %+v", saved)
+	}
+}
+
 func TestConfirmFixtureParity(t *testing.T) {
 	name := "daily_tentative_krx_kospi"
 	client := fixtureClient(t, func(req *http.Request) string {

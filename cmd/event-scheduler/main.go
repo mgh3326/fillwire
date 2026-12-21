@@ -386,7 +386,8 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		return nil, nil, exitConfiguration
 	}
 	cleanupFns = append(cleanupFns, closeMarketEvents)
-	krMarketSpecs, closeKRMarket, err := buildKRMarketDailySpecs(ctx, cfg, stderr, openKRMarketDailyWriter)
+	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
+	krMarketSpecs, closeKRMarket, err := buildKRMarketDailySpecs(ctx, cfg, stderr, openKRMarketDailyWriter, scheduler.SetDisabledWithReason)
 	if err != nil {
 		cleanup()
 		fmt.Fprintln(stderr, err)
@@ -395,7 +396,6 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
