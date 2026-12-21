@@ -9,17 +9,18 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/krmovers"
 )
 
 var writerRole = "at_marketdata_writer"
 
 type PGStore struct{ Pool *pgxpool.Pool }
 
-func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
+func OpenPG(ctx context.Context, dsn, role string, write bool) (*PGStore, error) {
 	if strings.TrimSpace(dsn) == "" || strings.TrimSpace(role) == "" {
 		return nil, errors.New("toss symbol master writer configuration unavailable")
 	}
-	cfg, err := pgxpool.ParseConfig(dsn)
+	cfg, err := krmovers.ParseDSN(dsn)
 	if err != nil {
 		return nil, errors.New("toss symbol master writer DSN invalid")
 	}
@@ -42,21 +43,44 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 		return nil, errors.New("toss symbol master writer unavailable")
 	}
 	store := &PGStore{Pool: pool}
-	if err := store.CheckWriter(ctx); err != nil {
+	var checkErr error
+	if write {
+		checkErr = store.CheckWriter(ctx)
+	} else {
+		checkErr = store.CheckReader(ctx)
+	}
+	if checkErr != nil {
 		pool.Close()
-		return nil, err
+		return nil, checkErr
 	}
 	return store, nil
 }
 
 func (p *PGStore) Close() { p.Pool.Close() }
 
-// CheckWriter refuses startup before any Toss request if AT's writer grants
-// do not cover the source's exact SELECT/UPDATE/INSERT/DELETE column sets.
-func (p *PGStore) CheckWriter(ctx context.Context) error {
+func (p *PGStore) CheckReader(ctx context.Context) error {
 	var roleOK bool
 	if err := p.Pool.QueryRow(ctx, `SELECT current_user='at_marketdata_writer' AND has_schema_privilege('public','USAGE')`).Scan(&roleOK); err != nil || !roleOK {
 		return errors.New("toss symbol master writer role or schema access refused")
+	}
+	for _, c := range []struct{ table, columns string }{
+		{"public.kr_symbol_universe", "symbol,is_active"},
+		{"public.us_symbol_universe", "symbol,is_active"},
+		{"public.market_valuation_snapshots", "market,symbol,snapshot_date,source"},
+	} {
+		var allowed bool
+		if err := p.Pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM unnest(string_to_array($2,',')) c WHERE NOT has_column_privilege($1,c,'SELECT'))`, c.table, c.columns).Scan(&allowed); err != nil || !allowed {
+			return fmt.Errorf("toss symbol master reader grants refused for %s", c.table)
+		}
+	}
+	return nil
+}
+
+// CheckWriter refuses startup before any Toss request if AT's writer grants
+// do not cover the source's exact SELECT/UPDATE/INSERT/DELETE column sets.
+func (p *PGStore) CheckWriter(ctx context.Context) error {
+	if err := p.CheckReader(ctx); err != nil {
+		return err
 	}
 	checks := []struct {
 		table, selectCols, updateCols, insertCols string
@@ -105,12 +129,12 @@ func (p *PGStore) ActiveSymbols(ctx context.Context, market string) ([]string, e
 	return symbols, rows.Err()
 }
 
-func (p *PGStore) UpdateMaster(ctx context.Context, market string, stock Stock, at time.Time) (bool, error) {
+func updateMaster(ctx context.Context, tx pgx.Tx, market string, stock Stock, at time.Time) (bool, error) {
 	if market == "kr" {
-		command, err := p.Pool.Exec(ctx, `UPDATE public.kr_symbol_universe SET security_type=$2,is_common_share=$3,listing_status=$4,list_date=$5::date,delist_date=$6::date,shares_outstanding=$7::numeric,leverage_factor=$8::numeric,krx_trading_suspended=$9,nxt_trading_suspended=$10,isin=$11,toss_master_updated_at=$12,updated_at=now() WHERE symbol=$1 AND is_active=true`, stock.Symbol, stock.SecurityType, nullableBool(stock.IsCommonShare), stock.Status, nullableString(stock.ListDate), nullableString(stock.DelistDate), nullableString(stock.SharesOutstanding), nullableString(stock.LeverageFactor), koreanBool(stock, true), koreanBool(stock, false), stock.ISIN, at)
+		command, err := tx.Exec(ctx, `UPDATE public.kr_symbol_universe SET security_type=$2,is_common_share=$3,listing_status=$4,list_date=$5::date,delist_date=$6::date,shares_outstanding=$7::numeric,leverage_factor=$8::numeric,krx_trading_suspended=$9,nxt_trading_suspended=$10,isin=$11,toss_master_updated_at=$12,updated_at=now() WHERE symbol=$1 AND is_active=true`, stock.Symbol, stock.SecurityType, nullableBool(stock.IsCommonShare), stock.Status, nullableString(stock.ListDate), nullableString(stock.DelistDate), nullableString(stock.SharesOutstanding), nullableString(stock.LeverageFactor), koreanBool(stock, true), koreanBool(stock, false), stock.ISIN, at)
 		return command.RowsAffected() > 0, err
 	}
-	command, err := p.Pool.Exec(ctx, `UPDATE public.us_symbol_universe SET security_type=$2,is_common_share=$3,listing_status=$4,list_date=$5::date,delist_date=$6::date,shares_outstanding=$7::numeric,leverage_factor=$8::numeric,isin=$9,toss_master_updated_at=$10,updated_at=now(),is_common_stock=CASE WHEN is_common_stock IS NULL THEN $3 ELSE is_common_stock END WHERE symbol=$1 AND is_active=true`, stock.Symbol, stock.SecurityType, nullableBool(stock.IsCommonShare), stock.Status, nullableString(stock.ListDate), nullableString(stock.DelistDate), nullableString(stock.SharesOutstanding), nullableString(stock.LeverageFactor), stock.ISIN, at)
+	command, err := tx.Exec(ctx, `UPDATE public.us_symbol_universe SET security_type=$2,is_common_share=$3,listing_status=$4,list_date=$5::date,delist_date=$6::date,shares_outstanding=$7::numeric,leverage_factor=$8::numeric,isin=$9,toss_master_updated_at=$10,updated_at=now(),is_common_stock=CASE WHEN is_common_stock IS NULL THEN $3 ELSE is_common_stock END WHERE symbol=$1 AND is_active=true`, stock.Symbol, stock.SecurityType, nullableBool(stock.IsCommonShare), stock.Status, nullableString(stock.ListDate), nullableString(stock.DelistDate), nullableString(stock.SharesOutstanding), nullableString(stock.LeverageFactor), stock.ISIN, at)
 	return command.RowsAffected() > 0, err
 }
 
@@ -153,30 +177,39 @@ func (p *PGStore) SymbolsWithOtherSource(ctx context.Context, market string, dat
 	return out, rows.Err()
 }
 
-func (p *PGStore) WriteValuations(ctx context.Context, values []Valuation) (int64, error) {
+func (p *PGStore) WriteMarket(ctx context.Context, market string, stocks []Stock, at time.Time, values []Valuation) (int, int64, error) {
 	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer tx.Rollback(ctx)
+	updated := 0
+	for _, stock := range stocks {
+		changed, err := updateMaster(ctx, tx, market, stock, at)
+		if err != nil {
+			return 0, 0, err
+		}
+		if changed {
+			updated++
+		}
+	}
 	for _, row := range values {
 		if _, err := tx.Exec(ctx, `INSERT INTO public.market_valuation_snapshots (market,symbol,snapshot_date,source,market_cap,raw_payload) VALUES ($1,$2,$3::date,$4,$5::numeric,$6::jsonb) ON CONFLICT ON CONSTRAINT uq_market_valuation_snapshots_market_symbol_date_source DO UPDATE SET market_cap=excluded.market_cap,raw_payload=excluded.raw_payload,computed_at=now(),updated_at=now()`, row.Market, row.Symbol, row.SnapshotDate, ValuationSource, row.MarketCap, row.RawPayload); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	if len(values) == 0 {
-		return 0, tx.Commit(ctx)
+		return updated, 0, tx.Commit(ctx)
 	}
-	market := values[0].Market
 	symbols := make([]string, len(values))
 	for i := range values {
 		symbols[i] = values[i].Symbol
 	}
 	command, err := tx.Exec(ctx, `DELETE FROM public.market_valuation_snapshots AS old WHERE old.market=$1 AND old.source=$2 AND old.symbol=ANY($3::text[]) AND EXISTS (SELECT 1 FROM public.market_valuation_snapshots AS newer WHERE newer.market=old.market AND newer.symbol=old.symbol AND newer.source=old.source AND (newer.snapshot_date>old.snapshot_date OR (newer.snapshot_date=old.snapshot_date AND newer.id>old.id)))`, market, ValuationSource, symbols)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return command.RowsAffected(), tx.Commit(ctx)
+	return updated, command.RowsAffected(), tx.Commit(ctx)
 }
 
 func universeTable(market string) (string, error) {

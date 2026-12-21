@@ -34,16 +34,19 @@ type fakeStore struct {
 func (f *fakeStore) ActiveSymbols(_ context.Context, market string) ([]string, error) {
 	return append([]string(nil), f.symbols[market]...), nil
 }
-func (f *fakeStore) UpdateMaster(_ context.Context, market string, stock Stock, _ time.Time) (bool, error) {
-	f.updates = append(f.updates, market+":"+stock.Symbol)
-	return true, nil
-}
 func (f *fakeStore) SymbolsWithOtherSource(_ context.Context, _ string, _ time.Time, _ []string) (map[string]bool, error) {
 	return f.skip, nil
 }
-func (f *fakeStore) WriteValuations(_ context.Context, rows []Valuation) (int64, error) {
+func (f *fakeStore) WriteMarket(_ context.Context, market string, stocks []Stock, _ time.Time, rows []Valuation) (int, int64, error) {
+	for _, stock := range stocks {
+		f.updates = append(f.updates, market+":"+stock.Symbol)
+	}
 	f.values = append(f.values, rows...)
-	return f.pruned, nil
+	pruned := int64(0)
+	if market == "kr" {
+		pruned = f.pruned
+	}
+	return len(stocks), pruned, nil
 }
 
 func TestPollUsesRecordedProviderRowsForGapFillAndRetention(t *testing.T) {
@@ -106,6 +109,20 @@ func TestPollSkipsBeforeWeekdaySlotWithoutRequestsOrWrites(t *testing.T) {
 	}
 	if api.stocks != 0 || api.prices != 0 || len(store.updates) != 0 || len(store.values) != 0 {
 		t.Fatalf("provider or write happened: api=%+v store=%+v", api, store)
+	}
+}
+
+func TestPollDoesNotCatchUpAfterTheScheduledMinute(t *testing.T) {
+	api := &fakeAPI{}
+	store := &fakeStore{}
+	clock := time.Date(2026, 12, 22, 7, 21, 0, 0, time.FixedZone("KST", 9*3600))
+	source := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
+	_, summary, err := source.Poll(context.Background(), nil)
+	if err != nil || summary.(Skip).SkipReason() == "" {
+		t.Fatalf("summary=%v err=%v", summary, err)
+	}
+	if api.stocks != 0 || api.prices != 0 || len(store.updates) != 0 || len(store.values) != 0 {
+		t.Fatal("missed slot performed provider request or write")
 	}
 }
 

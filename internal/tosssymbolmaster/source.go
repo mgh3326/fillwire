@@ -53,9 +53,8 @@ type API interface {
 
 type Store interface {
 	ActiveSymbols(context.Context, string) ([]string, error)
-	UpdateMaster(context.Context, string, Stock, time.Time) (bool, error)
 	SymbolsWithOtherSource(context.Context, string, time.Time, []string) (map[string]bool, error)
-	WriteValuations(context.Context, []Valuation) (int64, error)
+	WriteMarket(context.Context, string, []Stock, time.Time, []Valuation) (int, int64, error)
 }
 
 type Valuation struct {
@@ -106,19 +105,17 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	if cp.LastRunDate == today {
 		return previous, Skip{"already collected today"}, nil
 	}
-	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday || local.Hour() < 7 || (local.Hour() == 7 && local.Minute() < 20) {
+	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday || local.Hour() != 7 || local.Minute() != 20 {
 		return previous, Skip{"outside weekday 07:20 KST collection time"}, nil
 	}
 	if s.API == nil || s.Store == nil {
 		return nil, nil, errors.New("toss symbol master dependencies unavailable")
 	}
-	if s.Write && s.Store == nil {
-		return nil, nil, errors.New("toss symbol master writer unavailable")
-	}
 	date := now.UTC().Truncate(24 * time.Hour)
+	masterAt := now.UTC()
 	summary := Summary{}
 	for _, market := range []string{"kr", "us"} {
-		part, err := s.collectMarket(ctx, market, date)
+		part, err := s.collectMarket(ctx, market, date, masterAt)
 		if err != nil {
 			return nil, summary, err
 		}
@@ -156,7 +153,7 @@ type marketSummary struct {
 	Pruned                                                                                   int64
 }
 
-func (s *Source) collectMarket(ctx context.Context, market string, date time.Time) (marketSummary, error) {
+func (s *Source) collectMarket(ctx context.Context, market string, date, masterAt time.Time) (marketSummary, error) {
 	symbols, err := s.Store.ActiveSymbols(ctx, market)
 	if err != nil {
 		return marketSummary{}, fmt.Errorf("%s active symbols: %w", market, err)
@@ -201,21 +198,11 @@ func (s *Source) collectMarket(ctx context.Context, market string, date time.Tim
 		}
 	}
 	matched := make([]string, 0, len(stocks))
-	masterUpdated := 0
-	for symbol, stock := range stocks {
+	for symbol := range stocks {
 		if !containsSorted(symbols, symbol) {
 			continue
 		}
 		matched = append(matched, symbol)
-		if s.Write {
-			changed, err := s.Store.UpdateMaster(ctx, market, stock, time.Now().UTC())
-			if err != nil {
-				return marketSummary{}, fmt.Errorf("%s master update: %w", market, err)
-			}
-			if changed {
-				masterUpdated++
-			}
-		}
 	}
 	sort.Strings(matched)
 	skip := map[string]bool{}
@@ -243,11 +230,15 @@ func (s *Source) collectMarket(ctx context.Context, market string, date time.Tim
 		raw, _ := json.Marshal(map[string]string{"source": ValuationSource, "sharesOutstanding": *stock.SharesOutstanding, "lastPrice": price.LastPrice, "priceTimestamp": price.Timestamp, "currency": price.Currency})
 		values = append(values, Valuation{Market: market, Symbol: symbol, SnapshotDate: date, MarketCap: cap, RawPayload: raw})
 	}
-	pruned := int64(0)
-	if s.Write && len(values) > 0 {
-		pruned, err = s.Store.WriteValuations(ctx, values)
+	masterUpdated, pruned := len(matched), int64(0)
+	if s.Write {
+		matchedStocks := make([]Stock, len(matched))
+		for i, symbol := range matched {
+			matchedStocks[i] = stocks[symbol]
+		}
+		masterUpdated, pruned, err = s.Store.WriteMarket(ctx, market, matchedStocks, masterAt, values)
 		if err != nil {
-			return marketSummary{}, fmt.Errorf("%s valuation prune: %w", market, err)
+			return marketSummary{}, fmt.Errorf("%s market write: %w", market, err)
 		}
 	}
 	return marketSummary{Symbols: len(symbols), StocksMatched: len(matched), StocksMissing: len(symbols) - len(matched), MasterUpdated: masterUpdated, ValuationWritten: len(values), ValuationSkipped: skipped, Pruned: pruned}, nil

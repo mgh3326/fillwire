@@ -451,7 +451,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			fmt.Fprintf(stderr, "event-scheduler: %s is required for the Toss symbol master source\n", cfg.WriterDSNEnv)
 			return nil, nil, exitConfiguration
 		}
-		store, err := tosssymbolmaster.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		store, err := tosssymbolmaster.OpenPG(ctx, writerDSN, cfg.WriterRole, cfg.TossSymbolMaster.Write)
 		if err != nil {
 			for _, fn := range cleanupFns {
 				fn()
