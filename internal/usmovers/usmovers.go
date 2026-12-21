@@ -247,8 +247,11 @@ func classify(err error) string {
 		return "timeout"
 	}
 	var n net.Error
-	if errors.As(err, &n) && n.Timeout() {
-		return "timeout"
+	if errors.As(err, &n) {
+		if n.Timeout() {
+			return "timeout"
+		}
+		return "transport"
 	}
 	if strings.Contains(err.Error(), "http 401") || strings.Contains(err.Error(), "http 403") {
 		return "auth"
@@ -369,6 +372,7 @@ func parseList(raw any, limit int, build func(map[string]any, int) (row, bool)) 
 func symbol(raw any) string {
 	s, _ := raw.(string)
 	s = strings.ToUpper(strings.TrimSpace(s))
+	s = strings.NewReplacer("-", ".", "/", ".").Replace(s)
 	if s == "" || len(s) > 20 {
 		return ""
 	}
@@ -412,7 +416,7 @@ func integer(raw any) *int64 {
 		return nil
 	}
 	n, ok := new(big.Rat).SetString(*d)
-	if !ok || !n.IsInt() {
+	if !ok || !n.IsInt() || !n.Num().IsInt64() {
 		return nil
 	}
 	v := n.Num().Int64()
