@@ -34,16 +34,8 @@ func OpenCheckpointStore(ctx context.Context, dsn string) (*PGStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: not a valid DSN", ErrCheckpointDSN)
 	}
-	conn := config.ConnConfig
-	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
-	attempts = append(attempts, conn.Fallbacks...)
-	for _, attempt := range attempts {
-		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
-			continue
-		}
-		if attempt.TLSConfig == nil {
-			return nil, fmt.Errorf("%w: a remote host needs sslmode=require, verify-ca or verify-full", ErrCheckpointDSN)
-		}
+	if err := validateCheckpointTLS(config.ConnConfig); err != nil {
+		return nil, fmt.Errorf("%w: a remote host needs sslmode=require, verify-ca or verify-full", ErrCheckpointDSN)
 	}
 	config.MaxConns = 2
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -55,6 +47,22 @@ func OpenCheckpointStore(ctx context.Context, dsn string) (*PGStore, error) {
 		return nil, errors.New("event-scheduler: checkpoint database connect failed")
 	}
 	return &PGStore{pool: pool}, nil
+}
+
+// validateCheckpointTLS refuses a remote host or fallback without TLS before
+// any connection attempt. The migration command shares this exact policy.
+func validateCheckpointTLS(conn *pgx.ConnConfig) error {
+	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
+	attempts = append(attempts, conn.Fallbacks...)
+	for _, attempt := range attempts {
+		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
+			continue
+		}
+		if attempt.TLSConfig == nil {
+			return errors.New("remote checkpoint host has no TLS config")
+		}
+	}
+	return nil
 }
 
 // Close closes the pool.

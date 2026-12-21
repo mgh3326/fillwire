@@ -631,15 +631,47 @@ event-scheduler compare \
 
 ## 실행·전환 런북
 
-1. **마이그레이션.** `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을
-   fillwire 소유 스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
+### 컨테이너 배포
+
+게시된 `ghcr.io/mgh3326/fillwire@sha256:<digest>` 이미지에는
+`/usr/local/bin/event-scheduler`가 들어 있습니다. 이 명령은 이미지의 기본
+entrypoint를 바꾸지 않으므로 `--entrypoint /usr/local/bin/event-scheduler`로
+실행합니다. `deploy/systemd/event-scheduler.service.example`은 digest pin 파일,
+`--network host`, 읽기 전용 TOML·calendar mount와 `Restart=on-failure` 예시입니다.
+`deploy/systemd/event-scheduler.toml.example`은 모든 source를 꺼 둡니다.
+
+체크포인트 스키마를 처음 적용하거나 기존 설치를 확인하려면 같은 이미지로 실행합니다.
+Infisical wrapper가 `FILLWIRE_EVENT_SCHEDULER_DSN`을 자식 프로세스에 전달하며,
+명령줄에는 DSN 값을 넣지 않습니다.
+
+```sh
+docker run --rm --network host \
+  -e FILLWIRE_EVENT_SCHEDULER_DSN \
+  --entrypoint /usr/local/bin/event-scheduler \
+  ghcr.io/mgh3326/fillwire@sha256:<digest> migrate
+```
+
+`migrate`는 포함된 Goose up migration을 트랜잭션으로 적용하고
+`fillwire_scheduler.event_scheduler_schema_version` 안에 버전을 기록합니다. 반복 실행은 이미 적용됨을
+알리고 변경하지 않습니다. 운영 유닛은 `-e FILLWIRE_EVENT_SCHEDULER_DSN`처럼 이름만
+전달합니다. 호스트 측 Infisical wrapper가 환경을 채우며, 비밀값을 unit이나 TOML에
+기록하지 않습니다. 앱 기본 health 주소는 `127.0.0.1:8793`입니다. Pi에서는 chart-api가
+이미 `8793`을 사용하므로 예시 설정은 `127.0.0.1:8794`로 덮어씁니다. 이 unit의 health는
+`http://127.0.0.1:8794/healthz`에서 확인합니다.
+`WantedBy=multi-user.target`로 활성화한 unit은 호스트 재부팅 때 시작하고, 프로세스가
+실패하면 5초 뒤 재시작합니다.
+
+1. **마이그레이션.** 게시 이미지의 `event-scheduler migrate`를 실행해
+   `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을 fillwire 소유
+   스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
    shadow 실행은 격리된 체크포인트 store/schema를 씁니다.
 2. **권한.** AT hk 9607이 적용된 환경이며, 쓰기 모드 기본값은 계속 꺼짐(`enabled = false`)입니다.
    권한이 없으면 `store` 오류로 fail-closed됩니다.
 3. **후보 DB와 shadow DSN 검증(켜기 전).** 별도 후보 PostgreSQL DB 또는 스냅샷 복원 DB를
    만들고 자체 `public.market_events`·`public.market_event_revisions` 테이블과 writer 권한을
    부여합니다. Go의 `writer_dsn_env`(`AT_MARKETDATA_WRITER_DSN` 등)와 격리된 체크포인트 DSN이
-   그 후보 DB를 가리키는지 확인합니다. 아직 `enabled = false`인 채 기동해 `/healthz`가 200이고
+   그 후보 DB를 가리키는지 확인합니다. 아직 `enabled = false`인 채 기동해
+   `127.0.0.1:8794/healthz`가 200이고
    `crypto_notices`가 `disabled`인지 확인합니다. **writer DSN을 검증하기 전에는 폴링을 켜지 않습니다.**
 4. **shadow 켜기.** Python DAG는 계속 돌린 채 `[sources.crypto_notices] enabled = true`,
    `interval`(기본 `5m`, 목표 `2m`는 부하 확인 뒤), `pages`(기본 5)로 후보 DB에만 수집합니다.

@@ -1,0 +1,61 @@
+# 모든 source는 기본 비활성화 상태입니다. 활성화는 별도 운영 결정 후에만 합니다.
+health_listen = "127.0.0.1:8794"
+writer_dsn_env = "AT_MARKETDATA_WRITER_DSN"
+writer_role = "at_marketdata_writer"
+checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets?market=kr"
+kr_targets_token_env = "RESEARCH_MINUTES_INGEST_TOKEN"
+kr_targets_token_header = "X-Research-Minutes-Ingest-Token"
+
+[sources.kis_ksd]
+enabled = false
+
+[sources.kr_market_daily]
+enabled = false
+
+[sources.dart_daily]
+enabled = false
+
+[sources.finnhub_earnings]
+enabled = false
+
+[sources.crypto_notices]
+enabled = false
+
+[sources.us_movers]
+enabled = false
+interval = "2m"
+calendar_file = "/etc/fillwire/market-calendar.json"
+
+[sources.kr_news]
+enabled = false
+
+[sources.naver_research]
+enabled = false
+
+[sources.krx_official_daily]
+enabled = false
+
+[sources.kr_symbol_universe]
+enabled = false
+
+[sources.us_symbol_universe]
+enabled = false
+
+[sources.upbit_symbol_universe]
+enabled = false
+
+[sources.kr_trading_flags_kis_master]
+enabled = false
+
+[sources.kr_trading_flags_naver_intraday]
+enabled = false
+
+[sources.kr_investor_flow]
+enabled = false
+
+[sources.fnguide_consensus]
+enabled = false
+
+[sources.toss_symbol_master]
+enabled = false

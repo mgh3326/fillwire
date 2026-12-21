@@ -240,3 +240,94 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyCheckpointMigrationAgainstPostgres(t *testing.T) {
+	adminDSN := os.Getenv("FILLWIRE_EVENT_SCHEDULER_CI_DSN")
+	if adminDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal("could not connect to CI Postgres")
+	}
+	defer admin.Close(ctx)
+	database := fmt.Sprintf("event_scheduler_migrate_ci_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+database); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+database+" WITH (FORCE)")
+	dsn := scratchDSN(t, adminDSN, database)
+
+	if changed, err := ApplyCheckpointMigration(ctx, dsn); err != nil || !changed {
+		t.Fatalf("first migration changed=%v err=%v", changed, err)
+	}
+	if changed, err := ApplyCheckpointMigration(ctx, dsn); err != nil || changed {
+		t.Fatalf("second migration changed=%v err=%v", changed, err)
+	}
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal("could not connect to migration fixture")
+	}
+	defer conn.Close(ctx)
+	var checkpointTable, versionTable, publicVersionTable bool
+	if err := conn.QueryRow(ctx, `SELECT
+		to_regclass('fillwire_scheduler.checkpoints') IS NOT NULL,
+		to_regclass('fillwire_scheduler.event_scheduler_schema_version') IS NOT NULL,
+		to_regclass('public.event_scheduler_schema_version') IS NOT NULL`).Scan(&checkpointTable, &versionTable, &publicVersionTable); err != nil {
+		t.Fatal(err)
+	}
+	if !checkpointTable || !versionTable || publicVersionTable {
+		t.Fatalf("checkpoint=%v schema_version=%v public_version=%v", checkpointTable, versionTable, publicVersionTable)
+	}
+}
+
+func TestApplyCheckpointMigrationWithPrecreatedSchemaAgainstPostgres(t *testing.T) {
+	adminDSN := os.Getenv("FILLWIRE_EVENT_SCHEDULER_CI_DSN")
+	if adminDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal("could not connect to CI Postgres")
+	}
+	defer admin.Close(ctx)
+	database := fmt.Sprintf("event_scheduler_owned_ci_%d", time.Now().UnixNano())
+	role := fmt.Sprintf("event_scheduler_owner_%d", time.Now().UnixNano())
+	quotedRole := pgx.Identifier{role}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE ROLE "+quotedRole+" LOGIN PASSWORD 'fixture-only-password'"); err != nil {
+		t.Fatal("could not create migration fixture role")
+	}
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{database}.Sanitize()); err != nil {
+		admin.Exec(context.Background(), "DROP ROLE "+quotedRole)
+		t.Fatal("could not create migration fixture database")
+	}
+	defer func() {
+		admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{database}.Sanitize()+" WITH (FORCE)")
+		admin.Exec(context.Background(), "DROP ROLE IF EXISTS "+quotedRole)
+	}()
+	adminDB, err := pgx.Connect(ctx, scratchDSN(t, adminDSN, database))
+	if err != nil {
+		t.Fatal("could not connect to migration fixture database")
+	}
+	if _, err := adminDB.Exec(ctx, "CREATE SCHEMA fillwire_scheduler AUTHORIZATION "+quotedRole); err != nil {
+		adminDB.Close(ctx)
+		t.Fatal("could not pre-provision checkpoint schema")
+	}
+	adminDB.Close(ctx)
+	roleURL, err := url.Parse(scratchDSN(t, adminDSN, database))
+	if err != nil {
+		t.Fatal("parse migration fixture DSN")
+	}
+	roleURL.User = url.UserPassword(role, "fixture-only-password")
+	dsn := roleURL.String()
+	if changed, err := ApplyCheckpointMigration(ctx, dsn); err != nil || !changed {
+		t.Fatalf("first migration changed=%v err=%v", changed, err)
+	}
+	if changed, err := ApplyCheckpointMigration(ctx, dsn); err != nil || changed {
+		t.Fatalf("second migration changed=%v err=%v", changed, err)
+	}
+}
