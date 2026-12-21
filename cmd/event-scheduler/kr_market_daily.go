@@ -93,12 +93,19 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 	var specs []eventscheduler.Spec
 	for _, mode := range []string{krmarketdaily.Daily, krmarketdaily.Confirm, krmarketdaily.Intraday} {
 		name := "kr_market_daily_" + mode
+		skipBreadth := mode == krmarketdaily.Daily && !breadthAllowed
 		if !cfg.Write {
 			name += "_dry_run"
+		} else if skipBreadth {
+			// Investor and deposit writes alone must not complete the full daily slot.
+			name += "_without_breadth"
+		} else if mode == krmarketdaily.Daily {
+			// The legacy key also held completions from runs without breadth.
+			name += "_with_breadth"
 		}
 		specs = append(specs, eventscheduler.Spec{
 			Name: name, Interval: 24 * time.Hour,
-			Source: &krmarketdaily.Source{Mode: mode, Enabled: true, Write: cfg.Write, Calendar: calendar, Provider: client, Writer: writer, SkipBreadth: mode == krmarketdaily.Daily && !breadthAllowed},
+			Source: &krmarketdaily.Source{Mode: mode, Enabled: true, Write: cfg.Write, Calendar: calendar, Provider: client, Writer: writer, SkipBreadth: skipBreadth},
 		})
 	}
 	return specs, closeStore, nil

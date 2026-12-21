@@ -12,9 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmarketdaily"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 func TestKRMarketDailyRegistrationDefaultsOff(t *testing.T) {
@@ -112,5 +115,161 @@ func TestKRMarketDailyRegistrationWithBreadthGrant(t *testing.T) {
 				!strings.Contains(stderr.String(), status.DisabledReason))) {
 			t.Fatalf("grant=%v: /healthz status=%d body=%s", granted, recorder.Code, recorder.Body)
 		}
+	}
+}
+
+type krDailyCheckpointStore map[string]eventscheduler.Checkpoint
+
+func (s krDailyCheckpointStore) Load(_ context.Context, name string) (eventscheduler.Checkpoint, error) {
+	return s[name], nil
+}
+
+func (s krDailyCheckpointStore) SaveSuccess(_ context.Context, name string, cursor json.RawMessage, at time.Time) error {
+	s[name] = eventscheduler.Checkpoint{Source: name, Cursor: cursor, LastSuccessAt: &at}
+	return nil
+}
+
+func (s krDailyCheckpointStore) SaveFailure(_ context.Context, name string, cursor json.RawMessage, at time.Time, code string) error {
+	s[name] = eventscheduler.Checkpoint{Source: name, Cursor: cursor, LastAttemptAt: &at, LastError: code}
+	return nil
+}
+
+type krDailyRecoveryProvider struct {
+	krmarketdaily.Provider
+	breadthRequests []string
+}
+
+func (p *krDailyRecoveryProvider) Breadth(_ context.Context, market string) (krmarketdaily.Breadth, error) {
+	p.breadthRequests = append(p.breadthRequests, market)
+	return krmarketdaily.Breadth{Market: market, Complete: true}, nil
+}
+
+func (*krDailyRecoveryProvider) Investors(context.Context, string, time.Time) ([]krmarketdaily.Group, error) {
+	return []krmarketdaily.Group{{Code: "1000"}}, nil
+}
+
+func (*krDailyRecoveryProvider) Deposits(context.Context) ([]krmarketdaily.Deposit, error) {
+	return []krmarketdaily.Deposit{{Bizdate: "2026-11-24"}}, nil
+}
+
+type krDailyRecoveryWriter struct {
+	grantWriter
+	saved []krmarketdaily.Capture
+}
+
+func (w *krDailyRecoveryWriter) Save(_ context.Context, capture krmarketdaily.Capture) error {
+	w.saved = append(w.saved, capture)
+	return nil
+}
+
+func TestKRMarketDailyRecoversBreadthAfterGrant(t *testing.T) {
+	calendar := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(calendar, []byte(`{"kr_closed":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := eventscheduler.RuntimeConfig{KRMarketDaily: eventscheduler.KRMarketDailyConfig{
+		Enabled: true, Write: true, CalendarFile: calendar, CalendarFrom: "2026-01-01", CalendarTo: "2026-12-31",
+	}}
+	slot := time.Date(2026, 11, 25, 18, 30, 0, 0, kst.Zone)
+
+	for _, tc := range []struct {
+		name   string
+		delay  time.Duration
+		want   int
+		legacy bool
+	}{
+		{name: "open_slot", delay: 5 * time.Minute, want: 1},
+		{name: "closed_slot", delay: 15 * time.Minute},
+		{name: "legacy_open_slot", delay: 5 * time.Minute, want: 1, legacy: true},
+		{name: "legacy_closed_slot", delay: 15 * time.Minute, legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := make(krDailyCheckpointStore)
+				provider := &krDailyRecoveryProvider{}
+				writer := &krDailyRecoveryWriter{}
+				restart := func(at time.Time, grant bool) (string, eventscheduler.Checkpoint) {
+					t.Helper()
+					clock := func() time.Time { return at }
+					scheduler := eventscheduler.NewScheduler(store, nil, clock)
+					writer.breadthGrant = grant
+					opener := func(context.Context, eventscheduler.RuntimeConfig) (krMarketDailyWriter, func(), error) {
+						return writer, func() {}, nil
+					}
+					specs, closeStore, err := buildKRMarketDailySpecs(t.Context(), cfg, io.Discard, opener, scheduler.SetDisabledWithReason)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer closeStore()
+					for _, spec := range specs {
+						source := spec.Source.(*krmarketdaily.Source)
+						if source.Mode != krmarketdaily.Daily {
+							continue
+						}
+						source.Provider, source.Clock = provider, clock
+						ctx, cancel := context.WithCancel(t.Context())
+						done := make(chan struct{})
+						go func() {
+							defer close(done)
+							scheduler.Run(ctx, []eventscheduler.Spec{spec})
+						}()
+						synctest.Wait()
+						cancel()
+						<-done
+						return spec.Name, store[spec.Name]
+					}
+					t.Fatal("daily spec missing")
+					return "", eventscheduler.Checkpoint{}
+				}
+
+				const legacyName = "kr_market_daily_daily"
+				noGrantName, checkpoint := restart(slot, false)
+				if len(writer.saved) != 1 || len(provider.breadthRequests) != 0 ||
+					len(writer.saved[0].Investors) != 2 || len(writer.saved[0].Deposits) != 1 ||
+					checkpoint.LastSuccessAt == nil || !checkpoint.LastSuccessAt.Equal(slot) {
+					t.Fatalf("18:30 run without grant: saves=%+v requests=%v checkpoint=%+v", writer.saved, provider.breadthRequests, checkpoint)
+				}
+				restart(slot.Add(time.Minute), false)
+				if len(writer.saved) != 1 {
+					t.Fatalf("restart without grant wrote the same slot again: %+v", writer.saved)
+				}
+				if tc.legacy {
+					// Before the split, a run without breadth recorded this
+					// same completion under the shared name.
+					checkpoint.Source = legacyName
+					store[legacyName] = checkpoint
+					delete(store, noGrantName)
+				}
+
+				recoveredAt := slot.Add(tc.delay)
+				grantName, checkpoint := restart(recoveredAt, true)
+				if len(writer.saved) != 1+tc.want || len(provider.breadthRequests) != 2*tc.want {
+					t.Fatalf("restart at %s: saves=%d breadth requests=%v, want %d saves and %d breadth requests",
+						recoveredAt, len(writer.saved), provider.breadthRequests, 1+tc.want, 2*tc.want)
+				}
+				if noGrantName == grantName || grantName == legacyName {
+					t.Fatalf("unexpected checkpoint names: without grant=%q with grant=%q", noGrantName, grantName)
+				}
+				if tc.want == 0 {
+					return
+				}
+				recovered := writer.saved[1]
+				if !recovered.Slot.Equal(slot) || len(recovered.Breadth) != 2 ||
+					checkpoint.LastSuccessAt == nil || !checkpoint.LastSuccessAt.Equal(recoveredAt) {
+					t.Fatalf("recovered capture=%+v checkpoint=%+v", recovered, checkpoint)
+				}
+				for i, market := range []string{"KOSPI", "KOSDAQ"} {
+					row := recovered.Breadth[i]
+					if row.Market != market || row.Label != "after_close" || !row.ObservedAt.Equal(recoveredAt) {
+						t.Fatalf("recovered breadth for %s: %+v", market, row)
+					}
+				}
+
+				restart(recoveredAt.Add(time.Minute), true)
+				if len(writer.saved) != 2 || len(provider.breadthRequests) != 2 {
+					t.Fatalf("restart with grant repeated collection: saves=%d breadth requests=%v", len(writer.saved), provider.breadthRequests)
+				}
+			})
+		})
 	}
 }
