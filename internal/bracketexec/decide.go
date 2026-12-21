@@ -18,11 +18,15 @@ const (
 
 // Order is one journal claim with the state its observations prove.
 type Order struct {
-	Claim     uuid.UUID
-	Leg       bracketjournal.Leg
-	Seq       int64
-	Price     int64
-	ClaimedAt time.Time
+	Claim           uuid.UUID
+	Leg             bracketjournal.Leg
+	Seq             int64
+	Price           int64
+	Symbol, Side    string
+	Qty             int64
+	BrokerID, OrgNo string
+	UpdatedAt       time.Time
+	ClaimedAt       time.Time
 	// Status is the latest outcome. Empty means the claim has no outcome: the
 	// process may have stopped between the claim and the answer.
 	Status   bracketjournal.OutcomeKind
@@ -33,6 +37,8 @@ type Order struct {
 }
 
 func (o Order) unresolved() bool { return o.Status == "" || o.Status == bracketjournal.Uncertain }
+func (o Order) terminal() bool   { return !o.unresolved() && !o.working() }
+
 func (o Order) working() bool {
 	return o.Status == bracketjournal.Accepted || o.Status == bracketjournal.Partial
 }
