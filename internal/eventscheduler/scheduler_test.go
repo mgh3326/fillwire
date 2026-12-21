@@ -227,3 +227,36 @@ func TestHealthReportsDisabledRunningAndStopped(t *testing.T) {
 		t.Fatalf("stopped health code %d", recorder.Code)
 	}
 }
+
+type scheduledTestSource struct {
+	scriptedSource
+	scheduleCalled chan struct{}
+}
+
+func (s *scheduledTestSource) NextPoll(after time.Time) time.Time {
+	close(s.scheduleCalled)
+	return after.Add(time.Hour)
+}
+
+func TestScheduledSourceDoesNotPollAtStartup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := newMemStore()
+	source := &scheduledTestSource{scheduleCalled: make(chan struct{})}
+	scheduler := NewScheduler(store, nil, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scheduler.Run(ctx, []Spec{{Name: "daily", Source: source}})
+	}()
+	select {
+	case <-source.scheduleCalled:
+	case <-time.After(time.Second):
+		t.Fatal("scheduled slot was not requested")
+	}
+	cancel()
+	<-done
+	if source.polls != 0 || store.successes != 0 || store.failures != 0 {
+		t.Fatalf("startup ran a cycle: polls=%d successes=%d failures=%d", source.polls, store.successes, store.failures)
+	}
+}

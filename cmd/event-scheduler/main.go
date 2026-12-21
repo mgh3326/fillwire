@@ -25,6 +25,7 @@ import (
 )
 
 const usage = `usage: event-scheduler [-config FILE]
+       event-scheduler universe-replay -market kr|us|upbit -captures DIR -before FILE [options]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
 `
 
@@ -43,6 +44,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "universe-replay" {
+		return runUniverseReplay(ctx, args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "compare" {
 		return runCompare(ctx, args[1:], stdout, stderr)
 	}
@@ -84,6 +88,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
+	configuredUniverses(cfg, scheduler.Scheduler)
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
@@ -96,6 +101,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if cfg.USMovers.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "us_movers", Interval: cfg.USMovers.Interval, Source: scheduler.USMovers})
 	}
+	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
 	runDone := make(chan struct{})
@@ -128,12 +134,14 @@ type wiredScheduler struct {
 	*eventscheduler.Scheduler
 	CryptoNotices eventscheduler.Source
 	USMovers      eventscheduler.Source
+	UniverseSpecs []eventscheduler.Spec
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled {
+	universes := configuredUniverses(cfg, nil)
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -211,13 +219,19 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		usSource = &usmovers.Source{Calendar: calendar, DB: writer, Store: krmovers.NewStore(writer), RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
-	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	cleanup = func() {
 		for _, fn := range cleanupFns {
 			fn()
 		}
 	}
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource}, cleanup, exitOK
+	universeSpecs, closeUniverse, code := buildUniverseSpecs(ctx, cfg, universes, stderr)
+	if code != exitOK {
+		cleanup()
+		return nil, nil, code
+	}
+	cleanupFns = append(cleanupFns, closeUniverse)
+	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, UniverseSpecs: universeSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
