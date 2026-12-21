@@ -43,6 +43,26 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	}
 }
 
+func TestFnGuideConsensusIsDefaultOffAndWriteRequiresEnable(t *testing.T) {
+	cfg, err := ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FnGuideConsensus.Enabled || cfg.FnGuideConsensus.Write {
+		t.Fatalf("FnGuide defaults: %+v", cfg.FnGuideConsensus)
+	}
+	if _, err := ParseConfig([]byte("[sources.fnguide_consensus]\nwrite=true\n")); err == nil {
+		t.Fatal("accepted writes with the source disabled")
+	}
+	cfg, err = ParseConfig([]byte("[sources.fnguide_consensus]\nenabled=true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.FnGuideConsensus.Enabled || cfg.FnGuideConsensus.Write {
+		t.Fatalf("source/write defaults: %+v", cfg.FnGuideConsensus)
+	}
+}
+
 func TestKRInvestorFlowIsDefaultOffAndWriteRequiresEnable(t *testing.T) {
 	cfg, err := ParseConfig(nil)
 	if err != nil {

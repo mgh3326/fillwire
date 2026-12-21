@@ -44,10 +44,17 @@ type SourcesConfig struct {
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterConfig     `toml:"kr_trading_flags_kis_master"`
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayConfig `toml:"kr_trading_flags_naver_intraday"`
 	KRInvestorFlow              KRInvestorFlowConfig              `toml:"kr_investor_flow"`
+	FnGuideConsensus            FnGuideConsensusConfig            `toml:"fnguide_consensus"`
 }
 
 // KRInvestorFlowConfig gates the daily investor-flow source and its writes.
 type KRInvestorFlowConfig struct {
+	Enabled bool `toml:"enabled"`
+	Write   bool `toml:"write"`
+}
+
+// FnGuideConsensusConfig gates the weekday FnGuide collector and its writes.
+type FnGuideConsensusConfig struct {
 	Enabled bool `toml:"enabled"`
 	Write   bool `toml:"write"`
 }
@@ -139,9 +146,15 @@ type RuntimeConfig struct {
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterRuntime
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayRuntime
 	KRInvestorFlow              KRInvestorFlowRuntime
+	FnGuideConsensus            FnGuideConsensusRuntime
 }
 
 type KRInvestorFlowRuntime struct {
+	Enabled bool
+	Write   bool
+}
+
+type FnGuideConsensusRuntime struct {
 	Enabled bool
 	Write   bool
 }
@@ -259,10 +272,14 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultKRTradingFlagsNaverIntradayInterval,
 			PageSize: DefaultKRTradingFlagsNaverPageSize,
 		},
-		KRInvestorFlow: KRInvestorFlowRuntime{Enabled: cfg.Sources.KRInvestorFlow.Enabled, Write: cfg.Sources.KRInvestorFlow.Write},
+		KRInvestorFlow:   KRInvestorFlowRuntime{Enabled: cfg.Sources.KRInvestorFlow.Enabled, Write: cfg.Sources.KRInvestorFlow.Write},
+		FnGuideConsensus: FnGuideConsensusRuntime{Enabled: cfg.Sources.FnGuideConsensus.Enabled, Write: cfg.Sources.FnGuideConsensus.Write},
 	}
 	if out.KRInvestorFlow.Write && !out.KRInvestorFlow.Enabled {
 		return RuntimeConfig{}, errors.New("event-scheduler: sources.kr_investor_flow.write requires enabled = true")
+	}
+	if out.FnGuideConsensus.Write && !out.FnGuideConsensus.Enabled {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.fnguide_consensus.write requires enabled = true")
 	}
 	for _, source := range []struct {
 		name   string
