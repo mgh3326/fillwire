@@ -57,6 +57,19 @@ func (s PGStore) HasBreadthSlotGrant(ctx context.Context) (bool, error) {
 	return s.hasColumns(ctx, breadthTable, "SELECT", "market, trade_date, observed_at, source")
 }
 
+// HasSlotBreadth reports whether every market has a breadth receipt inside the
+// slot's recovery window, using the columns HasBreadthSlotGrant checks.
+func (s PGStore) HasSlotBreadth(ctx context.Context, slot time.Time, day string) (bool, error) {
+	slot = slot.UTC()
+	var count int
+	err := s.Pool.QueryRow(ctx, `
+		SELECT count(DISTINCT market) FROM public.kr_market_breadth
+		WHERE market = ANY($1) AND trade_date=$2::text::date AND source=$3
+		  AND observed_at >= $4 AND observed_at < $5
+	`, markets[:], day, sourceName, slot, slot.Add(dailyRecoveryWindow)).Scan(&count)
+	return count == len(markets), err
+}
+
 func (s PGStore) hasColumns(ctx context.Context, table, privilege, columns string) (bool, error) {
 	var permitted bool
 	err := s.Pool.QueryRow(ctx, `

@@ -147,6 +147,15 @@ type Provider interface {
 type Writer interface {
 	Save(context.Context, Capture) error
 }
+
+// SlotBreadthReader is implemented by writers that can read back the breadth
+// receipts of a daily slot. A daily save commits breadth, investor and
+// deposit rows in one transaction, so a receipt for every market means the
+// slot already completed, whatever checkpoint recorded it.
+type SlotBreadthReader interface {
+	HasSlotBreadth(ctx context.Context, slot time.Time, day string) (bool, error)
+}
+
 type Calendar struct {
 	*marketminute.Calendar
 	From, To time.Time
@@ -286,6 +295,13 @@ func (s *Source) collect(ctx context.Context, slot, target, slotEnd time.Time) (
 	var fetchErr, resultErr error
 	switch s.Mode {
 	case Daily:
+		if collected, err := s.slotCollected(ctx, slot, slotEnd, out.Day); err != nil {
+			out.Status = "failed"
+			return out, err
+		} else if collected {
+			out.Status = "already_collected"
+			return out, nil
+		}
 		fetchErr = s.collectDaily(ctx, target, today, &out)
 	case Confirm:
 		resultErr, fetchErr = s.collectConfirm(ctx, target, explicit, &out)
@@ -322,6 +338,21 @@ func (s *Source) collect(ctx context.Context, slot, target, slotEnd time.Time) (
 		}
 	}
 	return out, resultErr
+}
+
+// slotCollected reports whether a scheduled daily slot already holds a breadth
+// receipt for every market, so the provider need not be asked again. It needs
+// the breadth SELECT grant that SkipBreadth runs lack.
+func (s *Source) slotCollected(ctx context.Context, slot, slotEnd time.Time, day string) (bool, error) {
+	reader, ok := s.Writer.(SlotBreadthReader)
+	if !ok || !s.Write || s.SkipBreadth || slotEnd.IsZero() {
+		return false, nil
+	}
+	collected, err := reader.HasSlotBreadth(ctx, slot, day)
+	if err != nil {
+		return false, fmt.Errorf("breadth receipts: %w", err)
+	}
+	return collected, nil
 }
 
 func inSlot[T any](rows []T, from, to time.Time, at func(T) time.Time) bool {

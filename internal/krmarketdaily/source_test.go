@@ -141,6 +141,79 @@ func TestDailyWriteSkipsBreadthWithoutGrant(t *testing.T) {
 	}
 }
 
+type receiptWriter struct {
+	captureWriter
+	collected bool
+	err       error
+	asked     []time.Time
+}
+
+func (w *receiptWriter) HasSlotBreadth(_ context.Context, slot time.Time, day string) (bool, error) {
+	if day != "2026-11-25" {
+		return false, fmt.Errorf("receipt lookup for day %q", day)
+	}
+	w.asked = append(w.asked, slot)
+	return w.collected, w.err
+}
+
+func TestDailySlotWithBreadthReceiptsIsNotCollectedAgain(t *testing.T) {
+	slot := kstAt(t, "2026-11-25 18:30:00")
+	now := slot.Add(5 * time.Minute)
+	for _, tc := range []struct {
+		name      string
+		collected bool
+		err       error
+		skip      bool
+		slotBound bool
+		wantAsked int
+		wantCalls bool
+		wantSaves int
+		wantErr   bool
+	}{
+		{name: "receipts_complete", collected: true, slotBound: true, wantAsked: 1},
+		{name: "receipts_missing", slotBound: true, wantAsked: 1, wantCalls: true, wantSaves: 1},
+		{name: "lookup_fails", err: fmt.Errorf("denied"), slotBound: true, wantAsked: 1, wantErr: true},
+		{name: "run_without_breadth_grant", collected: true, skip: true, slotBound: true, wantCalls: true, wantSaves: 1},
+		{name: "manual_collect_not_slot_bound", collected: true, wantCalls: true, wantSaves: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := fixtureClient(t, func(req *http.Request) string {
+				calls++
+				switch {
+				case req.URL.Host == mobileHost:
+					return "breadth_page_" + req.URL.Query().Get("page")
+				case req.URL.Path == trendPath+"/daily":
+					return "investor_groups"
+				case req.URL.Path == trendPath+"Deposit":
+					return "deposit_credit"
+				}
+				return ""
+			})
+			writer := &receiptWriter{collected: tc.collected, err: tc.err}
+			source := Source{
+				Mode: Daily, Calendar: testCalendar(t), Provider: client, Enabled: true, Write: true,
+				Writer: writer, SkipBreadth: tc.skip, Clock: func() time.Time { return now },
+			}
+			var capture Capture
+			var err error
+			if tc.slotBound {
+				// CollectSlot's context deadline is real time, so run its body
+				// directly with the same slot end.
+				capture, err = source.collect(context.Background(), slot, time.Time{}, slot.Add(source.RecoveryWindow()))
+			} else {
+				capture, err = source.Collect(context.Background(), slot, time.Time{})
+			}
+			if (err != nil) != tc.wantErr || len(writer.asked) != tc.wantAsked || (calls != 0) != tc.wantCalls || len(writer.saved) != tc.wantSaves {
+				t.Fatalf("err=%v asked=%v provider requests=%d saves=%d capture=%+v", err, writer.asked, calls, len(writer.saved), capture)
+			}
+			if tc.collected && tc.slotBound && !tc.skip && capture.Status != "already_collected" {
+				t.Fatalf("status = %q", capture.Status)
+			}
+		})
+	}
+}
+
 func TestConfirmFixtureParity(t *testing.T) {
 	name := "daily_tentative_krx_kospi"
 	client := fixtureClient(t, func(req *http.Request) string {
