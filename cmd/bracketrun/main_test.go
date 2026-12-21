@@ -1,0 +1,109 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/bracketplan"
+)
+
+func fixtureTime() time.Time {
+	return time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+}
+
+func writeConfig(t *testing.T, fields string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fillwire.toml")
+	if err := os.WriteFile(path, []byte("[bracket]\n"+fields), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDryRunFixtureDoesNotContactBroker(t *testing.T) {
+	var brokerCalls atomic.Int32
+	broker := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		brokerCalls.Add(1)
+	}))
+	defer broker.Close()
+	config := writeConfig(t, fmt.Sprintf(`account = "kis_mock"
+enabled = true
+factortrail_url = %q
+token_file = %q
+`, broker.URL, filepath.Join(t.TempDir(), "missing")))
+	var output, stderr bytes.Buffer
+	code := run(t.Context(), []string{"-dry-run", "-plans", "testdata/plans.json", "-config", config},
+		&output, &stderr, fixtureTime)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit %d: %s", code, &stderr)
+	}
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 5 || !strings.HasPrefix(lines[0], "armed ") {
+		t.Fatalf("unexpected plan output: %s", &output)
+	}
+	for i, reason := range []string{"승인", "kis_mock이어야", "가격", "만료"} {
+		if !strings.HasPrefix(lines[i+1], "refused ") || !strings.Contains(lines[i+1], reason) {
+			t.Errorf("missing refusal reason %q: %s", reason, lines[i+1])
+		}
+	}
+	if calls := brokerCalls.Load(); calls != 0 {
+		t.Fatalf("broker received %d requests", calls)
+	}
+}
+
+func TestDryRunFactortrailConfig(t *testing.T) {
+	body, err := os.ReadFile("testdata/plans.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get(bracketplan.TokenHeader) != "stub-token" || r.Method != http.MethodGet {
+			t.Error("unexpected Factortrail request")
+		}
+		w.Write(body)
+	}))
+	defer server.Close()
+	t.Setenv("BRACKET_TEST_TOKEN", "stub-token")
+	common := fmt.Sprintf("factortrail_url = %q\ntoken_env = \"BRACKET_TEST_TOKEN\"\n", server.URL)
+	for _, tc := range []struct {
+		name, fields string
+		code         int
+	}{
+		{"disabled by default", "account = \"kis_mock\"\n", 1},
+		{"live config", "account = \"kis_live\"\nenabled = true\n", 1},
+		{"enabled", "account = \"kis_mock\"\nenabled = true\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := writeConfig(t, common+tc.fields)
+			var output, stderr bytes.Buffer
+			got := run(t.Context(), []string{"-dry-run", "-config", config}, &output, &stderr, fixtureTime)
+			if got != tc.code {
+				t.Fatalf("exit %d, want %d: %s", got, tc.code, &stderr)
+			}
+			if tc.code == 0 && !strings.Contains(output.String(), "armed ") {
+				t.Fatalf("missing dry-run output: %s", &output)
+			}
+		})
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("Factortrail received %d requests, want 1", got)
+	}
+}
+
+func TestRequiresDryRunBeforeReadingPlans(t *testing.T) {
+	var stderr bytes.Buffer
+	code := run(t.Context(), []string{"-plans", "missing.json"}, &bytes.Buffer{}, &stderr, fixtureTime)
+	if code != 2 || !strings.Contains(stderr.String(), "-dry-run") {
+		t.Fatalf("exit %d: %s", code, &stderr)
+	}
+}

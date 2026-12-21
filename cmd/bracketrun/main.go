@@ -1,0 +1,88 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/bracketplan"
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, time.Now))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
+	flags := flag.NewFlagSet("bracketrun", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	dryRun := flags.Bool("dry-run", false, "계획을 검증하고 진입 대기 가능 여부를 출력합니다")
+	plans := flags.String("plans", "", "Factortrail 응답 형식의 로컬 JSON 파일")
+	config := flags.String("config", "", "TOML 설정 파일 (Factortrail 조회 기본값 fillwire.toml)")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		flags.SetOutput(stdout)
+		fmt.Fprintln(stdout, "사용법: bracketrun -dry-run [-plans FILE] [-config FILE]")
+		flags.PrintDefaults()
+		return 0
+	} else if err != nil || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, "명령줄 옵션이 올바르지 않습니다. -h로 도움말을 확인하세요.")
+		return 2
+	}
+	if !*dryRun {
+		fmt.Fprintln(stderr, "이 버전에서는 -dry-run이 필요합니다.")
+		return 2
+	}
+
+	response, err := readPlans(ctx, *plans, *config)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	checkedAt := now()
+	if len(response.Plans) == 0 {
+		fmt.Fprintln(stdout, "검사할 브래킷 계획이 없습니다.")
+	}
+	for _, p := range response.Plans {
+		if err := p.Refusal(checkedAt); err != nil {
+			fmt.Fprintf(stdout, "refused plan_id=%q version=%d 계좌=%q: %s\n", p.ID, p.Version, p.Account, err)
+			continue
+		}
+		fmt.Fprintf(stdout, "armed plan_id=%q version=%d 계좌=%q 종목=%q: 진입 대기 조건 충족\n",
+			p.ID, p.Version, p.Account, p.Symbol)
+	}
+	return 0
+}
+
+func readPlans(ctx context.Context, path, config string) (bracketplan.Response, error) {
+	if config == "" && path == "" {
+		config = "fillwire.toml"
+	}
+	var cfg bracketConfig
+	if config != "" {
+		var err error
+		cfg, err = loadConfig(config)
+		if err != nil {
+			return bracketplan.Response{}, err
+		}
+	}
+	if path != "" {
+		file, err := os.Open(path)
+		if err != nil {
+			return bracketplan.Response{}, errors.New("계획 파일을 읽을 수 없습니다")
+		}
+		defer file.Close()
+		return bracketplan.Read(file)
+	}
+	client, err := cfg.client()
+	if err != nil {
+		return bracketplan.Response{}, err
+	}
+	return client.Approved(ctx, cfg.Account)
+}
