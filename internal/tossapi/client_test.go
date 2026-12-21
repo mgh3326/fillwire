@@ -64,19 +64,20 @@ func TestStocksRefreshesTokenOnceAfter401(t *testing.T) {
 	}
 }
 
-func TestPricesRetries429WithinRetryAfter(t *testing.T) {
+func TestPricesBacksOffAndRetries429WhenRetryAfterMissing(t *testing.T) {
 	requests := 0
+	started := time.Now()
 	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "token", nil }), WithHTTPClient(&http.Client{Transport: testutil.RoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 		requests++
 		if requests == 1 {
-			return testutil.Response(request, http.StatusTooManyRequests, `{"error":{"code":"rate-limited"}}`, map[string]string{"Retry-After": "0"}), nil
+			return testutil.Response(request, http.StatusTooManyRequests, `{"error":{"code":"rate-limited"}}`, nil), nil
 		}
 		return testutil.Response(request, http.StatusOK, `{"result":[]}`, nil), nil
 	})}))
 	if _, err := client.Prices(context.Background(), []string{"AAPL"}); err != nil {
 		t.Fatal(err)
 	}
-	if requests != 2 {
+	if requests != 2 || time.Since(started) < 900*time.Millisecond {
 		t.Fatalf("requests=%d, want bounded 429 retry", requests)
 	}
 }

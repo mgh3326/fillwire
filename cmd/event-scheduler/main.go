@@ -153,7 +153,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("krx_official_daily")
 	scheduler.SetDisabled(investorflow.CheckpointName(false))
 	scheduler.SetDisabled(investorflow.CheckpointName(true))
-	scheduler.SetDisabled(tosssymbolmaster.SourceName)
+	scheduler.SetDisabled(tosssymbolmaster.CheckpointName(false))
+	scheduler.SetDisabled(tosssymbolmaster.CheckpointName(true))
 	configuredUniverses(cfg, scheduler.Scheduler)
 	scheduler.SetDisabled("dart_daily")
 	scheduler.SetDisabled("finnhub_earnings")
@@ -190,7 +191,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		specs = append(specs, eventscheduler.Spec{Name: investorflow.CheckpointName(cfg.KRInvestorFlow.Write), Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
 	}
 	if cfg.TossSymbolMaster.Enabled && !scheduler.TossSymbolMasterDisabled {
-		specs = append(specs, eventscheduler.Spec{Name: tosssymbolmaster.SourceName, Interval: time.Minute, Source: scheduler.TossSymbolMaster})
+		specs = append(specs, eventscheduler.Spec{Name: tosssymbolmaster.CheckpointName(cfg.TossSymbolMaster.Write), Interval: time.Minute, Source: scheduler.TossSymbolMaster})
 	}
 	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
@@ -470,36 +471,27 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 				fmt.Fprintln(stderr, "event-scheduler: Toss symbol master disabled; writer role or grants need configuration")
 				tossSymbolMasterDisabled = true
 			} else {
-				cleanupFns = append(cleanupFns, store.Close)
 				credential := os.Getenv(cfg.TossSymbolMaster.GatewaydTokenEnv)
 				fetcher, err := tokenfetch.NewClient(cfg.TossSymbolMaster.GatewaydURL, credential)
 				if err != nil {
-					for _, fn := range cleanupFns {
-						fn()
-					}
 					fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
-					return nil, nil, exitConfiguration
-				}
-				token, err := quote.NewFetchedToken(fetcher, nil)
-				if err != nil {
-					for _, fn := range cleanupFns {
-						fn()
-					}
+					store.Close()
+					tossSymbolMasterDisabled, _ = tossSourceSetupDisposition(err)
+				} else if token, tokenErr := quote.NewFetchedToken(fetcher, nil); tokenErr != nil {
 					fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
-					return nil, nil, exitConfiguration
-				}
-				budget, err := tossSymbolMasterBudget()
-				if err != nil {
-					for _, fn := range cleanupFns {
-						fn()
-					}
+					store.Close()
+					tossSymbolMasterDisabled, _ = tossSourceSetupDisposition(tokenErr)
+				} else if budget, budgetErr := tossSymbolMasterBudget(); budgetErr != nil {
 					fmt.Fprintln(stderr, "event-scheduler: Toss rate budget configuration failed")
-					return nil, nil, exitConfiguration
+					store.Close()
+					tossSymbolMasterDisabled, _ = tossSourceSetupDisposition(budgetErr)
+				} else {
+					cleanupFns = append(cleanupFns, store.Close)
+					api := tossflows.NewSymbolMasterClient(tossTokenSource{token},
+						tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "STOCK|/api/v1/stocks"}},
+						tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "MARKET_DATA|/api/v1/prices"}})
+					tossSymbolMasterSource = &tosssymbolmaster.Source{API: api, Store: store, Write: cfg.TossSymbolMaster.Write}
 				}
-				api := tossflows.NewSymbolMasterClient(tossTokenSource{token},
-					tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "STOCK|/api/v1/stocks"}},
-					tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "MARKET_DATA|/api/v1/prices"}})
-				tossSymbolMasterSource = &tosssymbolmaster.Source{API: api, Store: store, Write: cfg.TossSymbolMaster.Write}
 			}
 		}
 	}
@@ -560,6 +552,10 @@ func tossWriterOpenExit(err error) int {
 		return exitFailed
 	}
 	return exitOK
+}
+
+func tossSourceSetupDisposition(err error) (bool, int) {
+	return err != nil, exitOK
 }
 
 func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer) int {

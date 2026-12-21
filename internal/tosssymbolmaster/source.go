@@ -19,6 +19,13 @@ const (
 	BatchSize       = 200
 )
 
+func CheckpointName(write bool) string {
+	if write {
+		return SourceName + "_write"
+	}
+	return SourceName + "_dry_run"
+}
+
 type Stock struct {
 	Symbol             string  `json:"symbol"`
 	Name               string  `json:"name"`
@@ -74,7 +81,9 @@ type Source struct {
 }
 
 type checkpoint struct {
-	LastRunDate string `json:"last_run_date"`
+	LastRunDate      string          `json:"last_run_date"`
+	AttemptDate      string          `json:"attempt_date,omitempty"`
+	CompletedMarkets map[string]bool `json:"completed_markets,omitempty"`
 }
 
 type Summary struct {
@@ -106,7 +115,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (cursor jso
 	if cp.LastRunDate == today {
 		return previous, Skip{"already collected today"}, nil
 	}
-	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday || (local.Hour() != 7 || (local.Minute() != 20 && !(s.retryDate == today && local.Minute() > 20 && local.Hour() < 8))) {
+	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday || local.Hour() != 7 || (local.Minute() != 20 && !(cp.AttemptDate == today && local.Minute() > 20)) {
 		return previous, Skip{"outside weekday 07:20 KST collection time"}, nil
 	}
 	defer func() {
@@ -119,16 +128,24 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (cursor jso
 	if s.API == nil || s.Store == nil {
 		return nil, nil, errors.New("toss symbol master dependencies unavailable")
 	}
+	if cp.CompletedMarkets == nil {
+		cp.CompletedMarkets = map[string]bool{}
+	}
+	cp.AttemptDate = today
 	date := now.UTC().Truncate(24 * time.Hour)
 	masterAt := now.UTC()
 	summary := Summary{}
 	var marketErrors []error
 	for _, market := range []string{"kr", "us"} {
+		if cp.CompletedMarkets[market] {
+			continue
+		}
 		part, err := s.collectMarket(ctx, market, date, masterAt)
 		if err != nil {
 			marketErrors = append(marketErrors, err)
 			continue
 		}
+		cp.CompletedMarkets[market] = true
 		summary.Markets++
 		summary.Symbols += part.Symbols
 		summary.StocksMatched += part.StocksMatched
@@ -139,9 +156,11 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (cursor jso
 		summary.Pruned += part.Pruned
 	}
 	if len(marketErrors) > 0 {
-		return nil, summary, errors.Join(marketErrors...)
+		encoded, _ := json.Marshal(cp)
+		return encoded, summary, errors.Join(marketErrors...)
 	}
-	encoded, _ := json.Marshal(checkpoint{LastRunDate: today})
+	cp.LastRunDate = today
+	encoded, _ := json.Marshal(cp)
 	return encoded, summary, nil
 }
 
@@ -246,7 +265,7 @@ func (s *Source) collectMarket(ctx context.Context, market string, date, masterA
 		raw, _ := json.Marshal(map[string]string{"source": ValuationSource, "sharesOutstanding": *stock.SharesOutstanding, "lastPrice": price.LastPrice, "priceTimestamp": price.Timestamp, "currency": price.Currency})
 		values = append(values, Valuation{Market: market, Symbol: symbol, SnapshotDate: date, MarketCap: cap, RawPayload: raw})
 	}
-	masterUpdated, pruned := len(matched), int64(0)
+	masterUpdated, valuationWritten, pruned := 0, 0, int64(0)
 	if s.Write {
 		matchedStocks := make([]Stock, len(matched))
 		for i, symbol := range matched {
@@ -256,8 +275,9 @@ func (s *Source) collectMarket(ctx context.Context, market string, date, masterA
 		if err != nil {
 			return marketSummary{}, fmt.Errorf("%s market write: %w", market, err)
 		}
+		valuationWritten = len(values)
 	}
-	return marketSummary{Symbols: len(symbols), StocksMatched: len(matched), StocksMissing: len(symbols) - len(matched), MasterUpdated: masterUpdated, ValuationWritten: len(values), ValuationSkipped: skipped, Pruned: pruned}, nil
+	return marketSummary{Symbols: len(symbols), StocksMatched: len(matched), StocksMissing: len(symbols) - len(matched), MasterUpdated: masterUpdated, ValuationWritten: valuationWritten, ValuationSkipped: skipped, Pruned: pruned}, nil
 }
 
 func validateStock(stock Stock) error {

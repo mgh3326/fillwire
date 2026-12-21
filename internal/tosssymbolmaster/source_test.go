@@ -27,6 +27,7 @@ func (f *fakeAPI) Prices(context.Context, []string) (json.RawMessage, error) {
 type fakeStore struct {
 	symbols map[string][]string
 	updates []string
+	writes  []string
 	values  []Valuation
 	skip    map[string]bool
 	pruned  int64
@@ -39,6 +40,7 @@ func (f *fakeStore) SymbolsWithOtherSource(_ context.Context, _ string, _ time.T
 	return f.skip, nil
 }
 func (f *fakeStore) WriteMarket(_ context.Context, market string, stocks []Stock, _ time.Time, rows []Valuation) (int, int64, error) {
+	f.writes = append(f.writes, market)
 	for _, stock := range stocks {
 		f.updates = append(f.updates, market+":"+stock.Symbol)
 	}
@@ -99,6 +101,35 @@ func TestPollMatchesPythonParityFixture(t *testing.T) {
 	}
 }
 
+func TestCheckpointNamesSeparateDryRunAndWriteMode(t *testing.T) {
+	dryRun := CheckpointName(false)
+	write := CheckpointName(true)
+	if dryRun == write || dryRun != SourceName+"_dry_run" || write != SourceName+"_write" {
+		t.Fatalf("checkpoint names dry=%q write=%q", dryRun, write)
+	}
+}
+
+func TestDryRunSummaryReportsZeroWrites(t *testing.T) {
+	api := &fakeAPI{
+		stockPayload: json.RawMessage(`[{"symbol":"SQQQ","name":"Inverse","englishName":"Inverse ETF","market":"NASDAQ","currency":"USD","securityType":"ETF","isCommonShare":false,"status":"ACTIVE","sharesOutstanding":"100","leverageFactor":"-1.0","isinCode":"US0000000000"}]`),
+		pricePayload: json.RawMessage(`[{"symbol":"SQQQ","timestamp":"2026-12-22T06:20:00Z","lastPrice":"20","currency":"USD"}]`),
+	}
+	store := &fakeStore{symbols: map[string][]string{"kr": {"SQQQ"}, "us": {}}}
+	clock := time.Date(2026, 12, 22, 7, 20, 0, 0, time.FixedZone("KST", 9*3600))
+	source := &Source{API: api, Store: store, Now: func() time.Time { return clock }}
+	_, rawSummary, err := source.Poll(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := rawSummary.(Summary)
+	if summary.MasterUpdated != 0 || summary.ValuationWritten != 0 {
+		t.Fatalf("dry-run summary reports writes: %+v", summary)
+	}
+	if len(store.writes) != 0 {
+		t.Fatalf("dry-run called WriteMarket for %v", store.writes)
+	}
+}
+
 func TestPollSkipsBeforeWeekdaySlotWithoutRequestsOrWrites(t *testing.T) {
 	api := &fakeAPI{}
 	store := &fakeStore{}
@@ -152,7 +183,8 @@ func TestPollRetriesSameDayAndAttemptsBothMarkets(t *testing.T) {
 	store := &fakeStore{symbols: map[string][]string{"kr": {"005930"}, "us": {"AAPL"}}}
 	clock := time.Date(2026, 12, 22, 7, 20, 0, 0, time.FixedZone("KST", 9*3600))
 	source := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
-	if _, _, err := source.Poll(context.Background(), nil); err == nil {
+	partial, _, err := source.Poll(context.Background(), nil)
+	if err == nil {
 		t.Fatal("first market failure was hidden")
 	}
 	if api.calls != 2 {
@@ -162,13 +194,17 @@ func TestPollRetriesSameDayAndAttemptsBothMarkets(t *testing.T) {
 	if got := source.IntervalAfterPoll(); got != time.Minute {
 		t.Fatalf("same-day retry interval=%s, want 1m", got)
 	}
-	cursor, _, err := source.Poll(context.Background(), nil)
+	retrySource := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
+	cursor, _, err := retrySource.Poll(context.Background(), partial)
 	if err != nil {
 		t.Fatalf("same-day retry failed: %v", err)
 	}
 	var saved checkpoint
 	if err := json.Unmarshal(cursor, &saved); err != nil || saved.LastRunDate != "2026-12-22" {
 		t.Fatalf("retry cursor=%s err=%v", cursor, err)
+	}
+	if got := store.writes; !reflect.DeepEqual(got, []string{"us", "kr"}) {
+		t.Fatalf("market writes=%v, want US once before retry and KR once on retry", got)
 	}
 	clock = time.Date(2026, 12, 22, 8, 0, 0, 0, time.FixedZone("KST", 9*3600))
 	if got := source.IntervalAfterPoll(); got < 23*time.Hour {

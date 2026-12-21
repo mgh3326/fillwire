@@ -196,6 +196,9 @@ func (client *Client) getWithLimit(ctx context.Context, path string, query url.V
 		var limited *RateLimitError
 		if errors.As(err, &limited) && rateRetry < 2 {
 			wait := limited.RetryAfter
+			if wait <= 0 {
+				wait = time.Second
+			}
 			if wait > 60*time.Second {
 				return nil, err
 			}

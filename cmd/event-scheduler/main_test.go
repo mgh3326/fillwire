@@ -46,6 +46,13 @@ func TestTossWriterConnectionFailureRequestsRestartButGrantRefusalIsSourceLocal(
 	}
 }
 
+func TestTossProviderSetupFailureDisablesOnlyThatSource(t *testing.T) {
+	disabled, code := tossSourceSetupDisposition(errors.New("gatewayd token config unavailable"))
+	if !disabled || code != exitOK {
+		t.Fatalf("disabled=%v process exit=%d, want source disabled and process running", disabled, code)
+	}
+}
+
 func TestTossTokenSourceForwardsRejectedToken(t *testing.T) {
 	fake := &fakeRejectedToken{}
 	source := tossTokenSource{token: fake}

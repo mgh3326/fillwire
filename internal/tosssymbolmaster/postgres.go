@@ -8,11 +8,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 )
-
-var writerRole = "at_marketdata_writer"
 
 var (
 	ErrWriterConfig     = errors.New("toss symbol master writer configuration refused")
@@ -21,7 +20,20 @@ var (
 	ErrWriterGrant      = errors.New("toss symbol master writer grants refused")
 )
 
-type PGStore struct{ Pool *pgxpool.Pool }
+type PGStore struct {
+	Pool *pgxpool.Pool
+	role string
+}
+
+func grantCheckError(table string, err error) error {
+	var serverErr *pgconn.PgError
+	if errors.As(err, &serverErr) && strings.HasPrefix(serverErr.Code, "42") {
+		return fmt.Errorf("%w: schema or privilege check for %s failed", ErrWriterGrant, table)
+	}
+	return fmt.Errorf("%w: grant check for %s failed", ErrWriterConnection, table)
+}
+
+func writerRoleMatches(current, expected string) bool { return current == expected }
 
 type writerCheck struct {
 	table, selectCols, updateCols, insertCols string
@@ -37,6 +49,7 @@ func writerChecks() []writerCheck {
 }
 
 func OpenPG(ctx context.Context, dsn, role string, write bool) (*PGStore, error) {
+	role = strings.TrimSpace(role)
 	if strings.TrimSpace(dsn) == "" || strings.TrimSpace(role) == "" {
 		return nil, ErrWriterConfig
 	}
@@ -65,7 +78,7 @@ func OpenPG(ctx context.Context, dsn, role string, write bool) (*PGStore, error)
 		}
 		return nil, fmt.Errorf("%w: ping", ErrWriterConnection)
 	}
-	store := &PGStore{Pool: pool}
+	store := &PGStore{Pool: pool, role: role}
 	var checkErr error
 	if write {
 		checkErr = store.CheckWriter(ctx)
@@ -82,20 +95,21 @@ func OpenPG(ctx context.Context, dsn, role string, write bool) (*PGStore, error)
 func (p *PGStore) Close() { p.Pool.Close() }
 
 func (p *PGStore) CheckReader(ctx context.Context) error {
-	var roleOK bool
-	if err := p.Pool.QueryRow(ctx, `SELECT current_user='at_marketdata_writer' AND has_schema_privilege('public','USAGE')`).Scan(&roleOK); err != nil {
-		return fmt.Errorf("%w: role check: %v", ErrWriterConnection, err)
-	} else if !roleOK {
+	var current string
+	var schemaOK bool
+	if err := p.Pool.QueryRow(ctx, `SELECT current_user,has_schema_privilege('public','USAGE')`).Scan(&current, &schemaOK); err != nil {
+		return grantCheckError("public schema", err)
+	} else if !writerRoleMatches(current, p.role) || !schemaOK {
 		return fmt.Errorf("%w: role or schema access refused", ErrWriterRole)
 	}
 	for _, c := range []struct{ table, columns string }{
 		{"public.kr_symbol_universe", "symbol,is_active"},
 		{"public.us_symbol_universe", "symbol,is_active"},
-		{"public.market_valuation_snapshots", "market,symbol,snapshot_date,source,market_cap,raw_payload"},
+		{"public.market_valuation_snapshots", "market,symbol,snapshot_date,source"},
 	} {
 		var allowed bool
 		if err := p.Pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM unnest(string_to_array($2,',')) c WHERE NOT has_column_privilege($1,c,'SELECT'))`, c.table, c.columns).Scan(&allowed); err != nil {
-			return fmt.Errorf("%w: grant check for %s: %v", ErrWriterConnection, c.table, err)
+			return grantCheckError(c.table, err)
 		} else if !allowed {
 			return fmt.Errorf("%w: reader grants for %s", ErrWriterGrant, c.table)
 		}
@@ -117,14 +131,14 @@ AND NOT EXISTS (SELECT 1 FROM unnest(string_to_array(NULLIF($3,''),',')) c WHERE
 AND NOT EXISTS (SELECT 1 FROM unnest(string_to_array(NULLIF($4,''),',')) c WHERE NOT (has_table_privilege($1,'INSERT') OR has_column_privilege($1,c,'INSERT')))
 AND (NOT $5 OR has_table_privilege($1,'DELETE'))`, c.table, c.selectCols, c.updateCols, c.insertCols, c.tableDelete).Scan(&ok)
 		if err != nil {
-			return fmt.Errorf("%w: grant check for %s: %v", ErrWriterConnection, c.table, err)
+			return grantCheckError(c.table, err)
 		} else if !ok {
 			return fmt.Errorf("%w: writer grants for %s", ErrWriterGrant, c.table)
 		}
 	}
 	var sequenceOK bool
 	if err := p.Pool.QueryRow(ctx, `SELECT coalesce(has_sequence_privilege(pg_get_serial_sequence('public.market_valuation_snapshots','id'),'USAGE'),false)`).Scan(&sequenceOK); err != nil {
-		return fmt.Errorf("%w: sequence grant check: %v", ErrWriterConnection, err)
+		return grantCheckError("market_valuation_snapshots id sequence", err)
 	} else if !sequenceOK {
 		return fmt.Errorf("%w: sequence grant refused", ErrWriterGrant)
 	}
