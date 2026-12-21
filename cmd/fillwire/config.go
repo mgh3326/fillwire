@@ -99,6 +99,7 @@ type runtimeConfig struct {
 	recording      recordingSettings
 	upbit          upbitSettings
 	tossWS         tossWSSettings
+	holdings       holdingsPeriodic
 	reconcile      reconcileSettings
 }
 
@@ -196,6 +197,9 @@ func parseConfig(contents []byte, includeSideLanes bool) (runtimeConfig, error) 
 	if includeSideLanes {
 		// The quote lane resolves last and cannot fail this function.
 		cfg.quotes = resolveQuoteSettings(contents, cfg)
+		if cfg.holdings, err = resolveHoldingsPeriodic(contents); err != nil {
+			return runtimeConfig{}, err
+		}
 		if cfg.recording, err = resolveRecordingSettings(contents); err != nil {
 			return runtimeConfig{}, err
 		}

@@ -10,13 +10,15 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/mgh3326/fillwire/internal/holdingsrefresh"
 	"github.com/mgh3326/fillwire/internal/recording"
 	"github.com/mgh3326/fillwire/internal/upbitpriv"
 )
 
 type upbitFillsConfig struct {
-	Enabled   bool   `toml:"enabled"`
-	Directory string `toml:"directory"`
+	Enabled         bool   `toml:"enabled"`
+	RefreshHoldings bool   `toml:"refresh_holdings"`
+	Directory       string `toml:"directory"`
 }
 
 func runUpbitFillsCommand(args []string) error {
@@ -42,7 +44,9 @@ func runUpbitFillsCommand(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runUpbitFills(ctx, cfg.Directory, func(func() bool) {})
+	logger := slog.Default()
+	return runUpbitFills(ctx, cfg.Directory, func(func() bool) {},
+		orderRefreshIfEnabled(cfg.RefreshHoldings, serveHoldingsRefresh(contents, logger), logger))
 }
 
 func resolveUpbitFillsSettings(contents []byte) (upbitFillsConfig, error) {
@@ -56,9 +60,16 @@ func resolveUpbitFillsSettings(contents []byte) (upbitFillsConfig, error) {
 	return cfg, nil
 }
 
-func runUpbitFills(ctx context.Context, directory string, observe func(func() bool)) (runErr error) {
+func runUpbitFills(ctx context.Context, directory string, observe func(func() bool), refresh *holdingsrefresh.Sender) (runErr error) {
 	var sink *recording.Sink
+	var onOrder func(string, string)
+	if refresh != nil {
+		onOrder = func(id, state string) {
+			refresh.Order(ctx, "upbit", "crypto", id, state)
+		}
+	}
 	reader, err := upbitpriv.New(upbitpriv.Config{
+		OnOrder:   onOrder,
 		AccessKey: os.Getenv("UPBIT_ACCESS_KEY"),
 		SecretKey: os.Getenv("UPBIT_SECRET_KEY"),
 		Append: func(record upbitpriv.Record) error {

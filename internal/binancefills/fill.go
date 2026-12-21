@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math/big"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -41,6 +42,7 @@ type fill struct {
 }
 
 type tradeEvent struct {
+	Status          string  `json:"X"`
 	Execution       string  `json:"x"`
 	Symbol          string  `json:"s"`
 	TradeID         *int64  `json:"t"`
@@ -70,6 +72,10 @@ func sha(raw []byte) string {
 }
 
 func parseFrame(p product, raw []byte, fingerprint string, received time.Time) (*fill, error) {
+	return parseOrderFrame(p, raw, fingerprint, received, nil)
+}
+
+func parseOrderFrame(p product, raw []byte, fingerprint string, received time.Time, onOrder func(accountMode, market, orderID, event string)) (*fill, error) {
 	var envelope struct {
 		Event jsontext.Value `json:"event"`
 	}
@@ -101,6 +107,7 @@ func parseFrame(p product, raw []byte, fingerprint string, received time.Time) (
 		return nil, errFrame
 	}
 	if fields.Execution != "TRADE" {
+		notifyOrder(p, fields, onOrder)
 		return nil, nil
 	}
 	if fields.TradeID == nil || *fields.TradeID < 0 || fields.OrderID <= 0 || fields.TradeTime <= 0 || fields.IsMaker == nil ||
@@ -128,6 +135,7 @@ func parseFrame(p product, raw []byte, fingerprint string, received time.Time) (
 	if fields.ClientOrderID != nil && *fields.ClientOrderID == "" {
 		fields.ClientOrderID = nil
 	}
+	notifyOrder(p, fields, onOrder)
 	return &fill{
 		AccountFingerprint: fingerprint, Product: p, Symbol: fields.Symbol,
 		TradeID: *fields.TradeID, OrderID: fields.OrderID, ClientOrderID: fields.ClientOrderID,
@@ -136,6 +144,27 @@ func parseFrame(p product, raw []byte, fingerprint string, received time.Time) (
 		RealizedPNL: fields.RealizedPNL, PositionSide: fields.PositionSide,
 		TradeTime: time.UnixMilli(fields.TradeTime).UTC(), ReceivedAt: received.UTC(), RawSHA256: sha(raw),
 	}, nil
+}
+
+func notifyOrder(p product, fields tradeEvent, onOrder func(accountMode, market, orderID, event string)) {
+	if onOrder == nil || fields.OrderID <= 0 || fields.Symbol == "" {
+		return
+	}
+	event := fields.Execution
+	switch fields.Status {
+	case "FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH":
+		event = fields.Status
+	default:
+		if (fields.Execution != "TRADE" && fields.Execution != "CALCULATED") ||
+			!decimal.MatchString(fields.Qty) || strings.HasPrefix(fields.Qty, "-") || strings.Trim(fields.Qty, "0.") == "" {
+			return
+		}
+	}
+	account, market := "binance_spot", "crypto"
+	if p == usdm {
+		account, market = "binance_usdm", "crypto_futures"
+	}
+	onOrder(account, market, strconv.FormatInt(fields.OrderID, 10), event)
 }
 
 // USD-M does not publish a per-fill quote quantity. Preserve the full decimal

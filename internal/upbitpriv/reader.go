@@ -27,6 +27,7 @@ type Config struct {
 	AccessKey string
 	SecretKey string
 	Append    func(Record) error
+	OnOrder   func(id, state string)
 	Logger    *slog.Logger
 }
 
@@ -164,7 +165,10 @@ func (r *Reader) session(ctx context.Context) error {
 		if err != nil {
 			return errors.New("Upbit WS read stopped")
 		}
-		record, err := decodeFrame(raw, at)
+		var id, state string
+		record, err := decodeOrderFrame(raw, at, func(orderID, orderState string) {
+			id, state = orderID, orderState
+		})
 		if err == errRejected {
 			return err
 		}
@@ -179,6 +183,10 @@ func (r *Reader) session(ctx context.Context) error {
 			if err := r.cfg.Append(*record); err != nil {
 				return errAppend
 			}
+		}
+		if r.cfg.OnOrder != nil && id != "" && !strings.Contains(id, token) &&
+			!strings.Contains(id, r.cfg.AccessKey) && !strings.Contains(id, r.cfg.SecretKey) {
+			r.cfg.OnOrder(id, state)
 		}
 	}
 }

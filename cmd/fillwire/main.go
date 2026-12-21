@@ -16,6 +16,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/decode"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/holdingsrefresh"
 	"github.com/mgh3326/fillwire/internal/kisfutures"
 	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -402,7 +403,10 @@ func runWithDependencies(ctx context.Context, cfg runtimeConfig, logger *slog.Lo
 	quotes := startQuoteLane(cfg, logger, dependencies)
 	upbitRecorder := startUpbitLane(cfg.upbit, logger)
 	defer upbitRecorder.halt()
-	stopTossWS := startTossWS(ctx, cfg.tossWS, logger)
+	refresh := holdingsrefresh.New(ingestClient, logger)
+	stopHoldings := cfg.holdings.start(ctx, refresh)
+	defer stopHoldings()
+	stopTossWS := startTossWS(ctx, cfg.tossWS, logger, refresh)
 	defer stopTossWS()
 	defer quotes.halt()
 
