@@ -3,9 +3,8 @@
 hk 9599. auto_trader에서 Python 컨테이너로 반복 실행하던 시장·이벤트 수집을
 fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·소스별 주기·공급자
 예산·체크포인트·writer 역할·상태 엔드포인트를 `cmd/event-scheduler`와
-`internal/eventscheduler`에 두고, 암호화폐 거래소 공지
-(`crypto_notices`), KR 뉴스 (`kr_news`), KRX 공식 일별 통계
-(`krx_official_daily`) 등 소스를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
+`internal/eventscheduler`에 두고, 첫 소스로 암호화폐 거래소 공지
+(`crypto_notices`)를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
 기본 설정으로는 어떤 HTTP 요청도, DB 쓰기도 하지 않습니다.
 
 ## 왜 별도 `cmd/event-scheduler`인가
@@ -26,7 +25,7 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 | 프레임워크 | `internal/eventscheduler` | 소스별 ticker 루프(단일 비행), 체크포인트 Store, `/healthz`, 설정 검증 |
 | 체크포인트 스키마 | `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql` | Goose 마이그레이션. fillwire 소유 스키마 `fillwire_scheduler.checkpoints` |
 | 첫 소스 | `internal/cryptonotices` | Upbit·Bithumb 공지 정규화·리비전·writer·비교 |
-| KRX 공식 일별 통계 | `internal/krxofficialdaily` | KRX Open API 읽기·엄격한 행 검증·기본 dry-run·같은 트랜잭션 기록 |
+| KR 거래 상태 플래그 | `internal/krtradingflags` | KIS master·Naver status 파서·writer·비교 (hk 9632) |
 | 기록자 역할 | `at_marketdata_writer` | 시세 writer 계약(hk 7488)과 같은 전용 로그인. 모든 연결이 `SET ROLE` 후 `current_user`를 확인하고 아니면 기동 거부 |
 | 공급자 예산 | `internal/ratebudget` | 호스트별 `0.5 req/s`, burst 1, `ResearchShare=1`. Upbit `api-manager.upbit.com`, Bithumb `api.bithumb.com`, Bithumb `feed-api.bithumb.com` 각각 별도 공급자 키 |
 
@@ -64,13 +63,17 @@ calendar_file = "market-calendar.json" # marketminute calendar JSON
 enabled = false
 interval = "5m"
 
-[sources.krx_official_daily]
-enabled = false     # 기본 false. true일 때 KRX Open API를 조회
-write = false       # 기본 false. true여야 AT 테이블에 insert-only 기록
+[sources.kr_trading_flags_kis_master]
+enabled = false     # 기본 false. 평일 07:00–07:59 KST 일 기준값
+interval = "5m"     # 폴링 주기. 5분을 넘게 설정해도 5분으로 낮춤(창 안 재시도 보장)
 
+[sources.kr_trading_flags_naver_intraday]
+enabled = false     # 기본 false. 평일 09:00–15:59 KST 10분 간격 보조
+interval = "10m"
+page_size = 500     # 1..1000, Naver status pageSize
 ```
 
-알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`는 설정 거부(종료 코드 78)입니다.
+알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`, 1..1000 밖 `page_size`는 설정 거부(종료 코드 78)입니다.
 `[sources.crypto_notices] enabled = true`로 켠 경우에만 DSN 두 개를 요구하고
 writer/체크포인트 연결을 엽니다. 꺼 둔 상태에서는 DSN이 없어도 상태 포트만 열고
 `/healthz`를 제공합니다.
@@ -130,31 +133,6 @@ relation_evidence, created_at`
 두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
 종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
 
-### KRX 공식 일별 통계
-
-`krx_official_daily`는 화–토 08:30·10:30 KST에 전날 날짜로 KOSPI
-`sto/stk_bydd_trd`와 KOSDAQ `sto/ksq_bydd_trd`를 조회합니다. 두 요청은
-HTTPS의 정확한 호스트 `data-dbg.krx.co.kr`에만 보내고 redirect를 거부합니다.
-`KRX_OPENAPI_AUTH_KEY` 값은 `AUTH_KEY` 헤더로만 전달하며 출력하지 않습니다.
-`BAS_DD`가 요청 날짜와 다르거나 `ISU_CD`가 `^[0-9A-Z]{6}$`가 아니면 그
-행을 거부합니다. 숫자는 쉼표를 제거해 정확한 10진 문자열로 보존하며
-missing/empty/unparsable/negative 값은 0 대신 NULL과 `field_reasons`로 남깁니다.
-
-기본 설정은 요청과 DB 쓰기를 하지 않습니다. `enabled = true`만 켜면 두
-시각에 공급자를 조회해 행 수와 거부 수를 로그에 출력하는 dry-run입니다.
-별도 `write = true`가 있어야 `public.krx_official_daily`를 기록합니다.
-빈 `OutBlock_1`은 `not_published_yet`, 행이 있으나 한 시장의 모든 행이
-거부되면 `all_rows_rejected`로 실패하며 어떤 테이블도 기록하지 않습니다.
-쓰기 모드는 `(symbol, session_date)`에 `ON CONFLICT DO NOTHING`을 사용해
-최초 수신 행을 보존하고, 수신 KST 날짜가 세션 날짜보다 뒤인 경우에만
-시장별 `row_count`/`rejected_count` 완료 증거를 같은 트랜잭션에 넣습니다.
-hk 8568의 일봉 대사는 커밋 뒤에도 AT 소유로 남으며 이 소스는 실행하지 않습니다.
-
-AT의 2026-11-25 KOSPI/KOSDAQ 캡처와 hk 6959 합성 알파벳 종목 fixture를
-`internal/krxofficialdaily/testdata`에 옮겼습니다. 실제 저장 행과의 한 세션
-비교는 승인된 AT 읽기 전용 복제본과 KRX provider key가 준비된 설계 세션에서
-수행합니다. 이 PR은 라이브 비교를 주장하지 않습니다.
-
 ### 상태 엔드포인트
 
 `GET /healthz`는 JSON입니다.
@@ -168,7 +146,8 @@ AT의 2026-11-25 KOSPI/KOSDAQ 캡처와 hk 6959 합성 알파벳 종목 fixture�
 * `last_error`는 닫힌 코드(`http_5xx`, `http_4xx`, `quota`, `redirect_refused`,
   `timeout`, `transport`, `not_json`, `invalid_json`, `bad_response`,
   `host_allowlist`, `rate_limited`, `store`, `revision_conflict`,
-  `checkpoint_load`, `checkpoint_save`, `error`).
+  `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `baseline_missed`,
+  `shape`, `invalid_row`, `bad_cursor`, `bad_request`, `not_configured`, `error`).
 * 비밀·DSN·URL·키는 로그와 상태에 넣지 않습니다.
 
 ## 첫 소스: 암호화폐 거래소 공지
@@ -283,6 +262,148 @@ notices는 `PARTITIONED_SOURCES`/`EXPECTED_SOURCES`에 없고 `collect_crypto_no
 권한이 없는 환경의 `write`는 `store` 오류로 fail-closed되고 아무 행도 남기지 않습니다
 (CI 통합 테스트가 이 경로를 검증합니다).
 
+## KR 거래 상태 플래그 (hk 9632)
+
+auto_trader `scripts/sync_kr_trading_flags.py`와
+`app/services/kr_trading_flags/{kis_master,naver_status,store,sync,vocabulary}.py`
+(auto_trader `origin/main` `037ced1`, 계약 절 `KR 관리·시장경고·정리매매·거래정지
+플래그 (hk 6503)`)의 행 규칙을 `internal/krtradingflags`로 옮겼습니다.
+두 소스 모두 기본 꺼짐이고, 켜지 않으면 공급자 요청도 DB 쓰기도 없습니다.
+
+| 소스 이름 | 원천 | 주기 |
+| --- | --- | --- |
+| `kr_trading_flags_kis_master` | KIS 종목정보 zip `kospi_code.mst.zip`·`kosdaq_code.mst.zip` | 평일 07:00–07:59 KST 일 기준값 |
+| `kr_trading_flags_naver_intraday` | Naver 관리·거래정지·경보 status 목록 | 평일 09:00–15:59 KST, `interval`(기본 10m) |
+
+* **일정 게이트.** `kr_trading_flags_kis_master`는 평일 07:00–07:59 KST 안에서
+  KST 날짜당 한 번 실행합니다. 07:00 전이면 `before_window`, 주말은
+  `non_trading_day`, 같은 날 이미 성공했으면(체크포인트 커서 `last_success_date`)
+  `already_ran_today`로 건너뜁니다. 폴링 간격은 기본 5분이고 설정값이 5분을
+  넘어도 5분으로 낮추므로(`interval = "1h"`인 기존 설정 포함), 07:05처럼 일시적
+  실패가 나도 같은 시간대 안에서(예: 07:10) 다시 시도합니다. 기준값의
+  `observed_at`은 폴을 시작한 시각(다운로드 전)이라 느린 다운로드도 아침 순서를
+  지킵니다. 창 안에서 실패하면 커서 날짜가 남지 않아 다음 폴에서 다시 시도하고,
+  07:59 뒤에는 공급자 요청을 하지 않습니다: 그 날 이미 성공했으면
+  `after_window`로 건너뛰고, 완료하지 못했으면 `baseline_missed` 오류로 남겨
+  누락을 health에 드러냅니다(창 밖 재시도·캐치업은 없음). 기준값 창이 Naver
+  창(09:00)보다 먼저 끝나므로 기준값의 `observed_at`은 언제나 같은 날 장중
+  관측보다 이전이고, 쓰기 가드가 아침 기준값으로 장중 상태를 덮지 않습니다.
+  `kr_trading_flags_naver_intraday`는 평일 09:00–15:59 KST 밖이면
+  `outside_window`로 건너뜁니다. 건너뛴 폴은 공급자 요청과 DB 쓰기를 하지 않고,
+  스케줄러에서 `eventscheduler.Skip`으로 보고되어 체크포인트를 쓰지 않으며
+  `last_success_at`·`last_error`·`consecutive_failures`를 그대로 둡니다(마지막
+  실제 성공/실패만 남고 `last_attempt_at`·`last_summary`만 갱신).
+* **테이블·어휘.** `public.kr_symbol_trading_flags`(PK `(symbol, category)`,
+  auto_trader 추가형 마이그레이션 `20261125_hk6503_kr_trading_flags`)를 그대로
+  씁니다. 카테고리 `management`·`market_alert`·`delisting_trade`·`trading_halt`,
+  상태 `designated|none|unmapped`, `none|caution|warning|risk|unmapped`,
+  `in_progress|none|unmapped`, `halted|none|unmapped`, 소스 `kis_master`·
+  `naver_intraday`의 닫힌 어휘입니다. 매핑되지 않는 코드는 `raw_code`로 보존하고
+  추측하지 않습니다. 행이 없으면 unknown이며 `none`이 아닙니다.
+* **KIS master tail.** 개행을 뗀 줄의 tail 마지막 227(KOSPI)/221(KOSDAQ) 자를
+  공개 스펙 `open-trading-api` `stocks_info/kis_{kospi,kosdaq}_code_mst.py`의
+  오프셋(관리 62/57, 시장경고 63/58, 정리매매 61/56, 거래정지 60/55)으로 읽습니다.
+  파일은 cp949이지만 읽는 심볼 머리(9열)와 플래그 tail은 ASCII라서 원시 바이트를
+  끝에서 자르는 것이 cp949 문자 자르기와 같습니다. 228/222로 자르면 모든 플래그가
+  한 칸 앞에서 읽힙니다(AT PR #2584 리뷰 지적).
+* **Naver 목록.** `GET https://stock.naver.com/api/domestic/market/stock/default`
+  (`tradeType=KRX`, `marketType=ALL`, `orderType=statusTag`, `pageSize`).
+  리다이렉트 거부, 15초 제한, `internal/ratebudget`의 `naver_finance` 예산
+  (`0.5 req/s`, burst 1, `ResearchShare=1`, 엔드포인트
+  `STATUS|/api/domestic/market/stock/default`). 응답은 항목 배열 또는
+  `{"stocks": [...]}`이며, 목록에 없는 종목은 "해제"의 증거가 아니므로 아무것도
+  쓰지 않고 지우지도 않습니다.
+* **쓰기 가드(SQL).** `internal/krtradingflags/store.go`의 `UpsertSQL`이
+  auto_trader `store.upsert_flag_observations`와 같은 조건을 겁니다. 새
+  `observed_at`(같은 시각 포함)만 기존 행을 덮고, `unmapped`은 매핑된 상태를
+  절대 덮지 않으며, `updated_at`은 갱신 시 `now()`입니다. 같은
+  `(symbol, category)`가 여러 번 오면 소스 순서의 마지막 관측만 남깁니다. 쓰기는
+  한 트랜잭션이며 1000행 단위로 나눠 실행하고, 어떤 오류든 전체를 롤백합니다.
+  `DELETE`는 없습니다.
+* **거부 가드.** KIS master는 한 카테고리의 관측이 20행 이상이고 그중 50% 초과가
+  `unmapped`이면 쓰기 전에 `mostly_unmapped` 오류로 거부합니다(드라이런에서도
+  같은 가드를 적용). KOSPI·KOSDAQ 각각에서 쓸 수 있는 심볼 행이 하나도 없으면
+  (빈 멤버이거나 전부 잘못된 심볼 행) `bad_response`로 거부하고 쓰지 않으며
+  날짜 커서도 진행하지 않습니다. 두 zip 다운로드와 파싱이 끝난 뒤에만 쓰므로
+  가져오기 실패는 아무것도 남기지 않습니다.
+* **수동 레버와 드라이런.**
+  `event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]`.
+  기본은 드라이런이며 쓸 행(`rows`)과 요약을 JSON으로 출력하고 DB를 열지
+  않습니다. 빈 응답(예: 빈 Naver 목록)의 드라이런도 `"rows": []`를 출력합니다
+  (쓰기 요약은 `"rows": null`). `-write`만 `-config`(기본
+  `event-scheduler.toml`)의 `writer_dsn_env`·`writer_role`로
+  `at_marketdata_writer` 연결을 열어 가드된 upsert를 실행합니다. KIS master의
+  `-write`는 평일 07:00–07:59 KST 안에서만 허용하고(밖이면 종료 코드 1, 설정을
+  읽기 전에 거부) 같은 날 장중 관측을 덮지 않습니다. 드라이런은 언제든 쓸 수
+  있습니다. 설정 파일·DSN·역할 문제는 78, 가져오기·형식·가드 오류는 1, 사용법
+  오류는 2입니다.
+* **권한 — AT hk 9631(머지 가정).** 쓰기는 `at_marketdata_writer`로 하며,
+  `public.kr_symbol_trading_flags`의 `SELECT`, `INSERT`와 `state`, `raw_code`,
+  `reason_code`, `effective_date`, `source`, `observed_at`, `updated_at` 열의
+  `UPDATE`가 필요합니다. 권한이 없으면 `store` 오류로 fail-closed되고 트랜잭션
+  전체가 롤백됩니다(CI 통합 테스트가 `SELECT, INSERT`만 있는 경우를 검증).
+* **비교 — `event-scheduler compare-flags`.**
+  ```sh
+  # 드라이런 행 vs auto_trader 저장 행.
+  # 드라이런은 실행 시각(time.Now())을 observed_at으로 찍으므로, 비교 창
+  # [from, to)은 반드시 그 드라이런의 observed_at을 포함해야 합니다. 아래는
+  # 캡처의 observed_at에서 ±5분 창을 계산해 넘기는 명령입니다.
+  # 과거 세션 창을 비교하려면 그 세션 안에서 저장해 둔 드라이런 출력을 쓰거나
+  # Go writer로 채운 후보 DB를 비교합니다.
+  event-scheduler kr-trading-flags -source naver-intraday > /tmp/naver-dry.json
+  bounds=$(python3 -c 'import json,sys,datetime as d
+  t=d.datetime.strptime(json.load(open(sys.argv[1]))["observed_at"][:19],"%Y-%m-%dT%H:%M:%S")
+  print((t-d.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),(t+d.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"))' /tmp/naver-dry.json)
+  FROM=${bounds% *}; TO=${bounds#* }
+  event-scheduler compare-flags \
+    -from "$FROM" -to "$TO" \
+    -python-dsn-env AT_READ_DSN -dry-run-file /tmp/naver-dry.json -role READ_ONLY_ROLE
+
+  # 후보 DB(Go writer로 채운 DB) vs auto_trader 기준 DB (한 세션 창)
+  event-scheduler compare-flags \
+    -from 2026-12-20T22:00:00Z -to 2026-12-21T07:00:00Z \
+    -python-dsn-env AT_READ_DSN -go-dsn-env FILLWIRE_CANDIDATE_DSN
+  ```
+  창 `[from, to)`은 `observed_at`으로 행을 고릅니다(테이블은 키당 최신 행만
+  보존하므로 창 안에 마지막 관측이 있는 행만 보입니다). 비교는 요청한
+  `-sources`(또는 드라이런에서 유도한 소스)의 행만 대상으로 합니다: 소스 필터를
+  창 필터보다 먼저 적용해 키 집합, 행 수, `python_only`/`go_only`, 차이 모두
+  요청한 소스 안에서만 계산하므로 단일 소스 비교가 다른 소스 행을 불일치로
+  보고하지 않습니다. 창 밖의 요청 소스 행은 버리지 않고
+  `reference_outside_window`·`candidate_outside_window`로 보고하며, 0이 아니면
+  compare-flags가 stderr에도 경고를 출력합니다. 드라이런 요약의 `observed_at`은
+  `candidate_capture_at`으로 보고하고 창 밖이면
+  `candidate_capture_outside_window`가 true가 되며 stderr에도 경고합니다(행이
+  0개인 빈 캡처도 이 타임스탬프로 진단하고, 창 안의 정상 빈 캡처는 후보 행 0의
+  보통 coverage 미달로 남습니다). 현재 DB 읽기는 창 안 행만 읽으므로 DB 쪽 창 밖
+  행 집계는 후속 hk 9639에서 보강합니다. 공통 키에 대해 `state`, `raw_code`,
+  `reason_code`, `effective_date`, `source`를 비교하고, `observed_at`은 실행마다
+  다른 수신 시계라 값으로 비교하지 않습니다. 보고서는 `reference_rows`,
+  `candidate_rows`, `reference_outside_window`, `candidate_outside_window`,
+  `candidate_capture_at`, `candidate_capture_outside_window`, `python_only`,
+  `go_only`, `differences`, 소스별 `coverage`(양쪽 모두 창 안 행 1개 이상),
+  `coverage_complete`, `inconclusive`, `parity`입니다. 차이가 없어도 coverage가
+  비면 `inconclusive`이며 `parity`는 false입니다. 같은 DB를 양쪽에 주면
+  `ErrSameDatabase`로 거부합니다(종료 코드 78). 종료 코드는 0 parity,
+  3 차이·inconclusive, 1 DB 읽기 실패, 2 사용법, 78 설정·DSN·역할·동일 DB입니다.
+  `-role` 기본값은 `at_marketdata_writer`이며 읽기 전용 역할이 따로 있으면 그
+  이름을, DSN 로그인이 이미 읽기 전용이면 `-role ""`을 줍니다.
+  `-dry-run-file`을 주고 `-sources`를 생략하면 드라이런 행의 소스 집합을 쓰고,
+  행이 0개인 빈 캡처이면 드라이런 요약의 `source`를 씁니다.
+* **기준 파일과 골든.** auto_trader 픽스처 `tests/fixtures/kr_trading_flags/naver_management_sample.json`을
+  `internal/krtradingflags/testdata/`로 옮겼고, 같은 디렉터리의
+  `gen_goldens.py`가 KIS master 폭 표로 `kospi_code.mst.zip`·`kosdaq_code.mst.zip`
+  픽스처를 만들고 auto_trader 파서로 `kis_master_golden.json`·`naver_golden.json`을
+  생성합니다. Go 시험은 이 골든과 정확히 같은 관측을 냅니다.
+* **테스트.** `internal/krtradingflags`(파서·가드·쓰기 검증·소스 일정·클라이언트·비교),
+  `internal/eventscheduler`(설정), `cmd/event-scheduler`(CLI 종료 코드, 기본 꺼짐이
+  DSN을 요구하지 않음, 드라이런이 쓰지 않음). PostgreSQL 시험은 CI의 일회용
+  서비스에서만 돕니다(`KR_TRADING_FLAGS_CI_ADMIN_DSN`,
+  `KR_TRADING_FLAGS_CI_WRITER_DSN`): 가드, Naver 목록에 없는 종목 비삭제,
+  UPDATE 권한 누락 시 fail-closed, 두 DB 비교·드라이런 비교·동일 DB 거부.
+* **범위 밖.** Dagu 등록·중지, write 모드 활성화, 배포, AT 스키마·grant 변경,
+  다른 소스. 이 PR은 Dagu를 건드리지 않습니다.
+
 ## 오프라인 비교: `event-scheduler compare`
 
 ```sh
@@ -358,7 +479,7 @@ event-scheduler compare \
 ## 시험
 
 ```sh
-GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptonotices ./cmd/event-scheduler
+GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptonotices ./internal/krtradingflags ./cmd/event-scheduler
 ```
 
 * 기록한 픽스처 `internal/cryptonotices/testdata/{upbit_page,upbit_category_all_page,bithumb_notices}.json`은
@@ -374,9 +495,16 @@ GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptono
     fail-closed/롤백(두 테이블 0행)을 증명합니다.
   * `internal/eventscheduler`: `FILLWIRE_EVENT_SCHEDULER_CI_DSN`. `fillwire_scheduler` 마이그레이션 up/down과
     체크포인트 Load/SaveSuccess/SaveFailure, PostgreSQL `jsonb` 동등성·`9007199254740993` 숫자 왕복을 증명합니다.
-* CI `upbit-minute-schema` job에 두 시험을 추가했습니다.
+  * `internal/krtradingflags`: `KR_TRADING_FLAGS_CI_ADMIN_DSN`, `KR_TRADING_FLAGS_CI_WRITER_DSN`.
+    스키마 사본은 auto_trader 마이그레이션에서 옮긴 `testdata/kr_symbol_trading_flags.sql`입니다.
+    hk 9631 권한(열 단위 UPDATE 포함)으로 가드(새 관측만 덮음·오래된 관측 무시·unmapped 비덮음·
+    매핑 없는 unmapped 저장·행 없음=unknown)와 Naver 목록에 없는 종목 비삭제를 증명하고,
+    `SELECT, INSERT`만 있을 때 충돌 UPDATE가 거부되어 트랜잭션 전체가 롤백되는 것을 증명합니다.
+    두 스크래치 DB의 compare-flags parity·차이·동일 DB 거부와 드라이런 파일 비교도 증명합니다.
+* CI `upbit-minute-schema` job에 위 시험들을 추가했습니다.
 
 ## 범위 밖
 
 다른 소스(hk 9602, 9603), Dagu 변경·등록, 배포, 운영 DB 쓰기. auto_trader 스키마/역할
-변경은 AT 마이그레이션이 소유합니다.
+변경은 AT 마이그레이션이 소유합니다. KR 거래 상태 플래그 소스의 write 모드 활성화와
+Dagu 전환은 이 PR이 하지 않습니다(hk 9632).

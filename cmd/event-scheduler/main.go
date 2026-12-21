@@ -21,7 +21,8 @@ import (
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
-	"github.com/mgh3326/fillwire/internal/krxofficialdaily"
+	"github.com/mgh3326/fillwire/internal/krtradingflags"
+	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/usmovers"
@@ -31,6 +32,8 @@ const usage = `usage: event-scheduler [-config FILE]
        event-scheduler universe-replay -market kr|us|upbit -captures DIR -before FILE [options]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
        event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
+       event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]
+       event-scheduler compare-flags -from RFC3339 -to RFC3339 -python-dsn-env NAME (-go-dsn-env NAME | -dry-run-file FILE) [-role ROLE] [-sources S1,S2] [-timeout 2m]
 `
 
 const (
@@ -56,6 +59,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "compare-news" {
 		return runCompareNews(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "kr-trading-flags" {
+		return runKRTradingFlags(ctx, args[1:], stdout, stderr, nil)
+	}
+	if len(args) > 0 && args[0] == "compare-flags" {
+		return runCompareFlags(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprint(stdout, usage)
@@ -96,7 +105,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
 	scheduler.SetDisabled("kr_news")
-	scheduler.SetDisabled("krx_official_daily")
+	scheduler.SetDisabled(krtradingflags.SourceNameKISMaster)
+	scheduler.SetDisabled(krtradingflags.SourceNameNaverIntraday)
 	configuredUniverses(cfg, scheduler.Scheduler)
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
@@ -113,8 +123,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if cfg.KRNews.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "kr_news", Interval: cfg.KRNews.Interval, Source: scheduler.KRNews})
 	}
-	if cfg.KRXOfficialDaily.Enabled {
-		specs = append(specs, eventscheduler.Spec{Name: "krx_official_daily", Interval: 24 * time.Hour, Source: scheduler.KRXOfficialDaily})
+	if cfg.KRTradingFlagsKISMaster.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: krtradingflags.SourceNameKISMaster, Interval: cfg.KRTradingFlagsKISMaster.Interval, Source: scheduler.KRTradingFlagsKISMaster})
+	}
+	if cfg.KRTradingFlagsNaverIntraday.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: krtradingflags.SourceNameNaverIntraday, Interval: cfg.KRTradingFlagsNaverIntraday.Interval, Source: scheduler.KRTradingFlagsNaverIntraday})
 	}
 	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
@@ -144,21 +157,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// wiredScheduler keeps the scheduler and the crypto source together.
+// wiredScheduler keeps the scheduler and its sources together.
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
-	CryptoNotices    eventscheduler.Source
-	USMovers         eventscheduler.Source
-	KRNews           eventscheduler.Source
-	KRXOfficialDaily eventscheduler.Source
-	UniverseSpecs    []eventscheduler.Spec
+	CryptoNotices               eventscheduler.Source
+	USMovers                    eventscheduler.Source
+	KRNews                      eventscheduler.Source
+	KRTradingFlagsKISMaster     eventscheduler.Source
+	KRTradingFlagsNaverIntraday eventscheduler.Source
+	UniverseSpecs               []eventscheduler.Spec
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRXOfficialDaily.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -173,7 +187,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource, krxSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, flagsKISSource, flagsNaverSource eventscheduler.Source
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -267,33 +281,40 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
 		cleanupFns = append(cleanupFns, pool.Close)
 	}
-	if cfg.KRXOfficialDaily.Enabled {
-		client, err := krxofficialdaily.NewClientFromEnv()
+	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsNaverIntraday.Enabled {
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
+			return nil, nil, exitConfiguration
+		}
+		pool, err := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
 		if err != nil {
 			for _, fn := range cleanupFns {
 				fn()
 			}
-			fmt.Fprintln(stderr, "event-scheduler: KRX Open API auth key is required")
+			fmt.Fprintln(stderr, err)
+			return nil, nil, writerOpenExit(err)
+		}
+		client, err := krtradingflags.NewHTTPClient()
+		if err != nil {
+			pool.Close()
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: KR trading flags rate budget configuration failed")
 			return nil, nil, exitConfiguration
 		}
-		var writer *krxofficialdaily.PGStore
-		if cfg.KRXOfficialDaily.Write {
-			writerDSN := os.Getenv(cfg.WriterDSNEnv)
-			writer, err = krxofficialdaily.OpenPG(ctx, writerDSN, cfg.WriterRole)
-			if err != nil {
-				for _, fn := range cleanupFns {
-					fn()
-				}
-				fmt.Fprintln(stderr, "event-scheduler: KRX official daily writer unavailable")
-				var coded interface{ Code() string }
-				if errors.As(err, &coded) && (coded.Code() == "writer_dsn" || coded.Code() == "wrong_role") {
-					return nil, nil, exitConfiguration
-				}
-				return nil, nil, exitFailed
-			}
-			cleanupFns = append(cleanupFns, writer.Close)
+		cleanupFns = append(cleanupFns, pool.Close)
+		store := krtradingflags.NewPGStore(pool)
+		if cfg.KRTradingFlagsKISMaster.Enabled {
+			flagsKISSource = krtradingflags.NewKISMasterSource(client, store, nil, logger)
 		}
-		krxSource = &krxofficialdaily.Source{Fetcher: client, Store: writer, Write: cfg.KRXOfficialDaily.Write}
+		if cfg.KRTradingFlagsNaverIntraday.Enabled {
+			flagsNaverSource = krtradingflags.NewNaverIntradaySource(client, store, cfg.KRTradingFlagsNaverIntraday.PageSize, nil, logger)
+		}
 	}
 	cleanup = func() {
 		for _, fn := range cleanupFns {
@@ -307,7 +328,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	cleanupFns = append(cleanupFns, closeUniverse)
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRXOfficialDaily: krxSource, UniverseSpecs: universeSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, UniverseSpecs: universeSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
@@ -387,6 +408,257 @@ func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer
 		return exitFailed
 	}
 	if _, err := stdout.Write(append(encoded, '\n')); err != nil {
+		return exitFailed
+	}
+	if report.Parity {
+		return exitOK
+	}
+	return exitDifference
+}
+
+const krTradingFlagsUsage = `usage: event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]`
+
+// cliNow is the clock the manual lever stamps observed_at with and gates KIS
+// master writes on; tests replace it.
+var cliNow = time.Now
+
+// kisMasterWriteWindow reports whether at is inside the scheduled KIS master
+// window (weekday 07:00-07:59 KST). A manual -write outside it is refused so a
+// recovery command cannot stamp a morning baseline over the same day's Naver
+// overlay.
+func kisMasterWriteWindow(at time.Time) bool {
+	local := at.In(kst.Zone)
+	return local.Weekday() != time.Saturday && local.Weekday() != time.Sunday && local.Hour() == 7
+}
+
+// runKRTradingFlags is the manual lever mirroring auto_trader
+// scripts/sync_kr_trading_flags.py. Without -write it is a dry run that prints
+// the rows it would write and opens no database; with -write it writes through
+// the guarded upsert as the configured writer role. A KIS master write is
+// allowed only inside the weekday 07:00-07:59 KST window; the dry run stays
+// available for capture and diagnostics at any time.
+func runKRTradingFlags(ctx context.Context, args []string, stdout, stderr io.Writer, fetcher krtradingflags.Fetcher) int {
+	flags := flag.NewFlagSet("event-scheduler kr-trading-flags", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	source := flags.String("source", "", "kis-master or naver-intraday")
+	write := flags.Bool("write", false, "write the rows to public.kr_symbol_trading_flags (default: dry run)")
+	configPath := flags.String("config", "event-scheduler.toml", "event-scheduler TOML configuration (writer_dsn_env, writer_role)")
+	pageSize := flags.Int("page-size", krtradingflags.DefaultNaverPageSize, "naver-intraday only: pageSize sent to the status endpoint")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if flags.NArg() != 0 || (*source != "kis-master" && *source != "naver-intraday") {
+		fmt.Fprint(stderr, krTradingFlagsUsage)
+		return exitUsage
+	}
+	if *source == "naver-intraday" && (*pageSize < 1 || *pageSize > krtradingflags.MaxNaverPageSize) {
+		fmt.Fprintln(stderr, "event-scheduler kr-trading-flags: -page-size is out of range")
+		return exitUsage
+	}
+	observedAt := cliNow().UTC()
+	if *source == "kis-master" && *write && !kisMasterWriteWindow(observedAt) {
+		fmt.Fprintln(stderr, "event-scheduler kr-trading-flags: KIS master -write is allowed only on weekdays 07:00-07:59 KST; use the dry run for diagnostics")
+		return exitFailed
+	}
+	var writer krtradingflags.Writer
+	cleanup := func() {}
+	if *write {
+		contents, err := os.ReadFile(*configPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "event-scheduler kr-trading-flags: configuration file unreadable")
+			return exitConfiguration
+		}
+		cfg, err := eventscheduler.ParseConfig(contents)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitConfiguration
+		}
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			fmt.Fprintf(stderr, "event-scheduler kr-trading-flags: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
+			return exitConfiguration
+		}
+		pool, err := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return usMoversWriterExit(err)
+		}
+		writer = krtradingflags.NewPGStore(pool)
+		cleanup = pool.Close
+	}
+	defer cleanup()
+	if fetcher == nil {
+		client, err := krtradingflags.NewHTTPClient()
+		if err != nil {
+			fmt.Fprintln(stderr, "event-scheduler kr-trading-flags: provider rate budget configuration failed")
+			return exitConfiguration
+		}
+		fetcher = client
+	}
+	var summary krtradingflags.Summary
+	var err error
+	if *source == "kis-master" {
+		summary, err = krtradingflags.SyncKISMaster(ctx, fetcher, writer, observedAt, !*write)
+	} else {
+		summary, err = krtradingflags.SyncNaverIntraday(ctx, fetcher, writer, observedAt, *pageSize, !*write)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitFailed
+	}
+	encoder := json.NewEncoder(stdout)
+	encoder.SetIndent("", "  ")
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(summary); err != nil {
+		return exitFailed
+	}
+	return exitOK
+}
+
+const compareFlagsUsage = `usage: event-scheduler compare-flags -from RFC3339 -to RFC3339 -python-dsn-env NAME (-go-dsn-env NAME | -dry-run-file FILE) [-role ROLE] [-sources S1,S2] [-timeout 2m]`
+
+func parseFlagSources(raw string) ([]string, bool) {
+	var sources []string
+	seen := map[string]bool{}
+	for _, item := range strings.Split(raw, ",") {
+		source := strings.TrimSpace(item)
+		if source == "" {
+			continue
+		}
+		if !krtradingflags.ValidSource(source) {
+			return nil, false
+		}
+		if !seen[source] {
+			seen[source] = true
+			sources = append(sources, source)
+		}
+	}
+	return sources, true
+}
+
+func compareFlagsExit(err error) int {
+	if errors.Is(err, krtradingflags.ErrSameDatabase) {
+		return exitConfiguration
+	}
+	var flagErr *krtradingflags.Error
+	if errors.As(err, &flagErr) {
+		switch flagErr.Reason {
+		case "bad_window", "bad_sources", "bad_dry_run_file", "invalid_row":
+			return exitUsage
+		}
+	}
+	return exitFailed
+}
+
+// warnOutsideWindow makes an out-of-window capture explicit on stderr: a
+// dry-run file stamped outside [from, to) contributes zero candidate rows, and
+// an empty capture outside the window is diagnosed from its envelope timestamp.
+func warnOutsideWindow(stderr io.Writer, report krtradingflags.CompareReport) {
+	window := "[" + report.Window.From.UTC().Format(time.RFC3339) + ", " + report.Window.To.UTC().Format(time.RFC3339) + ")"
+	if report.CandidateOutsideWindow > 0 {
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: %d candidate rows are outside the compare window %s\n", report.CandidateOutsideWindow, window)
+	}
+	if report.CandidateCaptureOutsideWindow && report.CandidateOutsideWindow == 0 {
+		at := "unknown time"
+		if report.CandidateCaptureAt != nil {
+			at = report.CandidateCaptureAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: candidate capture at %s is outside the compare window %s\n", at, window)
+	}
+	if report.ReferenceOutsideWindow > 0 {
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: %d reference rows are outside the compare window %s\n", report.ReferenceOutsideWindow, window)
+	}
+}
+
+// runCompareFlags compares public.kr_symbol_trading_flags over [from, to)
+// between the auto_trader reference database and either a separate candidate
+// database or the rows of an event-scheduler kr-trading-flags dry run.
+func runCompareFlags(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("event-scheduler compare-flags", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	fromRaw := flags.String("from", "", "window start (RFC3339, inclusive)")
+	toRaw := flags.String("to", "", "window end (RFC3339, exclusive)")
+	pythonEnv := flags.String("python-dsn-env", "", "environment variable holding the auto_trader reference PostgreSQL DSN")
+	goEnv := flags.String("go-dsn-env", "", "environment variable holding the Go candidate PostgreSQL DSN")
+	dryRunFile := flags.String("dry-run-file", "", "event-scheduler kr-trading-flags dry-run output compared against the reference database")
+	role := flags.String("role", krmovers.DefaultRole, "database group role every connection runs as (SET ROLE)")
+	sourcesRaw := flags.String("sources", "", "comma-separated sources (default: all, or the dry-run rows' sources)")
+	timeout := flags.Duration("timeout", 2*time.Minute, "compare read timeout")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	hasGo, hasDryRun := strings.TrimSpace(*goEnv) != "", strings.TrimSpace(*dryRunFile) != ""
+	if flags.NArg() != 0 || *fromRaw == "" || *toRaw == "" || strings.TrimSpace(*pythonEnv) == "" || hasGo == hasDryRun || *timeout <= 0 {
+		fmt.Fprint(stderr, compareFlagsUsage)
+		return exitUsage
+	}
+	from, err := time.Parse(time.RFC3339Nano, *fromRaw)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare-flags: -from must be RFC3339")
+		return exitUsage
+	}
+	to, err := time.Parse(time.RFC3339Nano, *toRaw)
+	if err != nil || !to.After(from) {
+		fmt.Fprintln(stderr, "event-scheduler compare-flags: -to must be RFC3339 after -from")
+		return exitUsage
+	}
+	sources, ok := parseFlagSources(*sourcesRaw)
+	if !ok {
+		fmt.Fprintln(stderr, "event-scheduler compare-flags: unknown source in -sources")
+		return exitUsage
+	}
+	if len(sources) == 0 && !hasDryRun {
+		sources = append([]string(nil), krtradingflags.Sources...)
+	}
+	pythonDSN := os.Getenv(*pythonEnv)
+	if strings.TrimSpace(pythonDSN) == "" {
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: %s is unset\n", *pythonEnv)
+		return exitConfiguration
+	}
+	var goDSN string
+	if hasGo {
+		goDSN = os.Getenv(*goEnv)
+		if strings.TrimSpace(goDSN) == "" {
+			fmt.Fprintf(stderr, "event-scheduler compare-flags: %s is unset\n", *goEnv)
+			return exitConfiguration
+		}
+	}
+	readCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	reference, err := krmovers.OpenPG(readCtx, pythonDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare-flags: reference database connection failed")
+		return usMoversWriterExit(err)
+	}
+	defer reference.Close()
+	window := krtradingflags.CompareWindow{From: from.UTC(), To: to.UTC()}
+	var report krtradingflags.CompareReport
+	if hasDryRun {
+		report, err = krtradingflags.CompareDryRun(readCtx, reference, *dryRunFile, window, sources)
+	} else {
+		candidate, openErr := krmovers.OpenPG(readCtx, goDSN, *role)
+		if openErr != nil {
+			fmt.Fprintln(stderr, "event-scheduler compare-flags: candidate database connection failed")
+			return usMoversWriterExit(openErr)
+		}
+		defer candidate.Close()
+		report, err = krtradingflags.CompareDBs(readCtx, reference, candidate, window, sources)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return compareFlagsExit(err)
+	}
+	warnOutsideWindow(stderr, report)
+	encoder := json.NewEncoder(stdout)
+	encoder.SetIndent("", "  ")
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(report); err != nil {
 		return exitFailed
 	}
 	if report.Parity {

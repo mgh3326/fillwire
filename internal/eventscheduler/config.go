@@ -29,13 +29,27 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
-	CryptoNotices    CryptoNoticesConfig    `toml:"crypto_notices"`
-	USMovers         USMoversConfig         `toml:"us_movers"`
-	KRNews           EventSourceConfig      `toml:"kr_news"`
-	KRXOfficialDaily KRXOfficialDailyConfig `toml:"krx_official_daily"`
-	KRUniverse       UniverseConfig         `toml:"kr_symbol_universe"`
-	USUniverse       UniverseConfig         `toml:"us_symbol_universe"`
-	UpbitUniverse    UniverseConfig         `toml:"upbit_symbol_universe"`
+	CryptoNotices               CryptoNoticesConfig               `toml:"crypto_notices"`
+	USMovers                    USMoversConfig                    `toml:"us_movers"`
+	KRNews                      EventSourceConfig                 `toml:"kr_news"`
+	KRUniverse                  UniverseConfig                    `toml:"kr_symbol_universe"`
+	USUniverse                  UniverseConfig                    `toml:"us_symbol_universe"`
+	UpbitUniverse               UniverseConfig                    `toml:"upbit_symbol_universe"`
+	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterConfig     `toml:"kr_trading_flags_kis_master"`
+	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayConfig `toml:"kr_trading_flags_naver_intraday"`
+}
+
+// KRTradingFlagsKISMasterConfig enables the daily KIS master baseline.
+type KRTradingFlagsKISMasterConfig struct {
+	Enabled  bool   `toml:"enabled"`
+	Interval string `toml:"interval"`
+}
+
+// KRTradingFlagsNaverIntradayConfig enables the Naver status-list overlay.
+type KRTradingFlagsNaverIntradayConfig struct {
+	Enabled  bool   `toml:"enabled"`
+	Interval string `toml:"interval"`
+	PageSize *int   `toml:"page_size"`
 }
 
 // EventSourceConfig configures a Korean Naver news source.
@@ -58,12 +72,6 @@ type USMoversConfig struct {
 	CalendarFile string `toml:"calendar_file"`
 }
 
-// KRXOfficialDailyConfig enables the two fixed KRX post-session collection slots.
-type KRXOfficialDailyConfig struct {
-	Enabled bool `toml:"enabled"`
-	Write   bool `toml:"write"`
-}
-
 type UniverseConfig struct {
 	Enabled                bool   `toml:"enabled"`
 	ApprovedSlot           string `toml:"approved_slot"`
@@ -72,20 +80,34 @@ type UniverseConfig struct {
 
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
-	HealthListen         string
-	WriterDSNEnv         string
-	WriterRole           string
-	CheckpointDSNEnv     string
-	KRTargetsURL         string
-	KRTargetsTokenEnv    string
-	KRTargetsTokenHeader string
-	CryptoNotices        CryptoNoticesRuntime
-	USMovers             USMoversRuntime
-	KRXOfficialDaily     KRXOfficialDailyRuntime
-	KRNews               EventSourceRuntime
-	KRUniverse           UniverseConfig
-	USUniverse           UniverseConfig
-	UpbitUniverse        UniverseConfig
+	HealthListen                string
+	WriterDSNEnv                string
+	WriterRole                  string
+	CheckpointDSNEnv            string
+	KRTargetsURL                string
+	KRTargetsTokenEnv           string
+	KRTargetsTokenHeader        string
+	CryptoNotices               CryptoNoticesRuntime
+	USMovers                    USMoversRuntime
+	KRNews                      EventSourceRuntime
+	KRUniverse                  UniverseConfig
+	USUniverse                  UniverseConfig
+	UpbitUniverse               UniverseConfig
+	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterRuntime
+	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayRuntime
+}
+
+// KRTradingFlagsKISMasterRuntime holds the resolved KIS master settings.
+type KRTradingFlagsKISMasterRuntime struct {
+	Enabled  bool
+	Interval time.Duration
+}
+
+// KRTradingFlagsNaverIntradayRuntime holds the resolved Naver overlay settings.
+type KRTradingFlagsNaverIntradayRuntime struct {
+	Enabled  bool
+	Interval time.Duration
+	PageSize int
 }
 
 type EventSourceRuntime struct {
@@ -106,11 +128,6 @@ type USMoversRuntime struct {
 	CalendarFile string
 }
 
-type KRXOfficialDailyRuntime struct {
-	Enabled bool
-	Write   bool
-}
-
 const (
 	DefaultHealthListen     = "127.0.0.1:8793"
 	DefaultWriterDSNEnv     = "AT_MARKETDATA_WRITER_DSN"
@@ -119,7 +136,13 @@ const (
 	DefaultCryptoInterval   = 5 * time.Minute
 	DefaultCryptoPages      = 5
 	DefaultUSMoversInterval = 2 * time.Minute
-	minInterval             = 30 * time.Second
+
+	DefaultKRTradingFlagsKISMasterInterval     = 5 * time.Minute
+	MaxKRTradingFlagsKISMasterInterval         = 5 * time.Minute
+	DefaultKRTradingFlagsNaverIntradayInterval = 10 * time.Minute
+	DefaultKRTradingFlagsNaverPageSize         = 500
+	MaxKRTradingFlagsNaverPageSize             = 1000
+	minInterval                                = 30 * time.Second
 )
 
 // ParseConfig parses and validates one TOML configuration. Defaults keep every
@@ -162,15 +185,20 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
-		KRUniverse:       cfg.Sources.KRUniverse,
-		USUniverse:       cfg.Sources.USUniverse,
-		UpbitUniverse:    cfg.Sources.UpbitUniverse,
-		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
-		KRNews:           EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
-		KRXOfficialDaily: KRXOfficialDailyRuntime{Enabled: cfg.Sources.KRXOfficialDaily.Enabled, Write: cfg.Sources.KRXOfficialDaily.Write},
-	}
-	if out.KRXOfficialDaily.Write && !out.KRXOfficialDaily.Enabled {
-		return RuntimeConfig{}, errors.New("event-scheduler: sources.krx_official_daily.write requires enabled = true")
+		KRUniverse:    cfg.Sources.KRUniverse,
+		USUniverse:    cfg.Sources.USUniverse,
+		UpbitUniverse: cfg.Sources.UpbitUniverse,
+		USMovers:      USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRNews:        EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
+		KRTradingFlagsKISMaster: KRTradingFlagsKISMasterRuntime{
+			Enabled:  cfg.Sources.KRTradingFlagsKISMaster.Enabled,
+			Interval: DefaultKRTradingFlagsKISMasterInterval,
+		},
+		KRTradingFlagsNaverIntraday: KRTradingFlagsNaverIntradayRuntime{
+			Enabled:  cfg.Sources.KRTradingFlagsNaverIntraday.Enabled,
+			Interval: DefaultKRTradingFlagsNaverIntradayInterval,
+			PageSize: DefaultKRTradingFlagsNaverPageSize,
+		},
 	}
 	for name, pair := range map[string]struct {
 		raw string
@@ -210,6 +238,33 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 	}
 	if out.USMovers.Enabled && out.USMovers.CalendarFile == "" {
 		return RuntimeConfig{}, errors.New("event-scheduler: sources.us_movers.calendar_file is required when enabled")
+	}
+	if raw := strings.TrimSpace(cfg.Sources.KRTradingFlagsKISMaster.Interval); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < minInterval {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.kr_trading_flags_kis_master.interval must be a duration of at least %s", minInterval)
+		}
+		// The baseline window is 07:00-07:59 KST: a longer cadence could not
+		// retry a transient failure inside the window, so clamp the effective
+		// interval (an existing interval = "1h" configuration still retries).
+		if d > MaxKRTradingFlagsKISMasterInterval {
+			d = MaxKRTradingFlagsKISMasterInterval
+		}
+		out.KRTradingFlagsKISMaster.Interval = d
+	}
+	if raw := strings.TrimSpace(cfg.Sources.KRTradingFlagsNaverIntraday.Interval); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < minInterval {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.kr_trading_flags_naver_intraday.interval must be a duration of at least %s", minInterval)
+		}
+		out.KRTradingFlagsNaverIntraday.Interval = d
+	}
+	if cfg.Sources.KRTradingFlagsNaverIntraday.PageSize != nil {
+		pageSize := *cfg.Sources.KRTradingFlagsNaverIntraday.PageSize
+		if pageSize < 1 || pageSize > MaxKRTradingFlagsNaverPageSize {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.kr_trading_flags_naver_intraday.page_size must be between 1 and %d", MaxKRTradingFlagsNaverPageSize)
+		}
+		out.KRTradingFlagsNaverIntraday.PageSize = pageSize
 	}
 	return out, nil
 }
