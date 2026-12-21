@@ -26,11 +26,12 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
-	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
-	USMovers      USMoversConfig      `toml:"us_movers"`
-	KRUniverse    UniverseConfig      `toml:"kr_symbol_universe"`
-	USUniverse    UniverseConfig      `toml:"us_symbol_universe"`
-	UpbitUniverse UniverseConfig      `toml:"upbit_symbol_universe"`
+	CryptoNotices    CryptoNoticesConfig    `toml:"crypto_notices"`
+	USMovers         USMoversConfig         `toml:"us_movers"`
+	KRXOfficialDaily KRXOfficialDailyConfig `toml:"krx_official_daily"`
+	KRUniverse       UniverseConfig         `toml:"kr_symbol_universe"`
+	USUniverse       UniverseConfig         `toml:"us_symbol_universe"`
+	UpbitUniverse    UniverseConfig         `toml:"upbit_symbol_universe"`
 }
 
 // CryptoNoticesConfig is the first source (Upbit and Bithumb notices).
@@ -47,6 +48,12 @@ type USMoversConfig struct {
 	CalendarFile string `toml:"calendar_file"`
 }
 
+// KRXOfficialDailyConfig enables the two fixed KRX post-session collection slots.
+type KRXOfficialDailyConfig struct {
+	Enabled bool `toml:"enabled"`
+	Write   bool `toml:"write"`
+}
+
 type UniverseConfig struct {
 	Enabled                bool   `toml:"enabled"`
 	ApprovedSlot           string `toml:"approved_slot"`
@@ -61,6 +68,7 @@ type RuntimeConfig struct {
 	CheckpointDSNEnv string
 	CryptoNotices    CryptoNoticesRuntime
 	USMovers         USMoversRuntime
+	KRXOfficialDaily KRXOfficialDailyRuntime
 	KRUniverse       UniverseConfig
 	USUniverse       UniverseConfig
 	UpbitUniverse    UniverseConfig
@@ -77,6 +85,11 @@ type USMoversRuntime struct {
 	Enabled      bool
 	Interval     time.Duration
 	CalendarFile string
+}
+
+type KRXOfficialDailyRuntime struct {
+	Enabled bool
+	Write   bool
 }
 
 const (
@@ -121,10 +134,14 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
-		KRUniverse:    cfg.Sources.KRUniverse,
-		USUniverse:    cfg.Sources.USUniverse,
-		UpbitUniverse: cfg.Sources.UpbitUniverse,
-		USMovers:      USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRUniverse:       cfg.Sources.KRUniverse,
+		USUniverse:       cfg.Sources.USUniverse,
+		UpbitUniverse:    cfg.Sources.UpbitUniverse,
+		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRXOfficialDaily: KRXOfficialDailyRuntime{Enabled: cfg.Sources.KRXOfficialDaily.Enabled, Write: cfg.Sources.KRXOfficialDaily.Write},
+	}
+	if out.KRXOfficialDaily.Write && !out.KRXOfficialDaily.Enabled {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.krx_official_daily.write requires enabled = true")
 	}
 	if raw := strings.TrimSpace(cfg.Sources.CryptoNotices.Interval); raw != "" {
 		d, err := time.ParseDuration(raw)
