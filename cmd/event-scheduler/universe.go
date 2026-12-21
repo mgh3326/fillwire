@@ -53,7 +53,7 @@ func applyUniverseApproval(source *symboluniverse.Source, cfg eventscheduler.Uni
 	return nil
 }
 
-func buildUniverseSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig, markets []universeConfig, stderr io.Writer) ([]eventscheduler.Spec, func(), int) {
+func buildUniverseSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig, markets []universeConfig, checkpoints *eventscheduler.PGStore, stderr io.Writer) ([]eventscheduler.Spec, func(), int) {
 	if len(markets) == 0 {
 		return nil, func() {}, exitOK
 	}
@@ -93,9 +93,11 @@ func buildUniverseSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig, m
 			return nil, nil, exitConfiguration
 		}
 		source.Fetch, source.Store = fetch, store
+		source.SaveApproval = checkpoints.RecordApproval
 		specs = append(specs, eventscheduler.Spec{
-			Name:   string(source.Market) + "_symbol_universe",
-			Source: source,
+			Name:                   string(source.Market) + "_symbol_universe",
+			Source:                 source,
+			OrderedDailyCheckpoint: true,
 		})
 	}
 	return specs, pool.Close, exitOK

@@ -609,3 +609,19 @@ func TestKRFlagsKISFailureRetriesInsideWindowThenSkips(t *testing.T) {
 		t.Fatalf("missed-baseline status %+v", status)
 	}
 }
+
+func (m *memStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (bool, error) {
+	m.mu.Lock()
+	previous := m.cps[source].LastAttemptAt
+	m.mu.Unlock()
+	if previous != nil && previous.After(attemptAt) {
+		return false, nil
+	}
+	var err error
+	if code == "" {
+		err = m.SaveSuccess(ctx, source, cursor, attemptAt)
+	} else {
+		err = m.SaveFailure(ctx, source, cursor, attemptAt, code)
+	}
+	return err == nil, err
+}

@@ -26,6 +26,8 @@ type Spec struct {
 	Name     string
 	Interval time.Duration
 	Source   Source
+	// OrderedDailyCheckpoint bounds checkpoint retries and rejects superseded writes.
+	OrderedDailyCheckpoint bool
 }
 
 // Skip is implemented by a Poll summary that reports a scheduled skip: the
@@ -58,6 +60,7 @@ type Store interface {
 	Load(ctx context.Context, source string) (Checkpoint, error)
 	SaveSuccess(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time) error
 	SaveFailure(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) error
+	SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (written bool, err error)
 }
 
 // errorCoder is the closed failure code a source error exposes for the
@@ -171,7 +174,7 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 	s.mu.Unlock()
 
 	if schedule, ok := spec.Source.(dailyScheduledSource); ok {
-		s.runDaily(ctx, spec, schedule)
+		s.runDaily(ctx, spec, schedule, waitDaily)
 		return
 	}
 	timer := time.NewTimer(0)
@@ -200,12 +203,19 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 
 func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) {
 	attemptAt := s.clock().UTC()
-	cp, err := s.store.Load(ctx, spec.Name)
+	if daily != nil {
+		slotCtx, cancel := s.slotContext(ctx, spec, daily.Slot)
+		defer cancel()
+		ctx = slotCtx
+	}
+	loadCtx, cancel := spec.checkpointContext(ctx)
+	cp, err := s.store.Load(loadCtx, spec.Name)
+	cancel()
 	if err != nil {
 		s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_load", nil)
 		s.logger.Error("checkpoint load failed", "source", spec.Name, "code", "checkpoint_load")
 		if daily != nil {
-			daily.checkpointRetryAt = s.clock().Add(dailyRetryDelay)
+			daily.checkpointRetryAt = s.clock().Add(spec.checkpointRetryDelay())
 		}
 		return
 	}
@@ -215,7 +225,7 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 		if json.Unmarshal(previous, &saved) == nil && saved.Slot.Equal(daily.Slot) {
 			if saved.Completed {
 				daily.Completed = true
-				s.restoreDailyHealth(spec.Name, cp)
+				s.restoreDailyHealth(spec, cp)
 				return
 			}
 			previous = saved.SourceCursor
@@ -228,6 +238,22 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 		if attemptAt.Before(daily.Slot) {
 			return
 		}
+		if spec.OrderedDailyCheckpoint {
+			if ctx.Err() != nil {
+				return
+			}
+			if saved.Slot.After(daily.Slot) ||
+				(cp.LastSuccessAt != nil && !cp.LastSuccessAt.Before(daily.Slot)) {
+				daily.Completed = true
+				s.restoreDailyHealth(spec, cp)
+				return
+			}
+			if saved.Slot.Equal(daily.Slot) && saved.Attempts > daily.Attempts {
+				*daily = saved
+				s.restoreDailyHealth(spec, cp)
+				return
+			}
+		}
 		daily.Attempts++
 		daily.checkpointRetryAt = time.Time{}
 		ctx = WithScheduledSlot(ctx, daily.Slot)
@@ -237,6 +263,15 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 	}
 	next, summary, pollErr := spec.Source.Poll(ctx, previous)
 	if pollErr != nil && ctx.Err() != nil {
+		return
+	}
+	var retry interface{ RetryCheckpoint() }
+	if daily != nil && spec.OrderedDailyCheckpoint && errors.As(pollErr, &retry) {
+		daily.Attempts--
+		daily.checkpointRetryAt = s.clock().Add(checkpointRetryDelay)
+		code := errorCode(pollErr)
+		s.recordFailure(spec.Name, attemptAt, nil, code, nil)
+		s.logger.Warn("source checkpoint operation failed", "source", spec.Name, "code", code)
 		return
 	}
 	if daily == nil && pollErr == nil {
@@ -265,7 +300,20 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 	}
 	if pollErr != nil {
 		code := errorCode(pollErr)
-		if saveErr := s.store.SaveFailure(ctx, spec.Name, cursor, attemptAt, code); saveErr != nil {
+		var saveErr error
+		if daily != nil && spec.OrderedDailyCheckpoint {
+			var written bool
+			writeCtx, cancel := spec.checkpointContext(ctx)
+			written, saveErr = s.store.SaveDaily(writeCtx, spec.Name, cursor, attemptAt, code)
+			cancel()
+			if saveErr == nil && !written {
+				s.restoreSupersedingDaily(ctx, spec, daily)
+				return
+			}
+		} else {
+			saveErr = s.store.SaveFailure(ctx, spec.Name, cursor, attemptAt, code)
+		}
+		if saveErr != nil {
 			s.logger.Error("checkpoint save failed", "source", spec.Name, "code", "checkpoint_save")
 			code = "checkpoint_save"
 		}
@@ -274,18 +322,32 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 		return
 	}
 	poll := successfulPoll{attemptAt: attemptAt, cursor: cursor, summary: summary}
-	saved := s.saveSuccessfulPoll(ctx, spec.Name, poll)
+	saved := s.saveSuccessfulPoll(ctx, spec, daily, poll)
 	if daily != nil {
 		daily.Completed = saved
 		if !saved {
 			daily.pending = &poll
-			daily.checkpointRetryAt = s.clock().Add(dailyRetryDelay)
+			daily.checkpointRetryAt = s.clock().Add(spec.checkpointRetryDelay())
 		}
 	}
 }
 
-func (s *Scheduler) saveSuccessfulPoll(ctx context.Context, name string, poll successfulPoll) bool {
-	if err := s.store.SaveSuccess(ctx, name, poll.cursor, poll.attemptAt); err != nil {
+func (s *Scheduler) saveSuccessfulPoll(ctx context.Context, spec Spec, daily *dailyState, poll successfulPoll) bool {
+	name := spec.Name
+	var err error
+	if daily != nil && spec.OrderedDailyCheckpoint {
+		var written bool
+		writeCtx, cancel := spec.checkpointContext(ctx)
+		written, err = s.store.SaveDaily(writeCtx, name, poll.cursor, poll.attemptAt, "")
+		cancel()
+		if err == nil && !written {
+			s.restoreSupersedingDaily(ctx, spec, daily)
+			return true
+		}
+	} else {
+		err = s.store.SaveSuccess(ctx, name, poll.cursor, poll.attemptAt)
+	}
+	if err != nil {
 		s.recordFailure(name, poll.attemptAt, poll.cursor, "checkpoint_save", poll.summary)
 		s.logger.Error("checkpoint save failed", "source", name, "code", "checkpoint_save", "summary", poll.summary)
 		return false

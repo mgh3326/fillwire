@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"golang.org/x/text/encoding/korean"
 )
 
@@ -165,7 +167,11 @@ func checkReplay(t *testing.T, report ReplayResult, want Counts) {
 
 type recordingStore struct{ calls int }
 
-func (s *recordingStore) Apply(_ context.Context, _ Market, snapshot map[string]Row, _ string) (Counts, error) {
+func (s *recordingStore) Refresh(ctx context.Context, _ Market, prepare PrepareSnapshot) (Counts, error) {
+	snapshot, _, err := prepare(ctx)
+	if err != nil {
+		return Counts{}, err
+	}
 	s.calls++
 	return Counts{Total: len(snapshot)}, nil
 }
@@ -264,5 +270,84 @@ func TestKRMasterReadsAllFortyNameBytes(t *testing.T) {
 	}
 	if got := rows["0008S0"]; got.Name != fullName || !got.NXTEligible {
 		t.Fatalf("truncated KR name or missing eligibility: %+v", got)
+	}
+}
+
+type approvalTestStore struct {
+	rows  map[string]Row
+	calls int
+}
+
+func (s *approvalTestStore) Refresh(ctx context.Context, market Market, prepare PrepareSnapshot) (Counts, error) {
+	snapshot, approvedDigest, err := prepare(ctx)
+	if err != nil {
+		return Counts{}, err
+	}
+	s.calls++
+	approved, err := ValidateApprovedSnapshot(market, snapshot, s.rows, approvedDigest)
+	if err != nil {
+		return Counts{}, err
+	}
+	counts := Plan(snapshot, s.rows).Counts(len(snapshot))
+	if approved {
+		counts.ApprovedSnapshotSHA256 = approvedDigest
+	}
+	s.rows = snapshot
+	return counts, nil
+}
+
+func TestApprovalRecordedBeforeUniverseApplyAndRecoveredOnRestart(t *testing.T) {
+	fetch := masterFetcher(t, krFiles())
+	rows, err := Snapshot(t.Context(), KR, fetch, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := snapshotDigest(KR, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := time.Date(2026, 12, 22, 7, 10, 0, 0, kst)
+	ctx := eventscheduler.WithScheduledSlot(t.Context(), slot)
+	store := &approvalTestStore{rows: map[string]Row{
+		"missing": {Exchange: "OLD_BOARD", Active: true},
+	}}
+	var coverage *CoverageError
+	if _, err := ValidateApprovedSnapshot(KR, rows, store.rows, ""); !errors.As(err, &coverage) {
+		t.Fatalf("fixture must require coverage approval: %v", err)
+	}
+	var recorded json.RawMessage
+	var calls int
+	source := Source{Market: KR, Fetch: fetch, Store: store, ApprovedSlot: slot, ApprovedDigest: digest}
+	source.SaveApproval = func(_ context.Context, key string, cursor json.RawMessage, _ time.Time) error {
+		calls++
+		if key != "kr_symbol_universe:approval:"+slot.UTC().Format(time.RFC3339)+":"+digest {
+			t.Fatalf("unexpected approval key %s", key)
+		}
+		if calls == 1 {
+			return errors.New("checkpoint writes unavailable")
+		}
+		if store.calls != calls-2 {
+			t.Fatalf("approval recorded after apply, applies=%d records=%d", store.calls, calls)
+		}
+		if recorded != nil && !bytes.Equal(recorded, cursor) {
+			t.Fatalf("approval cursor changed: %s versus %s", recorded, cursor)
+		}
+		recorded = cursor
+		return nil
+	}
+	if _, _, err := source.Poll(ctx, nil); !errors.Is(err, checkpointRetry("universe_approval_record")) || store.calls != 0 {
+		t.Fatalf("approval write failure: applies=%d err=%v", store.calls, err)
+	}
+	for run := 1; run <= 2; run++ {
+		// A fresh Source receives no prior scheduler cursor after a restart.
+		restarted := source
+		cursor, _, err := restarted.Poll(ctx, nil)
+		if err != nil || recorded == nil || !bytes.Equal(cursor, recorded) || store.calls != run || calls != run+1 {
+			t.Fatalf("run %d: cursor=%s approval=%s applies=%d records=%d err=%v", run, cursor, recorded, store.calls, calls, err)
+		}
+	}
+	cursor, _, err := source.Poll(eventscheduler.WithScheduledSlot(t.Context(), slot.Add(24*time.Hour)), recorded)
+	if err != nil || string(cursor) != "{}" || calls != 3 {
+		t.Fatalf("later unapproved poll: cursor=%s records=%d err=%v", cursor, calls, err)
 	}
 }

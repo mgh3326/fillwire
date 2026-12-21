@@ -500,7 +500,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			fn()
 		}
 	}
-	universeSpecs, closeUniverse, code := buildUniverseSpecs(ctx, cfg, universes, stderr)
+	universeSpecs, closeUniverse, code := buildUniverseSpecs(ctx, cfg, universes, checkpointStore, stderr)
 	if code != exitOK {
 		cleanup()
 		return nil, nil, code

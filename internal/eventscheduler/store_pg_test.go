@@ -177,4 +177,63 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if cp.ConsecutiveFailures != 0 || cp.LastError != "" {
 		t.Fatalf("success did not clear failure %+v", cp)
 	}
+
+	t.Run("daily checkpoint ordering", func(t *testing.T) {
+		const source = "upbit_symbol_universe"
+		oldCursor := json.RawMessage(`{"slot":"2026-12-20T21:15:00Z"}`)
+		newCursor := json.RawMessage(`{"slot":"2026-12-21T21:15:00Z"}`)
+		for _, step := range []struct {
+			at          time.Time
+			cursor      json.RawMessage
+			code        string
+			written     bool
+			wantAttempt time.Time
+			wantSuccess time.Time
+			wantError   string
+			failures    int
+		}{
+			{first, oldCursor, "", true, first, first, "", 0},
+			{second, newCursor, "timeout", true, second, first, "timeout", 1},
+			{first, oldCursor, "", false, second, first, "timeout", 1},
+			{first, oldCursor, "late_error", false, second, first, "timeout", 1},
+			{second, newCursor, "timeout", true, second, first, "timeout", 1},
+			{second.Add(time.Minute), newCursor, "", true, second.Add(time.Minute), second.Add(time.Minute), "", 0},
+			{second, oldCursor, "late_error", false, second.Add(time.Minute), second.Add(time.Minute), "", 0},
+		} {
+			written, err := store.SaveDaily(ctx, source, step.cursor, step.at, step.code)
+			if err != nil || written != step.written {
+				t.Fatalf("SaveDaily(%s, %q) = %v, %v, want %v", step.at, step.code, written, err, step.written)
+			}
+			cp, err := store.Load(ctx, source)
+			wantCursor := newCursor
+			if step.wantAttempt.Equal(first) {
+				wantCursor = oldCursor
+			}
+			if err != nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(step.wantAttempt) ||
+				cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(step.wantSuccess) ||
+				cp.LastError != step.wantError || cp.ConsecutiveFailures != step.failures ||
+				!jsonbEqual(t, ctx, scratch, cp.Cursor, wantCursor) {
+				t.Fatalf("SaveDaily(%s, %q) checkpoint %+v, err=%v", step.at, step.code, cp, err)
+			}
+		}
+	})
+
+	t.Run("approval record preserves first authorization", func(t *testing.T) {
+		key := "upbit_symbol_universe:approval:2026-12-20T21:15:00Z:abc"
+		authorization := json.RawMessage(`{"approved_slot":"2026-12-20T21:15:00Z","approved_snapshot_sha256":"abc"}`)
+		if err := store.RecordApproval(ctx, key, authorization, first); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordApproval(ctx, key, authorization, second); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordApproval(ctx, key, json.RawMessage(`{"different":true}`), second); err == nil {
+			t.Fatal("conflicting approval record accepted")
+		}
+		cp, err := store.Load(ctx, key)
+		if err != nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(first) ||
+			cp.LastSuccessAt != nil || !jsonbEqual(t, ctx, scratch, cp.Cursor, authorization) {
+			t.Fatalf("approval checkpoint %+v, err=%v", cp, err)
+		}
+	})
 }
