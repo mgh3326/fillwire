@@ -18,12 +18,68 @@ const noticeGuard = `IF current_user='at_marketdata_writer' AND
  (OLD.source NOT IN ('upbit_notice','bithumb_notice') OR NEW.source IS DISTINCT FROM OLD.source)
  THEN RAISE EXCEPTION 'writer source refused'; END IF;`
 
+// atGuard is the deployed function body from auto_trader
+// 20261221_hk9607_notice_grants.
+const atGuard = `
+        DECLARE
+            writer_member boolean;
+        BEGIN
+            SELECT pg_catalog.pg_has_role(current_user, oid, 'member')
+              INTO writer_member
+              FROM pg_catalog.pg_roles
+             WHERE rolname = 'at_marketdata_writer';
+
+            IF COALESCE(writer_member, false)
+               AND (
+                   OLD.source NOT IN ('upbit_notice', 'bithumb_notice')
+                   OR NEW.source IS DISTINCT FROM OLD.source
+               ) THEN
+                RAISE EXCEPTION 'at_marketdata_writer may update only crypto notice rows';
+            END IF;
+            RETURN NEW;
+        END;
+        `
+
 func TestDailyWriterGuardCompatibility(t *testing.T) {
-	if guardSupportsDailyEvents(noticeGuard + " -- planned: 'dart','finnhub'") {
-		t.Fatal("notice-only AT guard was accepted")
+	const notices = `'upbit_notice', 'bithumb_notice'`
+	const all = notices + `, 'dart', 'finnhub'`
+	list := func(body string) string { return strings.Replace(atGuard, notices, body, 1) }
+	for name, body := range map[string]string{
+		"widened":                       list(all),
+		"widened with comments":         list("'upbit_notice', 'bithumb_notice', -- notices\n'dart', /* a /* nested */ note */ 'finnhub'"),
+		"widened plus column rule":      strings.Replace(list(all), "RETURN NEW;", "IF OLD.source IN ('dart', 'finnhub') AND NEW.id <> OLD.id THEN RAISE EXCEPTION 'id'; END IF; RETURN NEW;", 1),
+		"widened plus dollar quoted":    strings.Replace(list(all), "RETURN NEW;", "PERFORM $q$ OLD.source NOT IN ( $q$; RETURN NEW;", 1),
+		"widened short fixture variant": dailyGuard(),
+	} {
+		if !guardSupportsDailyEvents(body) {
+			t.Errorf("%s: rejected", name)
+		}
 	}
-	if !guardSupportsDailyEvents(dailyGuard()) {
-		t.Fatal("extended AT guard was rejected")
+	for name, body := range map[string]string{
+		"notices only":           atGuard,
+		"short notices only":     noticeGuard,
+		"trailing comment":       noticeGuard + " -- planned: 'dart','finnhub'",
+		"line comment in list":   list(notices + " -- 'dart', 'finnhub'\n"),
+		"block comment in list":  list(notices + " /* , 'dart', 'finnhub' */"),
+		"nested comment in list": list(notices + " /* /* */ , 'dart', 'finnhub' */"),
+		"commented out gate":     "/* " + list(all) + " */" + atGuard,
+		"string mention":         strings.Replace(atGuard, "crypto notice rows", "OLD.source NOT IN (''dart'',''finnhub'')", 1),
+		"one literal names both": list(notices + `, 'dart'', ''finnhub'`),
+		"dart only":              list(notices + `, 'dart'`),
+		"finnhub only":           list(notices + `, 'finnhub'`),
+		"notices missing":        list(`'dart', 'finnhub'`),
+		"second source list":     strings.Replace(list(all), "RETURN NEW;", "IF OLD.source NOT IN ('upbit_notice') THEN RAISE EXCEPTION 'x'; END IF; RETURN NEW;", 1),
+		"notice gate plus a widened gate": strings.Replace(atGuard, "RETURN NEW;", "IF TG_OP = 'UPDATE' AND (OLD.source NOT IN ("+all+
+			") OR NEW.source IS DISTINCT FROM OLD.source) THEN RAISE EXCEPTION 'x'; END IF; RETURN NEW;", 1),
+		"inverted gate":        strings.Replace(list(all), "OLD.source NOT IN", "NOT OLD.source NOT IN", 1),
+		"other second operand": strings.Replace(list(all), "OR NEW.source IS DISTINCT FROM OLD.source", "OR OLD.source = 'dart'", 1),
+		"unterminated comment": list(all) + " /*",
+		"unterminated string":  list(all) + " '",
+		"empty":                "",
+	} {
+		if guardSupportsDailyEvents(body) {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
 
@@ -119,6 +175,10 @@ GRANT USAGE ON public.market_event_values_id_seq,public.market_event_ingestion_p
 	if err := store.CheckWriter(ctx); !errors.Is(err, errWriterNotReady) {
 		t.Fatalf("notice-only trigger accepted after column grants: %v", err)
 	}
+	setGuard(strings.Replace(noticeGuard, "'bithumb_notice'", "'bithumb_notice' /* , 'dart', 'finnhub' */", 1))
+	if err := store.CheckWriter(ctx); !errors.Is(err, errWriterNotReady) {
+		t.Fatalf("comment-only trigger accepted: %v", err)
+	}
 	setGuard(dailyGuard())
 	if err := store.CheckWriter(ctx); err != nil {
 		t.Fatalf("extended ACL rejected: %v", err)
@@ -136,23 +196,42 @@ GRANT USAGE ON public.market_event_values_id_seq,public.market_event_ingestion_p
 	finnhub := Partition{Date: day, Status: "succeeded", Started: true, Earnings: []Earnings{{
 		Symbol: "AAPL", Date: day, Status: "scheduled", Values: []Value{{Metric: "eps", Unit: "USD", Forecast: &actual}},
 	}}}
-	for attempt := range 2 {
-		if attempt == 1 {
-			event := &dart.Filings[0].Event
-			event.Category = "earnings"
-			event.FirstReceivedAt = received.Add(time.Hour)
-			event.PublishedDate, event.PublishedPrecision = nil, nil
-			event.RawPayload = map[string]any{"rcept_dt": "2026-11-24 09:15:00"}
-			dart.Filings[0].PreserveDetail = true
-			dart.Filings[0].Values = nil
-			finnhub.Earnings[0].Status = "released"
-		}
+	save := func() {
+		t.Helper()
 		if err := store.Save(ctx, DART, dart, false); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.Save(ctx, FinnhubEarnings, finnhub, false); err != nil {
 			t.Fatal(err)
 		}
+	}
+	save()
+	exec(`UPDATE public.market_events SET raw_payload_json=raw_payload_json ||
+'{"exact":9007199254740993,"nested":{"ratio":0.1000000000000000000001}}'::jsonb WHERE source='dart'`)
+	storedPayload := func() (raw string) {
+		t.Helper()
+		if err := admin.QueryRow(ctx, `SELECT raw_payload_json::text FROM public.market_events WHERE source='dart'`).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	before := storedPayload()
+	event := &dart.Filings[0].Event
+	event.Category = "earnings"
+	event.FirstReceivedAt = received.Add(time.Hour)
+	event.RawPayload = map[string]any{"rcept_dt": "20261124"}
+	dart.Filings[0].PreserveDetail = true
+	dart.Filings[0].Values = nil
+	finnhub.Earnings[0].Status = "released"
+	save()
+	if got := storedPayload(); got != before {
+		t.Fatalf("untimed replay changed the payload: %s, want %s", got, before)
+	}
+	event.PublishedDate, event.PublishedPrecision = nil, nil
+	event.RawPayload = map[string]any{"rcept_dt": "2026-11-24 09:15:00"}
+	save()
+	if got, want := storedPayload(), strings.Replace(before, `"20261124"`, `"2026-11-24 09:15:00"`, 1); got != want || got == before {
+		t.Fatalf("timed replay payload: %s, want %s", got, want)
 	}
 	var receipt, basis, category string
 	var first time.Time
