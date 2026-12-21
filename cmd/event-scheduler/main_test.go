@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 )
 
@@ -25,6 +27,18 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("code %d stderr %s", code, stderr.String())
 	}
+}
+
+func TestKRXDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
+	cfg, err := eventscheduler.ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitOK || scheduler == nil || scheduler.KRXOfficialDaily != nil {
+		t.Fatalf("code=%d source=%v", code, scheduler)
+	}
+	cleanup()
 }
 
 func TestUSMoversWriterExitDistinguishesConfigurationFromOutage(t *testing.T) {

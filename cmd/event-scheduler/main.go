@@ -20,6 +20,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/krxofficialdaily"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/usmovers"
 )
@@ -84,6 +85,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
+	scheduler.SetDisabled("krx_official_daily")
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
@@ -95,6 +97,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.USMovers.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "us_movers", Interval: cfg.USMovers.Interval, Source: scheduler.USMovers})
+	}
+	if cfg.KRXOfficialDaily.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "krx_official_daily", Interval: 24 * time.Hour, Source: scheduler.KRXOfficialDaily})
 	}
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
@@ -123,11 +128,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// wiredScheduler keeps the scheduler and the crypto source together.
+// wiredScheduler keeps the scheduler and its configured sources together.
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
-	CryptoNotices eventscheduler.Source
-	USMovers      eventscheduler.Source
+	CryptoNotices    eventscheduler.Source
+	USMovers         eventscheduler.Source
+	KRXOfficialDaily eventscheduler.Source
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
@@ -148,7 +154,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource eventscheduler.Source
+	var cryptoSource, usSource, krxSource eventscheduler.Source
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
 		if strings.TrimSpace(writerDSN) == "" {
@@ -211,13 +217,41 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		usSource = &usmovers.Source{Calendar: calendar, DB: writer, Store: krmovers.NewStore(writer), RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
+	if cfg.KRXOfficialDaily.Enabled {
+		client, err := krxofficialdaily.NewClientFromEnv()
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: KRX Open API auth key is required")
+			return nil, nil, exitConfiguration
+		}
+		var writer *krxofficialdaily.PGStore
+		if cfg.KRXOfficialDaily.Write {
+			writerDSN := os.Getenv(cfg.WriterDSNEnv)
+			writer, err = krxofficialdaily.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			if err != nil {
+				for _, fn := range cleanupFns {
+					fn()
+				}
+				fmt.Fprintln(stderr, "event-scheduler: KRX official daily writer unavailable")
+				var coded interface{ Code() string }
+				if errors.As(err, &coded) && (coded.Code() == "writer_dsn" || coded.Code() == "wrong_role") {
+					return nil, nil, exitConfiguration
+				}
+				return nil, nil, exitFailed
+			}
+			cleanupFns = append(cleanupFns, writer.Close)
+		}
+		krxSource = &krxofficialdaily.Source{Fetcher: client, Store: writer, Write: cfg.KRXOfficialDaily.Write}
+	}
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	cleanup = func() {
 		for _, fn := range cleanupFns {
 			fn()
 		}
 	}
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRXOfficialDaily: krxSource}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {

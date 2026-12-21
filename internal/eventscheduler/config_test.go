@@ -21,6 +21,9 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.USMovers.Enabled || cfg.USMovers.Interval != DefaultUSMoversInterval || cfg.USMovers.CalendarFile != "" {
 		t.Fatalf("US movers defaults %+v", cfg.USMovers)
 	}
+	if cfg.KRXOfficialDaily.Enabled || cfg.KRXOfficialDaily.Write {
+		t.Fatalf("KRX official daily defaults %+v", cfg.KRXOfficialDaily)
+	}
 }
 
 func TestParseConfigReadsSourceSettings(t *testing.T) {
@@ -39,6 +42,10 @@ pages = 3
 enabled = true
 interval = "2m"
 calendar_file = "calendar.json"
+
+[sources.krx_official_daily]
+enabled = true
+write = true
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +58,9 @@ calendar_file = "calendar.json"
 	}
 	if !cfg.USMovers.Enabled || cfg.USMovers.Interval != 2*time.Minute || cfg.USMovers.CalendarFile != "calendar.json" {
 		t.Fatalf("US movers %+v", cfg.USMovers)
+	}
+	if !cfg.KRXOfficialDaily.Enabled || !cfg.KRXOfficialDaily.Write {
+		t.Fatalf("KRX official daily %+v", cfg.KRXOfficialDaily)
 	}
 }
 
@@ -75,6 +85,8 @@ enabled = "yes"`,
 enabled = true`,
 		`[sources.us_movers]
 interval = "29s"`,
+		`[sources.krx_official_daily]
+write = true`,
 	}
 	for _, input := range cases {
 		if _, err := ParseConfig([]byte(input)); err == nil {
