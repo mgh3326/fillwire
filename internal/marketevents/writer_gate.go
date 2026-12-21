@@ -24,7 +24,7 @@ var writerGrants = []tableGrant{
 	{"market_event_ingestion_partitions", "source category market partition_date", "status started_at finished_at event_count last_error retry_count updated_at", "id source category market partition_date status started_at finished_at event_count retry_count"},
 }
 
-var errKSDWriterNotReady = errors.New("KSD writer requires AT column grants, value DELETE and an active kis_ksd update guard")
+var errKSDWriterNotReady = errors.New("KSD writer requires AT column grants, value DELETE and active kis_ksd update and value-delete guards")
 
 var ksdWriterGrants = []tableGrant{
 	{"market_events", "source category market country currency symbol company_name title event_date source_timezone time_hint status source_event_id raw_payload_json first_received_at fetched_at",
@@ -43,11 +43,13 @@ func (s PGStore) CheckKSDWriter(ctx context.Context) error {
 }
 
 func checkWriter(ctx context.Context, query func(context.Context, string, ...any) pgx.Row, ksd bool) error {
-	grants, refusal := writerGrants, errWriterNotReady
 	if ksd {
-		return checkEventWriter(ctx, query, ksdWriterGrants, errKSDWriterNotReady, true, KISKSD)
+		if err := checkEventWriter(ctx, query, ksdWriterGrants, errKSDWriterNotReady, true, KISKSD); err != nil {
+			return err
+		}
+		return checkKSDValueDeleteGuard(ctx, query)
 	}
-	return checkEventWriter(ctx, query, grants, refusal, false, "")
+	return checkEventWriter(ctx, query, writerGrants, errWriterNotReady, false, "")
 }
 
 func checkEventWriter(ctx context.Context, query func(context.Context, string, ...any) pgx.Row, grants []tableGrant, refusal error, deleteValues bool, additionalSource string) error {
@@ -84,6 +86,30 @@ AND (t.tgtype & 19)=19`).Scan(&guard)
 		return refusal
 	}
 	return nil
+}
+
+// checkKSDValueDeleteGuard verifies the BEFORE DELETE row trigger AT hk 9663
+// installed on market_event_values: present and enabled, and its function
+// names kis_ksd in code so writer deletes stay limited to KSD event values.
+func checkKSDValueDeleteGuard(ctx context.Context, query func(context.Context, string, ...any) pgx.Row) error {
+	var body string
+	err := query(ctx, `SELECT p.prosrc FROM pg_catalog.pg_trigger t
+JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+WHERE t.tgrelid=pg_catalog.to_regclass('public.market_event_values')
+AND t.tgname='trg_market_event_values_writer_ksd_delete_guard' AND t.tgenabled IN ('O','A')
+AND (t.tgtype & 11)=11`).Scan(&body)
+	if err != nil || !ksdDeleteGuard(body) {
+		return errKSDWriterNotReady
+	}
+	return nil
+}
+
+// ksdDeleteGuard reports whether the guard function names kis_ksd in code.
+// sqlTokens drops comments and keeps each literal whole, so only a real
+// 'kis_ksd' literal outside comments and other literals qualifies.
+func ksdDeleteGuard(body string) bool {
+	tokens, ok := sqlTokens(body)
+	return ok && slices.Contains(tokens, "'"+KISKSD+"'")
 }
 
 func grantColumns(raw string) []string {
