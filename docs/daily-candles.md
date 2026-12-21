@@ -144,6 +144,7 @@ fillwire daily-candles compare -market us -shadow <out_file> -calendar /etc/fill
 `write` 를 담고, US 는 `lane_counts`·`lane_fallbacks`, KR 은 `in_progress_dropped` 를 더합니다.
 `error_class` 는 닫힌 어휘(`fetch_error`, `rate_limited`, `token_unavailable`,
 `malformed_response`, `no_data`, `instrument_not_seeded`, `database_unavailable`, …)입니다.
+US 에서 모든 원천이 오류 없이 빈 결과를 반환한 종목은 `skipped` 에 포함되며 실패로 세지 않습니다.
 
 **JSONL:** 실행마다 자기 파일 하나를 씁니다.
 - `O_EXCL` 로 `<market>-<run_id>.jsonl.partial` 을 만들고 다음 순서로 씁니다.
