@@ -25,16 +25,17 @@ func TestCategoryFixturesMapContractRows(t *testing.T) {
 	for _, category := range Categories {
 		t.Run(category, func(t *testing.T) {
 			fixtureDir := filepath.Join("testdata", "2026-11-27")
+			detailNID := map[string]string{"market": "38309", "company": "98510", "industry": "47246", "invest": "40964", "economy": "14065"}[category]
 			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/api/stockSecurity/researches/v2/"+category {
-					data, err := os.ReadFile(filepath.Join(fixtureDir, category+".json"))
+					data, err := os.ReadFile(filepath.Join(fixtureDir, "list-"+category+"-0.json"))
 					if err != nil {
 						return nil, err
 					}
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(data))), Request: req}, nil
 				}
-				if category == "market" {
-					data, err := os.ReadFile(filepath.Join(fixtureDir, "detail.json"))
+				if req.URL.Path == "/api/stockSecurity/researches/v2/"+category+"/"+detailNID {
+					data, err := os.ReadFile(filepath.Join(fixtureDir, "detail-"+category+"-"+detailNID+".json"))
 					if err != nil {
 						return nil, err
 					}
@@ -45,10 +46,19 @@ func TestCategoryFixturesMapContractRows(t *testing.T) {
 			})
 			client := &HTTPClient{HTTP: &http.Client{Transport: transport}, Now: func() time.Time { return time.Unix(2, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
 			page, err := client.List(context.Background(), category, 20, 0)
-			if err != nil || len(page.Items) != 1 {
+			if err != nil || len(page.Items) == 0 {
 				t.Fatalf("page=%+v err=%v", page, err)
 			}
-			item := page.Items[0]
+			var item Item
+			for _, candidate := range page.Items {
+				if candidate.NID == detailNID {
+					item = candidate
+					break
+				}
+			}
+			if item.NID == "" {
+				t.Fatalf("fixture NID %s missing from %s page", detailNID, category)
+			}
 			d, err := client.Detail(context.Background(), category, item.NID)
 			if err != nil {
 				t.Fatal(err)
@@ -57,16 +67,16 @@ func TestCategoryFixturesMapContractRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if report.DedupKey != Source+":"+category+":"+item.NID || report.SourceReportID != item.NID || report.PublishedAtText == nil || *report.PublishedAtText != "2026-11-27" {
+			if report.DedupKey != Source+":"+category+":"+item.NID || report.SourceReportID != item.NID || report.PublishedAtText == nil || *report.PublishedAtText != item.WriteDate {
 				t.Fatalf("row=%+v", report)
 			}
-			if len([]rune(report.SummaryText)) > 1000 || len([]rune(report.DetailExcerpt)) > 500 || report.PDFURL == nil && category == "market" {
+			if len([]rune(report.SummaryText)) > 1000 || len([]rune(report.DetailExcerpt)) > 500 || report.PDFURL == nil {
 				t.Fatalf("bounds/PDF=%+v", report)
 			}
-			if report.SymbolCandidates != nil && strings.Contains(string(report.SymbolCandidates), "78000.50") == false && category == "market" {
+			if category == "company" && !strings.Contains(string(report.SymbolCandidates), `"goal_price":"4100"`) {
 				t.Fatalf("exact goal price missing: %s", report.SymbolCandidates)
 			}
-			if category == "industry" {
+			if category == "market" {
 				if !strings.Contains(string(mustJSON(report)), "not_provided") {
 					t.Fatal("missing goal price reason")
 				}
@@ -119,6 +129,16 @@ func TestHTTPClientRejectsNIDMismatch(t *testing.T) {
 	})}, Now: func() time.Time { return time.Unix(1, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
 	if _, err := c.Detail(context.Background(), "company", "43"); err == nil || err.Error() != "detail_nid_mismatch" {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestHTTPClientAcceptsLegacyWrappedDetail(t *testing.T) {
+	c := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(r, `{"researchContent":{"nid":"42","goalPrice":"1.25"}}`), nil
+	})}, Now: func() time.Time { return time.Unix(1, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+	detail, err := c.Detail(context.Background(), "company", "42")
+	if err != nil || detail.NID != "42" || detail.GoalPrice != "1.25" {
+		t.Fatalf("detail=%+v err=%v", detail, err)
 	}
 }
 
