@@ -178,7 +178,7 @@ Toss 행만 삭제해 최신 행 하나를 유지합니다. master 갱신과 mar
 픽스처 parity 검사는 다음 명령으로 실행합니다.
 
 ```sh
-GOMAXPROCS=4 go test -p 2 ./internal/tosssymbolmaster -run TestPollUsesRecordedProviderRowsForGapFillAndRetention -v
+GOMAXPROCS=4 go test -p 2 ./internal/tosssymbolmaster -run TestPollMatchesPythonParityFixture -v
 ```
 
 독립 Python 기준 DB와 Go 후보 DB가 없어 실제 DB 비교는 `UNVERIFIED`입니다.

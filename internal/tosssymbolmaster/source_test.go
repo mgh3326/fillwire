@@ -49,7 +49,7 @@ func (f *fakeStore) WriteMarket(_ context.Context, market string, stocks []Stock
 	return len(stocks), pruned, nil
 }
 
-func TestPollUsesRecordedProviderRowsForGapFillAndRetention(t *testing.T) {
+func TestPollMatchesPythonParityFixture(t *testing.T) {
 	api := &fakeAPI{
 		stockPayload: json.RawMessage(`[{"symbol":"005930","name":"Samsung","englishName":"SamsungElec","market":"KOSPI","currency":"KRW","securityType":"STOCK","isCommonShare":true,"status":"ACTIVE","sharesOutstanding":"1000","isinCode":"KR7005930003"},{"symbol":"AAPL","name":"Apple","englishName":"APPLE INC","market":"NASDAQ","currency":"USD","isinCode":"US0378331005","securityType":"STOCK","isCommonShare":true,"status":"ACTIVE","sharesOutstanding":"3"}]`),
 		pricePayload: json.RawMessage(`[{"symbol":"005930","timestamp":"2026-12-21T06:00:00Z","lastPrice":"70000.5","currency":"KRW"},{"symbol":"AAPL","timestamp":"2026-12-21T14:00:00Z","lastPrice":"12.25","currency":"USD"}]`),
