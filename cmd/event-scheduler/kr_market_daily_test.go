@@ -134,6 +134,16 @@ func (s krDailyCheckpointStore) SaveFailure(_ context.Context, name string, curs
 	return nil
 }
 
+func (s krDailyCheckpointStore) SaveDaily(ctx context.Context, name string, cursor json.RawMessage, at time.Time, code string) (bool, error) {
+	if previous := s[name].LastAttemptAt; previous != nil && previous.After(at) {
+		return false, nil
+	}
+	if code == "" {
+		return true, s.SaveSuccess(ctx, name, cursor, at)
+	}
+	return true, s.SaveFailure(ctx, name, cursor, at, code)
+}
+
 type krDailyRecoveryProvider struct {
 	krmarketdaily.Provider
 	breadthRequests []string
