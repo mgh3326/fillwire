@@ -18,6 +18,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 const (
@@ -289,7 +290,10 @@ func ParsePublishTime(raw string) (*time.Time, *string, *string) {
 }
 
 // HTTPClient uses only fixed Naver hosts and refuses redirects.
-type HTTPClient struct{ HTTP *http.Client }
+type HTTPClient struct {
+	HTTP *http.Client
+	Gate *naverbudget.Gate
+}
 
 func (c *HTTPClient) get(ctx context.Context, endpoint string, q url.Values) (any, error) {
 	u, err := url.Parse(endpoint)
@@ -308,6 +312,15 @@ func (c *HTTPClient) get(ctx context.Context, endpoint string, q url.Values) (an
 		return nil, errors.New("kr_news: request refused")
 	}
 	req.Header.Set("Accept", "application/json")
+	gate := c.Gate
+	if gate == nil {
+		gate = naverbudget.Default()
+	}
+	release, err := gate.Acquire(ctx)
+	if err != nil {
+		return nil, errors.New("kr_news: rate wait canceled")
+	}
+	defer release()
 	resp, err := clone.Do(req)
 	if err != nil {
 		return nil, errors.New("kr_news: request failed")

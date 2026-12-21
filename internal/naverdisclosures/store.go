@@ -57,7 +57,7 @@ func (s *PGStore) Newest(ctx context.Context, symbol string) (*time.Time, error)
 	return &value, nil
 }
 func (s *PGStore) DART(ctx context.Context, symbol, day, title string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT source_event_id,COALESCE(title,'') FROM public.market_events WHERE source='dart' AND category='disclosure' AND market='kr' AND symbol=$1 AND event_date=$2::date AND source_event_id IS NOT NULL`, symbol, day)
+	rows, err := s.pool.Query(ctx, dartMatchQuery, symbol, day)
 	if err != nil {
 		return nil, dbErr(err)
 	}
@@ -74,6 +74,9 @@ func (s *PGStore) DART(ctx context.Context, symbol, day, title string) ([]string
 	}
 	return out, dbErr(rows.Err())
 }
+
+const dartMatchQuery = `SELECT source_event_id,COALESCE(title,'') FROM public.market_events WHERE source='dart' AND category IN ('disclosure','earnings') AND market='kr' AND symbol=$1 AND event_date=$2::date AND source_event_id IS NOT NULL`
+
 func (s *PGStore) InsertBatch(ctx context.Context, events []Event) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

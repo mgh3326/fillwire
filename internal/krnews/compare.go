@@ -220,7 +220,7 @@ func databaseIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
 	return identity, nil
 }
 
-const databaseIdentitySQL = "SELECT concat_ws('|', current_database(), (SELECT oid::text FROM pg_database WHERE datname=current_database()), pg_postmaster_start_time()::text)"
+const databaseIdentitySQL = "SELECT concat_ws('|', current_database(), (SELECT oid::text FROM pg_database WHERE datname=current_database()), extract(epoch FROM pg_postmaster_start_time())::text)"
 
 func eligibleKeys(ctx context.Context, tx pgx.Tx, w CompareWindow) (map[string]bool, map[string]bool, error) {
 	var err error

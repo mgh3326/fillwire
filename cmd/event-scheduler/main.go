@@ -22,6 +22,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 	"github.com/mgh3326/fillwire/internal/usmovers"
 )
@@ -165,6 +166,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
 	var cryptoSource, usSource, newsSource, disclosureSource eventscheduler.Source
+	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
 		if strings.TrimSpace(writerDSN) == "" {
@@ -255,7 +257,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 				return nil, nil, exitConfiguration
 			}
 			cleanupFns = append(cleanupFns, store.Close)
-			newsSource = &krnews.Source{Client: &krnews.HTTPClient{}, Store: store, Targets: targets}
+			newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
 		}
 		if cfg.NaverDisclosures.Enabled {
 			store, openErr := naverdisclosures.OpenPG(ctx, writerDSN, cfg.WriterRole)
@@ -267,7 +269,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 				return nil, nil, exitConfiguration
 			}
 			cleanupFns = append(cleanupFns, store.Close)
-			disclosureSource = &naverdisclosures.Source{Client: &naverdisclosures.HTTPClient{}, Targets: naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}, Store: store}
+			disclosureSource = &naverdisclosures.Source{Client: &naverdisclosures.HTTPClient{Gate: naverGate}, Targets: naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}, Store: store}
 		}
 	}
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)

@@ -48,7 +48,7 @@ func TestCompareSQLScopesCoverageToKRNaverFeeds(t *testing.T) {
 }
 
 func TestCompareIdentityQueryDoesNotFormatConnectionPointers(t *testing.T) {
-	if !strings.Contains(databaseIdentitySQL, "pg_postmaster_start_time") || !strings.Contains(databaseIdentitySQL, "pg_database") || strings.Contains(databaseIdentitySQL, "inet_server_addr") {
+	if !strings.Contains(databaseIdentitySQL, "extract(epoch FROM pg_postmaster_start_time())") || !strings.Contains(databaseIdentitySQL, "pg_database") || strings.Contains(databaseIdentitySQL, "inet_server_addr") || strings.Contains(databaseIdentitySQL, "pg_postmaster_start_time()::text") {
 		t.Fatalf("unstable identity query: %s", databaseIdentitySQL)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -160,10 +161,9 @@ VALUES ($1,$2,$3,$4,'kr',$5::timestamptz AT TIME ZONE 'Asia/Seoul',$6,$5,$7,$8,$
 func findCanonical(ctx context.Context, tx pgx.Tx, canonical string, candidates []string) (int64, *string, bool, error) {
 	args := []any{candidates}
 	query := `SELECT id,url,published_precision FROM public.news_articles WHERE url=ANY($1)`
-	if strings.HasPrefix(canonical, "https://n.news.naver.com/article/") {
-		mobile := strings.Replace(canonical, "/article/", "/mnews/article/", 1)
-		query += ` OR url LIKE $2 || '%' OR url LIKE $3 || '%'`
-		args = append(args, canonical, mobile)
+	for _, prefix := range canonicalLookupPrefixes(canonical) {
+		args = append(args, likePrefix(prefix))
+		query += ` OR lower(url) LIKE lower($` + strconv.Itoa(len(args)) + `) ESCAPE '\'`
 	}
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
@@ -185,6 +185,22 @@ func findCanonical(ctx context.Context, tx pgx.Tx, canonical string, candidates 
 		return 0, nil, false, err
 	}
 	return 0, nil, false, nil
+}
+
+func canonicalLookupPrefixes(canonical string) []string {
+	base := strings.SplitN(canonical, "?", 2)[0]
+	prefixes := []string{base}
+	if strings.HasPrefix(base, "https://n.news.naver.com/article/") {
+		prefixes = append(prefixes, strings.Replace(base, "/article/", "/mnews/article/", 1))
+	}
+	return prefixes
+}
+
+func likePrefix(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `%`, `\%`)
+	value = strings.ReplaceAll(value, `_`, `\_`)
+	return value + "%"
 }
 
 func canonicalMatches(storedURL, wanted string) bool {

@@ -197,6 +197,38 @@ func TestCanonicalMatchingRejectsArticleIDPrefixCollision(t *testing.T) {
 	}
 }
 
+func TestCanonicalLookupCandidatesCoverTrackedHostVariants(t *testing.T) {
+	prefixes := canonicalLookupPrefixes("https://news.naver.com/main/article/7?category=stocks")
+	if len(prefixes) != 1 || likePrefix(prefixes[0]) != `https://news.naver.com/main/article/7%` {
+		t.Fatalf("prefixes=%q", prefixes)
+	}
+	if got := likePrefix(`https://news.naver.com/a_b%2F`); got != `https://news.naver.com/a\_b\%2F%` {
+		t.Fatalf("LIKE prefix=%q", got)
+	}
+	naver := canonicalLookupPrefixes("https://n.news.naver.com/article/001/123")
+	if len(naver) != 2 || naver[1] != "https://n.news.naver.com/mnews/article/001/123" {
+		t.Fatalf("Naver variants=%q", naver)
+	}
+}
+
+func TestUniverseMatchClaimsEveryLongNameOccurrenceDeterministically(t *testing.T) {
+	universe := []UniverseSymbol{{Symbol: "042660", Name: "한화오션"}, {Symbol: "000880", Name: "한화"}}
+	for i := 0; i < 10; i++ {
+		matches := matchUniverse("한화오션 한화오션", universe)
+		if len(matches) != 1 || matches[0].Symbol != "042660" {
+			t.Fatalf("repeated longer name matches=%+v", matches)
+		}
+		matches = matchUniverse("한화오션 한화", universe)
+		if len(matches) != 2 || matches[0].Symbol != "000880" || matches[1].Symbol != "042660" {
+			t.Fatalf("standalone shorter name was lost: %+v", matches)
+		}
+	}
+	tied := []UniverseSymbol{{Symbol: "000880", Name: "한화"}, {Symbol: "000881", Name: " 한화 "}}
+	if matches := matchUniverse("한화 실적", tied); len(matches) != 1 || matches[0].Symbol != "000880" {
+		t.Fatalf("same-name tie was not deterministic: %+v", matches)
+	}
+}
+
 func TestStoreTitleClipUsesProviderCharacterLimit(t *testing.T) {
 	title := clipRunes(strings.Repeat("가", 501), 500)
 	if len([]rune(title)) != 500 {

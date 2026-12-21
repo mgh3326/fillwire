@@ -12,11 +12,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 const Host = "m.stock.naver.com"
@@ -144,8 +144,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 				d, parseErr := Parse(symbol, row)
 				if parseErr != nil {
 					errorsN++
-					failed = true
-					break
+					continue
 				}
 				parsedRows = append(parsedRows, d)
 			}
@@ -229,36 +228,22 @@ func (d Disclosure) EventDate() string {
 
 type HTTPClient struct {
 	HTTP *http.Client
-	mu   sync.Mutex
-	last time.Time
-}
-
-func (c *HTTPClient) pace(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.last.IsZero() {
-		wait := time.Until(c.last.Add(500 * time.Millisecond))
-		if wait > 0 {
-			timer := time.NewTimer(wait)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-	}
-	c.last = time.Now()
-	return nil
+	Gate *naverbudget.Gate
 }
 
 func (c *HTTPClient) Page(ctx context.Context, symbol string, page int) ([]map[string]any, error) {
 	if len(symbol) != 6 || page < 1 || page > 500 {
 		return nil, errors.New("naver_disclosures: request refused")
 	}
-	if err := c.pace(ctx); err != nil {
+	gate := c.Gate
+	if gate == nil {
+		gate = naverbudget.Default()
+	}
+	release, err := gate.Acquire(ctx)
+	if err != nil {
 		return nil, errors.New("naver_disclosures: rate wait canceled")
 	}
+	defer release()
 	u := url.URL{Scheme: "https", Host: Host, Path: "/api/stock/" + symbol + "/disclosure"}
 	q := u.Query()
 	q.Set("page", fmt.Sprint(page))

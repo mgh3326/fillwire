@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 type fakeTargets []string
@@ -108,7 +110,7 @@ func TestNaverClientRejectsNonJSONAndPacesRequests(t *testing.T) {
 	}
 	var mu sync.Mutex
 	times := []time.Time{}
-	paced := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	paced := &HTTPClient{Gate: naverbudget.New(20 * time.Millisecond), HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		mu.Lock()
 		times = append(times, time.Now())
 		mu.Unlock()
@@ -120,7 +122,7 @@ func TestNaverClientRejectsNonJSONAndPacesRequests(t *testing.T) {
 	if _, err := paced.Page(context.Background(), "005930", 2); err != nil {
 		t.Fatal(err)
 	}
-	if len(times) != 2 || times[1].Sub(times[0]) < 450*time.Millisecond {
+	if len(times) != 2 || times[1].Sub(times[0]) < 18*time.Millisecond {
 		t.Fatalf("request spacing=%v", times)
 	}
 }
@@ -165,6 +167,25 @@ func TestFailedPagePersistsFrontierAndRetriesWithoutSkipping(t *testing.T) {
 	}
 }
 
+func TestMalformedDisclosureDoesNotStallLaterPages(t *testing.T) {
+	store := &fakeStore{newest: map[string]*time.Time{}, darts: map[string][]string{"match": {}}}
+	client := &fakeClient{calls: map[string][]int{}, pages: map[string]map[int][]map[string]any{"005930": {
+		1: {{"disclosureId": "bad", "title": "결함 행", "datetime": "not-a-date"}, {"disclosureId": "good", "title": "정상 공시", "datetime": "2026-12-21T09:00:00"}},
+		2: {{"disclosureId": "later", "title": "다음 페이지 공시", "datetime": "2026-12-20T09:00:00"}},
+	}}}
+	src := Source{Client: client, Targets: fakeTargets{"005930"}, Store: store, Now: time.Now}
+	cursor, _, err := src.Poll(context.Background(), json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatal("malformed row was not counted as a partial failure")
+	}
+	if len(store.events) != 2 || store.events[0].ID != "good" || store.events[1].ID != "later" {
+		t.Fatalf("events=%+v calls=%v cursor=%s", store.events, client.calls, cursor)
+	}
+	if len(client.calls["005930"]) < 3 {
+		t.Fatalf("malformed row stalled page scan: calls=%v", client.calls)
+	}
+}
+
 func TestDARTFailureRetriesBeforeFirstWrite(t *testing.T) {
 	store := &fakeStore{newest: map[string]*time.Time{}, darts: map[string][]string{"match": {"r-1"}}, dartErr: true}
 	client := &fakeClient{calls: map[string][]int{}, pages: map[string]map[int][]map[string]any{"005930": {1: {{"disclosureId": "n1", "title": "실적", "datetime": "2026-12-21T09:00:00"}}}}}
@@ -177,6 +198,19 @@ func TestDARTFailureRetriesBeforeFirstWrite(t *testing.T) {
 	_, _, err = src.Poll(context.Background(), cursor)
 	if err != nil || len(store.events) != 1 || store.events[0].DartReceipt == nil || *store.events[0].DartReceipt != "r-1" {
 		t.Fatalf("err=%v events=%+v", err, store.events)
+	}
+}
+
+func TestDARTReceiptQueryIncludesEarningsCategory(t *testing.T) {
+	for _, category := range []string{"'disclosure'", "'earnings'"} {
+		if !strings.Contains(dartMatchQuery, category) {
+			t.Fatalf("DART receipt query omits category %s: %s", category, dartMatchQuery)
+		}
+	}
+	for _, constraint := range []string{"source='dart'", "market='kr'", "symbol=$1", "event_date=$2::date", "source_event_id IS NOT NULL"} {
+		if !strings.Contains(dartMatchQuery, constraint) {
+			t.Fatalf("DART receipt query omits constraint %s: %s", constraint, dartMatchQuery)
+		}
 	}
 }
 

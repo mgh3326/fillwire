@@ -24,14 +24,22 @@ func matchUniverse(text string, universe []UniverseSymbol) []UniverseMatch {
 	}
 	lower := strings.ToLower(text)
 	ordered := append([]UniverseSymbol(nil), universe...)
-	sort.Slice(ordered, func(i, j int) bool { return len([]rune(ordered[i].Name)) > len([]rune(ordered[j].Name)) })
+	sort.Slice(ordered, func(i, j int) bool {
+		left, right := strings.TrimSpace(ordered[i].Name), strings.TrimSpace(ordered[j].Name)
+		leftLen, rightLen := len([]rune(left)), len([]rune(right))
+		if leftLen != rightLen {
+			return leftLen > rightLen
+		}
+		leftLower, rightLower := strings.ToLower(left), strings.ToLower(right)
+		if leftLower != rightLower {
+			return leftLower < rightLower
+		}
+		return ordered[i].Symbol < ordered[j].Symbol
+	})
 	claimed := []textSpan{}
 	matches := map[string]UniverseMatch{}
 	for _, entry := range ordered {
 		if entry.Symbol == "" || strings.TrimSpace(entry.Name) == "" {
-			continue
-		}
-		if _, exists := matches[entry.Symbol]; exists {
 			continue
 		}
 		needle := strings.ToLower(strings.TrimSpace(entry.Name))
@@ -44,8 +52,9 @@ func matchUniverse(text string, universe []UniverseSymbol) []UniverseMatch {
 			end := start + len(needle)
 			if (!isASCII(needle) || (beforeBoundary(lower, start) && afterBoundary(lower, end))) && !overlaps(claimed, start, end) {
 				claimed = append(claimed, textSpan{start, end})
-				matches[entry.Symbol] = UniverseMatch{Symbol: entry.Symbol, Name: entry.Name, MatchedTerm: entry.Name}
-				break
+				if _, exists := matches[entry.Symbol]; !exists {
+					matches[entry.Symbol] = UniverseMatch{Symbol: entry.Symbol, Name: entry.Name, MatchedTerm: entry.Name}
+				}
 			}
 			offset = start + 1
 		}
