@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/book"
@@ -188,4 +189,60 @@ func Latest(ctx context.Context, r redis.Cmdable, symbol string) (Snapshot, bool
 		return Snapshot{}, false, nil
 	}
 	return s, true, nil
+}
+
+// Newest reads the newest KRX book of a stream that several producers may
+// write. Their write order is not the market's order, because kis_book_tape
+// mirrors through a queue. Books are ordered by exchange time, one clock for
+// every producer, and by receive time within its one-second precision.
+//
+// It considers the entries written within window of the last one. A book is
+// written after it is received, so a book written earlier than that is already
+// older than window. Only Redis IDs are compared for this, never two clocks.
+// An undecodable entry is an error only when no KRX book is left without it.
+func Newest(ctx context.Context, r redis.Cmdable, symbol string, window time.Duration) (Snapshot, bool, error) {
+	if !SymbolOK(symbol) {
+		return Snapshot{}, false, errors.New("bookfeed: invalid symbol")
+	}
+	stream := "book:kis:" + symbol
+	last, err := r.XRevRangeN(ctx, stream, "+", "-", 1).Result()
+	if err != nil {
+		return Snapshot{}, false, errors.New("bookfeed: Redis read failed")
+	}
+	if len(last) == 0 {
+		return Snapshot{}, false, nil
+	}
+	millis, _, _ := strings.Cut(last[0].ID, "-")
+	written, err := strconv.ParseInt(millis, 10, 64)
+	if err != nil {
+		return Snapshot{}, false, errors.New("bookfeed: invalid stream ID")
+	}
+	rows, err := r.XRange(ctx, stream, strconv.FormatInt(max(0, written-window.Milliseconds()), 10), "+").Result()
+	if err != nil {
+		return Snapshot{}, false, errors.New("bookfeed: Redis read failed")
+	}
+	var newest Snapshot
+	var found bool
+	var invalid error
+	for _, row := range rows {
+		s, err := Decode(row.Values)
+		if err == nil && s.Symbol != symbol {
+			err = errors.New("bookfeed: stream symbol mismatch")
+		}
+		if err != nil {
+			invalid = err
+			continue
+		}
+		if s.Venue == VenueNXT {
+			continue
+		}
+		if !found || s.Exchange.After(newest.Exchange) ||
+			s.Exchange.Equal(newest.Exchange) && !s.Received.Before(newest.Received) {
+			newest, found = s, true
+		}
+	}
+	if !found {
+		return Snapshot{}, false, invalid
+	}
+	return newest, true, nil
 }
