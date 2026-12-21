@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,6 +68,48 @@ type HTTPDoer interface {
 type Client struct {
 	HTTP HTTPDoer
 	key  string
+
+	paceMu      sync.Mutex
+	lastRequest time.Time
+	now         func() time.Time
+	wait        func(context.Context, time.Duration) error
+}
+
+const requestInterval = time.Second
+
+func waitForRequestInterval(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Client) pace(ctx context.Context) error {
+	c.paceMu.Lock()
+	defer c.paceMu.Unlock()
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	if !c.lastRequest.IsZero() {
+		delay := c.lastRequest.Add(requestInterval).Sub(now())
+		wait := waitForRequestInterval
+		if c.wait != nil {
+			wait = c.wait
+		}
+		if err := wait(ctx, delay); err != nil {
+			return err
+		}
+	}
+	c.lastRequest = now()
+	return nil
 }
 
 func (*Client) String() string   { return "Client(auth_key=<redacted>)" }
@@ -108,6 +151,9 @@ func (c *Client) Fetch(ctx context.Context, market string, day time.Time) (json.
 	client := c.HTTP
 	if client == nil {
 		return nil, coded("client_unconfigured")
+	}
+	if err := c.pace(ctx); err != nil {
+		return nil, coded("request_failed")
 	}
 	resp, err := client.Do(req)
 	if err != nil {

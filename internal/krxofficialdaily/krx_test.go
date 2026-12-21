@@ -346,6 +346,38 @@ func TestClientPinsHostHeaderDateAndRefusesRedirect(t *testing.T) {
 	}
 }
 
+func TestClientPacesRequestsForSharedAuthKey(t *testing.T) {
+	now := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	var waits []time.Duration
+	var requestTimes []time.Time
+	client, err := NewClient("test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.now = func() time.Time { return now }
+	client.wait = func(_ context.Context, delay time.Duration) error {
+		waits = append(waits, delay)
+		now = now.Add(delay)
+		return nil
+	}
+	client.HTTP = httpDoerFunc(func(req *http.Request) (*http.Response, error) {
+		requestTimes = append(requestTimes, now)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"OutBlock_1":[]}`)), Request: req}, nil
+	})
+	day := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	for _, market := range []string{"kospi", "kosdaq"} {
+		if _, err := client.Fetch(context.Background(), market, day); err != nil {
+			t.Fatalf("fetch %s: %v", market, err)
+		}
+	}
+	if len(waits) != 1 || waits[0] != time.Second {
+		t.Fatalf("waits=%v, want one one-second wait", waits)
+	}
+	if len(requestTimes) != 2 || requestTimes[1].Sub(requestTimes[0]) < time.Second {
+		t.Fatalf("request times=%v, want at least one second apart", requestTimes)
+	}
+}
+
 func TestClientClassifiesUnauthorizedResponsesWithoutEchoingBody(t *testing.T) {
 	for _, test := range []struct{ message, want string }{
 		{"Unauthorized Key", "unauthorized_key"}, {"Unauthorized API Call", "service_not_approved"},
