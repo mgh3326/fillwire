@@ -93,3 +93,14 @@ func TestDividendDateFixture(t *testing.T) {
 		t.Fatalf("date=%q err=%v", date, err)
 	}
 }
+
+func TestCapitalFixtureParityInexactDilution(t *testing.T) {
+	values := normalizeCapital("cvbdIsDecsn", map[string]any{
+		"bd_fta": "1", "act_mktprcfl_cvprc_lwtrsprc": "1", "cvisstk_cnt": "3", "cvisstk_tisstk_vs": "100",
+	})
+	last := values[len(values)-1]
+	const want = "33.33333333333333333333333333333333333333"
+	if last.Actual == nil || *last.Actual != want {
+		t.Fatalf("want %s, got %+v", want, last)
+	}
+}

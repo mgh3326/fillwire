@@ -47,7 +47,7 @@ func sourceKey(source string) (string, string, string) {
 
 func (s PGStore) Save(ctx context.Context, source string, p Partition, skipSucceeded bool) error {
 	err := s.save(ctx, source, p, skipSucceeded)
-	if err == nil || ctx.Err() != nil || !p.Started {
+	if err == nil || ctx.Err() != nil || !p.Started || errors.Is(err, errCommit) {
 		return err
 	}
 	failed := Partition{Date: p.Date, Status: "failed", Error: "bad_response"}
@@ -150,11 +150,6 @@ WHERE source='dart' AND source_event_id=$1 FOR UPDATE`, e.SourceEventID)
 	if rows.Err() != nil {
 		return 0, rows.Err()
 	}
-	if stored := text(prior, "rcept_dt"); timedReceipt.MatchString(stored) && !timedReceipt.MatchString(text(e.RawPayload, "rcept_dt")) {
-		e.RawPayload = clonePayload(e.RawPayload)
-		e.RawPayload["rcept_dt"] = stored
-		e.PublishedDate, e.PublishedPrecision = nil, nil
-	}
 	date, err := time.Parse(time.DateOnly, e.EventDate)
 	if err != nil {
 		return 0, err
@@ -168,6 +163,7 @@ VALUES ('dart',$1,$2,$3,$4,$5,$6,$7,$8::text::date,$9,$10,$11,$12,$13,$14,$15,$1
 			e.SourceTimezone, e.TimeHint, e.Status, e.SourceEventID, e.SourceURL, e.RawPayload, e.FirstReceivedAt).Scan(&id)
 		return id, err
 	}
+	e = dartUpdateEvidence(e, prior, f.PreserveDetail)
 	_, err = tx.Exec(ctx, `UPDATE public.market_events SET category=$2,market=$3,country=$4,symbol=coalesce($5,symbol),company_name=$6,title=$7,
 event_date=CASE WHEN $8 THEN event_date ELSE $9 END,
 published_date=CASE WHEN $11::text IS NULL OR published_precision IN ('datetime','minute','second') THEN
@@ -176,10 +172,29 @@ published_precision=CASE WHEN $11 IS NOT NULL AND published_precision IN ('datet
 published_at=CASE WHEN $11 IS NOT NULL AND published_precision IN ('datetime','minute','second') THEN published_at ELSE NULL END,
 published_offset=CASE WHEN $11 IS NOT NULL AND published_precision IN ('datetime','minute','second') THEN published_offset ELSE NULL END,
 group_key=$12,release_time_utc=NULL,release_time_local=NULL,source_timezone=$13,time_hint=$14,importance=NULL,status=$15,
-source_url=$16,raw_payload_json=CASE WHEN $8 THEN raw_payload_json ELSE $17 END,updated_at=now() WHERE id=$1`,
+source_url=$16,raw_payload_json=$17,updated_at=now() WHERE id=$1`,
 		id, e.Category, e.Market, e.Country, e.Symbol, e.CompanyName, e.Title, f.PreserveDetail, date, e.PublishedDate, e.PublishedPrecision,
 		e.GroupKey, e.SourceTimezone, e.TimeHint, e.Status, e.SourceURL, e.RawPayload)
 	return id, err
+}
+
+// Update the raw receipt time and publication tuple together, even when
+// the rest of the stored detail must survive an incomplete detail fetch.
+func dartUpdateEvidence(e krdisclosure.Event, prior map[string]any, preserveDetail bool) krdisclosure.Event {
+	incomingTime := text(e.RawPayload, "rcept_dt")
+	storedTime := text(prior, "rcept_dt")
+	if !timedReceipt.MatchString(incomingTime) && timedReceipt.MatchString(storedTime) {
+		incomingTime = storedTime
+		e.PublishedDate, e.PublishedPrecision = nil, nil
+	}
+	if preserveDetail {
+		e.RawPayload = prior
+	}
+	if timedReceipt.MatchString(incomingTime) && text(e.RawPayload, "rcept_dt") != incomingTime {
+		e.RawPayload = clonePayload(e.RawPayload)
+		e.RawPayload["rcept_dt"] = incomingTime
+	}
+	return e
 }
 
 func clonePayload(payload map[string]any) map[string]any {

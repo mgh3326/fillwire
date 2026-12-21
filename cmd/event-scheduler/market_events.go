@@ -84,7 +84,12 @@ func buildMarketEventSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig
 				return nil, nil, err
 			}
 			closes = append(closes, pool.Close)
-			source.Writer = marketevents.PGStore{Pool: pool}
+			writer := marketevents.PGStore{Pool: pool}
+			if err := writer.CheckWriter(ctx); err != nil {
+				closeAll()
+				return nil, nil, err
+			}
+			source.Writer = writer
 		}
 		specs = append(specs, eventscheduler.Spec{Name: item.label, Interval: 24 * time.Hour, Source: source})
 	}

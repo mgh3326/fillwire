@@ -134,7 +134,9 @@ jobs:
         env:
           KR_DISCLOSURES_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_DISCLOSURES_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
-        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krdisclosure -run 'Test(PostgresInsertAgainstAutoTraderMarketEvents|ColumnsMatchSnapshotWhenExported)$'
+        run: |
+          GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krdisclosure -run 'Test(PostgresInsertAgainstAutoTraderMarketEvents|ColumnsMatchSnapshotWhenExported)$'
+          GOMAXPROCS=4 go test -p 2 -count=1 ./internal/marketevents -run '^TestPostgresDailyMarketEventWriterACL$'
       # hk 9626 grants the same writer role for KR news articles and links.
       - name: Verify KR news upserts against Auto Trader writer grants
         env:

@@ -350,8 +350,9 @@ func normalizeCapital(endpoint string, detail map[string]any) []CapitalValue {
 		case outstanding == nil:
 			reason = "missing_or_invalid_shares_outstanding"
 		default:
-			dilution = quotient(*quotient(capitalDecimal{a, decimalScale(face)}, capitalDecimal{b, decimalScale(floor)}, 1), *outstanding, 1)
-			dilution.value.Mul(dilution.value, big.NewRat(100, 1))
+			perShare := quotient(capitalDecimal{a, decimalScale(face)}, capitalDecimal{b, decimalScale(floor)}, 1)
+			unscaled := quotient(*perShare, *outstanding, 1)
+			dilution = quotient(*unscaled, capitalDecimal{value: big.NewRat(1, 1)}, 100)
 		}
 		values = append(values, CapitalValue{Metric: "worst_case_dilution", Unit: "%", Actual: capitalRatio(dilution), Reason: reason})
 	}
