@@ -21,6 +21,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
+	"github.com/mgh3326/fillwire/internal/krxofficialdaily"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/usmovers"
@@ -95,6 +96,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
 	scheduler.SetDisabled("kr_news")
+	scheduler.SetDisabled("krx_official_daily")
 	configuredUniverses(cfg, scheduler.Scheduler)
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
@@ -110,6 +112,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.KRNews.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "kr_news", Interval: cfg.KRNews.Interval, Source: scheduler.KRNews})
+	}
+	if cfg.KRXOfficialDaily.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "krx_official_daily", Interval: 24 * time.Hour, Source: scheduler.KRXOfficialDaily})
 	}
 	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
@@ -142,17 +147,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // wiredScheduler keeps the scheduler and the crypto source together.
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
-	CryptoNotices eventscheduler.Source
-	USMovers      eventscheduler.Source
-	KRNews        eventscheduler.Source
-	UniverseSpecs []eventscheduler.Spec
+	CryptoNotices    eventscheduler.Source
+	USMovers         eventscheduler.Source
+	KRNews           eventscheduler.Source
+	KRXOfficialDaily eventscheduler.Source
+	UniverseSpecs    []eventscheduler.Spec
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRXOfficialDaily.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -167,7 +173,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, krxSource eventscheduler.Source
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -261,6 +267,34 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
 		cleanupFns = append(cleanupFns, pool.Close)
 	}
+	if cfg.KRXOfficialDaily.Enabled {
+		client, err := krxofficialdaily.NewClientFromEnv()
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: KRX Open API auth key is required")
+			return nil, nil, exitConfiguration
+		}
+		var writer *krxofficialdaily.PGStore
+		if cfg.KRXOfficialDaily.Write {
+			writerDSN := os.Getenv(cfg.WriterDSNEnv)
+			writer, err = krxofficialdaily.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			if err != nil {
+				for _, fn := range cleanupFns {
+					fn()
+				}
+				fmt.Fprintln(stderr, "event-scheduler: KRX official daily writer unavailable")
+				var coded interface{ Code() string }
+				if errors.As(err, &coded) && (coded.Code() == "writer_dsn" || coded.Code() == "wrong_role") {
+					return nil, nil, exitConfiguration
+				}
+				return nil, nil, exitFailed
+			}
+			cleanupFns = append(cleanupFns, writer.Close)
+		}
+		krxSource = &krxofficialdaily.Source{Fetcher: client, Store: writer, Write: cfg.KRXOfficialDaily.Write}
+	}
 	cleanup = func() {
 		for _, fn := range cleanupFns {
 			fn()
@@ -273,7 +307,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	cleanupFns = append(cleanupFns, closeUniverse)
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, UniverseSpecs: universeSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRXOfficialDaily: krxSource, UniverseSpecs: universeSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {

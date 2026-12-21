@@ -29,12 +29,13 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
-	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
-	USMovers      USMoversConfig      `toml:"us_movers"`
-	KRNews        EventSourceConfig   `toml:"kr_news"`
-	KRUniverse    UniverseConfig      `toml:"kr_symbol_universe"`
-	USUniverse    UniverseConfig      `toml:"us_symbol_universe"`
-	UpbitUniverse UniverseConfig      `toml:"upbit_symbol_universe"`
+	CryptoNotices    CryptoNoticesConfig    `toml:"crypto_notices"`
+	USMovers         USMoversConfig         `toml:"us_movers"`
+	KRNews           EventSourceConfig      `toml:"kr_news"`
+	KRXOfficialDaily KRXOfficialDailyConfig `toml:"krx_official_daily"`
+	KRUniverse       UniverseConfig         `toml:"kr_symbol_universe"`
+	USUniverse       UniverseConfig         `toml:"us_symbol_universe"`
+	UpbitUniverse    UniverseConfig         `toml:"upbit_symbol_universe"`
 }
 
 // EventSourceConfig configures a Korean Naver news source.
@@ -57,6 +58,12 @@ type USMoversConfig struct {
 	CalendarFile string `toml:"calendar_file"`
 }
 
+// KRXOfficialDailyConfig enables the two fixed KRX post-session collection slots.
+type KRXOfficialDailyConfig struct {
+	Enabled bool `toml:"enabled"`
+	Write   bool `toml:"write"`
+}
+
 type UniverseConfig struct {
 	Enabled                bool   `toml:"enabled"`
 	ApprovedSlot           string `toml:"approved_slot"`
@@ -74,6 +81,7 @@ type RuntimeConfig struct {
 	KRTargetsTokenHeader string
 	CryptoNotices        CryptoNoticesRuntime
 	USMovers             USMoversRuntime
+	KRXOfficialDaily     KRXOfficialDailyRuntime
 	KRNews               EventSourceRuntime
 	KRUniverse           UniverseConfig
 	USUniverse           UniverseConfig
@@ -96,6 +104,11 @@ type USMoversRuntime struct {
 	Enabled      bool
 	Interval     time.Duration
 	CalendarFile string
+}
+
+type KRXOfficialDailyRuntime struct {
+	Enabled bool
+	Write   bool
 }
 
 const (
@@ -149,11 +162,15 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
-		KRUniverse:    cfg.Sources.KRUniverse,
-		USUniverse:    cfg.Sources.USUniverse,
-		UpbitUniverse: cfg.Sources.UpbitUniverse,
-		USMovers:      USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
-		KRNews:        EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
+		KRUniverse:       cfg.Sources.KRUniverse,
+		USUniverse:       cfg.Sources.USUniverse,
+		UpbitUniverse:    cfg.Sources.UpbitUniverse,
+		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRNews:           EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
+		KRXOfficialDaily: KRXOfficialDailyRuntime{Enabled: cfg.Sources.KRXOfficialDaily.Enabled, Write: cfg.Sources.KRXOfficialDaily.Write},
+	}
+	if out.KRXOfficialDaily.Write && !out.KRXOfficialDaily.Enabled {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.krx_official_daily.write requires enabled = true")
 	}
 	for name, pair := range map[string]struct {
 		raw string

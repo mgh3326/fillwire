@@ -3,8 +3,9 @@
 hk 9599. auto_trader에서 Python 컨테이너로 반복 실행하던 시장·이벤트 수집을
 fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·소스별 주기·공급자
 예산·체크포인트·writer 역할·상태 엔드포인트를 `cmd/event-scheduler`와
-`internal/eventscheduler`에 두고, 첫 소스로 암호화폐 거래소 공지
-(`crypto_notices`)를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
+`internal/eventscheduler`에 두고, 암호화폐 거래소 공지
+(`crypto_notices`), KR 뉴스 (`kr_news`), KRX 공식 일별 통계
+(`krx_official_daily`) 등 소스를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
 기본 설정으로는 어떤 HTTP 요청도, DB 쓰기도 하지 않습니다.
 
 ## 왜 별도 `cmd/event-scheduler`인가
@@ -25,6 +26,7 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 | 프레임워크 | `internal/eventscheduler` | 소스별 ticker 루프(단일 비행), 체크포인트 Store, `/healthz`, 설정 검증 |
 | 체크포인트 스키마 | `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql` | Goose 마이그레이션. fillwire 소유 스키마 `fillwire_scheduler.checkpoints` |
 | 첫 소스 | `internal/cryptonotices` | Upbit·Bithumb 공지 정규화·리비전·writer·비교 |
+| KRX 공식 일별 통계 | `internal/krxofficialdaily` | KRX Open API 읽기·엄격한 행 검증·기본 dry-run·같은 트랜잭션 기록 |
 | 기록자 역할 | `at_marketdata_writer` | 시세 writer 계약(hk 7488)과 같은 전용 로그인. 모든 연결이 `SET ROLE` 후 `current_user`를 확인하고 아니면 기동 거부 |
 | 공급자 예산 | `internal/ratebudget` | 호스트별 `0.5 req/s`, burst 1, `ResearchShare=1`. Upbit `api-manager.upbit.com`, Bithumb `api.bithumb.com`, Bithumb `feed-api.bithumb.com` 각각 별도 공급자 키 |
 
@@ -61,6 +63,10 @@ calendar_file = "market-calendar.json" # marketminute calendar JSON
 [sources.kr_news]
 enabled = false
 interval = "5m"
+
+[sources.krx_official_daily]
+enabled = false     # 기본 false. true일 때 KRX Open API를 조회
+write = false       # 기본 false. true여야 AT 테이블에 insert-only 기록
 
 ```
 
@@ -123,6 +129,31 @@ relation_evidence, created_at`
 예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
 두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
 종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
+
+### KRX 공식 일별 통계
+
+`krx_official_daily`는 화–토 08:30·10:30 KST에 전날 날짜로 KOSPI
+`sto/stk_bydd_trd`와 KOSDAQ `sto/ksq_bydd_trd`를 조회합니다. 두 요청은
+HTTPS의 정확한 호스트 `data-dbg.krx.co.kr`에만 보내고 redirect를 거부합니다.
+`KRX_OPENAPI_AUTH_KEY` 값은 `AUTH_KEY` 헤더로만 전달하며 출력하지 않습니다.
+`BAS_DD`가 요청 날짜와 다르거나 `ISU_CD`가 `^[0-9A-Z]{6}$`가 아니면 그
+행을 거부합니다. 숫자는 쉼표를 제거해 정확한 10진 문자열로 보존하며
+missing/empty/unparsable/negative 값은 0 대신 NULL과 `field_reasons`로 남깁니다.
+
+기본 설정은 요청과 DB 쓰기를 하지 않습니다. `enabled = true`만 켜면 두
+시각에 공급자를 조회해 행 수와 거부 수를 로그에 출력하는 dry-run입니다.
+별도 `write = true`가 있어야 `public.krx_official_daily`를 기록합니다.
+빈 `OutBlock_1`은 `not_published_yet`, 행이 있으나 한 시장의 모든 행이
+거부되면 `all_rows_rejected`로 실패하며 어떤 테이블도 기록하지 않습니다.
+쓰기 모드는 `(symbol, session_date)`에 `ON CONFLICT DO NOTHING`을 사용해
+최초 수신 행을 보존하고, 수신 KST 날짜가 세션 날짜보다 뒤인 경우에만
+시장별 `row_count`/`rejected_count` 완료 증거를 같은 트랜잭션에 넣습니다.
+hk 8568의 일봉 대사는 커밋 뒤에도 AT 소유로 남으며 이 소스는 실행하지 않습니다.
+
+AT의 2026-11-25 KOSPI/KOSDAQ 캡처와 hk 6959 합성 알파벳 종목 fixture를
+`internal/krxofficialdaily/testdata`에 옮겼습니다. 실제 저장 행과의 한 세션
+비교는 승인된 AT 읽기 전용 복제본과 KRX provider key가 준비된 설계 세션에서
+수행합니다. 이 PR은 라이브 비교를 주장하지 않습니다.
 
 ### 상태 엔드포인트
 
