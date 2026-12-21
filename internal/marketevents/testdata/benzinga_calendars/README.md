@@ -22,3 +22,7 @@ Auto Trader `ef82af12607:tests/fixtures/benzinga_calendars/`.
 `2026-12-21T21:00:00Z`. It uses the Go capture field names, numeric strings
 at scale 8 for comparison, and null entries for excluded rows.
 The copied call-summary fixture is for a separate Auto Trader schedule.
+`wiim_authorization_regression.json` is a synthetic WIIM row (no live key was
+used) whose ordinary `authorization` headline and URL slug check that normalized
+titles, links and fallback event ids come from the unredacted provider row while
+the stored payload remains redacted.
