@@ -147,6 +147,28 @@ func TestSendRefusesBeforeAnyConnection(t *testing.T) {
 	}
 }
 
+func TestResolveRefusesBadArguments(t *testing.T) {
+	claim := "6f8656e0-9960-4541-a719-d3696f5994bf"
+	for _, args := range [][]string{
+		{"-resolve", claim}, {"-order", "123"}, {"-resolve", "x", "-order", "123"}, {"-resolve", claim, "-order", "12a"},
+		{"-resolve", claim, "-order", "000"}, {"-send", "-resolve", claim, "-order", "123"},
+	} {
+		var output, stderr bytes.Buffer
+		if code := run(t.Context(), args, &output, &stderr, fixtureTime); code != 2 {
+			t.Errorf("%v: exit %d: %s", args, code, &stderr)
+		}
+	}
+}
+
+func TestAccountDigestIgnoresOnlyTheNotation(t *testing.T) {
+	if accountDigest("12345678") != accountDigest("12345678-01") || accountDigest("12345678-01") != accountDigest("1234567801") {
+		t.Fatal("one account has several digests")
+	}
+	if accountDigest("12345678-01") == accountDigest("12345679-01") || accountDigest("12345678-01") == accountDigest("12345678-02") {
+		t.Fatal("two accounts share a digest")
+	}
+}
+
 func TestSplitAccount(t *testing.T) {
 	for raw, want := range map[string][2]string{"12345678": {"12345678", "01"}, "12345678-22": {"12345678", "22"}, "1234567801": {"12345678", "01"}} {
 		if account, product, ok := splitAccount(raw); !ok || account != want[0] || product != want[1] {

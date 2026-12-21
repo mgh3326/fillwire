@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/mgh3326/fillwire/internal/bookfeed"
 	"github.com/mgh3326/fillwire/internal/bracketexec"
@@ -37,9 +40,15 @@ const (
 	journalLock = 9561
 )
 
-// send runs approved plans until ctx ends. Every collaborator is the KIS mock
+// resolution names the KIS order of one unanswered claim.
+type resolution struct {
+	claim uuid.UUID
+	order string
+}
+
+// send runs approved plans until ctx ends, or applies one resolution. Every collaborator is the KIS mock
 // one: the order host, its token and the websocket endpoint are all pinned.
-func send(ctx context.Context, cfg bracketConfig, logger *slog.Logger) error {
+func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *slog.Logger) error {
 	plans, err := cfg.client()
 	if err != nil {
 		return err
@@ -87,6 +96,11 @@ func send(ctx context.Context, cfg bracketConfig, logger *slog.Logger) error {
 		db.Close(closeCtx)
 	}()
 
+	journal := bracketjournal.NewJournal(db)
+	if err := journal.BindAccount(ctx, accountDigest(mock.AccountNo)); err != nil {
+		return err
+	}
+
 	runner := bracketexec.NewRunner(bracketexec.Config{
 		Plans: func(ctx context.Context) ([]bracketplan.Plan, error) {
 			ctx, cancel := context.WithTimeout(ctx, planTimeout)
@@ -94,9 +108,12 @@ func send(ctx context.Context, cfg bracketConfig, logger *slog.Logger) error {
 			response, err := plans.Approved(ctx, cfg.Account)
 			return response.Plans, err
 		},
-		Journal: bracketjournal.NewJournal(db),
+		Journal: journal,
 		Book: func(ctx context.Context, symbol string) (bookfeed.Snapshot, bool, error) {
 			return bookfeed.Latest(ctx, cache, symbol)
+		},
+		Books: func(ctx context.Context, symbol, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error) {
+			return bookfeed.After(ctx, cache, symbol, id, limit)
 		},
 		Broker: kismockedge.KISMockBroker{
 			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
@@ -104,6 +121,9 @@ func send(ctx context.Context, cfg bracketConfig, logger *slog.Logger) error {
 		},
 		Orders: orders, Calendar: calendar, AutoStop: cfg.AutoStop, Logger: logger,
 	})
+	if resolve != nil {
+		return runner.Resolve(ctx, resolve.claim, resolve.order)
+	}
 	logger.Warn("KIS 모의 브래킷 주문 전송을 시작합니다", "account", cfg.Account, "auto_stop", cfg.AutoStop)
 
 	runCtx, stop := context.WithCancel(ctx)
@@ -126,7 +146,8 @@ func send(ctx context.Context, cfg bracketConfig, logger *slog.Logger) error {
 func followFills(ctx context.Context, htsID string, approval ws.ApprovalKeyProvider, runner *bracketexec.Runner, logger *slog.Logger) {
 	for {
 		err := kismockws.RunFills(ctx, kismockws.FillsConfig{HTSID: htsID, Approval: approval, Dialer: ws.NewDialer(),
-			Logger: logger, OnConnected: func() { runner.SetFeed(true) }, OnFill: runner.OnFill})
+			Logger: logger, OnConnected: func() { runner.SetFeed(true) },
+			OnDisconnected: func() { runner.SetFeed(false) }, OnFill: runner.OnFill})
 		runner.SetFeed(false)
 		if ctx.Err() != nil {
 			return
@@ -191,6 +212,13 @@ func splitAccount(raw string) (string, string, bool) {
 		return digits[:8], digits[8:], true
 	}
 	return "", "", false
+}
+
+// accountDigest identifies the account in the journal without storing it.
+func accountDigest(raw string) string {
+	account, product, _ := splitAccount(raw)
+	sum := sha256.Sum256([]byte("kis_mock:" + account + "-" + product))
+	return hex.EncodeToString(sum[:])
 }
 
 type approvalIssuer struct{ client *kis.Client }

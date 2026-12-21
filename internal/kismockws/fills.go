@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/decode"
@@ -31,17 +32,71 @@ type FillsConfig struct {
 	// broker again. OnFill receives proven fill notices. Neither may block.
 	OnConnected func()
 	OnFill      func(Fill)
+	// OnDisconnected runs as soon as the socket fails, before any redial. The
+	// session reconnects by itself and calls OnConnected when it is back.
+	OnDisconnected func()
+}
+
+// linkState orders the two callbacks: a late reconnect report never marks a
+// socket that has already failed as connected.
+type linkState struct {
+	mu       sync.Mutex
+	alive    bool
+	up, down func()
+}
+
+func (l *linkState) connected() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.alive && l.up != nil {
+		l.up()
+	}
+}
+
+func (l *linkState) set(alive bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.alive = alive
+	if !alive && l.down != nil {
+		l.down()
+	}
+}
+
+func (l *linkState) dialer(inner ws.Dialer) ws.Dialer {
+	return ws.DialerFunc(func(ctx context.Context, endpoint string) (ws.Transport, error) {
+		transport, err := inner.Dial(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		l.set(true)
+		return &watchedTransport{Transport: transport, link: l}, nil
+	})
+}
+
+type watchedTransport struct {
+	ws.Transport
+	link *linkState
+	once sync.Once
+}
+
+func (t *watchedTransport) Read(ctx context.Context) ([]byte, error) {
+	data, err := t.Transport.Read(ctx)
+	if err != nil {
+		t.once.Do(func() { t.link.set(false) })
+	}
+	return data, err
 }
 
 // RunFills holds the session until ctx ends or the stream stops for good.
 func RunFills(ctx context.Context, cfg FillsConfig) error {
-	if cfg.HTSID == "" || cfg.Approval == nil || cfg.OnFill == nil {
-		return errors.New("kismockws: HTS ID, approval provider and fill handler are required")
+	if cfg.HTSID == "" || cfg.Approval == nil || cfg.Dialer == nil || cfg.OnFill == nil {
+		return errors.New("kismockws: HTS ID, approval provider, dialer and fill handler are required")
 	}
+	link := &linkState{up: cfg.OnConnected, down: cfg.OnDisconnected}
 	return reader.New(reader.Config{
-		Endpoint: "mock", HTSID: cfg.HTSID, Approval: cfg.Approval, Dialer: cfg.Dialer,
+		Endpoint: "mock", HTSID: cfg.HTSID, Approval: cfg.Approval, Dialer: link.dialer(cfg.Dialer),
 		EventBuffer: readerOutputBuffer, Logger: cfg.Logger,
-		OnSubscribed: cfg.OnConnected, OnReconnected: cfg.OnConnected,
+		OnSubscribed: link.connected, OnReconnected: link.connected,
 		OnFill: func(_ context.Context, event ws.Event) {
 			if fill, ok := decodeFill(event); ok {
 				cfg.OnFill(fill)

@@ -26,7 +26,7 @@ type claimPayload struct {
 
 // evidence is what an outcome row keeps about the broker's answer.
 type evidence struct {
-	Source     string `json:"source"` // place_response, cancel_response, order_readback
+	Source     string `json:"source"` // place_response, cancel_response, order_readback, not_sent
 	Reason     string `json:"reason,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 	RtCd       string `json:"rt_cd,omitempty"`
@@ -35,6 +35,8 @@ type evidence struct {
 	OrderDay   string `json:"order_day,omitempty"`
 	OrderTime  string `json:"order_time,omitempty"`
 }
+
+const sourceNotSent = "not_sent"
 
 // episodes folds the journal into plan versions, in first-claim order.
 func episodes(snapshot bracketjournal.Snapshot) ([]*Episode, error) {
@@ -84,7 +86,7 @@ func episodes(snapshot bracketjournal.Snapshot) ([]*Episode, error) {
 
 func (o *Order) apply(outcomes []bracketjournal.Outcome) error {
 	for _, outcome := range outcomes {
-		o.Status = outcome.Kind
+		o.Status, o.UpdatedAt = outcome.Kind, outcome.ObservedAt
 		if outcome.BrokerOrderID != nil {
 			o.BrokerID = *outcome.BrokerOrderID
 		}
@@ -93,11 +95,17 @@ func (o *Order) apply(outcomes []bracketjournal.Outcome) error {
 			if !ok || filled > o.Qty {
 				return fmt.Errorf("체결 수량 %q이 올바르지 않습니다", *outcome.FilledQty)
 			}
+			if filled > 0 && o.FilledAt.IsZero() {
+				o.FilledAt = outcome.ObservedAt
+			}
 			o.Filled = max(o.Filled, filled)
 		}
 		var detail evidence
-		if json.Unmarshal(outcome.Evidence, &detail) == nil && detail.OrgNo != "" {
-			o.OrgNo = detail.OrgNo
+		if json.Unmarshal(outcome.Evidence, &detail) == nil {
+			if orderNumber(detail.OrgNo) != "" {
+				o.OrgNo = detail.OrgNo
+			}
+			o.Unsent = detail.Source == sourceNotSent
 		}
 	}
 	return nil

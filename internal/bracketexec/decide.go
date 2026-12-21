@@ -121,6 +121,10 @@ type Order struct {
 	OrgNo    string
 	Filled   int64
 	CancelOf uuid.UUID
+	// UpdatedAt is the last observation; FilledAt the first proven fill.
+	UpdatedAt, FilledAt time.Time
+	// Unsent marks a claim that became ineligible before its only POST.
+	Unsent bool
 }
 
 func (o Order) unresolved() bool { return o.Status == "" || o.Status == bracketjournal.Uncertain }
@@ -181,6 +185,9 @@ type Input struct {
 	Now     time.Time
 	Session Session
 	Quote   *Quote
+	// Crossing is the earliest book since the first fill whose bid reached
+	// the stop, even when a later book has recovered.
+	Crossing *Quote
 	// AutoStop is the default-off switch for sending stop orders.
 	AutoStop bool
 	// EntryBlock, when set, is why this plan must not hold a working entry:
@@ -217,6 +224,7 @@ type Action struct {
 	Price  int64
 	Target Order // CancelOrder
 	Event  bracketjournal.EventKind
+	Quote  Quote // RecordEvent: the book that reached the stop
 	Reason string
 	// QuoteAt is the book that authorized a Place, zero when none was needed.
 	// The runner checks its age again just before it claims.
@@ -241,12 +249,16 @@ func Decide(e Episode, in Input) Decision {
 	// The stop watch runs even while an order is unresolved: recording the
 	// trigger sends nothing, and the bid may be gone when the order resolves.
 	fresh := in.quoteFresh()
-	if e.Position() > 0 && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
+	crossing := in.Crossing
+	if crossing == nil && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
+		crossing = in.Quote
+	}
+	if e.Position() > 0 && crossing != nil {
 		if in.AutoStop && !e.Latched {
-			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopLatched, QuoteAt: in.Quote.At})
+			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopLatched, Quote: *crossing})
 			e.Latched = true
 		} else if !in.AutoStop && !e.ManualStop {
-			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopManual, QuoteAt: in.Quote.At})
+			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopManual, Quote: *crossing})
 		}
 	}
 	for _, o := range e.Orders {
@@ -376,6 +388,12 @@ func (d Decision) stop(e Episode, in Input, entry Order, fresh bool) Decision {
 		return d
 	}
 	stops := e.legs(bracketjournal.Stop)
+	sent := 0
+	for _, o := range stops {
+		if !o.Unsent {
+			sent++
+		}
+	}
 	var last *Order
 	if n := len(stops); n > 0 {
 		last = &stops[n-1]
@@ -388,7 +406,7 @@ func (d Decision) stop(e Episode, in Input, entry Order, fresh bool) Decision {
 	if last != nil && last.working() {
 		// Chase only a bid that fell below the resting limit, and leave the
 		// final leg on the book.
-		if fresh && price < last.Price && len(stops) < MaxStopLegs {
+		if fresh && price < last.Price && sent < MaxStopLegs {
 			return d.cancel(e, in, *last, "stop_reprice")
 		}
 		return d.hold("손절 주문 대기")
@@ -397,7 +415,7 @@ func (d Decision) stop(e Episode, in Input, entry Order, fresh bool) Decision {
 	switch {
 	case position <= 0:
 		return d.hold("보유 수량 없음")
-	case len(stops) >= MaxStopLegs:
+	case sent >= MaxStopLegs:
 		return d.hold("손절 주문 3회 소진: 운영자 확인 필요")
 	case !fresh:
 		return d.hold("손절 주문에 쓸 새 호가 대기")

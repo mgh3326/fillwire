@@ -9,17 +9,16 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
-	"github.com/mgh3326/fillwire/internal/kst"
 )
 
-// OrderQuery selects one day's orders of a symbol and side. An empty Number
-// asks for all of them, which is how an unanswered send is looked up.
+// OrderQuery selects one numbered order of a day, symbol and side.
 type OrderQuery struct{ Day, Symbol, Side, Number string }
 
 // BrokerOrder is one row of the KIS daily order history. Number keeps its zero
 // padding, because a cancel must send it back as KIS wrote it.
 type BrokerOrder struct {
-	Number, Original  string
+	Number, Branch    string
+	Original          string // set on a cancel or amend of another order
 	Day, Clock        string
 	Symbol, Side      string
 	Qty, Price        int64
@@ -35,8 +34,11 @@ type OrderReader func(context.Context, OrderQuery) ([]BrokerOrder, error)
 
 // RESTReader is the kisread client's surface.
 type RESTReader interface {
-	Read(ctx context.Context, path, tr string, query map[string]string, out any) error
+	ReadPage(ctx context.Context, path, tr string, query map[string]string, next bool, out any) (string, error)
 }
+
+// maxHistoryPages bounds one read. A longer history is refused, not cut.
+const maxHistoryPages = 10
 
 // NewOrderReader reads the KIS mock daily order history of one account.
 func NewOrderReader(client RESTReader, account, product string) OrderReader {
@@ -45,31 +47,43 @@ func NewOrderReader(client RESTReader, account, product string) OrderReader {
 		if q.Side == "sell" {
 			side = "01"
 		}
-		var response struct {
-			kis.Envelope
-			Rows []map[string]any `json:"output1"`
-			Next string           `json:"ctx_area_nk100"`
+		if orderNumber(q.Number) == "" {
+			return nil, errors.New("주문번호 없이 주문을 조회할 수 없습니다")
 		}
-		err := client.Read(ctx, "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", "VTTC0081R", map[string]string{
+		query := map[string]string{
 			"CANO": account, "ACNT_PRDT_CD": product, "INQR_STRT_DT": q.Day, "INQR_END_DT": q.Day,
 			"SLL_BUY_DVSN_CD": side, "INQR_DVSN": "00", "INQR_DVSN_3": "00", "INQR_DVSN_1": "",
 			"CTX_AREA_FK100": "", "CTX_AREA_NK100": "", "ORD_GNO_BRNO": "", "ODNO": q.Number,
-			"PDNO": q.Symbol, "CCLD_DVSN": "00", "EXCG_ID_DVSN_CD": "KRX"}, &response)
-		if err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(response.Next) != "" {
-			return nil, errors.New("주문 조회가 여러 페이지여서 완전하지 않습니다")
-		}
-		out := make([]BrokerOrder, 0, len(response.Rows))
-		for _, row := range response.Rows {
-			order, err := parseRow(row)
+			"PDNO": q.Symbol, "CCLD_DVSN": "00", "EXCG_ID_DVSN_CD": "KRX"}
+		var out []BrokerOrder
+		for page := range maxHistoryPages {
+			var response struct {
+				kis.Envelope
+				Rows   []map[string]any `json:"output1"`
+				Filter string           `json:"ctx_area_fk100"`
+				Next   string           `json:"ctx_area_nk100"`
+			}
+			more, err := client.ReadPage(ctx, "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", "VTTC0081R", query, page > 0, &response)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, order)
+			for _, row := range response.Rows {
+				order, err := parseRow(row)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, order)
+			}
+			next := strings.TrimSpace(response.Next)
+			switch {
+			case more == "D" || more == "E" || more == "" && next == "":
+				return out, nil
+			case more != "M" && more != "F" || next == "" || response.Next == query["CTX_AREA_NK100"]:
+				return nil, errors.New("주문 조회의 다음 페이지를 확인할 수 없습니다")
+			}
+			query["CTX_AREA_FK100"], query["CTX_AREA_NK100"] = response.Filter, response.Next
 		}
-		return out, nil
+		return nil, errors.New("주문 조회 페이지가 너무 많아 완전하지 않습니다")
 	}
 }
 
@@ -79,7 +93,7 @@ func parseRow(row map[string]any) (BrokerOrder, error) {
 		return strings.TrimSpace(value)
 	}
 	bad := errors.New("주문 조회 행이 올바르지 않습니다")
-	o := BrokerOrder{Number: text("odno"), Original: orderNumber(text("orgn_odno")), Day: text("ord_dt"),
+	o := BrokerOrder{Number: text("odno"), Branch: text("ord_gno_brno"), Original: orderNumber(text("orgn_odno")), Day: text("ord_dt"),
 		Clock: text("ord_tmd"), Symbol: text("pdno"), CancelFlag: text("cncl_yn") == "Y"}
 	switch text("sll_buy_dvsn_cd") {
 	case "01":
@@ -135,57 +149,33 @@ func exactWhole(raw string) (int64, bool) {
 	return down, ok && down == up
 }
 
-// matchWindow bounds how far the broker's order time may be from the claim of
-// an unanswered send. The POST itself is limited to well under a minute.
-const matchWindow = time.Minute
-
-// bind finds the broker row of an order. A known order number must match
-// exactly. An unanswered send is bound only when one row alone has its symbol,
-// side, quantity, price and time and belongs to no other claim.
-func bind(o Order, all []*Episode, rows []BrokerOrder) (*BrokerOrder, error) {
-	if o.BrokerID != "" {
-		var found *BrokerOrder
-		for i, row := range rows {
-			if orderNumber(row.Number) != orderNumber(o.BrokerID) || row.Day != o.day() {
-				continue
-			}
-			if row.Symbol != o.Symbol || row.Side != o.Side || row.Qty != o.Qty || row.Price != o.Price {
-				return nil, errors.New("주문 조회의 종목·방향·수량·가격이 저널과 다릅니다")
-			}
-			if found != nil && found.Filled != row.Filled {
-				return nil, errors.New("같은 주문번호의 조회 행이 서로 다릅니다")
-			}
-			found = &rows[i]
-		}
-		return found, nil
-	}
-	owned := map[string]bool{}
-	for _, e := range all {
-		for _, other := range e.Orders {
-			if other.Leg == bracketjournal.Cancel || other.Claim == o.Claim || other.day() != o.day() {
-				continue
-			}
-			if other.BrokerID != "" {
-				owned[orderNumber(other.BrokerID)] = true
-			} else if other.unresolved() && other.Symbol == o.Symbol && other.Side == o.Side && other.Qty == o.Qty &&
-				other.Price == o.Price && other.ClaimedAt.Sub(o.ClaimedAt).Abs() <= 2*matchWindow {
-				return nil, errors.New("같은 조건의 미확정 주문이 둘 이상이라 구분할 수 없습니다")
-			}
-		}
-	}
+// bind finds the broker row of an order whose number is known. KIS identifies
+// an order by its day, branch and number. A branch the receipt did not carry
+// (blank or zeros) is learned from the row, and then the row must be unique.
+func bind(o Order, rows []BrokerOrder) (*BrokerOrder, error) {
 	var found *BrokerOrder
 	for i, row := range rows {
-		at, err := time.ParseInLocation("20060102150405", row.Day+row.Clock, kst.Zone)
-		if err != nil || row.Original != "" || owned[orderNumber(row.Number)] || row.Symbol != o.Symbol || row.Side != o.Side ||
-			row.Qty != o.Qty || row.Price != o.Price || at.Sub(o.ClaimedAt).Abs() > matchWindow {
+		if orderNumber(row.Number) != orderNumber(o.BrokerID) || row.Day != o.day() ||
+			orderNumber(o.OrgNo) != "" && orderNumber(row.Branch) != "" && orderNumber(row.Branch) != orderNumber(o.OrgNo) {
 			continue
 		}
-		if found != nil {
-			return nil, errors.New("미확정 주문과 일치하는 조회 행이 둘 이상입니다")
+		if row.Symbol != o.Symbol || row.Side != o.Side || row.Qty != o.Qty || row.Price != o.Price {
+			return nil, errors.New("주문 조회의 종목·방향·수량·가격이 저널과 다릅니다")
+		}
+		if found != nil && !sameRow(*found, row) {
+			return nil, errors.New("같은 주문번호의 조회 행이 서로 다릅니다")
 		}
 		found = &rows[i]
 	}
 	return found, nil
+}
+
+func sameRow(a, b BrokerOrder) bool {
+	if (a.Remaining == nil) != (b.Remaining == nil) || a.Remaining != nil && *a.Remaining != *b.Remaining {
+		return false
+	}
+	a.Remaining, b.Remaining = nil, nil
+	return a == b
 }
 
 // observe turns a bound row into an outcome kind. A DAY order cannot outlive

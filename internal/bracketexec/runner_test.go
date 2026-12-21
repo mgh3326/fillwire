@@ -30,6 +30,7 @@ import (
 
 // memoryJournal keeps the constraints the Postgres schema enforces.
 type memoryJournal struct {
+	claimed  func() // runs while a claim commits
 	now      func() time.Time
 	plans    map[bracketjournal.PlanKey]bool
 	snapshot bracketjournal.Snapshot
@@ -37,6 +38,9 @@ type memoryJournal struct {
 
 func (j *memoryJournal) Load(context.Context) (bracketjournal.Snapshot, error) {
 	out := bracketjournal.Snapshot{Claims: slices.Clone(j.snapshot.Claims), Events: slices.Clone(j.snapshot.Events)}
+	for plan := range j.plans {
+		out.Plans = append(out.Plans, plan)
+	}
 	for i := range out.Claims {
 		out.Claims[i].Outcomes = slices.Clone(out.Claims[i].Outcomes)
 	}
@@ -67,6 +71,9 @@ func (j *memoryJournal) insert(key bracketjournal.ClaimKey, payload json.RawMess
 		if c.Key == key {
 			return bracketjournal.Claim{}, bracketjournal.ErrDuplicateClaim
 		}
+	}
+	if j.claimed != nil {
+		j.claimed()
 	}
 	claim := bracketjournal.Claim{ID: uuid.New(), ClientOrderID: key.ClientOrderID()}
 	j.snapshot.Claims = append(j.snapshot.Claims, bracketjournal.ClaimRecord{ID: claim.ID, Key: key,
@@ -106,7 +113,9 @@ type exchange struct {
 	// whether the order still reached the book.
 	reply     func(post string) (status int, body string, placed bool)
 	readError error
-	hidden    bool // history returns no rows
+	hidden    bool                // history returns no rows
+	read      func(number string) // runs before each history answer
+	extra     []map[string]string // foreign history rows
 }
 
 type exchangeOrder struct {
@@ -173,21 +182,24 @@ func (x *exchange) RoundTrip(request *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(answer)), Request: request}, nil
 }
 
-func (x *exchange) Read(_ context.Context, path, tr string, query map[string]string, out any) error {
+func (x *exchange) ReadPage(_ context.Context, path, tr string, query map[string]string, _ bool, out any) (string, error) {
 	if path != "/uapi/domestic-stock/v1/trading/inquire-daily-ccld" || tr != "VTTC0081R" {
 		x.t.Errorf("unexpected read %s %s", path, tr)
 	}
-	if x.readError != nil {
-		return x.readError
+	if x.read != nil {
+		x.read(query["ODNO"])
 	}
-	rows := []map[string]string{}
+	if x.readError != nil {
+		return "", x.readError
+	}
+	rows := slices.Clone(x.extra)
 	for _, o := range x.orders {
 		code := map[string]string{"buy": "02", "sell": "01"}[o.side]
 		if x.hidden || day(o.at) != query["INQR_STRT_DT"] || o.symbol != query["PDNO"] || code != query["SLL_BUY_DVSN_CD"] ||
 			query["ODNO"] != "" && query["ODNO"] != o.number {
 			continue
 		}
-		row := map[string]string{"odno": o.number, "orgn_odno": "", "ord_dt": day(o.at), "ord_tmd": o.at.In(bookfeed.KST).Format("150405"),
+		row := map[string]string{"odno": o.number, "orgn_odno": "", "ord_gno_brno": "00950", "ord_dt": day(o.at), "ord_tmd": o.at.In(bookfeed.KST).Format("150405"),
 			"pdno": o.symbol, "sll_buy_dvsn_cd": code, "ord_qty": strconv.FormatInt(o.qty, 10), "ord_unpr": strconv.FormatInt(o.price, 10),
 			"tot_ccld_qty": strconv.FormatInt(o.filled, 10), "tot_ccld_amt": strconv.FormatInt(o.amount, 10), "avg_prvs": "0",
 			"rmn_qty": strconv.FormatInt(o.qty-o.filled, 10), "cncl_yn": "N", "cncl_cfrm_qty": "0", "rjct_qty": "0"}
@@ -198,9 +210,9 @@ func (x *exchange) Read(_ context.Context, path, tr string, query map[string]str
 	}
 	raw, err := json.Marshal(map[string]any{"rt_cd": "0", "ctx_area_nk100": "   ", "output1": rows})
 	if err != nil {
-		return err
+		return "", err
 	}
-	return json.Unmarshal(raw, out)
+	return "D", json.Unmarshal(raw, out)
 }
 
 func (x *exchange) fill(number int, qty, price int64) kismockws.Fill {
@@ -227,6 +239,7 @@ type harness struct {
 	plansErr error
 	book     bookfeed.Snapshot
 	hasBook  bool
+	stream   []bookfeed.Snapshot // every book; the stream id is its index
 	journal  *memoryJournal
 	exchange *exchange
 	log      bytes.Buffer
@@ -253,6 +266,14 @@ func (h *harness) restart() {
 		Plans:   func(context.Context) ([]bracketplan.Plan, error) { return h.plans, h.plansErr },
 		Journal: h.journal,
 		Book:    func(context.Context, string) (bookfeed.Snapshot, bool, error) { return h.book, h.hasBook, nil },
+		Books: func(_ context.Context, _, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error) {
+			from, err := strconv.Atoi(id)
+			if err != nil { // a clock-based id: the runner filters by time
+				from = 0
+			}
+			end := min(len(h.stream), from+int(limit))
+			return h.stream[from:end], strconv.Itoa(end), end-from == int(limit), nil
+		},
 		Broker: kismockedge.KISMockBroker{Transport: h.exchange, Tokens: cachedToken{}, LoadConfig: func() (kismockread.Config, string) {
 			return kismockread.Config{BaseURL: kismockread.MockBaseURL, AppKey: "fixture-key", AppSecret: "fixture-secret",
 				AccountNo: "12345678-01", Timeout: time.Second}, ""
@@ -271,6 +292,7 @@ func (h *harness) setBook(bid, ask int64) {
 		h.book.Asks[i].Price, h.book.Asks[i].Qty = ask+100*i, 10
 	}
 	h.hasBook = true
+	h.stream = append(h.stream, h.book)
 }
 
 // passes runs n passes two seconds apart.
@@ -328,6 +350,7 @@ func TestReplayEntryFillTargetStop(t *testing.T) {
 						t.Fatal(err)
 					}
 					h.hasBook = true
+					h.stream = append(h.stream, h.book)
 				}
 				if step.Fill != nil {
 					fill := h.exchange.fill(step.Fill.Order, step.Fill.Qty, step.Fill.Price)
@@ -386,28 +409,42 @@ func TestUncertainSendIsNeverRepeated(t *testing.T) {
 			h.passes(5)
 			h.wantPosts("buy 10@71000")
 
-			// The readback finds the order and unblocks the plan.
+			// A matching history row alone proves nothing. The operator names
+			// the order, and the readback then confirms it.
 			h.exchange.hidden = false
 			h.exchange.fill(1, 10, 71000)
+			h.setBook(72000, 72100)
+			h.passes(8)
+			h.wantPosts("buy 10@71000")
+			claim := h.journal.snapshot.Claims[0].ID
+			if err := h.runner.Resolve(t.Context(), claim, "2"); err == nil {
+				t.Fatal("a missing order number was accepted")
+			}
+			if err := h.runner.Resolve(t.Context(), claim, "1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.runner.Resolve(t.Context(), claim, "1"); err == nil {
+				t.Fatal("a resolved claim was resolved again")
+			}
 			h.setBook(72000, 72100)
 			h.passes(8)
 			h.wantPosts("buy 10@71000", "sell 10@75000")
 		})
 	}
 
-	t.Run("two rows that could be the order bind neither", func(t *testing.T) {
+	t.Run("a lone foreign order with the same terms is never adopted", func(t *testing.T) {
 		h := newHarness(t, at("10:00:00"), true)
 		h.setBook(70900, 71000)
-		h.exchange.reply = func(string) (int, string, bool) { return 0, "", true }
+		h.exchange.reply = func(string) (int, string, bool) { return 0, "", false } // never reached KIS
 		h.passes(1)
 		h.exchange.reply = nil
-		foreign := *h.exchange.orders[0]
-		foreign.number = "0000000002"
-		h.exchange.orders = append(h.exchange.orders, &foreign)
-		h.passes(10)
-		h.exchange.fill(1, 10, 71000)
+		h.exchange.orders = append(h.exchange.orders, &exchangeOrder{number: "0000000001", at: h.now, symbol: "005930",
+			side: "buy", qty: 10, price: 71000, filled: 10, amount: 710000, finished: true})
 		h.passes(10)
 		h.wantPosts("buy 10@71000")
+		if got := h.journal.snapshot.Claims[0].Outcomes; len(got) != 1 {
+			t.Fatalf("foreign order changed the claim: %+v", got)
+		}
 	})
 }
 
@@ -581,17 +618,264 @@ func TestQuoteThatAgesBeforeTheClaimSendsNothing(t *testing.T) {
 	h.wantPosts()
 }
 
-func TestIncompleteOrderHistoryIsRefused(t *testing.T) {
-	read := NewOrderReader(readerFunc(func(out any) error {
-		return json.Unmarshal([]byte(`{"rt_cd":"0","ctx_area_nk100":"NEXT","output1":[]}`), out)
-	}), "12345678", "01")
-	if _, err := read(t.Context(), OrderQuery{Day: "20261221", Symbol: "005930", Side: "buy"}); err == nil {
-		t.Fatal("a partial history was accepted")
+// hold brings a plan to a filled entry with a working target.
+func hold(t *testing.T, autoStop bool) *harness {
+	h := newHarness(t, at("10:00:00"), autoStop)
+	h.setBook(70900, 71000)
+	h.passes(1)
+	h.runner.OnFill(h.exchange.fill(1, 10, 71000))
+	h.passes(2)
+	h.wantPosts("buy 10@71000", "sell 10@75000")
+	return h
+}
+
+func TestStopCrossingBetweenPassesIsNotLost(t *testing.T) {
+	t.Run("between ticks", func(t *testing.T) {
+		h := hold(t, true)
+		h.setBook(69000, 69100)
+		h.now = h.now.Add(300 * time.Millisecond)
+		h.setBook(70900, 71000)
+		h.passes(3)
+		h.wantPosts("buy 10@71000", "sell 10@75000", "cancel 2", "sell 10@69000")
+	})
+	t.Run("during a slow history read", func(t *testing.T) {
+		h := hold(t, true)
+		h.exchange.read = func(string) {
+			h.exchange.read = nil
+			h.setBook(68900, 69000)
+			h.now = h.now.Add(8 * time.Second)
+			h.setBook(70900, 71000)
+		}
+		h.passes(8)
+		if !slices.Contains(h.exchange.posts, "cancel 2") {
+			t.Fatalf("crossing during a slow read was lost: %q", h.exchange.posts)
+		}
+	})
+	t.Run("auto_stop off records it once", func(t *testing.T) {
+		h := hold(t, false)
+		h.setBook(69000, 69100)
+		h.setBook(70900, 71000)
+		h.passes(5)
+		h.wantPosts("buy 10@71000", "sell 10@75000")
+		if got := strings.Count(h.log.String(), "event=stop_triggered_manual"); got != 1 {
+			t.Fatalf("manual stop logged %d times", got)
+		}
+	})
+	t.Run("a late or closed-session book is not a crossing", func(t *testing.T) {
+		h := hold(t, true)
+		h.setBook(68900, 69000)
+		h.stream[len(h.stream)-1].Exchange = h.now.Add(-6 * time.Second)
+		h.setBook(70900, 71000)
+		h.passes(3)
+		h.wantPosts("buy 10@71000", "sell 10@75000")
+	})
+}
+
+func TestStopCrossingWhileTheFirstFillAwaitsReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		crossed bool // after the fill notice
+	}{{"after the notice", true}, {"before the notice", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, at("10:00:00"), true)
+			h.setBook(70900, 71000)
+			h.passes(1)
+			notice := kismockws.Fill{OrderNo: "0000000001", Symbol: "005930", Side: "buy", Qty: "10", Price: "71000"}
+			if tc.crossed {
+				h.runner.OnFill(notice)
+			}
+			h.setBook(68900, 69000)
+			h.passes(1) // KIS history still shows no fill
+			h.setBook(70900, 71000)
+			if !tc.crossed {
+				h.runner.OnFill(notice)
+			}
+			h.passes(1)
+			h.wantPosts("buy 10@71000")
+			h.exchange.fill(1, 10, 71000)
+			h.setBook(70900, 71000)
+			h.passes(2)
+			if tc.crossed {
+				h.wantPosts("buy 10@71000", "sell 10@69000")
+			} else {
+				h.wantPosts("buy 10@71000", "sell 10@75000")
+			}
+		})
 	}
 }
 
-type readerFunc func(any) error
+func TestRefusedCancelReadsTheOrderBeforeRetrying(t *testing.T) {
+	h := hold(t, true)
+	h.passes(1)
+	h.exchange.fill(2, 4, 75000) // no notice
+	for range 4 {
+		h.setBook(68900, 69000)
+		h.passes(1)
+	}
+	h.wantPosts("buy 10@71000", "sell 10@75000", "cancel 2", "cancel 2", "sell 6@68900")
+}
 
-func (f readerFunc) Read(_ context.Context, _, _ string, _ map[string]string, out any) error {
-	return f(out)
+func TestFillNoticeGoesAheadOfRoutineReads(t *testing.T) {
+	h := newHarness(t, at("10:00:00"), true)
+	h.plans = nil
+	for i := range 4 {
+		wire := wirePlan()
+		wire.ID = fmt.Sprintf("6f8656e0-9960-4541-a719-d3696f5994b%d", i)
+		h.plans = append(h.plans, wire)
+	}
+	h.setBook(70900, 71000)
+	h.passes(1)
+	if len(h.exchange.orders) != 4 {
+		t.Fatalf("%d entries", len(h.exchange.orders))
+	}
+	h.passes(5) // every order has been read once
+	h.now = h.now.Add(20 * time.Second)
+	var last uuid.UUID
+	for claim, read := range h.runner.lastRead {
+		if last == uuid.Nil || read.After(h.runner.lastRead[last]) {
+			last = claim
+		}
+	}
+	number := *h.journal.snapshot.Claims[slices.IndexFunc(h.journal.snapshot.Claims,
+		func(c bracketjournal.ClaimRecord) bool { return c.ID == last })].Outcomes[0].BrokerOrderID
+	h.runner.OnFill(kismockws.Fill{OrderNo: number, Symbol: "005930"})
+	var reads []string
+	h.exchange.read = func(number string) { reads = append(reads, number) }
+	h.passes(1)
+	if len(reads) != 1 || reads[0] != number {
+		t.Fatalf("read %q first, want the noticed order %s", reads, number)
+	}
+}
+
+func TestBrokerBranchIsPartOfTheOrder(t *testing.T) {
+	foreign := func(h *harness, branch string) map[string]string {
+		return map[string]string{"odno": "0000000001", "ord_gno_brno": branch, "ord_dt": day(h.now), "ord_tmd": "100000", "pdno": "005930",
+			"sll_buy_dvsn_cd": "02", "ord_qty": "10", "ord_unpr": "71000", "tot_ccld_qty": "10", "avg_prvs": "71000", "rmn_qty": "0"}
+	}
+	t.Run("another branch is another order", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.setBook(70900, 71000)
+		h.exchange.extra = []map[string]string{foreign(h, "06010")}
+		h.passes(8)
+		h.wantPosts("buy 10@71000")
+	})
+	t.Run("differing rows without a known branch bind neither", func(t *testing.T) {
+		o := order(entry, 0, accepted, 10, 0, 71000)
+		row := BrokerOrder{Number: o.BrokerID, Branch: "00950", Day: o.day(), Symbol: o.Symbol, Side: "buy", Qty: 10, Price: 71000}
+		other := row
+		other.CancelFlag = true
+		if got, err := bind(o, []BrokerOrder{row, other}); err == nil {
+			t.Fatalf("bound %+v", got)
+		}
+	})
+	t.Run("a resolved order learns its branch for the cancel", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.setBook(70900, 71000)
+		h.exchange.reply = func(string) (int, string, bool) { return 0, "", true }
+		h.passes(1)
+		h.exchange.reply = nil
+		if err := h.runner.Resolve(t.Context(), h.journal.snapshot.Claims[0].ID, "0000000001"); err != nil {
+			t.Fatal(err)
+		}
+		h.plans = nil
+		h.passes(3) // the exchange fails the test on a wrong organisation number
+		h.wantPosts("buy 10@71000", "cancel 1")
+	})
+}
+
+func TestEntryDeadlineAndQuoteAreCheckedAtTheSend(t *testing.T) {
+	t.Run("expired while pacing", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.plans[0].Entry.Trigger, h.plans[0].ValidUntil = "none", "2026-12-21T10:00:01+09:00"
+		h.runner.lastCall = h.now
+		h.passes(1)
+		h.wantPosts()
+	})
+	for name, change := range map[string]func(*bracketplan.Plan){
+		"plan expired during the commit": func(p *bracketplan.Plan) { p.Entry.Trigger, p.ValidUntil = "none", "2026-12-21T10:00:05+09:00" },
+		"book aged during the commit":    func(*bracketplan.Plan) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, at("10:00:00"), true)
+			change(&h.plans[0])
+			h.setBook(70900, 71000)
+			h.journal.claimed = func() { h.now = h.now.Add(6 * time.Second) }
+			h.passes(3)
+			if len(h.exchange.posts) != 0 {
+				t.Fatalf("sent %q after the limit passed", h.exchange.posts)
+			}
+			if got := h.journal.snapshot.Claims[0].Outcomes; len(got) != 1 || got[0].Kind != rejected || !strings.Contains(string(got[0].Evidence), "not_sent") {
+				t.Fatalf("unsent claim outcomes %+v", got)
+			}
+		})
+	}
+}
+
+func TestPlanThatNeverEnteredIsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		kind   bracketjournal.EventKind
+		change func(*harness)
+	}{
+		{bracketjournal.EntryCancelled, func(h *harness) { h.plans = nil }},
+		{bracketjournal.EntrySuperseded, func(h *harness) { h.plans[0].Version = 2 }},
+		{bracketjournal.EntryExpired, func(h *harness) { h.now = at("12:00:00").AddDate(0, 0, 3) }},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			h := newHarness(t, at("10:00:00"), true)
+			h.passes(2) // no book: the plan waits
+			original := slices.Clone(h.plans)
+			key := bracketjournal.PlanKey{ID: uuid.MustParse(original[0].ID), Version: 1}
+			tc.change(h)
+			h.passes(2)
+			if want := []bracketjournal.EventRecord{{Plan: key, Kind: tc.kind}}; !slices.Equal(h.journal.snapshot.Events, want) {
+				t.Fatalf("events %+v, want %+v", h.journal.snapshot.Events, want)
+			}
+			if tc.kind != bracketjournal.EntryExpired { // a closed version never enters later
+				h.plans = original
+				h.setBook(70900, 71000)
+				h.passes(1)
+				h.wantPosts()
+			}
+		})
+	}
+}
+
+func TestOrderHistoryFollowsEveryPage(t *testing.T) {
+	row := func(number string) string {
+		return `{"odno":"` + number + `","ord_dt":"20261221","ord_tmd":"100000","pdno":"005930","sll_buy_dvsn_cd":"02","ord_qty":"10","ord_unpr":"71000","tot_ccld_qty":"0"}`
+	}
+	type page struct{ more, body string }
+	first := page{"M", `{"ctx_area_fk100":"F1","ctx_area_nk100":"N1","output1":[` + row("1") + `]}`}
+	for _, tc := range []struct {
+		name  string
+		pages []page
+		rows  int // 0: refused
+	}{
+		{"two pages", []page{first, {"D", `{"ctx_area_nk100":"N1","output1":[` + row("2") + `]}`}}, 2},
+		{"cursor without a continuation header", []page{{"", first.body}}, 0},
+		{"continuation without a cursor", []page{{"M", `{"ctx_area_nk100":" ","output1":[]}`}}, 0},
+		{"cursor that does not advance", []page{first, first}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			read := NewOrderReader(readerFunc(func(query map[string]string, next bool, out any) (string, error) {
+				if next != (calls > 0) || next && (query["CTX_AREA_FK100"] != "F1" || query["CTX_AREA_NK100"] != "N1") {
+					t.Fatalf("page %d asked with next=%t %v", calls, next, query)
+				}
+				p := tc.pages[calls]
+				calls++
+				return p.more, json.Unmarshal([]byte(p.body), out)
+			}), "12345678", "01")
+			got, err := read(t.Context(), OrderQuery{Day: "20261221", Symbol: "005930", Side: "buy", Number: "1"})
+			if len(got) != tc.rows || (err == nil) != (tc.rows > 0) {
+				t.Fatalf("%d rows, %v", len(got), err)
+			}
+		})
+	}
+}
+
+type readerFunc func(map[string]string, bool, any) (string, error)
+
+func (f readerFunc) ReadPage(_ context.Context, _, _ string, query map[string]string, next bool, out any) (string, error) {
+	return f(query, next, out)
 }

@@ -189,3 +189,27 @@ func Latest(ctx context.Context, r redis.Cmdable, symbol string) (Snapshot, bool
 	}
 	return s, true, nil
 }
+
+// After reads up to limit KRX snapshots that follow the stream entry id, in
+// order, and returns the id to continue from. It reports more when the limit
+// was reached. An NXT or unreadable entry is passed over.
+func After(ctx context.Context, r redis.Cmdable, symbol, id string, limit int64) (books []Snapshot, next string, more bool, err error) {
+	if !SymbolOK(symbol) {
+		return nil, id, false, errors.New("bookfeed: invalid symbol")
+	}
+	streams, err := r.XRead(ctx, &redis.XReadArgs{Streams: []string{"book:kis:" + symbol, id}, Count: limit, Block: -1}).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, id, false, nil
+	}
+	if err != nil || len(streams) != 1 {
+		return nil, id, false, errors.New("bookfeed: Redis read failed")
+	}
+	next = id
+	for _, row := range streams[0].Messages {
+		next = row.ID
+		if s, err := Decode(row.Values); err == nil && s.Symbol == symbol && s.Venue != VenueNXT {
+			books = append(books, s)
+		}
+	}
+	return books, next, int64(len(streams[0].Messages)) == limit, nil
+}

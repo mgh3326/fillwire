@@ -46,6 +46,15 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 	if err := empty.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	digest := strings.Repeat("c", 64)
+	for range 2 {
+		if err := NewJournal(tx).BindAccount(ctx, digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := NewJournal(tx).BindAccount(ctx, strings.Repeat("d", 64)); !errors.Is(err, ErrAccountMismatch) {
+		t.Fatalf("another account was accepted: %v", err)
+	}
 	store := NewStore(tx)
 	hash := strings.Repeat("a", 64)
 	if err := store.RecordPlan(ctx, testPlan, hash); err != nil {
@@ -132,11 +141,14 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		}
 	}
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events"} {
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "journal_account"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
 			column = "claim_id"
+		}
+		if table == "journal_account" {
+			column = "singleton"
 		}
 		for _, statement := range []string{
 			"UPDATE " + relation + " SET " + column + " = " + column,
@@ -175,6 +187,35 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 	if err := tx.QueryRow(ctx, "SELECT count(*) FROM fillwire_exec.claims").Scan(&claims); err != nil || claims != 3 {
 		t.Fatalf("populated downgrade changed the claims: %d, %v", claims, err)
 	}
+
+	expectPostgresError(t, tx, "P0001", func(sp pgx.Tx) error {
+		// A journal with claims but no binding cannot adopt an account.
+		if _, err := sp.Exec(ctx, "ALTER TABLE fillwire_exec.journal_account DISABLE TRIGGER USER; DELETE FROM fillwire_exec.journal_account"); err != nil {
+			return err
+		}
+		if err := NewJournal(sp).BindAccount(ctx, digest); !errors.Is(err, ErrAccountUnbound) {
+			t.Fatalf("a populated journal adopted an account: %v", err)
+		}
+		_, err := sp.Exec(ctx, "DO $$ BEGIN RAISE EXCEPTION 'undo'; END $$")
+		return err
+	})
+
+	t.Run("PlanWithoutAnOrderEnds", func(t *testing.T) {
+		for version, want := range map[int64]struct {
+			kind  EventKind
+			state string
+		}{11: {EntryCancelled, "cancelled"}, 12: {EntrySuperseded, "cancelled"}, 13: {EntryExpired, "expired"}} {
+			plan := PlanKey{ID: testPlan.ID, Version: version}
+			if err := store.RecordPlan(t.Context(), plan, hash); err != nil {
+				t.Fatal(err)
+			}
+			assertReport(t, tx, plan, "armed", "0", nil)
+			if err := store.RecordEvent(t.Context(), plan, want.kind, json.RawMessage(`{}`), now); err != nil {
+				t.Fatal(err)
+			}
+			assertReport(t, tx, plan, want.state, "0", nil)
+		}
+	})
 
 	t.Run("CancelledEntryCarriesFirstFill", func(t *testing.T) {
 		ctx := t.Context()

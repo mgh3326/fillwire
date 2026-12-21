@@ -30,6 +30,51 @@ func TestDecodeFillAcceptsOnlyProvenFills(t *testing.T) {
 	}
 }
 
+func TestRunFillsReportsADroppedSocketBeforeRedialing(t *testing.T) {
+	first, second := newAckTransport(), newAckTransport()
+	redial := make(chan struct{})
+	dials := 0
+	events := make(chan string, 8)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunFills(ctx, FillsConfig{HTSID: "fixture-hts", Approval: unusedApproval{},
+			Dialer: ws.DialerFunc(func(ctx context.Context, _ string) (ws.Transport, error) {
+				dials++
+				if dials == 1 {
+					return first, nil
+				}
+				select {
+				case <-redial:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return second, nil
+			}),
+			OnConnected: func() { events <- "up" }, OnDisconnected: func() { events <- "down" }, OnFill: func(Fill) {}})
+	}()
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %s", want)
+		}
+	}
+	expect("up")
+	_ = first.Close()
+	expect("down") // while the redial is still blocked
+	close(redial)
+	expect("up")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunFillsSubscribesOnlyTheMockExecutionNotice(t *testing.T) {
 	transport := newAckTransport()
 	var endpoint string

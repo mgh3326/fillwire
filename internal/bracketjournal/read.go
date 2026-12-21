@@ -3,6 +3,7 @@ package bracketjournal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -19,6 +20,16 @@ const (
 	StopLatched EventKind = "stop_latched"
 	// StopManual records a stop condition seen while automatic stops are off.
 	StopManual EventKind = "stop_triggered_manual"
+	// The entry kinds end a plan version that never claimed an entry. They
+	// are final: the version never enters afterwards.
+	EntryCancelled  EventKind = "entry_cancelled"
+	EntrySuperseded EventKind = "entry_superseded"
+	EntryExpired    EventKind = "entry_expired"
+)
+
+var (
+	ErrAccountMismatch = errors.New("이 실행 저널은 다른 모의계좌에 연결되어 있습니다")
+	ErrAccountUnbound  = errors.New("클레임이 있는 실행 저널에 계좌 연결 기록이 없습니다")
 )
 
 // Conn is a connection that can both append to and read the journal.
@@ -55,6 +66,7 @@ type EventRecord struct {
 
 // Snapshot is the journal as committed at one read.
 type Snapshot struct {
+	Plans  []PlanKey
 	Claims []ClaimRecord
 	Events []EventRecord
 }
@@ -116,7 +128,45 @@ FROM fillwire_exec.outcomes ORDER BY observed_at, observation_id`)
 	if err != nil {
 		return fail(err)
 	}
-	return Snapshot{Claims: claims, Events: events}, nil
+	rows, err = j.conn.Query(ctx, `SELECT plan_id::text, version, '' FROM fillwire_exec.plans_seen`)
+	if err != nil {
+		return fail(err)
+	}
+	seen, err := pgx.CollectRows(rows, scanEvent)
+	if err != nil {
+		return fail(err)
+	}
+	out := Snapshot{Claims: claims, Events: events}
+	for _, plan := range seen {
+		out.Plans = append(out.Plans, plan.Plan)
+	}
+	return out, nil
+}
+
+// BindAccount ties the journal to one broker account, given as a digest, and
+// refuses any other. Only a journal without claims can be bound: the account
+// of an existing claim is unknown.
+func (j *Journal) BindAccount(ctx context.Context, digest string) error {
+	if _, err := j.conn.Exec(ctx, `
+INSERT INTO fillwire_exec.journal_account (account_sha256)
+SELECT $1::text WHERE NOT EXISTS (SELECT 1 FROM fillwire_exec.claims)
+ON CONFLICT DO NOTHING`, digest); err != nil {
+		return fmt.Errorf("실행 저널 계좌 연결 실패: %w", err)
+	}
+	rows, err := j.conn.Query(ctx, `SELECT account_sha256 FROM fillwire_exec.journal_account`)
+	if err != nil {
+		return fmt.Errorf("실행 저널 계좌 조회 실패: %w", err)
+	}
+	bound, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	switch {
+	case err != nil:
+		return fmt.Errorf("실행 저널 계좌 조회 실패: %w", err)
+	case len(bound) == 0:
+		return ErrAccountUnbound
+	case bound[0] != digest:
+		return ErrAccountMismatch
+	}
+	return nil
 }
 
 func scanClaim(row pgx.CollectableRow) (ClaimRecord, error) {

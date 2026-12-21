@@ -256,6 +256,7 @@ func TestDecideStop(t *testing.T) {
 		{name: "next leg sells the new remainder", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 2, 69000)}, quote: quote(68500, 68600), expect: []want{sell(1, 4, 68500)}},
 		{name: "third leg keeps resting", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 0, 69000), order(stop, 1, cancelled, 6, 0, 68900), order(stop, 2, accepted, 6, 0, 68800)}, quote: quote(68000, 68100)},
 		{name: "three legs at most", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 0, 69000), order(stop, 1, cancelled, 6, 0, 68900), order(stop, 2, expired, 6, 0, 68800, yesterday)}, quote: quote(68000, 68100)},
+		{name: "an unsent claim does not spend a stop leg", latched: true, orders: []Order{held, gone, order(stop, 0, cancelled, 6, 0, 69000), order(stop, 1, cancelled, 6, 0, 68900), order(stop, 2, rejected, 6, 0, 68800, func(o *Order) { o.Unsent = true })}, quote: quote(68000, 68100), expect: []want{sell(3, 6, 68000)}},
 		{name: "uncertain stop is never followed", latched: true, orders: []Order{held, gone, order(stop, 0, uncertain, 6, 0, 69000)}, quote: quote(68000, 68100)},
 		{name: "trigger is recorded while an order is unresolved", orders: []Order{held, order(target, 0, uncertain, 10, 0, 75000)}, quote: quote(69000, 69100), expect: []want{latch}},
 		{name: "sold out", latched: true, orders: []Order{held, gone, order(stop, 0, filled, 6, 6, 69000)}, quote: quote(68000, 68100)},

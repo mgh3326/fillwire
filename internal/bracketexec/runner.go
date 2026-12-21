@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,7 +35,8 @@ const (
 	// closeGrace keeps reading after the close for closing-auction fills.
 	closeGrace  = 10 * time.Minute
 	sendTimeout = 15 * time.Second
-	readTimeout = 5 * time.Second
+	readTimeout = 15 * time.Second // all pages; each request has its own limit
+	watchBatch  = 500
 )
 
 // ErrAborted ends the run: the broker refused the credential or the rate.
@@ -58,9 +60,11 @@ type Broker interface {
 
 // Config is the runner's collaborators. Now and Sleep default to real time.
 type Config struct {
-	Plans    func(context.Context) ([]bracketplan.Plan, error)
-	Journal  Journal
-	Book     func(context.Context, string) (bookfeed.Snapshot, bool, error)
+	Plans   func(context.Context) ([]bracketplan.Plan, error)
+	Journal Journal
+	Book    func(context.Context, string) (bookfeed.Snapshot, bool, error)
+	// Books returns the books after a stream id, in order (bookfeed.After).
+	Books    func(ctx context.Context, symbol, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error)
 	Broker   Broker
 	Orders   OrderReader
 	Calendar *marketminute.Calendar
@@ -78,7 +82,12 @@ type Runner struct {
 	episodes []*Episode
 	stale    bool
 	recorded map[bracketjournal.PlanKey]bool
+	plans    []bracketjournal.PlanKey        // every recorded version
+	ended    map[bracketjournal.PlanKey]bool // versions that ended without an entry
+	started  time.Time
+	cursor   map[bracketjournal.PlanKey]string // last book stream id checked for a stop
 	lastRead map[uuid.UUID]time.Time
+	proven   map[uuid.UUID]time.Time // last read that found the order
 	lastCall time.Time
 	notes    map[string]string
 
@@ -86,6 +95,9 @@ type Runner struct {
 	feedUp  bool
 	noticed map[string]time.Time // order number → last fill notice
 	reread  bool
+	// filledAt is the first fill notice per day, order number and symbol. It
+	// dates the start of the stop watch; the quantity comes from the readback.
+	filledAt map[string]time.Time
 }
 
 func NewRunner(cfg Config) *Runner {
@@ -95,8 +107,9 @@ func NewRunner(cfg Config) *Runner {
 	if cfg.Sleep == nil {
 		cfg.Sleep = ctxwait.Sleep
 	}
-	return &Runner{cfg: cfg, stale: true, recorded: map[bracketjournal.PlanKey]bool{},
-		lastRead: map[uuid.UUID]time.Time{}, notes: map[string]string{}, noticed: map[string]time.Time{}}
+	return &Runner{cfg: cfg, stale: true, started: cfg.Now(), recorded: map[bracketjournal.PlanKey]bool{},
+		cursor: map[bracketjournal.PlanKey]string{}, filledAt: map[string]time.Time{},
+		lastRead: map[uuid.UUID]time.Time{}, proven: map[uuid.UUID]time.Time{}, notes: map[string]string{}, noticed: map[string]time.Time{}}
 }
 
 // OnFill marks the order for an immediate readback. The notice itself never
@@ -104,7 +117,15 @@ func NewRunner(cfg Config) *Runner {
 func (r *Runner) OnFill(fill kismockws.Fill) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.noticed[orderNumber(fill.OrderNo)] = r.cfg.Now()
+	now := r.cfg.Now()
+	r.noticed[orderNumber(fill.OrderNo)] = now
+	if key := noticeKey(now, fill.OrderNo, fill.Symbol); r.filledAt[key].IsZero() {
+		r.filledAt[key] = now
+	}
+}
+
+func noticeKey(at time.Time, number, symbol string) string {
+	return day(at) + "/" + orderNumber(number) + "/" + symbol
 }
 
 // SetFeed reports the fill-notice session. While it is down no entry starts;
@@ -158,6 +179,11 @@ func (r *Runner) Pass(ctx context.Context) error {
 			current[id] = max(current[id], p.Version)
 		}
 	}
+	if plansErr == nil {
+		if err := r.endUnentered(ctx, plans, current); err != nil {
+			return err
+		}
+	}
 	for _, e := range r.episodes {
 		block := ""
 		if version, listed := current[e.Plan.Key.ID]; plansErr == nil && !listed {
@@ -192,8 +218,51 @@ func (r *Runner) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.episodes, r.stale = loaded, false
+	r.episodes, r.plans, r.ended, r.stale = loaded, snapshot.Plans, map[bracketjournal.PlanKey]bool{}, false
+	for _, event := range snapshot.Events {
+		switch event.Kind {
+		case bracketjournal.EntryCancelled, bracketjournal.EntrySuperseded, bracketjournal.EntryExpired:
+			r.ended[event.Plan] = true
+		}
+	}
 	return nil
+}
+
+// endUnentered records why a recorded version without an entry will never
+// enter, so the execution report does not keep it armed.
+func (r *Runner) endUnentered(ctx context.Context, plans []bracketplan.Plan, current map[uuid.UUID]int64) error {
+	expired := map[bracketjournal.PlanKey]bool{}
+	for _, wire := range plans {
+		if plan, err := ParsePlan(wire); err == nil {
+			expired[plan.Key] = !r.cfg.Now().Before(plan.ValidUntil)
+		}
+	}
+	entered := map[bracketjournal.PlanKey]bool{}
+	for _, e := range r.episodes {
+		entered[e.Plan.Key] = true
+	}
+	for _, key := range r.plans {
+		version, listed := current[key.ID]
+		var kind bracketjournal.EventKind
+		switch {
+		case entered[key] || r.ended[key]:
+			continue
+		case !listed:
+			kind = bracketjournal.EntryCancelled
+		case version != key.Version:
+			kind = bracketjournal.EntrySuperseded
+		case expired[key]:
+			kind = bracketjournal.EntryExpired
+		default:
+			continue
+		}
+		if err := r.cfg.Journal.RecordEvent(ctx, key, kind, json.RawMessage(`{}`), r.cfg.Now()); err != nil {
+			return err
+		}
+		r.stale = true
+		r.cfg.Logger.Info("진입 없이 계획 종료", "event", string(kind), "plan_id", key.ID, "version", key.Version)
+	}
+	return r.load(ctx)
 }
 
 // arm considers the entry of a plan version that has no entry claim yet.
@@ -206,6 +275,9 @@ func (r *Runner) arm(ctx context.Context, wire bracketplan.Plan, current map[uui
 	plan, err := ParsePlan(wire)
 	if err != nil {
 		r.note(note, "진입 거부: "+err.Error())
+		return nil
+	}
+	if r.ended[plan.Key] {
 		return nil
 	}
 	block := ""
@@ -237,7 +309,7 @@ func (r *Runner) arm(ctx context.Context, wire bracketplan.Plan, current map[uui
 		if err := r.cfg.Journal.RecordPlan(ctx, plan.Key, sha); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
 			return err
 		}
-		r.recorded[plan.Key] = true
+		r.recorded[plan.Key], r.stale = true, true
 	}
 	r.mu.Lock()
 	if !r.feedUp && block == "" {
@@ -264,13 +336,14 @@ func (r *Runner) step(ctx context.Context, e Episode, block string) error {
 		in.Quote = r.quote(ctx, e.Plan.Symbol)
 		in.Now = r.cfg.Now()
 	}
+	in.Crossing = r.crossing(ctx, e)
 	decision := Decide(e, in)
 	r.note(note, decision.Reason, "plan_id", e.Plan.Key.ID, "version", e.Plan.Key.Version, "symbol", e.Plan.Symbol)
 	for _, action := range decision.Actions {
 		var err error
 		switch action.Kind {
 		case RecordEvent:
-			err = r.recordEvent(ctx, e, action, *in.Quote)
+			err = r.recordEvent(ctx, e, action)
 		case Place:
 			err = r.place(ctx, e, action)
 		case CancelOrder:
@@ -281,6 +354,59 @@ func (r *Runner) step(ctx context.Context, e Episode, block string) error {
 		}
 	}
 	return nil
+}
+
+// crossing reads, in order, every book since the first fill that no earlier
+// pass checked. The stream keeps the books that arrive while a pass waits for
+// a plan, a readback or a send, so a bid that touched the stop and recovered
+// is still found. Books from before this process started are not replayed.
+func (r *Runner) crossing(ctx context.Context, e Episode) *Quote {
+	if e.Position() <= 0 || e.Latched || !r.cfg.AutoStop && e.ManualStop {
+		return nil
+	}
+	var start time.Time
+	r.mu.Lock()
+	for _, o := range e.legs(bracketjournal.Entry) {
+		if o.Filled == 0 {
+			continue
+		}
+		start = o.FilledAt
+		if at := r.filledAt[noticeKey(o.ClaimedAt, o.BrokerID, o.Symbol)]; !at.IsZero() && at.Before(start) {
+			start = at
+		}
+	}
+	r.mu.Unlock()
+	if start.Before(r.started) {
+		start = r.started
+	}
+	id, ok := r.cursor[e.Plan.Key]
+	if !ok {
+		// The stream id is Redis's clock; the exact start is checked below.
+		id = fmt.Sprintf("%d-0", start.Add(-QuoteMaxAge).UnixMilli())
+	}
+	note := "watch/" + e.Plan.Symbol
+	for {
+		readCtx, cancel := context.WithTimeout(ctx, time.Second)
+		books, next, more, err := r.cfg.Books(readCtx, e.Plan.Symbol, id, watchBatch)
+		cancel()
+		if err != nil {
+			r.note(note, "손절 감시용 호가 조회 실패: "+err.Error())
+			return nil // the cursor stays, so the next pass reads these again
+		}
+		r.note(note, "")
+		id = next
+		r.cursor[e.Plan.Key] = id
+		for _, book := range books {
+			at, lag := book.At(), book.Received.Sub(book.Exchange)
+			if !book.Received.Before(start) && r.session(at).contains(at) && lag >= -quoteClockSkew && lag <= QuoteMaxAge &&
+				book.Bids[0].Qty > 0 && book.Bids[0].Price > 0 && book.Bids[0].Price <= e.Plan.Stop {
+				return &Quote{Bid: book.Bids[0].Price, Ask: book.Asks[0].Price, At: at}
+			}
+		}
+		if !more {
+			return nil
+		}
+	}
 }
 
 func (r *Runner) quote(ctx context.Context, symbol string) *Quote {
@@ -305,7 +431,8 @@ func (r *Runner) quote(ctx context.Context, symbol string) *Quote {
 	return q
 }
 
-func (r *Runner) recordEvent(ctx context.Context, e Episode, a Action, q Quote) error {
+func (r *Runner) recordEvent(ctx context.Context, e Episode, a Action) error {
+	q := a.Quote
 	raw, err := json.Marshal(map[string]any{"bid": q.Bid, "stop_price": e.Plan.Stop, "position": e.Position(),
 		"quote_at": q.At.Format(time.RFC3339Nano)})
 	if err != nil {
@@ -355,9 +482,8 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 		r.note(note, "주문 준비 실패: "+code)
 		return nil
 	}
-	now := r.cfg.Now()
-	if !r.session(now).contains(now) || !a.QuoteAt.IsZero() && now.Sub(a.QuoteAt) > QuoteMaxAge {
-		r.note(note, "주문 직전 호가 또는 정규장 조건이 만료되어 보류")
+	if !r.sendable(e, a) {
+		r.note(note, "주문 직전 호가, 만료 시각 또는 정규장 조건이 맞지 않아 보류")
 		return nil
 	}
 	payload := claimPayload{Symbol: e.Plan.Symbol, Side: a.Side, Quantity: a.Qty, Price: a.Price, Reason: a.Reason}
@@ -379,6 +505,16 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 	if err != nil {
 		return err
 	}
+	if !r.sendable(e, a) {
+		// The commit took too long. The claim is spent, and nothing was sent.
+		raw, err := json.Marshal(evidence{Source: sourceNotSent, Reason: "ineligible_after_claim"})
+		if err != nil {
+			return err
+		}
+		r.note(note, "클레임 커밋 중 전송 조건이 만료되어 주문을 보내지 않음", "claim_id", claim.ID)
+		return r.cfg.Journal.AppendOutcome(sendCtx, bracketjournal.Outcome{ClaimID: claim.ID,
+			Kind: bracketjournal.Rejected, Evidence: raw, ObservedAt: r.cfg.Now()})
+	}
 	result := prepared.Send(sendCtx)
 	r.lastCall = r.cfg.Now()
 
@@ -393,8 +529,29 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 	return r.answered(sendCtx, e, a, outcome, detail, result.ErrorCode, result.Rejection)
 }
 
+// sendable repeats the time limits of a decision, which waiting can outlive.
+func (r *Runner) sendable(e Episode, a Action) bool {
+	now := r.cfg.Now()
+	return r.session(now).contains(now) && (a.QuoteAt.IsZero() || now.Sub(a.QuoteAt) <= QuoteMaxAge) &&
+		(a.Leg != bracketjournal.Entry || now.Before(e.Plan.ValidUntil))
+}
+
+// needsRead reports a cancel that KIS refused after the order was last read.
+// The remaining quantity has probably changed, so repeating it is pointless.
+func (r *Runner) needsRead(e Episode, o Order) bool {
+	for _, c := range e.legs(bracketjournal.Cancel) {
+		if c.CancelOf == o.Claim && c.Status == bracketjournal.Rejected && !r.proven[o.Claim].After(c.UpdatedAt) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) cancel(ctx context.Context, e Episode, a Action) error {
 	o := a.Target
+	if r.needsRead(e, o) {
+		return nil // readBroker takes this order first
+	}
 	if err := r.pace(ctx); err != nil {
 		return err
 	}
@@ -495,21 +652,32 @@ func (r *Runner) readBroker(ctx context.Context) error {
 		}
 	}
 	var order *Order
+	var orderUrgent bool
 	for _, e := range r.episodes {
 		for i := range e.Orders {
 			o := &e.Orders[i]
 			if o.Leg == bracketjournal.Cancel || o.terminal() {
 				continue
 			}
+			if o.BrokerID == "" {
+				// KIS never receives the client order ID, so no history row can be
+				// proven to be this order. Only an operator can name it.
+				r.note("read/"+o.Claim.String(), "주문번호 없는 미확정 주문: KIS에서 확인한 뒤 bracketrun -resolve로 연결하십시오",
+					"claim_id", o.Claim, "leg", string(o.Leg), "symbol", o.Symbol, "side", o.Side, "qty", o.Qty, "price", o.Price)
+				continue
+			}
 			_, urgent := r.noticed[orderNumber(o.BrokerID)]
 			for _, c := range e.legs(bracketjournal.Cancel) {
 				urgent = urgent || c.CancelOf == o.Claim && !c.terminal()
 			}
+			urgent = urgent || r.needsRead(*e, *o)
 			if last := r.lastRead[o.Claim]; !urgent && !last.IsZero() && now.Sub(last) < readEvery {
 				continue
 			}
-			if order == nil || r.lastRead[o.Claim].Before(r.lastRead[order.Claim]) {
-				order = o
+			// A fill or an open cancel goes ahead of every routine read.
+			if order == nil || urgent && !orderUrgent ||
+				urgent == orderUrgent && r.lastRead[o.Claim].Before(r.lastRead[order.Claim]) {
+				order, orderUrgent = o, urgent
 			}
 		}
 	}
@@ -537,7 +705,7 @@ func (r *Runner) readBroker(ctx context.Context) error {
 		r.note(note, "주문 조회 실패: "+err.Error())
 		return nil
 	}
-	row, err := bind(*order, r.episodes, rows)
+	row, err := bind(*order, rows)
 	if err != nil {
 		r.note(note, "주문 조회 불일치: "+err.Error())
 		return nil
@@ -558,18 +726,16 @@ func (r *Runner) observe(ctx context.Context, o Order, row BrokerOrder) error {
 		return nil
 	}
 	r.note(note, "")
-	if kind == o.Status && row.Filled == o.Filled && o.BrokerID != "" {
+	r.proven[o.Claim] = r.cfg.Now()
+	learned := orderNumber(o.OrgNo) == "" && orderNumber(row.Branch) != ""
+	if kind == o.Status && row.Filled == o.Filled && !learned {
 		return nil
 	}
-	raw, err := json.Marshal(evidence{Source: "order_readback", OrderDay: row.Day, OrderTime: row.Clock})
+	raw, err := json.Marshal(evidence{Source: "order_readback", OrgNo: row.Branch, OrderDay: row.Day, OrderTime: row.Clock})
 	if err != nil {
 		return err
 	}
-	number := row.Number
-	if o.BrokerID != "" {
-		number = o.BrokerID
-	}
-	outcome := bracketjournal.Outcome{ClaimID: o.Claim, Kind: kind, BrokerOrderID: &number, Evidence: raw, ObservedAt: r.cfg.Now()}
+	outcome := bracketjournal.Outcome{ClaimID: o.Claim, Kind: kind, BrokerOrderID: &row.Number, Evidence: raw, ObservedAt: r.cfg.Now()}
 	if row.Filled > 0 {
 		filled := won(row.Filled)
 		outcome.FilledQty, outcome.AvgPrice = &filled, &row.Average
@@ -581,6 +747,47 @@ func (r *Runner) observe(ctx context.Context, o Order, row BrokerOrder) error {
 	r.cfg.Logger.Info("KIS 모의 주문 조회로 상태 확정", "leg", string(o.Leg), "seq", o.Seq, "symbol", o.Symbol,
 		"outcome", string(kind), "filled", row.Filled, "qty", o.Qty)
 	return r.load(ctx)
+}
+
+// Resolve links an unanswered order to the KIS order number an operator
+// confirmed. The readback must still show exactly the claimed order.
+func (r *Runner) Resolve(ctx context.Context, claim uuid.UUID, number string) error {
+	if err := r.load(ctx); err != nil {
+		return err
+	}
+	var order *Order
+	for _, e := range r.episodes {
+		if o := e.order(claim); o != nil {
+			order = o
+		}
+	}
+	if order == nil || order.Leg == bracketjournal.Cancel || !order.unresolved() || order.BrokerID != "" || orderNumber(number) == "" {
+		return errors.New("주문번호를 연결할 수 있는 미확정 주문이 아닙니다")
+	}
+	number = fmt.Sprintf("%010s", strings.TrimSpace(number)) // KIS writes ten digits
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := r.cfg.Orders(readCtx, OrderQuery{Day: order.day(), Symbol: order.Symbol, Side: order.Side, Number: number})
+	if err != nil {
+		return fmt.Errorf("주문 조회 실패: %w", err)
+	}
+	named := *order
+	named.BrokerID = number
+	row, err := bind(named, rows)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.Original != "" {
+		return errors.New("이 주문번호와 일치하는 KIS 주문이 없습니다")
+	}
+	for _, e := range r.episodes {
+		for _, o := range e.Orders {
+			if orderNumber(o.BrokerID) == orderNumber(number) && o.day() == order.day() {
+				return errors.New("이 주문번호는 이미 다른 클레임에 연결되어 있습니다")
+			}
+		}
+	}
+	return r.observe(ctx, *order, *row)
 }
 
 // settleCancels closes every cancel, answered or not, whose order a readback
