@@ -19,6 +19,9 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/usmovers"
 )
 
 const usage = `usage: event-scheduler [-config FILE]
@@ -80,6 +83,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	scheduler.SetDisabled("crypto_notices")
+	scheduler.SetDisabled("us_movers")
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
@@ -88,6 +92,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			Source:   scheduler.CryptoNotices,
 		})
 		// The disabled entry is replaced by register when Run starts.
+	}
+	if cfg.USMovers.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "us_movers", Interval: cfg.USMovers.Interval, Source: scheduler.USMovers})
 	}
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
@@ -120,12 +127,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
 	CryptoNotices eventscheduler.Source
+	USMovers      eventscheduler.Source
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
-	if !cfg.CryptoNotices.Enabled {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -138,35 +146,78 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		fmt.Fprintln(stderr, err)
 		return nil, nil, exitConfiguration
 	}
-	writerDSN := os.Getenv(cfg.WriterDSNEnv)
-	if strings.TrimSpace(writerDSN) == "" {
-		checkpointStore.Close()
-		fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
-		return nil, nil, exitConfiguration
-	}
-	writer, err := cryptonotices.OpenPG(ctx, writerDSN, cfg.WriterRole)
-	if err != nil {
-		checkpointStore.Close()
-		fmt.Fprintln(stderr, err)
-		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
+	var cleanupFns []func()
+	cleanupFns = append(cleanupFns, checkpointStore.Close)
+	var cryptoSource, usSource eventscheduler.Source
+	if cfg.CryptoNotices.Enabled {
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			cleanupFns[0]()
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
 			return nil, nil, exitConfiguration
 		}
-		return nil, nil, exitFailed
+		writer, err := cryptonotices.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if err != nil {
+			cleanupFns[0]()
+			fmt.Fprintln(stderr, err)
+			if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
+				return nil, nil, exitConfiguration
+			}
+			return nil, nil, exitFailed
+		}
+		client, err := cryptonotices.NewClient()
+		if err != nil {
+			writer.Close()
+			cleanupFns[0]()
+			fmt.Fprintln(stderr, "event-scheduler: provider rate budget configuration failed")
+			return nil, nil, exitConfiguration
+		}
+		cryptoSource = cryptonotices.NewSource(client, writer, cfg.CryptoNotices.Pages, nil, logger)
+		cleanupFns = append(cleanupFns, writer.Close)
 	}
-	client, err := cryptonotices.NewClient()
-	if err != nil {
-		writer.Close()
-		checkpointStore.Close()
-		fmt.Fprintln(stderr, "event-scheduler: provider rate budget configuration failed")
-		return nil, nil, exitConfiguration
+	if cfg.USMovers.Enabled {
+		data, err := os.ReadFile(cfg.USMovers.CalendarFile)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: US movers calendar unreadable")
+			return nil, nil, exitConfiguration
+		}
+		calendar, err := marketminute.LoadCalendar(data)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: US movers calendar invalid")
+			return nil, nil, exitConfiguration
+		}
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
+			return nil, nil, exitConfiguration
+		}
+		writer, err := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: US movers writer unavailable")
+			return nil, nil, exitConfiguration
+		}
+		usSource = &usmovers.Source{Calendar: calendar, Writer: writer}
+		cleanupFns = append(cleanupFns, writer.Close)
 	}
-	source := cryptonotices.NewSource(client, writer, cfg.CryptoNotices.Pages, nil, logger)
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	cleanup = func() {
-		writer.Close()
-		checkpointStore.Close()
+		for _, fn := range cleanupFns {
+			fn()
+		}
 	}
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: source}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource}, cleanup, exitOK
 }
 
 func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) int {

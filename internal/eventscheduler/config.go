@@ -27,6 +27,7 @@ type Config struct {
 // section sets enabled = true.
 type SourcesConfig struct {
 	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
+	USMovers      USMoversConfig      `toml:"us_movers"`
 }
 
 // CryptoNoticesConfig is the first source (Upbit and Bithumb notices).
@@ -36,6 +37,13 @@ type CryptoNoticesConfig struct {
 	Pages    *int   `toml:"pages"`
 }
 
+// USMoversConfig enables credential-backed Alpaca and Benzinga surfaces.
+type USMoversConfig struct {
+	Enabled      bool   `toml:"enabled"`
+	Interval     string `toml:"interval"`
+	CalendarFile string `toml:"calendar_file"`
+}
+
 // RuntimeConfig is the validated form.
 type RuntimeConfig struct {
 	HealthListen     string
@@ -43,6 +51,7 @@ type RuntimeConfig struct {
 	WriterRole       string
 	CheckpointDSNEnv string
 	CryptoNotices    CryptoNoticesRuntime
+	USMovers         USMoversRuntime
 }
 
 // CryptoNoticesRuntime holds the resolved crypto notices settings.
@@ -52,6 +61,12 @@ type CryptoNoticesRuntime struct {
 	Pages    int
 }
 
+type USMoversRuntime struct {
+	Enabled      bool
+	Interval     time.Duration
+	CalendarFile string
+}
+
 const (
 	DefaultHealthListen     = "127.0.0.1:8793"
 	DefaultWriterDSNEnv     = "AT_MARKETDATA_WRITER_DSN"
@@ -59,6 +74,7 @@ const (
 	DefaultCheckpointDSNEnv = "FILLWIRE_EVENT_SCHEDULER_DSN"
 	DefaultCryptoInterval   = 5 * time.Minute
 	DefaultCryptoPages      = 5
+	DefaultUSMoversInterval = 2 * time.Minute
 	minInterval             = 30 * time.Second
 )
 
@@ -93,6 +109,7 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
+		USMovers: USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
 	}
 	if raw := strings.TrimSpace(cfg.Sources.CryptoNotices.Interval); raw != "" {
 		d, err := time.ParseDuration(raw)
@@ -107,6 +124,16 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			return RuntimeConfig{}, errors.New("event-scheduler: sources.crypto_notices.pages must be between 1 and 20")
 		}
 		out.CryptoNotices.Pages = pages
+	}
+	if raw := strings.TrimSpace(cfg.Sources.USMovers.Interval); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < minInterval {
+			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.us_movers.interval must be a duration of at least %s", minInterval)
+		}
+		out.USMovers.Interval = d
+	}
+	if out.USMovers.Enabled && out.USMovers.CalendarFile == "" {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.us_movers.calendar_file is required when enabled")
 	}
 	return out, nil
 }
