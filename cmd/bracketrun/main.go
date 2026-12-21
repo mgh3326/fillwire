@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/bracketexec"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
 )
 
@@ -40,27 +41,52 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		return 2
 	}
 
-	response, err := readPlans(ctx, *plans, *config)
+	list, dsnEnv, err := planSource(*plans, *config)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	checkedAt := now()
-	if len(response.Plans) == 0 {
-		fmt.Fprintln(stdout, "검사할 브래킷 계획이 없습니다.")
+	var decisions []bracketexec.Decision
+	var ends []bracketexec.End
+	if dsnEnv != "" {
+		decisions, ends, err = journalPlans(ctx, os.Getenv(dsnEnv), list, now)
+	} else {
+		var response bracketplan.Response
+		response, err = list(ctx)
+		decisions, _ = bracketexec.Evaluate(response.Plans, nil, now())
 	}
-	for _, p := range response.Plans {
-		if err := p.Refusal(checkedAt); err != nil {
-			fmt.Fprintf(stdout, "refused plan_id=%q version=%d 계좌=%q: %s\n", p.ID, p.Version, p.Account, err)
-			continue
-		}
-		fmt.Fprintf(stdout, "armed plan_id=%q version=%d 계좌=%q 종목=%q: 진입 대기 조건 충족\n",
-			p.ID, p.Version, p.Account, p.Symbol)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
+	printDecisions(stdout, decisions, ends)
 	return 0
 }
 
-func readPlans(ctx context.Context, path, config string) (bracketplan.Response, error) {
+func printDecisions(stdout io.Writer, decisions []bracketexec.Decision, ends []bracketexec.End) {
+	if len(decisions) == 0 {
+		fmt.Fprintln(stdout, "검사할 브래킷 계획이 없습니다.")
+	}
+	for _, d := range decisions {
+		if d.Refusal != nil {
+			fmt.Fprintf(stdout, "refused plan_id=%q version=%d 계좌=%q: %s\n", d.Source.ID, d.Source.Version, d.Source.Account, d.Refusal)
+			continue
+		}
+		when := "정규장에"
+		if d.Plan.Trigger == "ask_at_or_below" {
+			when = fmt.Sprintf("매도호가가 %d원 이하일 때", d.Plan.Entry)
+		}
+		fmt.Fprintf(stdout, "armed plan_id=%q version=%d 계좌=%q 종목=%q sha256=%s: 전송하지 않음. %s 매수 %d주 지정가 %d원, 체결 뒤 목표 매도 %d원, 매수호가 %d원 이하이면 손절\n",
+			d.Source.ID, d.Source.Version, d.Source.Account, d.Plan.Symbol, d.SHA256, when, d.Plan.Quantity, d.Plan.Entry, d.Plan.Target, d.Plan.Stop)
+	}
+	for _, end := range ends {
+		fmt.Fprintf(stdout, "ended plan_id=%q version=%d: 진입 없이 종료 (%s)\n", end.Plan.ID, end.Plan.Version, end.Kind)
+	}
+}
+
+// planSource also returns the journal DSN's variable name. A local file is not
+// the approved list, so it never selects a journal.
+func planSource(path, config string) (planList, string, error) {
 	if config == "" && path == "" {
 		config = "fillwire.toml"
 	}
@@ -69,20 +95,24 @@ func readPlans(ctx context.Context, path, config string) (bracketplan.Response, 
 		var err error
 		cfg, err = loadConfig(config)
 		if err != nil {
-			return bracketplan.Response{}, err
+			return nil, "", err
 		}
 	}
 	if path != "" {
-		file, err := os.Open(path)
-		if err != nil {
-			return bracketplan.Response{}, errors.New("계획 파일을 읽을 수 없습니다")
-		}
-		defer file.Close()
-		return bracketplan.Read(file)
+		return func(context.Context) (bracketplan.Response, error) {
+			file, err := os.Open(path)
+			if err != nil {
+				return bracketplan.Response{}, errors.New("계획 파일을 읽을 수 없습니다")
+			}
+			defer file.Close()
+			return bracketplan.Read(file)
+		}, "", nil
 	}
 	client, err := cfg.client()
 	if err != nil {
-		return bracketplan.Response{}, err
+		return nil, "", err
 	}
-	return client.Approved(ctx, cfg.Account)
+	return func(ctx context.Context) (bracketplan.Response, error) {
+		return client.Approved(ctx, cfg.Account)
+	}, cfg.JournalDSNEnv, nil
 }

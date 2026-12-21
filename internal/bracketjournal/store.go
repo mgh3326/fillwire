@@ -88,11 +88,11 @@ type Outcome struct {
 
 // RecordPlan records the initial observation of an armable plan version.
 // A duplicate never overwrites its SHA or first-seen time.
-func (s *Store) RecordPlan(ctx context.Context, key PlanKey, sha string) error {
+func (s *Store) RecordPlan(ctx context.Context, key PlanKey, sha string, validUntil time.Time) error {
 	tag, err := s.db.Exec(ctx, `
-INSERT INTO fillwire_exec.plans_seen (plan_id, version, sha256)
-VALUES ($1, $2, $3)
-ON CONFLICT (plan_id, version) DO NOTHING`, key.ID, key.Version, sha)
+INSERT INTO fillwire_exec.plans_seen (plan_id, version, sha256, valid_until)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (plan_id, version) DO NOTHING`, key.ID, key.Version, sha, validUntil)
 	if err != nil {
 		return fmt.Errorf("계획 기록 실패: %w", err)
 	}

@@ -49,6 +49,11 @@ token_file = %q
 	if len(lines) != 5 || !strings.HasPrefix(lines[0], "armed ") {
 		t.Fatalf("unexpected plan output: %s", &output)
 	}
+	for _, part := range []string{"전송하지 않음", "매도호가가 71000원 이하일 때 매수 1주 지정가 71000원", "목표 매도 75000원", "매수호가 69000원 이하"} {
+		if !strings.Contains(lines[0], part) {
+			t.Errorf("missing %q: %s", part, lines[0])
+		}
+	}
 	for i, reason := range []string{"승인", "kis_mock이어야", "가격", "만료"} {
 		if !strings.HasPrefix(lines[i+1], "refused ") || !strings.Contains(lines[i+1], reason) {
 			t.Errorf("missing refusal reason %q: %s", reason, lines[i+1])
