@@ -6,11 +6,20 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+func sameJSON(a, b []byte) bool {
+	var av, bv any
+	if json.Unmarshal(a, &av) != nil || json.Unmarshal(b, &bv) != nil {
+		return false
+	}
+	return reflect.DeepEqual(av, bv)
+}
 
 func checkpointMigration(t *testing.T) (up, down string) {
 	t.Helper()
@@ -109,7 +118,7 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(cp.Cursor) != `{}` || cp.ConsecutiveFailures != 0 || cp.LastError != "" || cp.LastAttemptAt != nil || cp.LastSuccessAt != nil {
+	if !sameJSON(cp.Cursor, []byte(`{}`)) || cp.ConsecutiveFailures != 0 || cp.LastError != "" || cp.LastAttemptAt != nil || cp.LastSuccessAt != nil {
 		t.Fatalf("empty checkpoint %+v", cp)
 	}
 	first := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
@@ -121,7 +130,7 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(cp.Cursor) != string(cursor) || cp.ConsecutiveFailures != 0 || cp.LastError != "" ||
+	if !sameJSON(cp.Cursor, cursor) || cp.ConsecutiveFailures != 0 || cp.LastError != "" ||
 		cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(first) || cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(first) {
 		t.Fatalf("saved success %+v", cp)
 	}
@@ -133,7 +142,7 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(cp.Cursor) != string(cursor) || cp.ConsecutiveFailures != 1 || cp.LastError != "http_5xx" ||
+	if !sameJSON(cp.Cursor, cursor) || cp.ConsecutiveFailures != 1 || cp.LastError != "http_5xx" ||
 		!cp.LastAttemptAt.Equal(second) || !cp.LastSuccessAt.Equal(first) {
 		t.Fatalf("saved failure %+v", cp)
 	}
@@ -144,7 +153,7 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(cp.Cursor) != `{"x": 1}` && string(cp.Cursor) != `{"x":1}` {
+	if !sameJSON(cp.Cursor, []byte(`{"x":1}`)) {
 		t.Fatalf("failure cursor %s", cp.Cursor)
 	}
 	if cp.ConsecutiveFailures != 2 {
