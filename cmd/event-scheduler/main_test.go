@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
@@ -84,6 +85,20 @@ func TestNaverResearchDefaultOffDoesNotOpenWriterOrSchedulerDB(t *testing.T) {
 	cleanup()
 }
 
+func TestKRInvestorFlowDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
+	t.Setenv("AT_MARKETDATA_WRITER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "postgres://poison@127.0.0.1:1/never?sslmode=disable")
+	cfg, err := eventscheduler.ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitOK || scheduler == nil || scheduler.KRInvestorFlow != nil {
+		t.Fatalf("code=%d source=%v", code, scheduler)
+	}
+	cleanup()
+}
+
 func TestUSMoversWriterExitDistinguishesConfigurationFromOutage(t *testing.T) {
 	if got := usMoversWriterExit(krmovers.ErrDSN); got != exitConfiguration {
 		t.Fatalf("DSN refusal exit=%d", got)
@@ -150,6 +165,51 @@ func TestCompareResearchCommandReportsFixtureParity(t *testing.T) {
 	}
 }
 
+func TestInvestorFlowCompareIgnoresRunReceiptAndDatabaseNumericScale(t *testing.T) {
+	a := investorFlowCompareRow(1.2735049, "2026-12-21T08:00:00Z")
+	b := investorFlowCompareRow(1.2735, "2026-12-21T09:00:00Z")
+	if !sameInvestorFlowPayload(a, b) {
+		t.Fatal("same payload differed on receipt time or numeric scale")
+	}
+	changed := investorFlowCompareRow(1.2735, "2026-12-21T09:00:00Z")
+	net := int64(2)
+	changed.ForeignNet = &net
+	if sameInvestorFlowPayload(a, changed) {
+		t.Fatal("different payload compared equal")
+	}
+}
+
+func TestInvestorFlowCompareUsesKSTTradingDatesAndRejectsCollapsedWindow(t *testing.T) {
+	kstStart, kstEnd, err := investorFlowDateWindow("2026-11-24T00:00:00+09:00", "2026-11-25T00:00:00+09:00")
+	if err != nil || kstStart != "2026-11-24" || kstEnd != "2026-11-25" {
+		t.Fatalf("KST window=%s..%s err=%v", kstStart, kstEnd, err)
+	}
+	utcStart, utcEnd, err := investorFlowDateWindow("2026-11-23T15:00:00Z", "2026-11-24T15:00:00Z")
+	if err != nil || utcStart != kstStart || utcEnd != kstEnd {
+		t.Fatalf("equivalent UTC window=%s..%s err=%v", utcStart, utcEnd, err)
+	}
+	if _, _, err := investorFlowDateWindow("2026-11-24T09:00:00+09:00", "2026-11-24T17:00:00+09:00"); err == nil {
+		t.Fatal("accepted a window with no full KST trading date")
+	}
+}
+
+func TestInvestorFlowCompareMarksEmptyCoverageInconclusive(t *testing.T) {
+	for _, counts := range [][2]int{{0, 0}, {1, 0}, {0, 1}} {
+		summary := investorFlowCoverageSummary(counts[0], counts[1])
+		if summary.Coverage != "inconclusive" {
+			t.Fatalf("coverage for %v=%s", counts, summary.Coverage)
+		}
+	}
+	if investorFlowCoverageSummary(1, 1).Coverage != "complete" {
+		t.Fatal("nonempty compare did not report complete coverage")
+	}
+}
+
+func investorFlowCompareRow(rate float64, collectedAt string) investorflow.Row {
+	parsed, _ := time.Parse(time.RFC3339, collectedAt)
+	net := int64(1)
+	return investorflow.Row{Market: "kr", Symbol: "005930", SnapshotDate: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), ForeignNet: &net, ChangeRate: &rate, Source: "naver_finance", CollectedAt: parsed}
+}
 func TestCompareNewsBadDSNAndUnreachableHostExitCodes(t *testing.T) {
 	args := []string{"compare-news", "-from", "2026-12-21T00:00:00Z", "-to", "2026-12-22T00:00:00Z", "-python-dsn-env", "TEST_PY_DSN", "-go-dsn-env", "TEST_GO_DSN", "-role", "read_only", "-timeout", "1s"}
 	var stdout, stderr bytes.Buffer
