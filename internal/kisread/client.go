@@ -25,11 +25,12 @@ type Client struct {
 	Mock              bool
 	AppKey, AppSecret string
 	Token             func() string
+	cachedToken       func(context.Context) string
 	HTTP              *http.Client
 }
 
 func (c *Client) Read(ctx context.Context, path, tr string, query map[string]string, out any) error {
-	quotation := path == "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn" && tr == "FHKST01010200"
+	quotation := path == orderbookPath && tr == orderbookTR
 	ccnl := path == "/uapi/domestic-stock/v1/quotations/inquire-ccnl" && tr == "FHKST01010300"
 	history := c.Mock && path == "/uapi/domestic-stock/v1/trading/inquire-daily-ccld" && tr == "VTTC0081R"
 	if !quotation && !ccnl && !history {
@@ -45,7 +46,6 @@ func (c *Client) Read(ctx context.Context, path, tr string, query map[string]str
 				return err
 			}
 		}
-		c.next = time.Now().Add(time.Second)
 	}
 	host := kis.HostLive
 	if c.Mock {
@@ -59,10 +59,15 @@ func (c *Client) Read(ctx context.Context, path, tr string, query map[string]str
 	if err != nil {
 		return errors.New("kisread: invalid read request")
 	}
-	if c.Token == nil {
+	var token string
+	switch {
+	case c.cachedToken != nil:
+		token = c.cachedToken(ctx)
+	case c.Token != nil:
+		token = c.Token()
+	default:
 		return errors.New("kisread: cached token required")
 	}
-	token := c.Token()
 	if token == "" || c.AppKey == "" || c.AppSecret == "" || strings.ContainsAny(token+c.AppKey+c.AppSecret, "\r\n") {
 		return errors.New("kisread: credentials unavailable")
 	}
@@ -78,6 +83,9 @@ func (c *Client) Read(ctx context.Context, path, tr string, query map[string]str
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if hc.Timeout <= 0 {
 		hc.Timeout = time.Second
+	}
+	if c.Mock {
+		c.next = time.Now().Add(time.Second)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

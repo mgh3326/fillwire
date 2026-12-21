@@ -112,7 +112,51 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			gotHash, state, gotQty, priceMatches, exits, lastEvent, err)
 	}
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events"} {
+	t.Run("DryRunObservationsPreserveExecutionState", func(t *testing.T) {
+		ctx := t.Context()
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sp.Rollback(ctx)
+		writer := NewStore(sp)
+		armed := PlanKey{ID: testPlan.ID, Version: 41}
+		if err := writer.RecordPlan(ctx, armed, hash, testDeadline); err != nil {
+			t.Fatal(err)
+		}
+		skipped := Preview{PlanID: testPlan.ID, Version: testPlan.Version, At: now, Kind: "wait", Reason: "claimed_version_not_judged"}
+		entry := Preview{PlanID: armed.ID, Version: armed.Version, At: now, Kind: "would_enter", Reason: "entry_ready",
+			QuoteAt: &now, Bid: 70900, Ask: 71000, Quantity: 1, Price: 71000, TargetPrice: 75000, StopPrice: 69000}
+		if err := writer.RecordPreviews(ctx, []Preview{skipped, entry}); err != nil {
+			t.Fatal(err)
+		}
+		skipped.At = now.Add(time.Second)
+		entry.At = skipped.At
+		if err := writer.RecordPreviews(ctx, []Preview{skipped, entry}); err != nil {
+			t.Fatal(err)
+		}
+		var claimedCount, entryCount int
+		if err := sp.QueryRow(ctx, `
+SELECT count(*) FILTER (WHERE reason = 'claimed_version_not_judged'),
+       count(*) FILTER (WHERE kind = 'would_enter' AND target_price = 75000 AND stop_price = 69000)
+FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1`, armed.ID).Scan(&claimedCount, &entryCount); err != nil ||
+			claimedCount != 1 || entryCount != 2 {
+			t.Fatalf("claimed observations %d, entry observations %d: %v", claimedCount, entryCount, err)
+		}
+		assertReport(t, sp, testPlan, "exits_armed", "2", &price)
+		assertReport(t, sp, armed, "armed", "0", nil)
+		expectPostgresError(t, sp, "23514", func(rejected pgx.Tx) error {
+			bad := entry
+			bad.Reason = "unknown_reason"
+			return NewStore(rejected).RecordPreviews(ctx, []Preview{bad})
+		})
+		expectPostgresError(t, sp, "55000", func(rejected pgx.Tx) error {
+			_, err := rejected.Exec(ctx, down)
+			return err
+		})
+	})
+
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
@@ -138,13 +182,13 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A"}) {
-		t.Fatalf("expected four ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A"}) {
+		t.Fatalf("expected five ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {

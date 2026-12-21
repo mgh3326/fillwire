@@ -3,6 +3,8 @@ package kisread
 import (
 	"context"
 	"errors"
+	"io"
+
 	"net/http"
 	"strings"
 	"testing"
@@ -47,5 +49,24 @@ func TestMockReadPacingHonorsCancellation(t *testing.T) {
 	err := c.Read(ctx, "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn", "FHKST01010200", nil, &struct{}{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("pacing ignored cancellation: %v", err)
+	}
+}
+
+func TestMockPacingReservesAtTransportAfterCachedTokenLookup(t *testing.T) {
+	c := Client{Mock: true, AppKey: "fixture", AppSecret: "fixture"}
+	c.cachedToken = func(context.Context) string {
+		if !c.next.IsZero() {
+			t.Error("request budget was spent before token lookup")
+		}
+		return "fixture"
+	}
+	c.HTTP = &http.Client{Transport: fakeTransport(func(*http.Request) (*http.Response, error) {
+		if c.next.IsZero() {
+			t.Error("transport reached with no request budget reservation")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"rt_cd":"0"}`))}, nil
+	})}
+	if err := c.Read(t.Context(), orderbookPath, orderbookTR, nil, &struct{}{}); err != nil {
+		t.Fatal(err)
 	}
 }
