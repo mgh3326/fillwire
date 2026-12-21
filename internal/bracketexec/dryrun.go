@@ -10,12 +10,14 @@ import (
 )
 
 // Decision is the dry-run result for one listed plan. Refusal is nil when the
-// plan may wait for its entry; only then are Plan and SHA256 set.
+// plan may wait for its entry. Claimed rows only carry the recorded key; they
+// are reported as skipped without interpreting the listed body.
 type Decision struct {
 	Source  bracketplan.Plan
 	Plan    Plan
 	SHA256  string
 	Refusal error
+	Claimed bool
 }
 
 // MaxClockSkew is how far the clock that filtered the list may be from now.
@@ -35,20 +37,6 @@ type End struct {
 // taken back, so it is left to a later run while the clocks could disagree.
 func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, now time.Time) ([]Decision, []End) {
 	newest := map[uuid.UUID]int64{} // listed or recorded
-	bodies := map[bracketjournal.PlanKey]map[string]bool{}
-	for _, p := range listed {
-		id, err := uuid.Parse(p.ID)
-		if err != nil {
-			continue
-		}
-		newest[id] = max(newest[id], p.Version)
-		key := bracketjournal.PlanKey{ID: id, Version: p.Version}
-		if bodies[key] == nil {
-			bodies[key] = map[string]bool{}
-		}
-		sha, _ := p.SHA256() // "" is one more body; its row is refused below
-		bodies[key][sha] = true
-	}
 	known := map[bracketjournal.PlanKey]bracketjournal.PlanRecord{}
 	claimed := map[uuid.UUID]bool{}
 	for _, r := range recorded {
@@ -57,9 +45,39 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		claimed[r.Key.ID] = claimed[r.Key.ID] || r.Claimed
 	}
 
+	bodies := map[bracketjournal.PlanKey]map[string]bool{}
+	for _, p := range listed {
+		id, err := uuid.Parse(p.ID)
+		if err != nil {
+			continue
+		}
+		newest[id] = max(newest[id], p.Version)
+		key := bracketjournal.PlanKey{ID: id, Version: p.Version}
+		if known[key].Claimed {
+			continue
+		}
+		if bodies[key] == nil {
+			bodies[key] = map[string]bool{}
+		}
+		sha, _ := p.SHA256() // "" is one more body; its row is refused below
+		bodies[key][sha] = true
+	}
+
 	judged := map[bracketjournal.PlanKey]bool{}
 	var decisions []Decision
 	for _, p := range listed {
+		if id, err := uuid.Parse(p.ID); err == nil {
+			key := bracketjournal.PlanKey{ID: id, Version: p.Version}
+			if known[key].Claimed {
+				if !judged[key] {
+					decisions = append(decisions, Decision{
+						Plan: Plan{Key: key}, Claimed: true, Refusal: errors.New("이 계획의 주문 클레임이 이미 있습니다"),
+					})
+					judged[key] = true
+				}
+				continue
+			}
+		}
 		d := Decision{Source: p}
 		plan, parseErr := ParsePlan(p)
 		sha, hashErr := p.SHA256()
