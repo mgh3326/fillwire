@@ -17,6 +17,7 @@ const (
 	TokenHeader      = "X-Bracket-Plans-Token"
 	MaxResponseBytes = 4 << 20
 	requestTimeout   = 5 * time.Second
+	maxPages         = 50
 )
 
 type Client struct {
@@ -56,9 +57,40 @@ func NewClient(baseURL, token string) (*Client, error) {
 	}, nil
 }
 
+// Approved follows next_cursor to the end. It returns every approved plan or
+// an error, because a caller reads a missing plan as a cancelled one.
 func (c *Client) Approved(ctx context.Context, account string) (Response, error) {
+	var all Response
+	cursor := ""
+	for page := range maxPages {
+		response, err := c.approvedPage(ctx, account, cursor)
+		if err != nil {
+			return Response{}, err
+		}
+		if page == 0 {
+			all = response
+		} else {
+			all.Plans = append(all.Plans, response.Plans...)
+		}
+		if response.NextCursor == nil {
+			all.NextCursor = nil
+			return all, nil
+		}
+		if *response.NextCursor == "" || *response.NextCursor == cursor {
+			return Response{}, errors.New("Factortrail next_cursor가 올바르지 않습니다")
+		}
+		cursor = *response.NextCursor
+	}
+	return Response{}, errors.New("Factortrail 계획 페이지 수가 제한을 초과했습니다")
+}
+
+func (c *Client) approvedPage(ctx context.Context, account, cursor string) (Response, error) {
 	u := c.endpoint
-	u.RawQuery = url.Values{"state": {"approved"}, "account": {account}}.Encode()
+	query := url.Values{"state": {"approved"}, "account": {account}}
+	if cursor != "" {
+		query.Set("cursor", cursor)
+	}
+	u.RawQuery = query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return Response{}, errors.New("Factortrail 요청을 만들 수 없습니다")

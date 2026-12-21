@@ -92,3 +92,36 @@ func TestLoopbackHTTPNeverUsesDefaultProxy(t *testing.T) {
 		t.Fatalf("direct request error=%v; proxy requests=%d", err, proxyHits.Load())
 	}
 }
+
+func TestClientFollowsEveryPageOrFails(t *testing.T) {
+	page := func(cursor string) string {
+		return strings.Replace(envelope(planJSON), `"read_at"`, `"next_cursor":`+cursor+`,"read_at"`, 1)
+	}
+	for _, tc := range []struct {
+		name, second string
+		plans        int
+	}{
+		{"complete", page("null"), 2},
+		{"repeated cursor", page(`"next"`), 0},
+		{"second page unreadable", "{}", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("cursor") == "" {
+					fmt.Fprint(w, page(`"next"`))
+					return
+				}
+				fmt.Fprint(w, tc.second)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "fixture-token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := client.Approved(t.Context(), MockAccount)
+			if (err == nil) != (tc.plans > 0) || len(response.Plans) != tc.plans {
+				t.Fatalf("plans=%d err=%v", len(response.Plans), err)
+			}
+		})
+	}
+}

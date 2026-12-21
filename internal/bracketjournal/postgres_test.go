@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -96,10 +97,45 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			gotHash, state, gotQty, priceMatches, exits, lastEvent, err)
 	}
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes"} {
+	journal := NewJournal(tx)
+	for range 2 { // the second write must keep the first observation
+		if err := journal.RecordEvent(ctx, testPlan, StopLatched, json.RawMessage(`{"bid":69000}`), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancelClaim, err := store.InsertCancelClaim(ctx, testPlan, 0, exit.ID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := journal.Load(ctx)
+	if err != nil || len(snapshot.Claims) != 3 || len(snapshot.Events) != 1 ||
+		snapshot.Events[0] != (EventRecord{Plan: testPlan, Kind: StopLatched}) {
+		t.Fatalf("loaded journal %+v: %v", snapshot, err)
+	}
+	for _, record := range snapshot.Claims {
+		switch record.ID {
+		case claim.ID:
+			if record.Key != key || record.ClientOrderID != claim.ClientOrderID || len(record.Outcomes) != 1 ||
+				record.Outcomes[0].Kind != Filled || *record.Outcomes[0].FilledQty != qty || *record.Outcomes[0].BrokerOrderID != order {
+				t.Fatalf("loaded entry %+v", record)
+			}
+		case exit.ID:
+			if len(record.Outcomes) != 1 || record.Outcomes[0].FilledQty != nil {
+				t.Fatalf("loaded target %+v", record)
+			}
+		case cancelClaim.ID:
+			if record.CancelTarget != exit.ID || record.Key.Leg != Cancel || len(record.Outcomes) != 0 {
+				t.Fatalf("loaded cancel %+v", record)
+			}
+		default:
+			t.Fatalf("unexpected claim %+v", record)
+		}
+	}
+
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
-		if table != "plans_seen" {
+		if table == "claims" || table == "outcomes" {
 			column = "claim_id"
 		}
 		for _, statement := range []string{
@@ -136,7 +172,7 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		return err
 	})
 	var claims int
-	if err := tx.QueryRow(ctx, "SELECT count(*) FROM fillwire_exec.claims").Scan(&claims); err != nil || claims != 2 {
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM fillwire_exec.claims").Scan(&claims); err != nil || claims != 3 {
 		t.Fatalf("populated downgrade changed the claims: %d, %v", claims, err)
 	}
 
@@ -233,17 +269,28 @@ func expectPostgresError(t *testing.T, tx pgx.Tx, code string, run func(pgx.Tx) 
 	}
 }
 
+// journalMigration returns every Up in order and every Down in reverse.
 func journalMigration(t *testing.T) (string, string) {
 	t.Helper()
-	raw, err := os.ReadFile("migrations/20261221000100_bracket_journal.sql")
-	if err != nil {
-		t.Fatal(err)
+	files, err := filepath.Glob("migrations/*.sql")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("journal migrations: %v, %v", files, err)
 	}
-	up, down, ok := strings.Cut(string(raw), "-- +goose Down")
-	if !ok || !strings.HasPrefix(up, "-- +goose Up") {
-		t.Fatal("missing goose migration sections")
+	slices.Sort(files)
+	var ups, downs string
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		up, down, ok := strings.Cut(string(raw), "-- +goose Down")
+		if !ok || !strings.HasPrefix(up, "-- +goose Up") {
+			t.Fatalf("%s: missing goose migration sections", file)
+		}
+		ups += up
+		downs = down + "\n" + downs
 	}
-	return up, down
+	return ups, downs
 }
 
 func TestConcurrentDuplicateClaimAgainstPostgres(t *testing.T) {

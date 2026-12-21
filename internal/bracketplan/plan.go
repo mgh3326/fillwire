@@ -28,6 +28,8 @@ type Response struct {
 	SchemaVersion string `json:"schema_version"`
 	ReadAt        string `json:"read_at"`
 	Plans         []Plan `json:"plans"`
+	// NextCursor is null, or absent before the paging contract, on the last page.
+	NextCursor *string `json:"next_cursor"`
 }
 
 type Plan struct {

@@ -28,6 +28,12 @@ type Client struct {
 	HTTP              *http.Client
 }
 
+// HTTPError is a non-200 answer. The status lets a caller stop on a refused
+// credential or a rate limit; the message carries no response content.
+type HTTPError struct{ Status int }
+
+func (*HTTPError) Error() string { return "kisread: read HTTP failure" }
+
 func (c *Client) Read(ctx context.Context, path, tr string, query map[string]string, out any) error {
 	quotation := path == "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn" && tr == "FHKST01010200"
 	ccnl := path == "/uapi/domestic-stock/v1/quotations/inquire-ccnl" && tr == "FHKST01010300"
@@ -85,7 +91,7 @@ func (c *Client) Read(ctx context.Context, path, tr string, query map[string]str
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return errors.New("kisread: read HTTP failure")
+		return &HTTPError{Status: resp.StatusCode}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
