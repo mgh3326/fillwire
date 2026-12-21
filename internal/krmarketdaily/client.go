@@ -183,12 +183,16 @@ func (c *Client) Breadth(ctx context.Context, market string) (Breadth, error) {
 			return Breadth{}, err
 		}
 		for _, stock := range stocks {
-			code, err := requiredText(stock["stockCode"])
+			codeRaw, changeRaw := stock["itemCode"], stock["compareToPreviousClosePriceRaw"]
+			if codeRaw == nil && changeRaw == nil {
+				codeRaw, changeRaw = stock["stockCode"], stock["compareToPreviousClosePrice"]
+			}
+			code, err := requiredText(codeRaw)
 			if err != nil || strings.TrimSpace(code) == "" || seen[code] {
-				return Breadth{}, errors.New("blank or duplicate breadth stockCode")
+				return Breadth{}, errors.New("blank or duplicate breadth stock code")
 			}
 			seen[code] = true
-			change, err := decimal(stock["compareToPreviousClosePrice"])
+			change, err := decimal(changeRaw)
 			if err != nil {
 				return Breadth{}, err
 			}

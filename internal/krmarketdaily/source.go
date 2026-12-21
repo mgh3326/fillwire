@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	Daily      = "daily"
-	Confirm    = "confirm"
-	Intraday   = "intraday"
-	sourceName = "naver"
+	Daily               = "daily"
+	Confirm             = "confirm"
+	Intraday            = "intraday"
+	sourceName          = "naver"
+	dailyRecoveryWindow = 15 * time.Minute
 )
 
 var markets = [...]string{"KOSPI", "KOSDAQ"}
@@ -212,7 +213,7 @@ func (s *Source) RecoveryWindow() time.Duration {
 	if s.Mode == Intraday {
 		return 2 * time.Minute
 	}
-	return 15 * time.Minute
+	return dailyRecoveryWindow
 }
 
 func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
@@ -226,7 +227,7 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	capture, err := s.Collect(ctx, slot, time.Time{})
+	capture, err := s.CollectSlot(ctx, slot)
 	return nil, map[string]any{
 		"slot": slot, "status": capture.Status, "trade_date": capture.Day,
 		"breadth": len(capture.Breadth), "investor_groups": len(capture.Investors),
@@ -243,7 +244,19 @@ func (s *Source) now() time.Time {
 }
 func (s *Source) receipt() Receipt { return Receipt{Source: sourceName, ReceivedAt: s.now()} }
 
+// CollectSlot bounds the poll and its receipts by the scheduled recovery window.
+func (s *Source) CollectSlot(ctx context.Context, slot time.Time) (Capture, error) {
+	end := slot.Add(s.RecoveryWindow())
+	ctx, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
+	return s.collect(ctx, slot, time.Time{}, end)
+}
+
 func (s *Source) Collect(ctx context.Context, slot, target time.Time) (Capture, error) {
+	return s.collect(ctx, slot, target, time.Time{})
+}
+
+func (s *Source) collect(ctx context.Context, slot, target, slotEnd time.Time) (Capture, error) {
 	today := dayOf(s.now())
 	explicit := !target.IsZero()
 	if target.IsZero() {
@@ -276,7 +289,18 @@ func (s *Source) Collect(ctx context.Context, slot, target time.Time) (Capture, 
 	case Confirm:
 		resultErr, fetchErr = s.collectConfirm(ctx, target, explicit, &out)
 	case Intraday:
-		resultErr = s.collectIntraday(ctx, &out)
+		fetchCtx := ctx
+		if s.Write {
+			var cancel context.CancelFunc
+			deadline := time.Now().Add(100 * time.Second)
+			if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+				deadline = parentDeadline
+			}
+			reserve := min(time.Until(deadline)/5, 10*time.Second)
+			fetchCtx, cancel = context.WithDeadline(ctx, deadline.Add(-max(reserve, 0)))
+			defer cancel()
+		}
+		resultErr = s.collectIntraday(fetchCtx, &out)
 	default:
 		fetchErr = errors.New("invalid KR market daily mode")
 	}
@@ -286,6 +310,10 @@ func (s *Source) Collect(ctx context.Context, slot, target time.Time) (Capture, 
 		}
 		return out, fetchErr
 	}
+	if !slotEnd.IsZero() && (ctx.Err() != nil || !out.receiptsInSlot(slotEnd)) {
+		out.Status = "outside_slot"
+		return out, errors.New("KR market daily receipt outside scheduled slot")
+	}
 	if s.Write {
 		if err := s.Writer.Save(ctx, out); err != nil {
 			out.Status = "write_failed"
@@ -293,6 +321,28 @@ func (s *Source) Collect(ctx context.Context, slot, target time.Time) (Capture, 
 		}
 	}
 	return out, resultErr
+}
+
+func inSlot[T any](rows []T, from, to time.Time, at func(T) time.Time) bool {
+	for _, row := range rows {
+		received := at(row)
+		if received.Before(from) || !received.Before(to) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c Capture) receiptsInSlot(end time.Time) bool {
+	for _, confirmation := range c.Confirmations {
+		if !inSlot(confirmation.Observed, c.Slot, end, func(row Investor) time.Time { return row.ReceivedAt }) {
+			return false
+		}
+	}
+	return inSlot(c.Breadth, c.Slot, end, func(row Breadth) time.Time { return row.ReceivedAt }) &&
+		inSlot(c.Investors, c.Slot, end, func(row Investor) time.Time { return row.ReceivedAt }) &&
+		inSlot(c.Deposits, c.Slot, end, func(row Deposit) time.Time { return row.ReceivedAt }) &&
+		inSlot(c.Snapshots, c.Slot, end, func(row Snapshot) time.Time { return row.ReceivedAt })
 }
 
 func (s *Source) label(at time.Time) string {

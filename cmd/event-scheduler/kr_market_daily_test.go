@@ -42,6 +42,9 @@ func TestKRMarketDailyRegistrationDefaultsOff(t *testing.T) {
 	defer closeStore()
 	for _, spec := range specs {
 		source := spec.Source.(*krmarketdaily.Source)
+		if spec.Name != "kr_market_daily_"+source.Mode+"_dry_run" {
+			t.Fatalf("dry spec shares writer checkpoint identity: %s", spec.Name)
+		}
 		if !source.Enabled || source.Write || source.Writer != nil {
 			t.Fatalf("dry registration can write: %+v", source)
 		}

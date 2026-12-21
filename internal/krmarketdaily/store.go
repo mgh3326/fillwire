@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,7 +32,7 @@ type PGStore struct{ Pool *pgxpool.Pool }
 // CheckWriter checks the exact column privileges used by Save before polling.
 func (s PGStore) CheckWriter(ctx context.Context) error {
 	for _, table := range []struct{ name, insert, read string }{
-		{breadthTable, breadthColumns, ""},
+		{breadthTable, breadthColumns, "market, trade_date, observed_at, source"},
 		{baseTable, investorColumns, "market, trade_date, investor_code, net_amount, buy_amount, sell_amount, buy_quantity, sell_quantity"},
 		{depositTable, depositColumns, ""},
 		{revisionTable, revisionColumns, "market, trade_date, investor_code, revision_seq, basis, net_amount, buy_amount, sell_amount, buy_quantity, sell_quantity"},
@@ -55,10 +56,10 @@ func (s PGStore) CheckWriter(ctx context.Context) error {
 }
 
 func (s PGStore) Save(ctx context.Context, capture Capture) error {
-	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+	err := pgx.BeginTxFunc(ctx, s.Pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		switch capture.Mode {
 		case Daily:
-			if err := insertRows(ctx, tx, breadthTable, breadthColumns, capture.Breadth); err != nil {
+			if err := saveSlotBreadth(ctx, tx, capture); err != nil {
 				return err
 			}
 			if err := insertRows(ctx, tx, baseTable, investorColumns, capture.Investors); err != nil {
@@ -84,6 +85,39 @@ func (s PGStore) Save(ctx context.Context, capture Capture) error {
 		return fmt.Errorf("save KR market daily: %w", err)
 	}
 	return nil
+}
+
+func saveSlotBreadth(ctx context.Context, tx pgx.Tx, capture Capture) error {
+	if len(capture.Breadth) == 0 {
+		return nil
+	}
+	slot := capture.Slot.UTC()
+	end := slot.Add(dailyRecoveryWindow)
+	// The committed breadth rows are the receipt for this slot. The lock
+	// orders read and insert across writers even if the checkpoint is lost.
+	key := "kr_market_breadth_slot:" + slot.Format(time.RFC3339)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key); err != nil {
+		return err
+	}
+	var pending []Breadth
+	for _, row := range capture.Breadth {
+		if row.ObservedAt.Before(slot) || !row.ObservedAt.Before(end) {
+			return errors.New("breadth observation outside scheduled slot")
+		}
+		var exists bool
+		err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM public.kr_market_breadth
+			WHERE market=$1 AND trade_date=$2::text::date AND source=$3
+			  AND observed_at >= $4 AND observed_at < $5
+		)`, row.Market, row.Day, row.Source, slot, end).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			pending = append(pending, row)
+		}
+	}
+	return insertRows(ctx, tx, breadthTable, breadthColumns, pending)
 }
 
 func insertRows[T any](ctx context.Context, tx pgx.Tx, table, columns string, rows []T) error {

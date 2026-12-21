@@ -2,6 +2,7 @@ package krmarketdaily
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -234,5 +235,126 @@ func TestSchedule(t *testing.T) {
 		if got := source.NextPoll(kstAt(t, tc.after)); !got.Equal(kstAt(t, tc.want)) {
 			t.Errorf("%s next after %s = %s, want %s", tc.mode, tc.after, got, tc.want)
 		}
+	}
+}
+
+func TestDailyRecordedMarketValuePages(t *testing.T) {
+	raw, err := os.ReadFile("testdata/market_snapshot_pages.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pages map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &pages); err != nil {
+		t.Fatal(err)
+	}
+	client := fixtureClient(t, func(req *http.Request) string {
+		if req.URL.Path == trendPath+"/daily" {
+			return "investor_groups"
+		}
+		if req.URL.Path == trendPath+"Deposit" {
+			return "deposit_credit"
+		}
+		return ""
+	})
+	fallback := client.http.Transport
+	client.http.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		market, ok := strings.CutPrefix(req.URL.Path, "/api/stocks/marketValue/")
+		if !ok {
+			return fallback.RoundTrip(req)
+		}
+		if req.URL.Host != mobileHost || req.URL.Query().Get("pageSize") != "100" {
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		page := pages[market+"/"+req.URL.Query().Get("page")]
+		if page == nil {
+			t.Fatalf("unexpected page: %s", req.URL)
+		}
+		return response(200, "application/json", string(page)), nil
+	})
+	now := kstAt(t, "2026-11-25 18:30:00")
+	source := Source{Enabled: true, Mode: Daily, Calendar: testCalendar(t), Provider: client, Clock: func() time.Time { return now }}
+	capture, err := source.Collect(context.Background(), now, time.Time{})
+	if err != nil || len(capture.Breadth) != 2 || len(capture.Deposits) != 1 || len(capture.Investors) != 4 {
+		t.Fatalf("recorded daily capture: %+v: %v", capture, err)
+	}
+	kospi, kosdaq := capture.Breadth[0], capture.Breadth[1]
+	if kospi.Market != "KOSPI" || !kospi.Complete || kospi.Total != 3 || kospi.Down != 2 || kospi.Flat != 1 || kospi.Up != 0 {
+		t.Fatalf("KOSPI breadth: %+v", kospi)
+	}
+	if kosdaq.Market != "KOSDAQ" || !kosdaq.Complete || kosdaq.Total != 1 || kosdaq.Up != 1 || kosdaq.Down != 0 || kosdaq.Flat != 0 {
+		t.Fatalf("KOSDAQ breadth: %+v", kosdaq)
+	}
+}
+
+type intradayProviderFunc func(context.Context, string, string) ([]Snapshot, error)
+
+func (fn intradayProviderFunc) Intraday(ctx context.Context, venue, market string) ([]Snapshot, error) {
+	return fn(ctx, venue, market)
+}
+
+type intradayOnly struct {
+	Provider
+	intradayProviderFunc
+}
+
+func (p intradayOnly) Intraday(ctx context.Context, venue, market string) ([]Snapshot, error) {
+	return p.intradayProviderFunc(ctx, venue, market)
+}
+
+func TestIntradayProviderTimeoutReservesWriteBudget(t *testing.T) {
+	now := kstAt(t, "2026-12-01 18:30:00")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	writeDeadline, _ := ctx.Deadline()
+	provider := intradayOnly{intradayProviderFunc: func(fetch context.Context, venue, market string) ([]Snapshot, error) {
+		deadline, ok := fetch.Deadline()
+		if !ok || !deadline.Before(writeDeadline) {
+			return nil, fmt.Errorf("no separate provider deadline")
+		}
+		if venue == "KRX" && market == "KOSPI" {
+			return []Snapshot{{Day: "2026-12-01"}}, nil
+		}
+		return nil, context.DeadlineExceeded
+	}}
+	writer := &captureWriter{}
+	source := Source{Mode: Intraday, Enabled: true, Write: true, Writer: writer, Calendar: testCalendar(t), Provider: provider, Clock: func() time.Time { return now }}
+	out, err := source.Collect(ctx, now, time.Time{})
+	if err == nil || len(out.Errors) != 3 || len(writer.saved) != 1 || len(writer.saved[0].Snapshots) != 1 {
+		t.Fatalf("partial write after a provider deadline: %+v, %v, writer=%+v", out, err, writer.saved)
+	}
+}
+
+func TestScheduledCaptureRejectsLateReceipt(t *testing.T) {
+	calendar := testCalendar(t)
+	day := dayOf(time.Now().Add(48 * time.Hour))
+	for !calendar.KRTradingDay(day) {
+		day = day.AddDate(0, 0, 1)
+	}
+	calendar.From, calendar.To = day, day
+	slot := day.Add(20 * time.Hour)
+	end := slot.Add(2 * time.Minute)
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			now := end.Add(-time.Second)
+			source := Source{Mode: Intraday, Enabled: true, Calendar: calendar, Clock: func() time.Time { return now },
+				Provider: intradayOnly{intradayProviderFunc: func(ctx context.Context, venue, market string) ([]Snapshot, error) {
+					deadline, ok := ctx.Deadline()
+					if !ok || !deadline.Equal(end) {
+						t.Errorf("deadline=%v, want %v", deadline, end)
+					}
+					if late {
+						now = end
+					}
+					return []Snapshot{{Day: day.Format(time.DateOnly)}}, nil
+				}}}
+			capture, err := source.CollectSlot(context.Background(), slot)
+			if late {
+				if err == nil || capture.Status != "outside_slot" {
+					t.Fatalf("late receipt accepted: %+v %v", capture, err)
+				}
+			} else if err != nil || capture.Status != "ok" || len(capture.Snapshots) != 4 {
+				t.Fatalf("valid capture rejected: %+v %v", capture, err)
+			}
+		})
 	}
 }

@@ -66,8 +66,12 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 	client := krmarketdaily.NewClient()
 	var specs []eventscheduler.Spec
 	for _, mode := range []string{krmarketdaily.Daily, krmarketdaily.Confirm, krmarketdaily.Intraday} {
+		name := "kr_market_daily_" + mode
+		if !cfg.Write {
+			name += "_dry_run"
+		}
 		specs = append(specs, eventscheduler.Spec{
-			Name: "kr_market_daily_" + mode, Interval: 24 * time.Hour,
+			Name: name, Interval: 24 * time.Hour,
 			Source: &krmarketdaily.Source{Mode: mode, Enabled: true, Write: cfg.Write, Calendar: calendar, Provider: client, Writer: writer},
 		})
 	}
@@ -134,7 +138,12 @@ func runKRMarketDaily(ctx context.Context, args []string, stdout, stderr io.Writ
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	capture, err := source.Collect(ctx, slot, target)
+	var capture krmarketdaily.Capture
+	if *slotRaw != "" {
+		capture, err = source.CollectSlot(ctx, slot)
+	} else {
+		capture, err = source.Collect(ctx, slot, target)
+	}
 	if encodeErr := json.NewEncoder(stdout).Encode(capture); encodeErr != nil {
 		fmt.Fprintln(stderr, encodeErr)
 		return 1
