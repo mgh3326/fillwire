@@ -96,9 +96,14 @@ in configuration terms; the command line flag is `-plans-source`. It changes
 only the read path; send paths and modes are unchanged.
 
 With `-plans-source http`, the existing URL, fixture and token flags apply as
-below. Local fixtures remain available for `dry` and `shadow`; `mock` and `live`
-require the remote HTTP URL (or `-plans-source db`), so a confirmed run cannot
-decide from a local replay file whether to call AT's issue route.
+below. On the `level_plan` v3 runner (`-strategy level_plan`, and `-strategy
+level` markets routed to it: upbit and binance), local fixtures remain
+available for `dry` and `shadow`; its `mock` and `live` modes require the
+remote HTTP URL (or `-plans-source db`), so a confirmed v3 run cannot decide
+from a local replay file whether to call AT's issue route. The KRX v1
+`-strategy level` runner (`runLevel`) is unchanged and may still use
+`-level-plans-fixture` in mock mode with its gateway, mandate, Redis and
+journal flags.
 
 With `-plans-source db`:
 

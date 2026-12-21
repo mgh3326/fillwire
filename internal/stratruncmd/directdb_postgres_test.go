@@ -3,12 +3,15 @@ package stratruncmd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -111,11 +114,31 @@ var directDBTableDDL = []string{
 		version bigint NOT NULL)`,
 }
 
-var directDBDropTables = []string{
-	`DROP TABLE IF EXISTS public.level_plans CASCADE`,
-	`DROP TABLE IF EXISTS public.level_plan_batches CASCADE`,
-	`DROP TABLE IF EXISTS public.operator_watchlist_current CASCADE`,
-	`DROP TABLE IF EXISTS public.strategy_stage_events CASCADE`,
+// dsnInDatabase points a postgres:// URL DSN at another database, dropping
+// any dbname/database query parameter the way the CI fixture helpers do.
+func dsnInDatabase(t *testing.T, dsn, database string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		t.Fatal("STRATRUN_CI_DSN must be a postgres:// URL")
+	}
+	q := u.Query()
+	q.Del("dbname")
+	q.Del("database")
+	u.RawQuery = q.Encode()
+	u.Path = "/" + database
+	return u.String()
+}
+
+// onlyIn fails the test unless the connection is in the scratch database.
+func onlyIn(ctx context.Context, t *testing.T, conn interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, database string) {
+	t.Helper()
+	var current string
+	if err := conn.QueryRow(ctx, "SELECT current_database()").Scan(&current); err != nil || current != database {
+		t.Fatalf("fixture connection is in database %q, not the scratch database %q (err %v)", current, database, err)
+	}
 }
 
 func argOptString(p *string) any {
@@ -144,12 +167,29 @@ func argJSON(raw json.RawMessage) any {
 // TestDirectReadsAgainstPostgres exercises the real queries over an
 // independently seeded Auto Trader-shaped snapshot. It runs only when
 // STRATRUN_CI_DSN points at the CI PostgreSQL service; local runs skip it.
+// Every fixture object lives in a uniquely named scratch database this test
+// creates and drops, and every connection verifies current_database() first,
+// so it never touches an existing Auto Trader database or its relations.
 func TestDirectReadsAgainstPostgres(t *testing.T) {
-	dsn := os.Getenv("STRATRUN_CI_DSN")
-	if dsn == "" {
+	adminDSN := os.Getenv("STRATRUN_CI_DSN")
+	if adminDSN == "" {
 		t.Skip("STRATRUN_CI_DSN is set only for the CI PostgreSQL fixture")
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	server, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	database := fmt.Sprintf("stratrun_ci_%d", time.Now().UnixNano())
+	if _, err := server.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{database}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = server.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{database}.Sanitize()+" WITH (FORCE)")
+	}()
+	dsn := dsnInDatabase(t, adminDSN, database)
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -160,21 +200,21 @@ func TestDirectReadsAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	defer pool.Close()
+	pingCtx, cancelPing := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelPing()
 	if err := pool.Ping(pingCtx); err != nil {
 		t.Fatal(err)
 	}
-	drop := func() {
-		for _, stmt := range directDBDropTables {
-			_, _ = pool.Exec(context.Background(), stmt)
-		}
+	onlyIn(ctx, t, pool, database)
+	var existing int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM (VALUES
+		(to_regclass('public.level_plan_batches')),
+		(to_regclass('public.level_plans')),
+		(to_regclass('public.operator_watchlist_current')),
+		(to_regclass('public.strategy_stage_events'))) AS r(oid) WHERE oid IS NOT NULL`).Scan(&existing); err != nil || existing != 0 {
+		t.Fatalf("refusing to build fixtures: %d fixture relations already exist (err %v)", existing, err)
 	}
-	drop()
-	defer func() {
-		drop()
-		pool.Close()
-	}()
 	for _, stmt := range directDBTableDDL {
 		if _, err := pool.Exec(ctx, stmt); err != nil {
 			t.Fatal(err)

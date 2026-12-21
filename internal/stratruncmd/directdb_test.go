@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"sort"
@@ -699,5 +700,19 @@ func TestDirectDBTimerNormalizesToUTC(t *testing.T) {
 	normalizeLevelPlansResponse(&resp)
 	if resp.GeneratedAt.Location() != time.UTC || resp.Plans[0].DataCutoff.Location() != time.UTC {
 		t.Fatalf("times not normalized: %v %v", resp.GeneratedAt, resp.Plans[0].DataCutoff)
+	}
+}
+
+func TestDSNInDatabaseScopesToScratchDatabase(t *testing.T) {
+	dsn := dsnInDatabase(t, "postgres://admin:secret@127.0.0.1:5432/auto_trader?sslmode=disable&dbname=auto_trader", "stratrun_ci_123")
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Path != "/stratrun_ci_123" || u.Query().Get("dbname") != "" || u.Query().Get("database") != "" {
+		t.Fatalf("scratch DSN did not replace the target database: %s", dsn)
+	}
+	if u.Query().Get("sslmode") != "disable" {
+		t.Fatalf("scratch DSN lost connection parameters: %s", dsn)
 	}
 }
