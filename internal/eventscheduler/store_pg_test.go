@@ -179,6 +179,7 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 	}
 
 	t.Run("daily checkpoint ordering", func(t *testing.T) {
+		lateSuccess := first.Add(second.Sub(first) / 2)
 		const source = "upbit_symbol_universe"
 		oldCursor := json.RawMessage(`{"slot":"2026-12-20T21:15:00Z"}`)
 		newCursor := json.RawMessage(`{"slot":"2026-12-21T21:15:00Z"}`)
@@ -194,9 +195,11 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 		}{
 			{first, oldCursor, "", true, first, first, "", 0},
 			{second, newCursor, "timeout", true, second, first, "timeout", 1},
-			{first, oldCursor, "", false, second, first, "timeout", 1},
-			{first, oldCursor, "late_error", false, second, first, "timeout", 1},
-			{second, newCursor, "timeout", true, second, first, "timeout", 1},
+			{lateSuccess, oldCursor, "", false, second, lateSuccess, "timeout", 1},
+			{lateSuccess, oldCursor, "", false, second, lateSuccess, "timeout", 1},
+			{first, oldCursor, "", false, second, lateSuccess, "timeout", 1},
+			{first, oldCursor, "late_error", false, second, lateSuccess, "timeout", 1},
+			{second, newCursor, "timeout", true, second, lateSuccess, "timeout", 1},
 			{second.Add(time.Minute), newCursor, "", true, second.Add(time.Minute), second.Add(time.Minute), "", 0},
 			{second, oldCursor, "late_error", false, second.Add(time.Minute), second.Add(time.Minute), "", 0},
 		} {

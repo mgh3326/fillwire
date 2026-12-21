@@ -171,7 +171,8 @@ SELECT cursor = $2::jsonb FROM fillwire_scheduler.checkpoints WHERE source = $1`
 	return errors.New("event-scheduler: approval record write failed")
 }
 
-// SaveDaily records a daily attempt unless another attempt has already superseded it.
+// SaveDaily orders attempt fields by attempt time and advances last_success_at
+// independently when a superseded attempt succeeded.
 func (s *PGStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (bool, error) {
 	encoded, err := normalizeCursor(cursor)
 	if err != nil {
@@ -180,27 +181,35 @@ func (s *PGStore) SaveDaily(ctx context.Context, source string, cursor json.RawM
 	if len(code) > 200 {
 		code = code[:200]
 	}
-	tag, err := s.pool.Exec(ctx, `
+	var written bool
+	err = s.pool.QueryRow(ctx, `
 INSERT INTO fillwire_scheduler.checkpoints AS stored
   (source, cursor, last_attempt_at, last_success_at, last_error, consecutive_failures, updated_at)
 VALUES ($1, $2::jsonb, $3::timestamptz,
   CASE WHEN $4 = '' THEN $3::timestamptz ELSE NULL END, $4,
   CASE WHEN $4 = '' THEN 0 ELSE 1 END, now())
 ON CONFLICT (source) DO UPDATE SET
-  cursor = EXCLUDED.cursor,
-  last_attempt_at = EXCLUDED.last_attempt_at,
-  last_success_at = COALESCE(EXCLUDED.last_success_at, stored.last_success_at),
-  last_error = EXCLUDED.last_error,
+  cursor = CASE WHEN stored.last_attempt_at > EXCLUDED.last_attempt_at THEN stored.cursor ELSE EXCLUDED.cursor END,
+  last_attempt_at = GREATEST(stored.last_attempt_at, EXCLUDED.last_attempt_at),
+  last_success_at = GREATEST(stored.last_success_at, EXCLUDED.last_success_at),
+  last_error = CASE WHEN stored.last_attempt_at > EXCLUDED.last_attempt_at THEN stored.last_error ELSE EXCLUDED.last_error END,
   consecutive_failures = CASE
+    WHEN stored.last_attempt_at > EXCLUDED.last_attempt_at THEN stored.consecutive_failures
     WHEN EXCLUDED.last_error = '' THEN 0
     WHEN stored.last_attempt_at = EXCLUDED.last_attempt_at AND stored.last_error <> '' THEN stored.consecutive_failures
     ELSE stored.consecutive_failures + 1
   END,
   updated_at = now()
-WHERE stored.last_attempt_at IS NULL OR stored.last_attempt_at <= EXCLUDED.last_attempt_at`,
-		source, encoded, attemptAt.UTC(), code)
+WHERE stored.last_attempt_at IS NULL OR stored.last_attempt_at <= EXCLUDED.last_attempt_at
+   OR (EXCLUDED.last_success_at IS NOT NULL AND
+       (stored.last_success_at IS NULL OR stored.last_success_at < EXCLUDED.last_success_at))
+RETURNING stored.last_attempt_at = $3::timestamptz`,
+		source, encoded, attemptAt.UTC(), code).Scan(&written)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, errors.New("event-scheduler: checkpoint write failed")
 	}
-	return tag.RowsAffected() != 0, nil
+	return written, nil
 }

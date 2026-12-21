@@ -277,11 +277,17 @@ func TestSupersededDailyWritesRestoreHealth(t *testing.T) {
 			}
 			cp, err := store.Load(t.Context(), spec.Name)
 			health := scheduler.statuses[spec.Name]
+			var wantSuccess *time.Time
+			if winnerCode == "" {
+				wantSuccess = &winnerAt
+			} else if !delayedFailure {
+				wantSuccess = &slot
+			}
 			if err != nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(winnerAt) || cp.LastError != winnerCode ||
 				health.LastAttemptAt == nil || !health.LastAttemptAt.Equal(winnerAt) ||
 				health.LastError != winnerCode || health.ConsecutiveFailures != cp.ConsecutiveFailures ||
 				string(health.Cursor) != string(winnerCursor) || health.LastSummary != nil ||
-				(health.LastSuccessAt != nil) != (winnerCode == "") ||
+				!sameTime(cp.LastSuccessAt, wantSuccess) || !sameTime(health.LastSuccessAt, wantSuccess) ||
 				state.Completed != (!delayedFailure || winnerCode == "") || state.pending != nil {
 				t.Fatalf("winner error %q, delayed failure %v: checkpoint=%+v health=%+v state=%+v err=%v",
 					winnerCode, delayedFailure, cp, health, state, err)
@@ -365,4 +371,88 @@ func TestOrderedCheckpointDeadlines(t *testing.T) {
 	if timeout := store.saves[1]; timeout <= 0 || timeout > 5*time.Second {
 		t.Fatalf("expected retry bounded by slot deadline, got %v", timeout)
 	}
+}
+
+type interruptedDailySource struct {
+	poll func(context.Context) error
+}
+
+func (s interruptedDailySource) Poll(ctx context.Context, cursor json.RawMessage) (json.RawMessage, any, error) {
+	return cursor, nil, s.poll(ctx)
+}
+
+func TestOrderedDailyPollInterruption(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "slot expiry"
+		if shutdown {
+			name = "service shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			slot := time.Date(2026, 12, 22, 21, 15, 0, 0, time.UTC)
+			now := slot.Add(dailyRecoveryWindow - 150*time.Millisecond)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			store := &interruptionStore{memStore: newMemStore()}
+			priorSuccess := slot.Add(-24 * time.Hour)
+			if err := store.SaveSuccess(ctx, "daily", nil, priorSuccess); err != nil {
+				t.Fatal(err)
+			}
+			source := interruptedDailySource{poll: func(pollCtx context.Context) error {
+				if shutdown {
+					stop()
+				}
+				<-pollCtx.Done()
+				return &codedError{code: "provider_fetch"}
+			}}
+			spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
+			scheduler := NewScheduler(store, nil, func() time.Time { return now })
+			scheduler.statuses[spec.Name] = &SourceStatus{}
+			state := dailyState{Slot: slot}
+			scheduler.runCycle(ctx, spec, &state)
+
+			cp, err := store.Load(t.Context(), spec.Name)
+			health := scheduler.statuses[spec.Name]
+			if err != nil || state.Attempts != 1 || cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(priorSuccess) {
+				t.Fatalf("checkpoint=%+v state=%+v err=%v", cp, state, err)
+			}
+			if shutdown {
+				if store.saves != 0 || health.LastError != "" {
+					t.Fatalf("shutdown published a failure: saves=%d health=%+v", store.saves, health)
+				}
+				return
+			}
+			var saved dailyState
+			if err := json.Unmarshal(cp.Cursor, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if store.saves != 1 || cp.LastError != "provider_fetch" || health.LastError != cp.LastError ||
+				!saved.Slot.Equal(slot) || saved.Attempts != 1 || saved.Completed {
+				t.Fatalf("saves=%d checkpoint=%+v health=%+v saved=%+v", store.saves, cp, health, saved)
+			}
+		})
+	}
+}
+
+type interruptionStore struct {
+	*memStore
+	saves int
+}
+
+func (s *interruptionStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, at time.Time, code string) (bool, error) {
+	s.saves++
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > checkpointTimeout {
+		return false, errors.New("missing checkpoint timeout")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return s.memStore.SaveDaily(ctx, source, cursor, at, code)
+}
+
+func sameTime(got, want *time.Time) bool {
+	if want == nil {
+		return got == nil
+	}
+	return got != nil && got.Equal(*want)
 }

@@ -3,8 +3,11 @@ package symboluniverse
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -117,6 +120,58 @@ CREATE TABLE public.kr_symbol_universe (
 	if firstErr != nil {
 		t.Fatal(firstErr)
 	}
+	t.Run("late checkpoint after committed refresh", func(t *testing.T) {
+		var applied bool
+		err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM public.kr_symbol_universe WHERE symbol='005930' AND is_active)").Scan(&applied)
+		if err != nil || !applied {
+			t.Fatalf("first refresh did not commit: applied=%v err=%v", applied, err)
+		}
+
+		migration, err := os.ReadFile("../eventscheduler/migrations/20261221000100_event_scheduler.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		up, _, _ := strings.Cut(string(migration), "-- +goose Down")
+		if _, err := pool.Exec(ctx, up); err != nil {
+			t.Fatal(err)
+		}
+		checkpointURL, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal("could not parse CI Postgres URL")
+		}
+		checkpointURL.Path = "/" + name
+		checkpoints, err := eventscheduler.OpenCheckpointStore(ctx, checkpointURL.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer checkpoints.Close()
+
+		failed := Source{Market: KR, Store: store, Fetch: func(context.Context, string, string) ([]byte, error) {
+			return nil, errors.New("provider unavailable")
+		}}
+		if _, _, err := failed.Poll(ctx, nil); err == nil {
+			t.Fatal("second refresh unexpectedly succeeded")
+		}
+		const source = "kr_symbol_universe"
+		newerAt := slot.Add(time.Minute)
+		failureCursor := json.RawMessage(`{"attempts":2}`)
+		if written, err := checkpoints.SaveDaily(ctx, source, failureCursor, newerAt, "universe_snapshot"); err != nil || !written {
+			t.Fatalf("newer failure: written=%v err=%v", written, err)
+		}
+		if written, err := checkpoints.SaveDaily(ctx, source, json.RawMessage(`{"completed":true}`), slot, ""); err != nil || written {
+			t.Fatalf("late success: written=%v err=%v", written, err)
+		}
+		cp, err := checkpoints.Load(ctx, source)
+		var cursor struct {
+			Attempts int `json:"attempts"`
+		}
+		decodeErr := json.Unmarshal(cp.Cursor, &cursor)
+		if err != nil || decodeErr != nil || cursor.Attempts != 2 || cp.LastError != "universe_snapshot" ||
+			cp.ConsecutiveFailures != 1 || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(newerAt) ||
+			cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(slot) {
+			t.Fatalf("checkpoint=%+v loadErr=%v decodeErr=%v", cp, err, decodeErr)
+		}
+	})
 	if _, _, err := later.Poll(ctx, nil); err != nil || fetches != len(files) {
 		t.Fatalf("next refresh fetched %d times, error %v", fetches, err)
 	}
