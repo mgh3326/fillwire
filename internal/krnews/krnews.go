@@ -151,6 +151,8 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	}
 	if id := text(row, "provider_article_id"); id != "" {
 		a.ProviderArticleID = id
+	} else if officeID, articleID := text(row, "officeId"), text(row, "articleId"); officeID != "" && articleID != "" {
+		a.ProviderArticleID = officeID + ":" + articleID
 	} else if m := articleCode.FindStringSubmatch(u); len(m) == 3 {
 		a.ProviderArticleID = m[1] + "/" + m[2]
 	}
