@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 const SourceName = "kr_investor_flow"
@@ -67,6 +71,7 @@ type Trend struct {
 type Client struct {
 	HTTP    *http.Client
 	BaseURL string
+	Gate    *naverbudget.Gate
 }
 
 func NewClient() *Client {
@@ -74,13 +79,60 @@ func NewClient() *Client {
 }
 
 type providerRow struct {
-	BizDate     string `json:"bizdate"`
-	Foreign     string `json:"foreignerPureBuyQuant"`
-	Institution string `json:"organPureBuyQuant"`
-	Individual  string `json:"individualPureBuyQuant"`
-	Close       string `json:"closePrice"`
-	Volume      string `json:"accumulatedTradingVolume"`
-	HoldingRate string `json:"foreignerHoldRatio"`
+	BizDate     json.RawMessage `json:"bizdate"`
+	Foreign     json.RawMessage `json:"foreignerPureBuyQuant"`
+	Institution json.RawMessage `json:"organPureBuyQuant"`
+	Individual  json.RawMessage `json:"individualPureBuyQuant"`
+	Close       json.RawMessage `json:"closePrice"`
+	Volume      json.RawMessage `json:"accumulatedTradingVolume"`
+	HoldingRate json.RawMessage `json:"foreignerHoldRatio"`
+}
+
+func rawText(raw json.RawMessage) (string, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", true
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", false
+		}
+		return value, true
+	}
+	if strings.HasPrefix(trimmed, "-") || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		return trimmed, true
+	}
+	return "", false
+}
+
+func rawSigned(raw json.RawMessage) (*int64, bool) {
+	text, ok := rawText(raw)
+	if !ok {
+		return nil, false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, `"`) || trimmed == "" || trimmed == "null" {
+		return parseSigned(text)
+	}
+	integer, err := strconv.ParseInt(trimmed, 10, 64)
+	if err == nil {
+		return &integer, true
+	}
+	number, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number || number < math.MinInt64 || number >= math.MaxInt64 {
+		return nil, false
+	}
+	integer = int64(number)
+	return &integer, true
+}
+
+func rawDecimal(raw json.RawMessage) (*float64, bool) {
+	text, ok := rawText(raw)
+	if !ok {
+		return nil, false
+	}
+	return parseDecimal(text)
 }
 
 func parseSigned(text string) (*int64, bool) {
@@ -98,7 +150,7 @@ func parseSigned(text string) (*int64, bool) {
 	return &n, true
 }
 
-var signedIntegerPattern = regexp.MustCompile(`^[+-]?(\d+|\d{1,3}(,\d{3})+)$`)
+var signedIntegerPattern = regexp.MustCompile(`^[+-]?([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$`)
 
 func parseDecimal(text string) (*float64, bool) {
 	text = strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(text), ",", ""), "%")
@@ -133,33 +185,34 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 			skipped["row is not an object"]++
 			continue
 		}
-		date, err := time.Parse("20060102", strings.TrimSpace(provider.BizDate))
-		if err != nil {
+		bizDate, validDate := rawText(provider.BizDate)
+		date, err := time.Parse("20060102", strings.TrimSpace(bizDate))
+		if !validDate || err != nil {
 			skipped["invalid date"]++
 			continue
 		}
-		foreign, ok1 := parseRequiredSigned(provider.Foreign)
-		institution, ok2 := parseRequiredSigned(provider.Institution)
-		individual, ok3 := parseRequiredSigned(provider.Individual)
-		if !(ok1 && ok2 && ok3) {
+		foreign, ok1 := rawSigned(provider.Foreign)
+		institution, ok2 := rawSigned(provider.Institution)
+		individual, ok3 := rawSigned(provider.Individual)
+		if !(ok1 && foreign != nil && ok2 && institution != nil && ok3 && individual != nil) {
 			skipped["invalid numeric field"]++
 			continue
 		}
-		closeInt, _ := parseSigned(provider.Close)
+		closeInt, _ := rawSigned(provider.Close)
 		var closeValue *float64
 		if closeInt != nil {
 			value := float64(*closeInt)
 			closeValue = &value
 		}
-		volume, _ := parseSigned(provider.Volume)
-		holding, _ := parseDecimal(provider.HoldingRate)
+		volume, _ := rawSigned(provider.Volume)
+		holding, _ := rawDecimal(provider.HoldingRate)
 		// AT derives change_rate from today's provider close and the next
 		// (previous trading day) row's provider close. The oldest row is NULL.
 		var change *float64
 		if closeValue != nil && index+1 < len(raw) {
 			var previousRow providerRow
 			_ = json.Unmarshal(raw[index+1], &previousRow)
-			previousInt, valid := parseSigned(previousRow.Close)
+			previousInt, valid := rawSigned(previousRow.Close)
 			if valid && previousInt != nil && *previousInt != 0 {
 				previous := float64(*previousInt)
 				pct := (*closeValue - previous) / previous * 100
@@ -169,11 +222,6 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 		rows = append(rows, Trend{Date: date, ForeignNet: foreign, InstitutionNet: institution, IndividualNet: individual, Close: closeValue, ChangeRate: change, Volume: volume, ForeignHoldingRate: holding})
 	}
 	return rows, skipped, nil
-}
-
-func parseRequiredSigned(text string) (*int64, bool) {
-	value, ok := parseSigned(text)
-	return value, ok && value != nil
 }
 
 func (c *Client) Fetch(ctx context.Context, symbol string, days int) ([]Trend, map[string]int, error) {
@@ -193,6 +241,15 @@ func (c *Client) Fetch(ctx context.Context, symbol string, days int) ([]Trend, m
 	if h == nil {
 		h = NewClient().HTTP
 	}
+	gate := c.Gate
+	if gate == nil {
+		gate = naverbudget.Default()
+	}
+	release, err := gate.Acquire(ctx)
+	if err != nil {
+		return nil, nil, errors.New("investorflow: provider request budget unavailable")
+	}
+	defer release()
 	resp, err := h.Do(req)
 	if err != nil {
 		return nil, nil, errors.New("investorflow: provider request failed")
@@ -201,7 +258,8 @@ func (c *Client) Fetch(ctx context.Context, symbol string, days int) ([]Trend, m
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("investorflow: provider status %d", resp.StatusCode)
 	}
-	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+	mediaType, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaErr != nil || mediaType != "application/json" {
 		return nil, nil, errors.New("investorflow: provider response is not JSON")
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
@@ -282,6 +340,23 @@ func Build(ctx context.Context, symbols []string, fetch Fetcher, days int, at ti
 		return rows[i].SnapshotDate.Before(rows[j].SnapshotDate)
 	})
 	return rows, warnings
+}
+
+// BuildBatches mirrors AT's 100-symbol job batches. Ranking runs within each
+// batch, while each symbol's streak remains local to its own five-day series.
+func BuildBatches(ctx context.Context, symbols []string, fetch Fetcher, days int, at time.Time, concurrency, batchSize int) ([]Row, []string) {
+	if batchSize < 1 {
+		batchSize = 100
+	}
+	var allRows []Row
+	var allWarnings []string
+	for start := 0; start < len(symbols); start += batchSize {
+		end := min(start+batchSize, len(symbols))
+		rows, warnings := Build(ctx, symbols[start:end], fetch, days, at, concurrency)
+		allRows = append(allRows, rows...)
+		allWarnings = append(allWarnings, warnings...)
+	}
+	return allRows, allWarnings
 }
 
 func applyRanksAndStreaks(rows []Row) {

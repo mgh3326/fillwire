@@ -16,6 +16,8 @@ import (
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 const investorFlowDryRunUsage = `usage: event-scheduler kr-investor-flow-dry-run [-config FILE]`
@@ -62,7 +64,9 @@ func runInvestorFlowDryRun(ctx context.Context, args []string, stdout, stderr io
 		fmt.Fprintln(stderr, "event-scheduler: KR investor-flow universe read failed")
 		return exitFailed
 	}
-	rows, warnings := investorflow.Build(ctx, symbols, investorflow.NewClient(), investorflow.SnapshotDays, time.Now().UTC(), 4)
+	client := investorflow.NewClient()
+	client.Gate = naverbudget.Default()
+	rows, warnings := investorflow.BuildBatches(ctx, symbols, client, investorflow.SnapshotDays, time.Now().UTC(), 4, investorflow.SymbolBatchSize)
 	result := struct {
 		Symbols  int                `json:"symbols"`
 		Rows     []investorflow.Row `json:"rows"`
@@ -90,11 +94,12 @@ type investorFlowCapture struct {
 	Rows []investorflow.Row `json:"rows"`
 }
 type investorFlowCompareSummary struct {
-	ReferenceRows int `json:"reference_rows"`
-	CandidateRows int `json:"candidate_rows"`
-	Missing       int `json:"missing"`
-	Unexpected    int `json:"unexpected"`
-	Changed       int `json:"changed"`
+	Coverage      string `json:"coverage"`
+	ReferenceRows int    `json:"reference_rows"`
+	CandidateRows int    `json:"candidate_rows"`
+	Missing       int    `json:"missing"`
+	Unexpected    int    `json:"unexpected"`
+	Changed       int    `json:"changed"`
 }
 
 func runCompareInvestorFlow(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -115,9 +120,8 @@ func runCompareInvestorFlow(ctx context.Context, args []string, stdout, stderr i
 		fmt.Fprintln(stderr, compareInvestorFlowUsage)
 		return exitUsage
 	}
-	from, fromErr := time.Parse(time.RFC3339, *fromRaw)
-	to, toErr := time.Parse(time.RFC3339, *toRaw)
-	if fromErr != nil || toErr != nil || !to.After(from) || *capturePath == "" || *pythonEnv == "" || *role == "" {
+	startDate, endDate, windowErr := investorFlowDateWindow(*fromRaw, *toRaw)
+	if windowErr != nil || *capturePath == "" || *pythonEnv == "" || *role == "" {
 		fmt.Fprintln(stderr, compareInvestorFlowUsage)
 		return exitUsage
 	}
@@ -143,7 +147,7 @@ func runCompareInvestorFlow(ctx context.Context, args []string, stdout, stderr i
 	}
 	defer pool.Close()
 	const query = `SELECT market,symbol,snapshot_date,foreign_net,institution_net,individual_net,foreign_net_buy_rank,foreign_net_sell_rank,institution_net_buy_rank,institution_net_sell_rank,double_buy,double_sell,close,change_rate,volume,foreign_holding_shares,foreign_holding_rate,foreign_consecutive_buy_days,foreign_consecutive_sell_days,institution_consecutive_buy_days,institution_consecutive_sell_days,individual_consecutive_buy_days,individual_consecutive_sell_days,source FROM public.investor_flow_snapshots WHERE market='kr' AND source='naver_finance' AND snapshot_date >= $1::date AND snapshot_date < $2::date ORDER BY symbol,snapshot_date`
-	rows, err := pool.Query(ctx, query, from.Format("2006-01-02"), to.Format("2006-01-02"))
+	rows, err := pool.Query(ctx, query, startDate, endDate)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare-investor-flow: reference read failed")
 		return exitFailed
@@ -164,15 +168,14 @@ func runCompareInvestorFlow(ctx context.Context, args []string, stdout, stderr i
 		return exitFailed
 	}
 	candidate := map[string]investorflow.Row{}
-	start, end := from.Format("2006-01-02"), to.Format("2006-01-02")
 	for _, row := range capture.Rows {
 		date := row.SnapshotDate.UTC().Format("2006-01-02")
-		if date < start || date >= end {
+		if date < startDate || date >= endDate {
 			continue
 		}
 		candidate[investorFlowKey(row)] = row
 	}
-	summary := investorFlowCompareSummary{ReferenceRows: len(reference), CandidateRows: len(candidate)}
+	summary := investorFlowCoverageSummary(len(reference), len(candidate))
 	for key, row := range reference {
 		other, ok := candidate[key]
 		if !ok {
@@ -192,10 +195,32 @@ func runCompareInvestorFlow(ctx context.Context, args []string, stdout, stderr i
 		fmt.Fprintln(stderr, "event-scheduler compare-investor-flow: output failed")
 		return exitFailed
 	}
-	if summary.Missing+summary.Unexpected+summary.Changed > 0 {
+	if summary.Coverage != "complete" || summary.Missing+summary.Unexpected+summary.Changed > 0 {
 		return exitDifference
 	}
 	return exitOK
+}
+
+func investorFlowCoverageSummary(referenceRows, candidateRows int) investorFlowCompareSummary {
+	coverage := "complete"
+	if referenceRows == 0 || candidateRows == 0 {
+		coverage = "inconclusive"
+	}
+	return investorFlowCompareSummary{Coverage: coverage, ReferenceRows: referenceRows, CandidateRows: candidateRows}
+}
+
+func investorFlowDateWindow(fromRaw, toRaw string) (string, string, error) {
+	from, fromErr := time.Parse(time.RFC3339, fromRaw)
+	to, toErr := time.Parse(time.RFC3339, toRaw)
+	if fromErr != nil || toErr != nil || !to.After(from) {
+		return "", "", errors.New("invalid comparison time range")
+	}
+	fromDate := from.In(kst.Zone).Format("2006-01-02")
+	toDate := to.In(kst.Zone).Format("2006-01-02")
+	if toDate <= fromDate {
+		return "", "", errors.New("comparison bounds must span at least one KST trading date")
+	}
+	return fromDate, toDate, nil
 }
 
 func investorFlowKey(row investorflow.Row) string {

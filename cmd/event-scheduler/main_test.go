@@ -100,6 +100,32 @@ func TestInvestorFlowCompareIgnoresRunReceiptAndDatabaseNumericScale(t *testing.
 	}
 }
 
+func TestInvestorFlowCompareUsesKSTTradingDatesAndRejectsCollapsedWindow(t *testing.T) {
+	kstStart, kstEnd, err := investorFlowDateWindow("2026-11-24T00:00:00+09:00", "2026-11-25T00:00:00+09:00")
+	if err != nil || kstStart != "2026-11-24" || kstEnd != "2026-11-25" {
+		t.Fatalf("KST window=%s..%s err=%v", kstStart, kstEnd, err)
+	}
+	utcStart, utcEnd, err := investorFlowDateWindow("2026-11-23T15:00:00Z", "2026-11-24T15:00:00Z")
+	if err != nil || utcStart != kstStart || utcEnd != kstEnd {
+		t.Fatalf("equivalent UTC window=%s..%s err=%v", utcStart, utcEnd, err)
+	}
+	if _, _, err := investorFlowDateWindow("2026-11-24T09:00:00+09:00", "2026-11-24T17:00:00+09:00"); err == nil {
+		t.Fatal("accepted a window with no full KST trading date")
+	}
+}
+
+func TestInvestorFlowCompareMarksEmptyCoverageInconclusive(t *testing.T) {
+	for _, counts := range [][2]int{{0, 0}, {1, 0}, {0, 1}} {
+		summary := investorFlowCoverageSummary(counts[0], counts[1])
+		if summary.Coverage != "inconclusive" {
+			t.Fatalf("coverage for %v=%s", counts, summary.Coverage)
+		}
+	}
+	if investorFlowCoverageSummary(1, 1).Coverage != "complete" {
+		t.Fatal("nonempty compare did not report complete coverage")
+	}
+}
+
 func investorFlowCompareRow(rate float64, collectedAt string) investorflow.Row {
 	parsed, _ := time.Parse(time.RFC3339, collectedAt)
 	net := int64(1)

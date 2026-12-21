@@ -129,7 +129,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled(krtradingflags.SourceNameKISMaster)
 	scheduler.SetDisabled(krtradingflags.SourceNameNaverIntraday)
 	scheduler.SetDisabled("krx_official_daily")
-	scheduler.SetDisabled(investorflow.SourceName)
+	scheduler.SetDisabled(investorflow.CheckpointName(false))
+	scheduler.SetDisabled(investorflow.CheckpointName(true))
 	configuredUniverses(cfg, scheduler.Scheduler)
 	scheduler.SetDisabled("dart_daily")
 	scheduler.SetDisabled("finnhub_earnings")
@@ -158,7 +159,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		specs = append(specs, eventscheduler.Spec{Name: "krx_official_daily", Interval: 24 * time.Hour, Source: scheduler.KRXOfficialDaily})
 	}
 	if cfg.KRInvestorFlow.Enabled {
-		specs = append(specs, eventscheduler.Spec{Name: investorflow.SourceName, Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
+		specs = append(specs, eventscheduler.Spec{Name: investorflow.CheckpointName(cfg.KRInvestorFlow.Write), Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
 	}
 	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
@@ -395,7 +396,9 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			fmt.Fprintln(stderr, err)
 			return nil, nil, writerOpenExit(err)
 		}
-		investorFlowSource = &investorflow.Source{Store: investorflow.NewPGStore(pool), Fetcher: investorflow.NewClient(), Write: cfg.KRInvestorFlow.Write}
+		client := investorflow.NewClient()
+		client.Gate = naverGate
+		investorFlowSource = &investorflow.Source{Store: investorflow.NewPGStore(pool), Fetcher: client, Write: cfg.KRInvestorFlow.Write}
 		cleanupFns = append(cleanupFns, pool.Close)
 	}
 	cleanup = func() {
@@ -426,7 +429,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, KRMarketDaily: krMarketSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
