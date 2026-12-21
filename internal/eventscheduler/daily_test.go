@@ -253,7 +253,7 @@ func TestSupersededDailyWritesRestoreHealth(t *testing.T) {
 			store := newMemStore()
 			scheduler := NewScheduler(store, nil, func() time.Time { return now })
 			scheduler.statuses["daily"] = &SourceStatus{}
-			source := &scriptedSource{}
+			source := &scriptedSource{summary: "displaced summary"}
 			spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
 			state := dailyState{Slot: slot}
 			winnerAt := slot.Add(30 * time.Second)
@@ -280,12 +280,89 @@ func TestSupersededDailyWritesRestoreHealth(t *testing.T) {
 			if err != nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(winnerAt) || cp.LastError != winnerCode ||
 				health.LastAttemptAt == nil || !health.LastAttemptAt.Equal(winnerAt) ||
 				health.LastError != winnerCode || health.ConsecutiveFailures != cp.ConsecutiveFailures ||
-				string(health.Cursor) != string(winnerCursor) ||
+				string(health.Cursor) != string(winnerCursor) || health.LastSummary != nil ||
 				(health.LastSuccessAt != nil) != (winnerCode == "") ||
 				state.Completed != (!delayedFailure || winnerCode == "") || state.pending != nil {
 				t.Fatalf("winner error %q, delayed failure %v: checkpoint=%+v health=%+v state=%+v err=%v",
 					winnerCode, delayedFailure, cp, health, state, err)
 			}
 		}
+	}
+}
+
+type approvalWriteFailure struct{}
+
+func (approvalWriteFailure) Error() string    { return "universe_approval_record" }
+func (approvalWriteFailure) Code() string     { return "universe_approval_record" }
+func (approvalWriteFailure) RetryCheckpoint() {}
+
+func TestApprovalWriteRecoveryPreservesProviderBudget(t *testing.T) {
+	slot := time.Date(2026, 12, 22, 6, 15, 0, 0, time.FixedZone("KST", 9*60*60))
+	now := slot
+	store := newMemStore()
+	source := &scheduledTestSource{slot: slot, scheduleCalled: make(chan struct{})}
+	var attempted []time.Time
+	source.onPoll = func(int) {
+		attempted = append(attempted, now)
+		source.err = nil
+		if now.Before(slot.Add(12 * time.Minute)) {
+			source.err = approvalWriteFailure{}
+		}
+	}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
+	scheduler.runDaily(t.Context(), spec, source, func(_ context.Context, delay time.Duration) bool {
+		now = now.Add(delay)
+		return now.Before(slot.Add(dailyRecoveryWindow))
+	})
+
+	cp, err := store.Load(t.Context(), spec.Name)
+	var state dailyState
+	decodeErr := json.Unmarshal(cp.Cursor, &state)
+	if err != nil || decodeErr != nil || cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(slot.Add(12*time.Minute)) ||
+		len(attempted) != 13 || !attempted[1].Equal(slot.Add(time.Minute)) || state.Attempts != 1 || store.failures != 0 {
+		t.Fatalf("poll times %v, checkpoint %+v, state %+v, errors %v %v", attempted, cp, state, err, decodeErr)
+	}
+}
+
+type deadlineStore struct {
+	*memStore
+	loads, saves []time.Duration
+}
+
+func (s *deadlineStore) Load(ctx context.Context, source string) (Checkpoint, error) {
+	deadline, _ := ctx.Deadline()
+	s.loads = append(s.loads, time.Until(deadline))
+	return s.memStore.Load(ctx, source)
+}
+
+func (s *deadlineStore) SaveDaily(ctx context.Context, _ string, _ json.RawMessage, _ time.Time, _ string) (bool, error) {
+	deadline, _ := ctx.Deadline()
+	s.saves = append(s.saves, time.Until(deadline))
+	return false, context.DeadlineExceeded
+}
+
+func TestOrderedCheckpointDeadlines(t *testing.T) {
+	slot := time.Date(2026, 12, 22, 21, 15, 0, 0, time.UTC)
+	now := slot.Add(13*time.Minute + 55*time.Second)
+	store := &deadlineStore{memStore: newMemStore()}
+	source := &scheduledTestSource{slot: slot, scheduleCalled: make(chan struct{})}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
+	scheduler.runDaily(t.Context(), spec, source, func(_ context.Context, delay time.Duration) bool {
+		now = now.Add(delay)
+		return now.Before(slot.Add(dailyRecoveryWindow))
+	})
+
+	if len(store.loads) != 2 || len(store.saves) != 2 || source.polls != 1 {
+		t.Fatalf("loads=%v saves=%v polls=%d", store.loads, store.saves, source.polls)
+	}
+	for _, timeout := range append(store.loads, store.saves[0]) {
+		if timeout <= 0 || timeout > 30*time.Second {
+			t.Fatalf("expected bounded operation, got %v", timeout)
+		}
+	}
+	if timeout := store.saves[1]; timeout <= 0 || timeout > 5*time.Second {
+		t.Fatalf("expected retry bounded by slot deadline, got %v", timeout)
 	}
 }

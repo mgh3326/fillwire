@@ -167,7 +167,11 @@ func checkReplay(t *testing.T, report ReplayResult, want Counts) {
 
 type recordingStore struct{ calls int }
 
-func (s *recordingStore) Apply(_ context.Context, _ Market, snapshot map[string]Row, _ string) (Counts, error) {
+func (s *recordingStore) Refresh(ctx context.Context, _ Market, prepare PrepareSnapshot) (Counts, error) {
+	snapshot, _, err := prepare(ctx)
+	if err != nil {
+		return Counts{}, err
+	}
 	s.calls++
 	return Counts{Total: len(snapshot)}, nil
 }
@@ -274,7 +278,11 @@ type approvalTestStore struct {
 	calls int
 }
 
-func (s *approvalTestStore) Apply(_ context.Context, market Market, snapshot map[string]Row, approvedDigest string) (Counts, error) {
+func (s *approvalTestStore) Refresh(ctx context.Context, market Market, prepare PrepareSnapshot) (Counts, error) {
+	snapshot, approvedDigest, err := prepare(ctx)
+	if err != nil {
+		return Counts{}, err
+	}
 	s.calls++
 	approved, err := ValidateApprovedSnapshot(market, snapshot, s.rows, approvedDigest)
 	if err != nil {
@@ -327,7 +335,7 @@ func TestApprovalRecordedBeforeUniverseApplyAndRecoveredOnRestart(t *testing.T) 
 		recorded = cursor
 		return nil
 	}
-	if _, _, err := source.Poll(ctx, nil); !errors.Is(err, failure("universe_approval_record")) || store.calls != 0 {
+	if _, _, err := source.Poll(ctx, nil); !errors.Is(err, checkpointRetry("universe_approval_record")) || store.calls != 0 {
 		t.Fatalf("approval write failure: applies=%d err=%v", store.calls, err)
 	}
 	for run := 1; run <= 2; run++ {

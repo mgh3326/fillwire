@@ -93,7 +93,7 @@ func buildUniverseSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig, m
 			return nil, nil, exitConfiguration
 		}
 		source.Fetch, source.Store = fetch, store
-		source.SaveApproval = checkpoints.SaveSuccess
+		source.SaveApproval = checkpoints.RecordApproval
 		specs = append(specs, eventscheduler.Spec{
 			Name:                   string(source.Market) + "_symbol_universe",
 			Source:                 source,

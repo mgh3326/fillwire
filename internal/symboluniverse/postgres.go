@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,15 +50,47 @@ func (t tableSpec) columns() string {
 	return t.key + ", " + strings.Join(t.fields, ", ")
 }
 
-func (s PGStore) Apply(ctx context.Context, market Market, snapshot map[string]Row, approvedDigest string) (Counts, error) {
-	if len(snapshot) == 0 {
-		return Counts{}, errors.New("cannot apply an empty universe")
-	}
+func (s PGStore) Refresh(ctx context.Context, market Market, prepare PrepareSnapshot) (Counts, error) {
 	spec, err := tableFor(market)
 	if err != nil {
 		return Counts{}, err
 	}
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return Counts{}, err
+	}
+	defer conn.Release()
+
+	// Lock before fetching and before taking the serializable snapshot. Only
+	// this market is excluded, and a busy caller retries with a fresh fetch.
+	var locked bool
+	if err := conn.QueryRow(ctx,
+		"SELECT pg_try_advisory_lock(7719637, hashtext($1))", spec.table).Scan(&locked); err != nil {
+		// A lost response may still mean the session acquired the lock.
+		closeUniverseConnection(ctx, conn)
+		return Counts{}, err
+	}
+	if !locked {
+		return Counts{}, checkpointRetry("universe_refresh_busy")
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var unlocked bool
+		if err := conn.QueryRow(cleanup,
+			"SELECT pg_advisory_unlock(7719637, hashtext($1))", spec.table).Scan(&unlocked); err != nil || !unlocked {
+			closeUniverseConnection(ctx, conn)
+		}
+	}()
+	snapshot, approvedDigest, err := prepare(ctx)
+	if err != nil {
+		return Counts{}, err
+	}
+	if len(snapshot) == 0 {
+		return Counts{}, errors.New("cannot apply an empty universe")
+	}
+
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return Counts{}, err
 	}
@@ -83,6 +116,12 @@ func (s PGStore) Apply(ctx context.Context, market Market, snapshot map[string]R
 		counts.ApprovedSnapshotSHA256 = approvedDigest
 	}
 	return counts, nil
+}
+
+func closeUniverseConnection(ctx context.Context, conn *pgxpool.Conn) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = conn.Hijack().Close(cleanup)
 }
 
 func (t tableSpec) load(ctx context.Context, tx pgx.Tx) (map[string]Row, error) {

@@ -9,8 +9,11 @@ import (
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 )
 
+type PrepareSnapshot func(context.Context) (map[string]Row, string, error)
+
 type Store interface {
-	Apply(ctx context.Context, market Market, snapshot map[string]Row, approvedDigest string) (Counts, error)
+	// Refresh serializes preparation and application against other refreshes of the same market.
+	Refresh(ctx context.Context, market Market, prepare PrepareSnapshot) (Counts, error)
 }
 
 type Source struct {
@@ -46,47 +49,58 @@ type failure string
 func (f failure) Error() string { return string(f) }
 func (f failure) Code() string  { return string(f) }
 
+type checkpointRetry string
+
+func (e checkpointRetry) Error() string    { return string(e) }
+func (e checkpointRetry) Code() string     { return string(e) }
+func (e checkpointRetry) RetryCheckpoint() {}
+
 func (s Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
-	rows, err := Snapshot(ctx, s.Market, s.Fetch, time.Now)
-	if err != nil {
-		return nil, nil, errors.Join(failure("universe_snapshot"), err)
-	}
-	var approvedDigest string
 	cursor := json.RawMessage(`{}`)
 	slot, scheduled := eventscheduler.ScheduledSlot(ctx)
-	if scheduled && slot.Equal(s.ApprovedSlot) && s.ApprovedDigest != "" {
-		digest, err := snapshotDigest(s.Market, rows)
+	counts, err := s.Store.Refresh(ctx, s.Market, func(ctx context.Context) (map[string]Row, string, error) {
+		rows, err := Snapshot(ctx, s.Market, s.Fetch, time.Now)
 		if err != nil {
-			return nil, nil, errors.Join(failure("universe_snapshot"), err)
+			return nil, "", errors.Join(failure("universe_snapshot"), err)
 		}
-		if digest == s.ApprovedDigest {
-			if s.SaveApproval == nil {
-				return nil, nil, failure("universe_approval_record")
-			}
-			slot = slot.UTC()
-			cursor, err = json.Marshal(struct {
-				Digest string    `json:"approved_snapshot_sha256"`
-				Slot   time.Time `json:"approved_slot"`
-			}{Digest: digest, Slot: slot})
+		var approvedDigest string
+		if scheduled && slot.Equal(s.ApprovedSlot) && s.ApprovedDigest != "" {
+			digest, err := snapshotDigest(s.Market, rows)
 			if err != nil {
-				return nil, nil, errors.Join(failure("universe_approval_record"), err)
+				return nil, "", errors.Join(failure("universe_snapshot"), err)
 			}
-			// Keep each authorization independently of the mutable daily checkpoint.
-			key := string(s.Market) + "_symbol_universe:approval:" + slot.Format(time.RFC3339) + ":" + digest
-			if err := s.SaveApproval(ctx, key, cursor, time.Now().UTC()); err != nil {
-				return nil, nil, errors.Join(failure("universe_approval_record"), err)
+			if digest == s.ApprovedDigest {
+				if s.SaveApproval == nil {
+					return nil, "", failure("universe_approval_record")
+				}
+				slot = slot.UTC()
+				cursor, err = json.Marshal(struct {
+					Digest string    `json:"approved_snapshot_sha256"`
+					Slot   time.Time `json:"approved_slot"`
+				}{Digest: digest, Slot: slot})
+				if err != nil {
+					return nil, "", errors.Join(failure("universe_approval_record"), err)
+				}
+				// Keep each authorization independently of the mutable daily checkpoint.
+				key := string(s.Market) + "_symbol_universe:approval:" + slot.Format(time.RFC3339) + ":" + digest
+				recordCtx, cancel := eventscheduler.CheckpointContext(ctx)
+				defer cancel()
+				if err := s.SaveApproval(recordCtx, key, cursor, time.Now().UTC()); err != nil {
+					return nil, "", errors.Join(checkpointRetry("universe_approval_record"), err)
+				}
+				approvedDigest = digest
 			}
-			approvedDigest = digest
 		}
-	}
-	counts, err := s.Store.Apply(ctx, s.Market, rows, approvedDigest)
+		return rows, approvedDigest, nil
+	})
 	if err != nil {
 		var coverage *CoverageError
 		if errors.As(err, &coverage) {
 			return nil, coverage, err
 		}
 		var code failure
-		if errors.As(err, &code) {
+		var retry checkpointRetry
+		if errors.As(err, &code) || errors.As(err, &retry) {
 			return nil, nil, err
 		}
 		return nil, nil, errors.Join(failure("universe_store"), err)

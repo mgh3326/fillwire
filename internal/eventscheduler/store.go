@@ -147,6 +147,30 @@ ON CONFLICT (source) DO UPDATE SET
 	return nil
 }
 
+// RecordApproval inserts an authorization once and preserves its original timestamp.
+func (s *PGStore) RecordApproval(ctx context.Context, key string, cursor json.RawMessage, authorizedAt time.Time) error {
+	encoded, err := normalizeCursor(cursor)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `
+INSERT INTO fillwire_scheduler.checkpoints (source, cursor, last_attempt_at)
+VALUES ($1, $2::jsonb, $3::timestamptz)
+ON CONFLICT (source) DO NOTHING`, key, encoded, authorizedAt.UTC())
+	if err == nil && tag.RowsAffected() == 1 {
+		return nil
+	}
+	if err == nil {
+		var matches bool
+		err = s.pool.QueryRow(ctx, `
+SELECT cursor = $2::jsonb FROM fillwire_scheduler.checkpoints WHERE source = $1`, key, encoded).Scan(&matches)
+		if err == nil && matches {
+			return nil
+		}
+	}
+	return errors.New("event-scheduler: approval record write failed")
+}
+
 // SaveDaily records a daily attempt unless another attempt has already superseded it.
 func (s *PGStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (bool, error) {
 	encoded, err := normalizeCursor(cursor)

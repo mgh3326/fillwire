@@ -217,4 +217,23 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("approval record preserves first authorization", func(t *testing.T) {
+		key := "upbit_symbol_universe:approval:2026-12-20T21:15:00Z:abc"
+		authorization := json.RawMessage(`{"approved_slot":"2026-12-20T21:15:00Z","approved_snapshot_sha256":"abc"}`)
+		if err := store.RecordApproval(ctx, key, authorization, first); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordApproval(ctx, key, authorization, second); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordApproval(ctx, key, json.RawMessage(`{"different":true}`), second); err == nil {
+			t.Fatal("conflicting approval record accepted")
+		}
+		cp, err := store.Load(ctx, key)
+		if err != nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(first) ||
+			cp.LastSuccessAt != nil || !jsonbEqual(t, ctx, scratch, cp.Cursor, authorization) {
+			t.Fatalf("approval checkpoint %+v, err=%v", cp, err)
+		}
+	})
 }
