@@ -78,10 +78,11 @@ type Changes struct {
 }
 
 type Counts struct {
-	Total       int `json:"total"`
-	Inserted    int `json:"inserted"`
-	Updated     int `json:"updated"`
-	Deactivated int `json:"deactivated"`
+	Total                  int    `json:"total"`
+	Inserted               int    `json:"inserted"`
+	Updated                int    `json:"updated"`
+	Deactivated            int    `json:"deactivated"`
+	ApprovedSnapshotSHA256 string `json:"approved_snapshot_sha256,omitempty"`
 }
 
 func (c Changes) Counts(total int) Counts {

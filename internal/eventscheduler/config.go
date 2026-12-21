@@ -48,7 +48,9 @@ type USMoversConfig struct {
 }
 
 type UniverseConfig struct {
-	Enabled bool `toml:"enabled"`
+	Enabled                bool   `toml:"enabled"`
+	ApprovedSlot           string `toml:"approved_slot"`
+	ApprovedSnapshotSHA256 string `toml:"approved_snapshot_sha256"`
 }
 
 // RuntimeConfig is the validated form.

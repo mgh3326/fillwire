@@ -297,3 +297,51 @@ func TestScheduledSourceRecoversRecentlyMissedSlot(t *testing.T) {
 		t.Fatalf("polls=%d, want one catch-up attempt", source.polls)
 	}
 }
+
+func TestDailyStartupRestoresHealthWithoutRepolling(t *testing.T) {
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	now := slot.Add(time.Minute)
+	for _, failed := range []bool{false, true} {
+		store := newMemStore()
+		cp := Checkpoint{
+			Source: "daily", LastAttemptAt: new(slot), LastSuccessAt: new(slot),
+			Cursor: json.RawMessage(`{"slot":"2026-12-21T21:15:00Z","attempts":1,"completed":true}`),
+		}
+		if failed {
+			cp.LastSuccessAt = new(slot.Add(-24 * time.Hour))
+			cp.LastError, cp.ConsecutiveFailures = "provider_failed", 2
+			cp.Cursor = json.RawMessage(`{"slot":"2026-12-21T21:15:00Z","attempts":2,"completed":false}`)
+		}
+		store.cps["daily"] = cp
+		ctx, cancel := context.WithCancel(t.Context())
+		source := &scheduledTestSource{slot: slot, scheduleCalled: make(chan struct{})}
+		scheduler := NewScheduler(store, nil, func() time.Time { return now })
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			scheduler.Run(ctx, []Spec{{Name: "daily", Source: source}})
+		}()
+		select {
+		case <-source.scheduleCalled:
+		case <-time.After(time.Second):
+			cancel()
+			<-done
+			t.Fatal("source did not load checkpoint")
+		}
+		cancel()
+		<-done
+		resp := httptest.NewRecorder()
+		scheduler.Health(resp, nil)
+		var document struct{ Sources map[string]SourceStatus }
+		if err := json.Unmarshal(resp.Body.Bytes(), &document); err != nil {
+			t.Fatal(err)
+		}
+		status := document.Sources["daily"]
+		if source.polls != 0 || status.LastSuccessAt == nil || !status.LastSuccessAt.Equal(*cp.LastSuccessAt) ||
+			status.LastAttemptAt == nil || !status.LastAttemptAt.Equal(*cp.LastAttemptAt) ||
+			status.LastError != cp.LastError || status.ConsecutiveFailures != cp.ConsecutiveFailures ||
+			string(status.Cursor) != string(cp.Cursor) {
+			t.Fatalf("failed=%v polls=%d health=%+v checkpoint=%+v", failed, source.polls, status, cp)
+		}
+	}
+}

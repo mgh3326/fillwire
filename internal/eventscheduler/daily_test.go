@@ -2,6 +2,8 @@ package eventscheduler
 
 import (
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,7 +56,7 @@ func TestScheduledCyclePersistsAttemptBeforeRetry(t *testing.T) {
 	scheduler := NewScheduler(store, nil, func() time.Time { return now })
 	source := &scriptedSource{err: &codedError{code: "provider_failed"}, cursor: json.RawMessage(`{"position":1}`)}
 	spec := Spec{Name: "upbit_symbol_universe", Source: source}
-	state := dailyState{Slot: slot, Attempts: 1}
+	state := dailyState{Slot: slot}
 	scheduler.runCycle(t.Context(), spec, &state)
 
 	checkpoint, err := store.Load(t.Context(), spec.Name)
@@ -72,10 +74,72 @@ func TestScheduledCyclePersistsAttemptBeforeRetry(t *testing.T) {
 	now = now.Add(5 * time.Minute)
 	source.err = nil
 	source.cursor = nil
-	recovered.Attempts++
 	scheduler.runCycle(t.Context(), spec, &recovered)
 	checkpoint, err = store.Load(t.Context(), spec.Name)
 	if err != nil || checkpoint.LastSuccessAt == nil || !checkpoint.LastSuccessAt.Equal(now) {
 		t.Fatalf("successful retry checkpoint %+v, error=%v", checkpoint, err)
+	}
+}
+
+func TestCheckpointReadFailureDoesNotUseProviderAttempt(t *testing.T) {
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	now := slot
+	store := newMemStore()
+	store.loadErr = errors.New("temporary checkpoint failure")
+	source := &scheduledTestSource{slot: slot, scheduleCalled: make(chan struct{}), scriptedSource: scriptedSource{err: errors.New("provider failure")}}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	spec := Spec{Name: "daily", Source: source}
+	state := dailyState{Slot: slot}
+	scheduler.runCycle(t.Context(), spec, &state)
+	if state.Attempts != 0 || source.polls != 0 {
+		t.Fatalf("checkpoint failure spent a provider attempt: %+v", state)
+	}
+	_, runAt := nextDailyAttempt(source, now, state, nil)
+	if !runAt.Equal(slot.Add(5 * time.Minute)) {
+		t.Fatalf("checkpoint retry scheduled at %s", runAt)
+	}
+	store.loadErr = nil
+	now = runAt
+	scheduler.runCycle(t.Context(), spec, &state)
+	_, runAt = nextDailyAttempt(source, now, state, nil)
+	if state.Attempts != 1 || source.polls != 1 || !runAt.Equal(slot.Add(10*time.Minute)) {
+		t.Fatalf("first provider failure did not leave a retry: %+v, next=%s", state, runAt)
+	}
+}
+
+func TestSuccessfulPollRetriesOnlyCheckpoint(t *testing.T) {
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	now := slot.Add(time.Second)
+	attemptAt := now
+	store := newMemStore()
+	store.saveErr = errors.New("temporary checkpoint failure")
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	source := &scriptedSource{cursor: json.RawMessage(`{"position":1}`)}
+	spec := Spec{Name: "daily", Source: source}
+	state := dailyState{Slot: slot}
+	scheduler.runCycle(t.Context(), spec, &state)
+	if state.Completed || state.pending == nil || source.polls != 1 {
+		t.Fatalf("failed save lost pending completion: %+v", state)
+	}
+	store.saveErr = nil
+	now = now.Add(dailyRetryDelay)
+	scheduler.retryDailySuccess(t.Context(), spec.Name, &state)
+	got, err := store.Load(t.Context(), spec.Name)
+	if err != nil || !state.Completed || source.polls != 1 || got.LastSuccessAt == nil ||
+		!got.LastSuccessAt.Equal(attemptAt) || !strings.Contains(string(got.Cursor), `"source_cursor":{"position":1}`) {
+		t.Fatalf("checkpoint retry state=%+v checkpoint=%+v polls=%d err=%v", state, got, source.polls, err)
+	}
+}
+
+func TestFailedSuccessfulCheckpointDoesNotCompleteSlot(t *testing.T) {
+	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
+	store := newMemStore()
+	store.saveErr = errors.New("temporary checkpoint failure")
+	scheduler := NewScheduler(store, nil, func() time.Time { return slot })
+	source := &scriptedSource{}
+	state := dailyState{Slot: slot}
+	scheduler.runCycle(t.Context(), Spec{Name: "daily", Source: source}, &state)
+	if source.polls != 1 || state.Completed {
+		t.Fatalf("polls=%d, completed=%v before the checkpoint was saved", source.polls, state.Completed)
 	}
 }

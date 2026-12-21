@@ -22,6 +22,7 @@ func runUniverseReplay(ctx context.Context, args []string, stdout, stderr io.Wri
 	beforePath := flags.String("before", "", "AT table JSON immediately before the scheduled run")
 	afterPath := flags.String("after", "", "AT table JSON after the scheduled run (optional comparison)")
 	observedFlag := flags.String("observed-at", "", "Upbit capture timestamp, matching the AT observation (RFC3339)")
+	approval := flags.String("approved-snapshot-sha256", "", "independently confirmed snapshot digest (offline comparison only)")
 	fromFlag := flags.String("from", "", "full comparison window start (RFC3339, inclusive)")
 	toFlag := flags.String("to", "", "full comparison window end (RFC3339, exclusive)")
 	if err := flags.Parse(args); err != nil {
@@ -89,14 +90,25 @@ func runUniverseReplay(ctx context.Context, args []string, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, err)
 		return exitFailed
 	}
-	if err := symboluniverse.ValidateSnapshot(market, snapshot, before); err != nil {
+	approved, err := symboluniverse.ValidateApprovedSnapshot(market, snapshot, before, *approval)
+	var quarantine *symboluniverse.CoverageError
+	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return exitFailed
+		if !errors.As(err, &quarantine) {
+			return exitFailed
+		}
 	}
 	result := symboluniverse.Replay(market, snapshot, before, after, from, to)
+	result.Quarantine = quarantine
+	if approved {
+		result.Counts.ApprovedSnapshotSHA256 = *approval
+	}
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(result); err != nil {
+		return exitFailed
+	}
+	if quarantine != nil {
 		return exitFailed
 	}
 	if result.Comparison != nil && len(result.Comparison.Mismatches) != 0 {

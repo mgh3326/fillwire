@@ -57,15 +57,15 @@ func masterFetcher(t *testing.T, files map[string]string) Fetch {
 func krLine(symbol, name string, suffix int) string {
 	encoded, _ := korean.EUCKR.NewEncoder().Bytes([]byte(name))
 	return fmt.Sprintf("%-9s%-12s%s%s%s\r\n", symbol, "STD000000000", name,
-		strings.Repeat(" ", 39-len(encoded)), strings.Repeat("0", suffix))
+		strings.Repeat(" ", 40-len(encoded)), strings.Repeat("0", suffix))
 }
 
 func krFiles() map[string]string {
 	return map[string]string{
-		"kospi_code.mst.zip":      krLine("005930", "삼성전자", 228) + krLine("F70100022", "특수코드", 228),
-		"kosdaq_code.mst.zip":     krLine("1234", "테스트", 222),
-		"nxt_kospi_code.mst.zip":  krLine("005930", "삼성전자", 228),
-		"nxt_kosdaq_code.mst.zip": krLine("1234", "테스트", 222),
+		"kospi_code.mst.zip":      krLine("005930", "삼성전자", 227) + krLine("F70100022", "특수코드", 227),
+		"kosdaq_code.mst.zip":     krLine("1234", "테스트", 221),
+		"nxt_kospi_code.mst.zip":  krLine("005930", "삼성전자", 227),
+		"nxt_kosdaq_code.mst.zip": krLine("1234", "테스트", 221),
 	}
 }
 
@@ -165,7 +165,7 @@ func checkReplay(t *testing.T, report ReplayResult, want Counts) {
 
 type recordingStore struct{ calls int }
 
-func (s *recordingStore) Apply(_ context.Context, _ Market, snapshot map[string]Row) (Counts, error) {
+func (s *recordingStore) Apply(_ context.Context, _ Market, snapshot map[string]Row, _ string) (Counts, error) {
 	s.calls++
 	return Counts{Total: len(snapshot)}, nil
 }
@@ -174,7 +174,7 @@ func TestIncompleteSourceNeverCallsStore(t *testing.T) {
 	validKR := krFiles()
 	delete(validKR, "nxt_kosdaq_code.mst.zip")
 	wrongNXT := krFiles()
-	wrongNXT["nxt_kosdaq_code.mst.zip"] = krLine("777777", "누락", 222)
+	wrongNXT["nxt_kosdaq_code.mst.zip"] = krLine("777777", "누락", 221)
 	badKR := krFiles()
 	badKR["kosdaq_code.mst.zip"] += "truncated"
 	badUS := usFiles()
@@ -235,7 +235,7 @@ func TestTruncatedMasterCannotReachStore(t *testing.T) {
 		content string
 	}{
 		{"empty NXT archive", KR, "nxt_kosdaq_code.mst.zip", " \r\n"},
-		{"one-byte-short KR record", KR, "kosdaq_code.mst.zip", strings.TrimSuffix(krLine("1234", "테스트", 222), "0\r\n") + "\r\n"},
+		{"one-byte-short KR record", KR, "kosdaq_code.mst.zip", strings.TrimSuffix(krLine("1234", "테스트", 221), "0\r\n") + "\r\n"},
 		{"US row truncated during English name", US, "amsmst.cod.zip", "0\t1\t2\t3\tSPY\t5\t\tSPD"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -250,5 +250,19 @@ func TestTruncatedMasterCannotReachStore(t *testing.T) {
 				t.Fatalf("truncated master error %v, store calls %d", err, store.calls)
 			}
 		})
+	}
+}
+
+func TestKRMasterReadsAllFortyNameBytes(t *testing.T) {
+	fullName := strings.Repeat("A", 38) + "한"
+	files := krFiles()
+	files["kospi_code.mst.zip"] = krLine("0008S0", fullName, 227)
+	files["nxt_kospi_code.mst.zip"] = krLine("0008S0", fullName, 227)
+	rows, err := Snapshot(t.Context(), KR, masterFetcher(t, files), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rows["0008S0"]; got.Name != fullName || !got.NXTEligible {
+		t.Fatalf("truncated KR name or missing eligibility: %+v", got)
 	}
 }

@@ -22,6 +22,23 @@ type dailyState struct {
 	LastAttempt  time.Time       `json:"last_attempt"`
 	Completed    bool            `json:"completed"`
 	SourceCursor json.RawMessage `json:"source_cursor,omitempty"`
+
+	checkpointRetryAt time.Time
+	pending           *successfulPoll
+}
+
+type scheduledSlotKey struct{}
+
+// ScheduledSlot returns the daily slot associated with a provider poll.
+func ScheduledSlot(ctx context.Context) (time.Time, bool) {
+	slot, ok := ctx.Value(scheduledSlotKey{}).(time.Time)
+	return slot, ok
+}
+
+type successfulPoll struct {
+	attemptAt time.Time
+	cursor    json.RawMessage
+	summary   any
 }
 
 func nextDailyAttempt(source dailyScheduledSource, now time.Time, saved dailyState, lastSuccess *time.Time) (slot, runAt time.Time) {
@@ -38,7 +55,13 @@ func nextDailyAttempt(source dailyScheduledSource, now time.Time, saved dailySta
 	if saved.Completed || saved.Attempts >= 2 {
 		return upcoming, upcoming
 	}
-	retryAt := saved.LastAttempt.Add(dailyRetryDelay)
+	retryAt := saved.checkpointRetryAt
+	if saved.Attempts > 0 {
+		providerRetry := saved.LastAttempt.Add(dailyRetryDelay)
+		if providerRetry.After(retryAt) {
+			retryAt = providerRetry
+		}
+	}
 	if !retryAt.Before(deadline) {
 		return upcoming, upcoming
 	}
@@ -55,6 +78,7 @@ func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailySchedul
 		cp, err := s.store.Load(ctx, spec.Name)
 		if err == nil {
 			lastSuccess = cp.LastSuccessAt
+			s.restoreDailyHealth(spec.Name, cp)
 			if len(cp.Cursor) > 0 {
 				if err := json.Unmarshal(cp.Cursor, &state); err != nil {
 					state = dailyState{}
@@ -70,6 +94,13 @@ func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailySchedul
 	}
 	for ctx.Err() == nil {
 		now := s.clock()
+		if state.pending != nil {
+			if !waitDaily(ctx, state.checkpointRetryAt.Sub(now)) {
+				return
+			}
+			s.retryDailySuccess(ctx, spec.Name, &state)
+			continue
+		}
 		slot, runAt := nextDailyAttempt(source, now, state, lastSuccess)
 		if !waitDaily(ctx, runAt.Sub(now)) {
 			return
@@ -81,8 +112,6 @@ func (s *Scheduler) runDaily(ctx context.Context, spec Spec, source dailySchedul
 		if !state.Slot.Equal(slot) {
 			state = dailyState{Slot: slot.UTC()}
 		}
-		state.Attempts++
-		state.LastAttempt = now.UTC()
 		s.runCycle(ctx, spec, &state)
 	}
 }
@@ -95,5 +124,28 @@ func waitDaily(ctx context.Context, delay time.Duration) bool {
 		return false
 	case <-timer.C:
 		return ctx.Err() == nil
+	}
+}
+
+func (s *Scheduler) retryDailySuccess(ctx context.Context, name string, state *dailyState) {
+	if s.saveSuccessfulPoll(ctx, name, *state.pending) {
+		state.Completed = true
+		state.pending = nil
+		return
+	}
+	state.checkpointRetryAt = s.clock().Add(dailyRetryDelay)
+}
+
+func (s *Scheduler) restoreDailyHealth(name string, cp Checkpoint) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if status := s.statuses[name]; status != nil {
+		status.LastAttemptAt = cp.LastAttemptAt
+		status.LastSuccessAt = cp.LastSuccessAt
+		status.LastError = cp.LastError
+		status.ConsecutiveFailures = cp.ConsecutiveFailures
+		if len(cp.Cursor) > 0 {
+			status.Cursor = append(json.RawMessage(nil), cp.Cursor...)
+		}
 	}
 }

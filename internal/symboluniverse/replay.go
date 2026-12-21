@@ -40,10 +40,11 @@ type Mismatch struct {
 }
 
 type ReplayResult struct {
-	Market     Market      `json:"market"`
-	Counts     Counts      `json:"counts"`
-	Changes    Changes     `json:"changes"`
-	Comparison *Comparison `json:"comparison,omitempty"`
+	Market     Market         `json:"market"`
+	Counts     Counts         `json:"counts"`
+	Changes    Changes        `json:"changes"`
+	Comparison *Comparison    `json:"comparison,omitempty"`
+	Quarantine *CoverageError `json:"quarantine,omitempty"`
 }
 
 type Comparison struct {

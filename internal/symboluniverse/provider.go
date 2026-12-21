@@ -134,10 +134,10 @@ func krSnapshot(ctx context.Context, fetch Fetch) (map[string]Row, error) {
 		suffix         int
 		nxt            bool
 	}{
-		{"kospi_code.mst.zip", "KOSPI", 228, false},
-		{"kosdaq_code.mst.zip", "KOSDAQ", 222, false},
-		{"nxt_kospi_code.mst.zip", "KOSPI", 228, true},
-		{"nxt_kosdaq_code.mst.zip", "KOSDAQ", 222, true},
+		{"kospi_code.mst.zip", "KOSPI", 227, false},
+		{"kosdaq_code.mst.zip", "KOSDAQ", 221, false},
+		{"nxt_kospi_code.mst.zip", "KOSPI", 227, true},
+		{"nxt_kosdaq_code.mst.zip", "KOSDAQ", 221, true},
 	} {
 		content, err := masterPayload(ctx, fetch, feed.file)
 		if err != nil {
@@ -149,8 +149,8 @@ func krSnapshot(ctx context.Context, fetch Fetch) (map[string]Row, error) {
 			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
-			// KIS uses a 60-byte CP949 header followed by the exchange-specific suffix.
-			const headerWidth = 60
+			// KIS uses a 61-byte CP949 header followed by the exchange-specific suffix.
+			const headerWidth = 61
 			if len(line) != headerWidth+feed.suffix {
 				return nil, fmt.Errorf("%s: invalid master record width %d", feed.file, len(line))
 			}

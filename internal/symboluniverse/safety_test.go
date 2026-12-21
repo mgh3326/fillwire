@@ -2,6 +2,7 @@ package symboluniverse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -36,7 +37,7 @@ func TestCoverageQuarantinesShrinkingExchangeOrNXTGroup(t *testing.T) {
 					delete(snapshot, key)
 				}
 			}
-			if err := ValidateSnapshot(market, snapshot, before); err != nil {
+			if _, err := ValidateApprovedSnapshot(market, snapshot, before, ""); err != nil {
 				t.Fatalf("ordinary reduction rejected: %v", err)
 			}
 			if market == KR {
@@ -46,7 +47,7 @@ func TestCoverageQuarantinesShrinkingExchangeOrNXTGroup(t *testing.T) {
 			} else {
 				delete(snapshot, "KEY004")
 			}
-			if err := ValidateSnapshot(market, snapshot, before); err == nil || !strings.Contains(err.Error(), "universe_coverage_drop") {
+			if _, err := ValidateApprovedSnapshot(market, snapshot, before, ""); err == nil || !strings.Contains(err.Error(), "universe_coverage_drop") {
 				t.Fatalf("anomalous reduction error %v", err)
 			}
 		})
@@ -91,5 +92,43 @@ func TestUniverseGrantPreflightReportsMissingWriteColumn(t *testing.T) {
 	if err := checkPrivileges(t.Context(), probe, US); err == nil ||
 		!strings.Contains(err.Error(), "public.us_symbol_universe: missing writer privileges: UPDATE updated_at") {
 		t.Fatalf("missing-grant error = %v", err)
+	}
+}
+
+func TestConfirmedRebalanceAcceptsOnlyExactSnapshot(t *testing.T) {
+	// The published KOSDAQ rebalance removed 80 of 416 eligible securities
+	// and admitted 75. Use synthetic keys with the same membership counts.
+	before, snapshot := map[string]Row{}, map[string]Row{}
+	for i := range 491 {
+		key := fmt.Sprintf("%06d", i)
+		before[key] = Row{Symbol: key, Exchange: "KOSDAQ", Name: key, Active: true, NXTEligible: i < 416}
+		snapshot[key] = Row{Symbol: key, Exchange: "KOSDAQ", Name: key, Active: true, NXTEligible: i >= 80}
+	}
+	approved, err := ValidateApprovedSnapshot(KR, snapshot, before, "")
+	var coverage *CoverageError
+	if approved || !errors.As(err, &coverage) || coverage.Missing != 80 || coverage.Active != 416 {
+		t.Fatalf("unapproved rebalance should quarantine, approved=%v err=%v", approved, err)
+	}
+	digest := coverage.Digest
+	approved, err = ValidateApprovedSnapshot(KR, snapshot, before, digest)
+	if !approved || err != nil || len(Plan(snapshot, before).Update) != 155 {
+		t.Fatalf("confirmed rebalance rejected, approved=%v err=%v", approved, err)
+	}
+	delete(snapshot, "000490")
+	if approved, err := ValidateApprovedSnapshot(KR, snapshot, before, digest); approved || err == nil {
+		t.Fatalf("approval accepted mismatched snapshot, approved=%v err=%v", approved, err)
+	}
+}
+
+func TestApprovalCannotBypassStaleObservation(t *testing.T) {
+	now := time.Date(2026, 12, 21, 6, 15, 0, 0, time.UTC)
+	before := map[string]Row{"KRW-X": {Market: "KRW-X", QuoteCurrency: "KRW", Active: true, ObservedAt: &now}}
+	short := map[string]Row{"BTC-X": {Market: "BTC-X", QuoteCurrency: "BTC", Active: true, ObservedAt: new(now.Add(-time.Second))}}
+	digest, err := snapshotDigest(Upbit, short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved, err := ValidateApprovedSnapshot(Upbit, short, before, digest); approved || !errors.Is(err, failure("universe_stale_observation")) {
+		t.Fatalf("approval accepted stale evidence, approved=%v err=%v", approved, err)
 	}
 }

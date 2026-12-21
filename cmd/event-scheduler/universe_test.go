@@ -137,9 +137,77 @@ func TestReplayQuarantinesShortAndStaleSnapshots(t *testing.T) {
 				"universe-replay", "-market", "upbit", "-captures", captures,
 				"-before", before, "-observed-at", observed.Format(time.RFC3339),
 			}, &stdout, &stderr)
-			if got != exitFailed || stdout.Len() != 0 || !strings.Contains(stderr.String(), test.code) {
-				t.Fatalf("exit=%d stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+			if got != exitFailed || !strings.Contains(stderr.String(), test.code) {
+				t.Fatalf("exit=%d stderr=%q", got, stderr.String())
+			}
+			if test.code == "universe_coverage_drop" {
+				var proposal symboluniverse.ReplayResult
+				if err := json.Unmarshal(stdout.Bytes(), &proposal); err != nil || proposal.Quarantine == nil ||
+					len(proposal.Quarantine.Digest) != 64 || len(proposal.Changes.Deactivate) != 1 {
+					t.Fatalf("missing quarantined proposal: %+v (%v)", proposal, err)
+				}
+			} else if stdout.Len() != 0 {
+				t.Fatal("stale snapshot produced a proposal")
 			}
 		})
+	}
+}
+
+func TestUniverseApprovalRequiresExactScheduledSlot(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, cfg := range []eventscheduler.UniverseConfig{
+		{ApprovedSnapshotSHA256: digest},
+		{ApprovedSlot: "2026-12-22T07:10:00+09:00"},
+		{ApprovedSlot: "2026-12-22T07:11:00+09:00", ApprovedSnapshotSHA256: digest},
+		{ApprovedSlot: "2026-12-22T07:10:00+09:00", ApprovedSnapshotSHA256: strings.ToUpper(digest)},
+	} {
+		if err := applyUniverseApproval(&symboluniverse.Source{Market: symboluniverse.KR}, cfg); err == nil {
+			t.Fatalf("accepted malformed config: %+v", cfg)
+		}
+	}
+	source := symboluniverse.Source{Market: symboluniverse.KR}
+	cfg := eventscheduler.UniverseConfig{ApprovedSlot: "2026-12-22T07:10:00+09:00", ApprovedSnapshotSHA256: digest}
+	if err := applyUniverseApproval(&source, cfg); err != nil || source.ApprovedDigest != digest ||
+		source.ApprovedSlot.Format(time.RFC3339) != cfg.ApprovedSlot {
+		t.Fatalf("valid approval rejected: %+v error=%v", source, err)
+	}
+}
+
+func TestReplayCanInspectAndConfirmQuarantinedSnapshot(t *testing.T) {
+	captures := filepath.Join("..", "..", "internal", "symboluniverse", "testdata")
+	before := filepath.Join(t.TempDir(), "before.json")
+	if err := os.WriteFile(before, []byte(`[{"market":"BTC-OLD","quote_currency":"BTC","is_active":true}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"universe-replay", "-market", "upbit", "-captures", captures,
+		"-before", before, "-observed-at", "2026-12-21T06:15:01+09:00"}
+	var out, stderr bytes.Buffer
+	code := run(t.Context(), args, &out, &stderr)
+	if code != exitFailed {
+		t.Fatalf("unconfirmed refresh exit=%d, want %d", code, exitFailed)
+	}
+	var proposal struct {
+		Quarantine *struct {
+			Digest string `json:"snapshot_sha256"`
+		} `json:"quarantine"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &proposal); err != nil || proposal.Quarantine == nil {
+		t.Fatalf("missing quarantined proposal: %v", err)
+	}
+	digest := proposal.Quarantine.Digest
+	out.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), append(args, "-approved-snapshot-sha256", digest), &out, &stderr); code != exitOK {
+		t.Fatalf("independently confirmed digest exit=%d: %s", code, stderr.String())
+	}
+	var confirmed struct {
+		Counts struct {
+			ApprovedSnapshotSHA256 string `json:"approved_snapshot_sha256"`
+			Deactivated            int    `json:"deactivated"`
+		} `json:"counts"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &confirmed); err != nil ||
+		confirmed.Counts.ApprovedSnapshotSHA256 != digest || confirmed.Counts.Deactivated != 1 {
+		t.Fatalf("confirmed result=%+v error=%v", confirmed, err)
 	}
 }

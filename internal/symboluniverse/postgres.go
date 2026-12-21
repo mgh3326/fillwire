@@ -49,7 +49,7 @@ func (t tableSpec) columns() string {
 	return t.key + ", " + strings.Join(t.fields, ", ")
 }
 
-func (s PGStore) Apply(ctx context.Context, market Market, snapshot map[string]Row) (Counts, error) {
+func (s PGStore) Apply(ctx context.Context, market Market, snapshot map[string]Row, approvedDigest string) (Counts, error) {
 	if len(snapshot) == 0 {
 		return Counts{}, errors.New("cannot apply an empty universe")
 	}
@@ -67,7 +67,8 @@ func (s PGStore) Apply(ctx context.Context, market Market, snapshot map[string]R
 	if err != nil {
 		return Counts{}, err
 	}
-	if err := ValidateSnapshot(market, snapshot, existing); err != nil {
+	approved, err := ValidateApprovedSnapshot(market, snapshot, existing, approvedDigest)
+	if err != nil {
 		return Counts{}, err
 	}
 	changes := Plan(snapshot, existing)
@@ -77,7 +78,11 @@ func (s PGStore) Apply(ctx context.Context, market Market, snapshot map[string]R
 	if err := tx.Commit(ctx); err != nil {
 		return Counts{}, err
 	}
-	return changes.Counts(len(snapshot)), nil
+	counts := changes.Counts(len(snapshot))
+	if approved {
+		counts.ApprovedSnapshotSHA256 = approvedDigest
+	}
+	return counts, nil
 }
 
 func (t tableSpec) load(ctx context.Context, tx pgx.Tx) (map[string]Row, error) {

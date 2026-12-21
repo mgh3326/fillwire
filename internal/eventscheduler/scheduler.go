@@ -189,18 +189,29 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 	if err != nil {
 		s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_load", nil)
 		s.logger.Error("checkpoint load failed", "source", spec.Name, "code", "checkpoint_load")
+		if daily != nil {
+			daily.checkpointRetryAt = s.clock().Add(dailyRetryDelay)
+		}
 		return
 	}
 	previous := cp.Cursor
 	if daily != nil {
 		if cp.LastSuccessAt != nil && !cp.LastSuccessAt.Before(daily.Slot) {
 			daily.Completed = true
+			s.restoreDailyHealth(spec.Name, cp)
 			return
 		}
 		var saved dailyState
 		if json.Unmarshal(previous, &saved) == nil && !saved.Slot.IsZero() {
 			previous = saved.SourceCursor
 		}
+		attemptAt = s.clock().UTC()
+		if attemptAt.Before(daily.Slot) || !attemptAt.Before(daily.Slot.Add(dailyRecoveryWindow)) {
+			return
+		}
+		daily.Attempts++
+		daily.checkpointRetryAt = time.Time{}
+		ctx = context.WithValue(ctx, scheduledSlotKey{}, daily.Slot)
 	}
 	if len(previous) == 0 {
 		previous = json.RawMessage(`{}`)
@@ -216,9 +227,11 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 	if daily != nil {
 		daily.SourceCursor = cursor
 		daily.LastAttempt = s.clock().UTC()
-		daily.Completed = pollErr == nil
-		// The nested cursor is always valid JSON from the source contract.
-		encoded, err := json.Marshal(daily)
+		// Record completion in the persisted encoding only. The in-memory
+		// slot remains pending until SaveSuccess acknowledges that encoding.
+		record := *daily
+		record.Completed = pollErr == nil
+		encoded, err := json.Marshal(record)
 		if err != nil {
 			s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_encode", summary)
 			return
@@ -235,22 +248,35 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 		s.logger.Warn("source cycle failed", "source", spec.Name, "code", code, "summary", summary)
 		return
 	}
-	if saveErr := s.store.SaveSuccess(ctx, spec.Name, cursor, attemptAt); saveErr != nil {
-		s.recordFailure(spec.Name, attemptAt, cursor, "checkpoint_save", summary)
-		s.logger.Error("checkpoint save failed", "source", spec.Name, "code", "checkpoint_save")
-		return
+	poll := successfulPoll{attemptAt: attemptAt, cursor: cursor, summary: summary}
+	saved := s.saveSuccessfulPoll(ctx, spec.Name, poll)
+	if daily != nil {
+		daily.Completed = saved
+		if !saved {
+			daily.pending = &poll
+			daily.checkpointRetryAt = s.clock().Add(dailyRetryDelay)
+		}
+	}
+}
+
+func (s *Scheduler) saveSuccessfulPoll(ctx context.Context, name string, poll successfulPoll) bool {
+	if err := s.store.SaveSuccess(ctx, name, poll.cursor, poll.attemptAt); err != nil {
+		s.recordFailure(name, poll.attemptAt, poll.cursor, "checkpoint_save", poll.summary)
+		s.logger.Error("checkpoint save failed", "source", name, "code", "checkpoint_save", "summary", poll.summary)
+		return false
 	}
 	s.mu.Lock()
-	if st := s.statuses[spec.Name]; st != nil {
-		st.LastAttemptAt = new(attemptAt)
-		st.LastSuccessAt = new(attemptAt)
+	if st := s.statuses[name]; st != nil {
+		st.LastAttemptAt = new(poll.attemptAt)
+		st.LastSuccessAt = new(poll.attemptAt)
 		st.LastError = ""
 		st.ConsecutiveFailures = 0
-		st.Cursor = append(json.RawMessage(nil), cursor...)
-		st.LastSummary = summary
+		st.Cursor = append(json.RawMessage(nil), poll.cursor...)
+		st.LastSummary = poll.summary
 	}
 	s.mu.Unlock()
-	s.logger.Info("source cycle", "source", spec.Name, "summary", summary)
+	s.logger.Info("source cycle", "source", name, "summary", poll.summary)
+	return true
 }
 
 func (s *Scheduler) recordFailure(name string, attemptAt time.Time, cursor json.RawMessage, code string, summary any) {
