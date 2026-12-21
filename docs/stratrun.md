@@ -87,6 +87,70 @@ Upbit and Binance produce dry decisions with this gateway contract. Upbit level
 plans send through their own route; see
 [Upbit level plans](#upbit-level-plans).
 
+## Direct database source
+
+`-plans-source` selects the read source for level plans (`-strategy level` and
+`-strategy level_plan`) and for the strategy registry config
+(`-strategy-id` gate): `http` (default) or `db`. The setting is `plans_source`
+in configuration terms; the command line flag is `-plans-source`. It changes
+only the read path; send paths and modes are unchanged.
+
+With `-plans-source http`, the existing URL, fixture and token flags apply as
+below. On the `level_plan` v3 runner (`-strategy level_plan`, and `-strategy
+level` markets routed to it: upbit and binance), local fixtures remain
+available for `dry` and `shadow`; its `mock` and `live` modes require the
+remote HTTP URL (or `-plans-source db`), so a confirmed v3 run cannot decide
+from a local replay file whether to call AT's issue route. The KRX v1
+`-strategy level` runner (`runLevel`) is unchanged and may still use
+`-level-plans-fixture` in mock mode with its gateway, mandate, Redis and
+journal flags.
+
+With `-plans-source db`:
+
+- `-dsn-env` names the environment variable holding the Postgres DSN; it
+  defaults to `FILLWIRE_MARKETDATA_DSN`. The login is
+  `fillwire_marketdata_login` (inherits `at_marketdata_writer`, hk 9590; the
+  view grant for `public.operator_watchlist_current` is hk 7488). The DSN
+  value is never printed.
+- `-level-plans-url`, `-level-plans-fixture`, `-strategy-registry-url` and
+  `-strategy-registry-token-env` are refused. Use `-strategy-id` to enable the
+  registry gate; `-mode live` still requires the gate.
+- Level plans use the same selection as auto_trader's `read_current_v2`: the
+  newest `public.level_plan_batches` row for the market with
+  `params->>'account' IS DISTINCT FROM 'kis_mock'`, ordered by `observed_at`
+  DESC, `id` DESC, then every `public.level_plans` row of that batch ordered by
+  `symbol`. Stored v2 columns and the `inputs`-derived scoring fields map into
+  the same response and `planRowV2` structures as HTTP; a row with NULL v2
+  columns (`side` NULL) gets the same derived session, venue, account type,
+  side, rule version, horizon, trigger and order price as auto_trader's
+  `v2.derive`. Decimal text is normalized the same way as `v2.plain`
+  including the 28-significant-digit decimal context, and date columns are
+  formatted `YYYY-MM-DD` in Go rather than by PostgreSQL `DateStyle`.
+- Strategy registry config reads `market_budget_krw` as the sum of the
+  market's budgets in `public.operator_watchlist_current`, and strategies from
+  the latest `public.strategy_stage_events` event per `strategy_id` (the same
+  rows as `strategy_registry_current`) filtered to
+  `market = ANY(markets)` and `stage IN ('live', 'mock_running')`, ordered by
+  `strategy_id`.
+- Every read runs in one `REPEATABLE READ READ ONLY` transaction with
+  `statement_timeout` set to 5 seconds (and the pool defaults to read-only
+  with a 5 second statement timeout), so the batch, its plans and the registry
+  parts come from one snapshot.
+- Row checks replace the strict JSON schema checks and fail closed: response
+  schema fields, plan count, row identity and batch consistency, closed
+  vocabularies, decimal/JSON types and v2 group/trigger/order/long-horizon
+  requirements are checked on the selected rows before returning structures.
+- A missing batch yields the same `no_batch` error as the HTTP
+  `level-plans/v2` missing answer (`errNoBatch`).
+
+The default remains `http`. To flip on deploy, after confirming the hk 9590
+grants and the read-only login DSN are provisioned, add
+`-plans-source db -dsn-env FILLWIRE_MARKETDATA_DSN` (with the DSN in that
+environment variable) to the stratrun invocations and drop the AT URL/token
+flags. To roll back, set `-plans-source http` (or remove the flag) and restore
+the `-level-plans-url`, `-registry-token-env`, `-strategy-registry-url` and
+`-strategy-registry-token-env` flags. No rebuild is needed for either flip.
+
 ## Level plans
 
 Select `-strategy level` to buy KRX equities from auto_trader level plans.

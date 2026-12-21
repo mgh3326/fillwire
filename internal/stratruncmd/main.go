@@ -22,6 +22,8 @@ type options struct {
 	registry, fixture, registryTokenEnv, plansURL, plansFixture string
 	gateway, gatewayTokenEnv, mandate, journal                  string
 	strategyRegistry, strategyRegistryTokenEnv, strategyID      string
+	plansSource, dsnEnv                                         string
+	direct                                                      directAT
 	gate                                                        *registryGate
 	maxAge, plansRefresh                                        time.Duration
 	alpacaKeyEnv, alpacaSecretEnv, usSymbols, usCalendar        string
@@ -44,6 +46,8 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	fs.StringVar(&opts.usSymbols, "us-symbols", "", "comma-separated US level plan symbols for an isolated mock canary")
 	fs.StringVar(&opts.plansURL, "level-plans-url", "", "auto_trader /trading/api/level-plans/v2 endpoint (market=<-market> is added)")
 	fs.StringVar(&opts.plansFixture, "level-plans-fixture", "", "local level plans fixture JSON (level-plans/v2 response)")
+	fs.StringVar(&opts.plansSource, "plans-source", plansSourceHTTP, "AT read source for level plans and strategy registry config: http or db")
+	fs.StringVar(&opts.dsnEnv, "dsn-env", defaultDSNEnv, "environment variable holding the Postgres DSN for -plans-source db (fillwire_marketdata_login / at_marketdata_writer)")
 	fs.DurationVar(&opts.plansRefresh, "level-plans-refresh", 30*time.Second, "level plan re-read interval in mock/shadow; 0 disables (a version then never expires as current)")
 	fs.Int64Var(&opts.accountLimit, "account-limit-krw", 0, "total entry notional in won across level plans; 0 means no limit")
 	fs.StringVar(&opts.mode, "mode", "dry", "dry, mock, shadow or live")
@@ -82,6 +86,34 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		return fail(errors.New("-market takes kr, upbit with -strategy level, us with -strategy level_plan, or binance with -strategy level or level_plan"))
 	}
 	usesRegistry := opts.strategyRegistry != "" || opts.strategyID != "" || opts.strategyRegistryTokenEnv != ""
+	source := opts.planSource()
+	if source != plansSourceHTTP && source != plansSourceDB {
+		return fail(errors.New("-plans-source takes http or db"))
+	}
+	if source == plansSourceDB {
+		if opts.strategy != "level" && opts.strategy != "level_plan" {
+			return fail(errors.New("-plans-source db applies to level and level_plan only"))
+		}
+		if opts.plansURL != "" || opts.plansFixture != "" {
+			return fail(errors.New("-plans-source db cannot be combined with -level-plans-url or -level-plans-fixture"))
+		}
+		if opts.strategyRegistry != "" || opts.strategyRegistryTokenEnv != "" {
+			return fail(errors.New("-plans-source db cannot be combined with -strategy-registry-url or -strategy-registry-token-env"))
+		}
+		if opts.dsnEnv == "" {
+			return fail(errors.New("-plans-source db requires -dsn-env"))
+		}
+		dsn := os.Getenv(opts.dsnEnv)
+		if dsn == "" {
+			return fail(errors.New(opts.dsnEnv + " is unset: -plans-source db needs the market-data Postgres DSN"))
+		}
+		db, closeDB, err := openDirectDB(ctx, dsn)
+		if err != nil {
+			return fail(err)
+		}
+		defer closeDB()
+		opts.direct = db
+	}
 	bindRegistry := func() error {
 		if !usesRegistry {
 			return nil
@@ -119,7 +151,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		if !maxAgeSet {
 			opts.maxAge = 3 * time.Second
 		}
-		if (opts.plansURL == "") == (opts.plansFixture == "") || opts.registry != "" || opts.fixture != "" {
+		if !opts.hasPlanSource() || opts.registry != "" || opts.fixture != "" {
 			fmt.Fprintln(stderr, "stratrun: level requires exactly one level plan source")
 			return 2
 		}

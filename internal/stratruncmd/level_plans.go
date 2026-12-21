@@ -1,6 +1,7 @@
 package stratruncmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -235,10 +236,20 @@ func (r planRowV2) toPlan() (levelPlan, string) {
 // per symbol (an older version never triggers, even when the newest row is a
 // watch row), and reports each skipped row.
 func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err error) {
-	rows, skipped, err := decodeLevelPlanRows(data, levelPlansMarket)
+	resp, err := decodeLevelPlansResponse(data)
 	if err != nil {
 		return nil, nil, err
 	}
+	rows, skipped, err := planRowsFromResponse(resp, levelPlansMarket)
+	if err != nil {
+		return nil, nil, err
+	}
+	plans, skipped = parseLevelPlanRows(rows, skipped)
+	return plans, skipped, nil
+}
+
+func parseLevelPlanRows(rows []planRowV2, skipped []string) ([]levelPlan, []string) {
+	var plans []levelPlan
 	for _, row := range rows {
 		p, reason := row.toPlan()
 		if reason != "" {
@@ -247,14 +258,86 @@ func parseLevelPlans(data []byte) (plans []levelPlan, skipped []string, err erro
 		}
 		plans = append(plans, p)
 	}
-	return plans, skipped, nil
+	return plans, skipped
+}
+
+func decodeLevelPlansResponse(data []byte) (plansResponseV2, error) {
+	var resp plansResponseV2
+	if err := jsonx.DecodeStrict(data, &resp); err != nil {
+		return plansResponseV2{}, errors.New("invalid level plans JSON")
+	}
+	normalizeLevelPlansResponse(&resp)
+	return resp, nil
+}
+
+func normalizeLevelPlansResponse(resp *plansResponseV2) {
+	resp.Params = normalizeParamsRaw(resp.Params)
+	resp.GeneratedAt = resp.GeneratedAt.UTC()
+	resp.CutoffAt = resp.CutoffAt.UTC()
+	if resp.Warnings == nil {
+		resp.Warnings = []string{}
+	}
+	if resp.Plans == nil {
+		resp.Plans = []planRowV2{}
+	}
+	for i := range resp.Plans {
+		p := &resp.Plans[i]
+		if p.RationaleCodes == nil {
+			p.RationaleCodes = []string{}
+		}
+		p.Held = canonicalJSON(p.Held)
+		p.LongHorizon = canonicalJSON(p.LongHorizon)
+		p.DataCutoff = p.DataCutoff.UTC()
+		if p.Expiry != nil {
+			t := p.Expiry.UTC()
+			p.Expiry = &t
+		}
+		if p.LastBarAt != nil {
+			t := p.LastBarAt.UTC()
+			p.LastBarAt = &t
+		}
+	}
+}
+
+func canonicalJSON(raw []byte) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return json.RawMessage(trimmed)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage(trimmed)
+	}
+	return out
+}
+
+func normalizeParamsRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage("{}")
+	}
+	out := canonicalJSON(trimmed)
+	if out == nil {
+		return json.RawMessage("{}")
+	}
+	return out
 }
 
 func decodeLevelPlanRows(data []byte, market string) (rows []planRowV2, skipped []string, err error) {
-	var resp plansResponseV2
-	if err := jsonx.DecodeStrict(data, &resp); err != nil {
-		return nil, nil, errors.New("invalid level plans JSON")
+	resp, err := decodeLevelPlansResponse(data)
+	if err != nil {
+		return nil, nil, err
 	}
+	return planRowsFromResponse(resp, market)
+}
+
+func planRowsFromResponse(resp plansResponseV2, market string) (rows []planRowV2, skipped []string, err error) {
 	if !resp.Success {
 		if resp.Error == "no_batch" && resp.Market == market {
 			return nil, nil, errNoBatch
@@ -301,12 +384,31 @@ func levelPlansEndpoint(raw, market string) (string, error) {
 	return u.String(), nil
 }
 
-func loadLevelPlans(ctx context.Context, opts options) ([]levelPlan, []string, error) {
+func levelPlansResponse(ctx context.Context, opts options) (plansResponseV2, error) {
+	if opts.planSource() == plansSourceDB {
+		if opts.direct == nil {
+			return plansResponseV2{}, errors.New("level plans database source is not configured")
+		}
+		return opts.direct.levelPlans(ctx, opts.planMarket())
+	}
 	data, err := readLevelPlanRows(ctx, opts)
+	if err != nil {
+		return plansResponseV2{}, err
+	}
+	return decodeLevelPlansResponse(data)
+}
+
+func loadLevelPlans(ctx context.Context, opts options) ([]levelPlan, []string, error) {
+	resp, err := levelPlansResponse(ctx, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	return parseLevelPlans(data)
+	rows, skipped, err := planRowsFromResponse(resp, levelPlansMarket)
+	if err != nil {
+		return nil, nil, err
+	}
+	plans, skipped := parseLevelPlanRows(rows, skipped)
+	return plans, skipped, nil
 }
 
 func readLevelPlanRows(ctx context.Context, opts options) ([]byte, error) {

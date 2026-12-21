@@ -143,6 +143,10 @@ jobs:
         env:
           FILLWIRE_BRACKET_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/bracketjournal -run '^Test(JournalMigration|ConcurrentDuplicateClaim)AgainstPostgres$'
+      - name: Verify stratrun direct reads against the seeded Auto Trader snapshot
+        env:
+          STRATRUN_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/stratruncmd -run '^TestDirectReadsAgainstPostgres$'
       - run: python3 scripts/test-compare-upbit-minute.py
 
   secrets:
