@@ -168,13 +168,14 @@ func (c Calendar) adjacent(day time.Time, step int) (time.Time, bool) {
 }
 
 type Source struct {
-	Mode     string
-	Calendar Calendar
-	Provider Provider
-	Enabled  bool
-	Write    bool
-	Writer   Writer
-	Clock    func() time.Time
+	Mode        string
+	Calendar    Calendar
+	Provider    Provider
+	Enabled     bool
+	Write       bool
+	Writer      Writer
+	Clock       func() time.Time
+	SkipBreadth bool
 }
 
 func dayOf(at time.Time) time.Time {
@@ -365,7 +366,7 @@ func (s *Source) collectDaily(ctx context.Context, target, today time.Time, out 
 			return errors.New("XKRX calendar does not cover today")
 		}
 		for _, market := range markets {
-			if s.label(s.now()) == "" {
+			if s.SkipBreadth || s.label(s.now()) == "" {
 				continue
 			}
 			row, err := s.Provider.Breadth(ctx, market)
