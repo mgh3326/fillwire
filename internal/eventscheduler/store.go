@@ -120,19 +120,23 @@ ON CONFLICT (source) DO UPDATE SET
 }
 
 func (s *PGStore) SaveFailure(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) error {
-	encoded, err := normalizeCursor(cursor)
-	if err != nil {
-		return err
+	var encoded any
+	if len(cursor) > 0 {
+		value, err := normalizeCursor(cursor)
+		if err != nil {
+			return err
+		}
+		encoded = value
 	}
 	if len(code) > 200 {
 		code = code[:200]
 	}
-	_, err = s.pool.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 INSERT INTO fillwire_scheduler.checkpoints
   (source, cursor, last_attempt_at, last_error, consecutive_failures, updated_at)
-VALUES ($1, $2::jsonb, $3::timestamptz, $4, 1, now())
+VALUES ($1, COALESCE($2::jsonb, '{}'::jsonb), $3::timestamptz, $4, 1, now())
 ON CONFLICT (source) DO UPDATE SET
-  cursor = EXCLUDED.cursor,
+  cursor = CASE WHEN $2::jsonb IS NULL THEN fillwire_scheduler.checkpoints.cursor ELSE $2::jsonb END,
   last_attempt_at = EXCLUDED.last_attempt_at,
   last_error = EXCLUDED.last_error,
   consecutive_failures = fillwire_scheduler.checkpoints.consecutive_failures + 1,

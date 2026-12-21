@@ -38,8 +38,8 @@ type Checkpoint struct {
 	ConsecutiveFailures int
 }
 
-// Store persists checkpoints. SaveFailure keeps the supplied cursor (the
-// caller passes the previous cursor when the source returned none).
+// Store persists checkpoints. SaveFailure keeps the supplied cursor; a nil or
+// empty cursor preserves the existing row's cursor.
 type Store interface {
 	Load(ctx context.Context, source string) (Checkpoint, error)
 	SaveSuccess(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time) error
