@@ -18,6 +18,9 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.CryptoNotices.Enabled || cfg.CryptoNotices.Interval != DefaultCryptoInterval || cfg.CryptoNotices.Pages != DefaultCryptoPages {
 		t.Fatalf("source defaults %+v", cfg.CryptoNotices)
 	}
+	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval || cfg.NaverDisclosures.Interval != DefaultCryptoInterval {
+		t.Fatalf("Naver source defaults: news=%+v disclosures=%+v", cfg.KRNews, cfg.NaverDisclosures)
+	}
 }
 
 func TestParseConfigReadsSourceSettings(t *testing.T) {
@@ -26,11 +29,20 @@ health_listen = "127.0.0.1:9999"
 writer_dsn_env = "W_DSN"
 writer_role = "writer"
 checkpoint_dsn_env = "C_DSN"
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets"
 
 [sources.crypto_notices]
 enabled = true
 interval = "2m"
 pages = 3
+
+[sources.kr_news]
+enabled = true
+interval = "3m"
+
+[sources.naver_disclosures]
+enabled = true
+interval = "4m"
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +52,12 @@ pages = 3
 	}
 	if !cfg.CryptoNotices.Enabled || cfg.CryptoNotices.Interval != 2*time.Minute || cfg.CryptoNotices.Pages != 3 {
 		t.Fatalf("source %+v", cfg.CryptoNotices)
+	}
+	if cfg.KRTargetsURL != "https://at.example/trading/api/research-minutes/targets" || cfg.KRTargetsTokenEnv != "RESEARCH_MINUTES_INGEST_TOKEN" || cfg.KRTargetsTokenHeader != "X-Research-Minutes-Ingest-Token" {
+		t.Fatalf("target API config %+v", cfg)
+	}
+	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute || !cfg.NaverDisclosures.Enabled || cfg.NaverDisclosures.Interval != 4*time.Minute {
+		t.Fatalf("Naver sources news=%+v disclosures=%+v", cfg.KRNews, cfg.NaverDisclosures)
 	}
 }
 

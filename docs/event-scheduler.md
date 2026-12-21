@@ -55,6 +55,33 @@ pages = 5           # 1..20 (auto_trader 기본 5) Upbit 조회 페이지 상한
 writer/체크포인트 연결을 엽니다. 꺼 둔 상태에서는 DSN이 없어도 상태 포트만 열고
 `/healthz`를 제공합니다.
 
+### 한국 네이버 뉴스·공시
+
+`[sources.kr_news]`와 `[sources.naver_disclosures]`는 각각 기본 꺼짐이고
+`interval` 기본값은 `5m`입니다. 켜면 두 소스가 같은 체크포인트·writer 연결 설정을
+사용합니다. 종목 대상은 매 주기 AT의
+`GET /trading/api/research-minutes/targets?market=kr`에서 읽으며,
+`RESEARCH_MINUTES_INGEST_TOKEN`을 `X-Research-Minutes-Ingest-Token` 헤더로 보냅니다.
+`kr_targets_url`, `kr_targets_token_env`, `kr_targets_token_header`로 설정할 수 있습니다.
+AT 6674/6777 계약의 holdings ∪ watch ∪ 오늘의 first captures 대상 우선순위를 API가
+계산하며, fillwire는 최대 30개를 처리합니다.
+
+`kr_news`는 Naver aggregate home의 flash/main/ranking/focus feed와 대상 종목의 Naver
+item news를 수집합니다. 저장은 `news_articles`와 `symbol_news_relevance`에만 하고,
+`first_received_at`은 첫 INSERT에만 씁니다. KST 발행 문자열을 원문으로 보존하고
+`published_at`은 UTC로, `article_published_at`은 KST 벽시각으로 기록합니다.
+재수집은 기존 URL 행의 내용을 갱신하고 feed source는 발행 정밀도가 높아질 때 승격합니다.
+
+`naver_disclosures`는 대상 종목별 `m.stock.naver.com` disclosure feed를 읽고,
+provider ID `(naver_disclosure, disclosure, kr, disclosureId)`로 중복을 막습니다.
+zone-less 시각은 KST로 해석하고 `provider_created_at`과 원문을 적습니다. 페이지는
+최신 저장 시각보다 새 항목만 있을 때 계속하며 최대 5페이지입니다. 같은 종목·KST 날짜·
+공백 정규화 제목의 DART 행이 하나만 있을 때만 `raw_payload_json.dart_rcept_no`를 적습니다.
+
+두 소스는 각각 독립적으로 실패·재시작합니다. AT 9626 권한 적용 뒤 별도 Python 기준 DB와
+Go 후보 DB를 대상으로 전체 KST 하루의 오프라인 비교를 수행해야 전환 근거가 됩니다.
+같은 DB 두 번 비교는 허용하지 않습니다. 이 PR은 Dagu를 수정하지 않습니다.
+
 ### 상태 엔드포인트
 
 `GET /healthz`는 JSON입니다.

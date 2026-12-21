@@ -19,7 +19,7 @@ import (
 
 const (
 	AggregateURL        = "https://stock.naver.com/api/domestic/news/aggregate/home"
-	SymbolNewsURL       = "https://stock.naver.com/api/domestic/news/list"
+	SymbolNewsURL       = "https://m.stock.naver.com/api/news/stock"
 	AggregateFeedSource = "http_naver_stock_aggregate"
 	ItemFeedSource      = "naver_item_news"
 	TargetTokenHeader   = krcandles.DefaultTargetsTokenHeader
@@ -71,20 +71,23 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	report := map[string]any{"aggregate": map[string]any{}, "symbols": []any{}}
 	items, err := s.Client.Aggregate(ctx)
-	if err != nil {
-		return nil, report, err
-	}
 	aggregate := make([]Article, 0, len(items))
-	for _, item := range items {
-		if a, ok := Parse(item, AggregateFeedSource, nil, now()); ok {
-			aggregate = append(aggregate, a)
+	if err == nil {
+		for _, item := range items {
+			if a, ok := Parse(item, AggregateFeedSource, nil, now()); ok {
+				aggregate = append(aggregate, a)
+			}
 		}
 	}
-	newArticles, newLinks, err := s.Store.Upsert(ctx, aggregate)
-	if err != nil {
-		return nil, report, err
+	newArticles, newLinks := 0, 0
+	if err == nil {
+		newArticles, newLinks, err = s.Store.Upsert(ctx, aggregate)
 	}
-	report["aggregate"] = map[string]any{"fetched": len(items), "valid": len(aggregate), "new": newArticles, "links": newLinks}
+	aggregateReport := map[string]any{"fetched": len(items), "valid": len(aggregate), "new": newArticles, "links": newLinks}
+	if err != nil {
+		aggregateReport["error"] = "source"
+	}
+	report["aggregate"] = aggregateReport
 	symbols, err := s.Targets.Symbols(ctx)
 	if err != nil {
 		return nil, report, err
@@ -134,7 +137,7 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 		return Article{}, false
 	}
 	parsed, err := url.Parse(u)
-	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || !(parsed.Host == "n.news.naver.com" || parsed.Host == "news.naver.com" || parsed.Host == "stock.naver.com") {
+	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || !(parsed.Host == "n.news.naver.com" || parsed.Host == "news.naver.com" || parsed.Host == "stock.naver.com" || parsed.Host == "m.stock.naver.com") {
 		return Article{}, false
 	}
 	pubRaw := text(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate")
@@ -145,7 +148,9 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	if summary := text(row, "leadtext", "subcontent", "summary", "body", "description"); summary != "" {
 		a.Summary = &summary
 	}
-	if m := articleCode.FindStringSubmatch(u); len(m) == 3 {
+	if id := text(row, "provider_article_id"); id != "" {
+		a.ProviderArticleID = id
+	} else if m := articleCode.FindStringSubmatch(u); len(m) == 3 {
 		a.ProviderArticleID = m[1] + "/" + m[2]
 	}
 	if pubRaw != "" {
@@ -187,7 +192,7 @@ type HTTPClient struct{ HTTP *http.Client }
 
 func (c *HTTPClient) get(ctx context.Context, endpoint string, q url.Values) (any, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "https" || u.Host != "stock.naver.com" {
+	if err != nil || u.Scheme != "https" || (u.Host != "stock.naver.com" && u.Host != "m.stock.naver.com") {
 		return nil, errors.New("kr_news: endpoint refused")
 	}
 	u.RawQuery = q.Encode()
@@ -269,23 +274,37 @@ func (c *HTTPClient) SymbolNews(ctx context.Context, symbol string) ([]map[strin
 	if len(symbol) != 6 {
 		return nil, errors.New("kr_news: invalid symbol")
 	}
-	q := url.Values{"stockCode": {symbol}, "category": {"MAINNEWS|FLASHNEWS|RANKNEWS"}, "page": {"1"}, "pageSize": {"30"}}
-	v, err := c.get(ctx, SymbolNewsURL, q)
+	q := url.Values{"page": {"1"}, "pageSize": {"20"}}
+	v, err := c.get(ctx, SymbolNewsURL+"/"+symbol, q)
 	if err != nil {
 		return nil, err
 	}
-	if obj, ok := v.(map[string]any); ok {
-		if a := rowsFrom(obj["items"]); a != nil {
-			return a, nil
-		}
-		if a := rowsFrom(obj["news"]); a != nil {
-			return a, nil
+	groups, ok := v.([]any)
+	if !ok {
+		if _, single := v.(map[string]any); single {
+			groups = []any{v}
+		} else {
+			return nil, errors.New("kr_news: symbol response shape")
 		}
 	}
-	if a := rowsFrom(v); a != nil {
-		return a, nil
+	out := []map[string]any{}
+	for _, rawGroup := range groups {
+		group, ok := rawGroup.(map[string]any)
+		if !ok {
+			return nil, errors.New("kr_news: symbol response group")
+		}
+		rows, ok := group["items"].([]any)
+		if !ok {
+			return nil, errors.New("kr_news: symbol response items")
+		}
+		for _, raw := range rows {
+			if row, ok := raw.(map[string]any); ok {
+				row["provider_article_id"] = fmt.Sprintf("%v:%v", row["officeId"], row["articleId"])
+				out = append(out, row)
+			}
+		}
 	}
-	return nil, errors.New("kr_news: symbol response shape")
+	return out, nil
 }
 
 // TargetAPI fetches the selected target list with AT's ingest token.

@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -44,15 +45,16 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 }
 func (s *PGStore) Close() { s.pool.Close() }
 func (s *PGStore) Newest(ctx context.Context, symbol string) (*time.Time, error) {
-	var at time.Time
+	var at pgtype.Timestamptz
 	err := s.pool.QueryRow(ctx, `SELECT max(provider_created_at) FROM public.market_events WHERE source='naver_disclosure' AND category='disclosure' AND market='kr' AND symbol=$1`, symbol).Scan(&at)
 	if err != nil {
 		return nil, dbErr(err)
 	}
-	if at.IsZero() {
+	if !at.Valid {
 		return nil, nil
 	}
-	return &at, nil
+	value := at.Time.UTC()
+	return &value, nil
 }
 func (s *PGStore) DART(ctx context.Context, symbol, day, title string) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `SELECT source_event_id FROM public.market_events WHERE source='dart' AND category='disclosure' AND market='kr' AND symbol=$1 AND event_date=$2::date AND lower(regexp_replace(btrim(title), '\s+', ' ', 'g'))=$3`, symbol, day, title)
