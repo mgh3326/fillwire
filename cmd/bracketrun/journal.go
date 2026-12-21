@@ -74,7 +74,7 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 	store := bracketjournal.NewStore(tx)
 	for i := range decisions {
 		d := &decisions[i]
-		if d.Claimed {
+		if d.Claimed && d.Plan.Symbol != "" {
 			evidence, err := bracketjournal.OrdersForPreview(ctx, tx, d.Plan.Key)
 			if err != nil {
 				return nil, nil, err
@@ -88,6 +88,13 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 			continue
 		}
 		if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256, d.Plan.ValidUntil); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
+			return nil, nil, err
+		}
+		body, err := d.Source.CanonicalJSON()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := store.RecordPlanSnapshot(ctx, d.Plan.Key, body); err != nil {
 			return nil, nil, err
 		}
 	}

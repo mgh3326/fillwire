@@ -13,7 +13,7 @@ CREATE TABLE fillwire_exec.dry_run_decisions (
         'bid_at_or_below_stop', 'order_unresolved', 'cancel_pending', 'cancel_limit',
         'no_position', 'target_ready', 'target_working', 'target_next_session', 'stop_ready',
         'stop_manual', 'stop_latched', 'stop_disabled', 'stop_working', 'stop_limit',
-        'stop_needs_new_quote'
+        'stop_needs_new_quote', 'recorded_plan_unavailable'
     )),
     quote_at timestamptz,
     bid bigint,
@@ -34,15 +34,30 @@ CREATE TRIGGER dry_run_decisions_append_only BEFORE UPDATE OR DELETE OR TRUNCATE
 
 ALTER TABLE fillwire_exec.dry_run_decisions ENABLE ALWAYS TRIGGER dry_run_decisions_append_only;
 
+CREATE TABLE fillwire_exec.plan_snapshots (
+    plan_id uuid NOT NULL,
+    version bigint NOT NULL,
+    plan jsonb NOT NULL CHECK (jsonb_typeof(plan) = 'object'),
+    PRIMARY KEY (plan_id, version),
+    FOREIGN KEY (plan_id, version) REFERENCES fillwire_exec.plans_seen (plan_id, version)
+);
+
+CREATE TRIGGER plan_snapshots_append_only BEFORE UPDATE OR DELETE OR TRUNCATE
+    ON fillwire_exec.plan_snapshots FOR EACH STATEMENT
+    EXECUTE FUNCTION fillwire_exec.reject_journal_mutation();
+
+ALTER TABLE fillwire_exec.plan_snapshots ENABLE ALWAYS TRIGGER plan_snapshots_append_only;
+
 -- +goose Down
-LOCK TABLE fillwire_exec.dry_run_decisions IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE fillwire_exec.dry_run_decisions, fillwire_exec.plan_snapshots IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM fillwire_exec.dry_run_decisions) THEN
-        RAISE EXCEPTION 'fillwire_exec.dry_run_decisions contains journal records';
+    IF EXISTS (SELECT 1 FROM fillwire_exec.dry_run_decisions) OR EXISTS (SELECT 1 FROM fillwire_exec.plan_snapshots) THEN
+        RAISE EXCEPTION 'cannot downgrade populated dry-run journal' USING ERRCODE = '55000';
     END IF;
 END;
 $$;
 -- +goose StatementEnd
 DROP TABLE fillwire_exec.dry_run_decisions;
+DROP TABLE fillwire_exec.plan_snapshots;

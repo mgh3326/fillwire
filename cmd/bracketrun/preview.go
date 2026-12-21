@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mgh3326/fillwire/internal/bracketexec"
 	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/kisread"
@@ -31,11 +32,16 @@ func previewPlans(ctx context.Context, decisions []bracketexec.Decision, read qu
 			return nil, ctx.Err()
 		}
 		at := now()
+		if d.Claimed && d.Plan.Symbol == "" {
+			previews = append(previews, previewRecord(d.Plan.Key, bracketexec.Input{Now: at},
+				bracketexec.TickDecision{Reason: bracketexec.RecordedPlanUnavailable}))
+			continue
+		}
 		var session bracketexec.Session
 		if calendar != nil {
 			session.Open, session.Close, _ = calendar.KRRegularBounds(at)
 		}
-		in := bracketexec.Input{Now: at, Session: session, EntryBlock: d.Claimed && len(d.Orders) == 0,
+		in := bracketexec.Input{Now: at, Session: session, EntryBlock: d.EntryBlock || (d.Claimed && len(d.Orders) == 0),
 			// Preview the automatic stop rule. No stop event or order is written.
 			AutoStop: true,
 		}
@@ -93,14 +99,34 @@ func previewRecord(key bracketjournal.PlanKey, in bracketexec.Input, result brac
 	return out
 }
 
-// previewOrders folds quantities already proved by the local journal. A
-// cancel that is the first evidence of a fill still needs reconciliation by
-// the order owner before a preview can size an exit.
+// previewOrders projects confirmed cancels onto the order they close. A cancel
+// quantity is a cumulative observation of its target, never a second fill.
 func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Plan) ([]bracketexec.Order, error) {
-	var orders []bracketexec.Order
-	var entries int
-	var sold int64
+	confirmed := make(map[uuid.UUID]bracketjournal.OrderEvidence)
 	for _, row := range evidence {
+		if row.Leg != bracketjournal.Cancel || row.Status != bracketjournal.Cancelled {
+			continue
+		}
+		if row.CancelOf == nil {
+			return nil, errors.New("취소 기록에 대상 주문이 없습니다")
+		}
+		current, seen := confirmed[*row.CancelOf]
+		if !seen || laterCancelFill(row, current) {
+			confirmed[*row.CancelOf] = row
+		}
+	}
+	var orders []bracketexec.Order
+	var bought, sold int64
+	var entries int
+	for _, row := range evidence {
+		if cancel, ok := confirmed[row.Claim]; ok && row.Leg != bracketjournal.Cancel {
+			if row.Status != bracketjournal.Filled {
+				row.Status = bracketjournal.Cancelled
+				if cancel.Filled != "0" && (row.Filled == "0" || laterCancelFill(cancel, row)) {
+					row.Filled = cancel.Filled
+				}
+			}
+		}
 		filled, ok := new(big.Rat).SetString(row.Filled)
 		if !ok || !filled.IsInt() || !filled.Num().IsInt64() || filled.Sign() < 0 ||
 			filled.Num().Int64() > plan.Quantity {
@@ -111,6 +137,7 @@ func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Pla
 		switch row.Leg {
 		case bracketjournal.Entry:
 			entries++
+			bought = o.Filled
 		case bracketjournal.Target, bracketjournal.Stop:
 			if o.Filled > plan.Quantity-sold {
 				return nil, errors.New("모의 판정용 누적 매도 수량이 계획 수량을 넘습니다")
@@ -120,9 +147,7 @@ func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Pla
 			if row.CancelOf != nil {
 				o.CancelOf = *row.CancelOf
 			}
-			if o.Filled > 0 {
-				o.Status = bracketjournal.Uncertain
-			}
+			o.Filled = 0 // attributed solely to the closed order
 		}
 		if o.Leg == bracketjournal.Stop && (o.Status == bracketjournal.Accepted || o.Status == bracketjournal.Partial) {
 			price, err := strconv.ParseInt(row.Price, 10, 64)
@@ -133,8 +158,19 @@ func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Pla
 		}
 		orders = append(orders, o)
 	}
-	if entries != 1 {
-		return nil, errors.New("모의 판정용 진입 클레임이 하나여야 합니다")
+	if entries != 1 || sold > bought {
+		return nil, errors.New("모의 판정용 진입 클레임 또는 누적 체결 수량이 올바르지 않습니다")
 	}
 	return orders, nil
+}
+
+func laterCancelFill(candidate, current bracketjournal.OrderEvidence) bool {
+	if candidate.FillAt == nil {
+		return false
+	}
+	if current.FillAt == nil || candidate.FillAt.After(*current.FillAt) {
+		return true
+	}
+	return candidate.FillAt.Equal(*current.FillAt) && candidate.FillObservationID != nil &&
+		current.FillObservationID != nil && *candidate.FillObservationID > *current.FillObservationID
 }

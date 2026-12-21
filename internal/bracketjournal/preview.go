@@ -12,30 +12,34 @@ import (
 
 // OrderEvidence is existing journal data for a dry-run preview.
 type OrderEvidence struct {
-	Claim     uuid.UUID
-	Leg       Leg
-	Seq       int64
-	ClaimedAt time.Time
-	CancelOf  *uuid.UUID
-	Status    OutcomeKind
-	Price     string
-	Filled    string
-	Unsent    bool
+	Claim             uuid.UUID
+	Leg               Leg
+	Seq               int64
+	ClaimedAt         time.Time
+	CancelOf          *uuid.UUID
+	Status            OutcomeKind
+	Price             string
+	Filled            string
+	FillAt            *time.Time
+	FillObservationID *int64
+	Unsent            bool
 }
 
 func OrdersForPreview(ctx context.Context, conn Conn, key PlanKey) ([]OrderEvidence, error) {
 	rows, err := conn.Query(ctx, `
 SELECT c.claim_id, c.leg, c.seq, c.claimed_at, c.cancel_target_claim_id,
        coalesce(o.outcome, ''), coalesce(c.payload->>'price', ''),
-       coalesce(f.filled_qty::text, '0'), coalesce(o.evidence->>'source' = 'not_sent', false)
+       coalesce(f.filled_qty::text, '0'), f.observed_at, f.observation_id, coalesce(o.evidence->>'source' = 'not_sent', false)
 FROM fillwire_exec.claims c
 LEFT JOIN LATERAL (
     SELECT outcome, evidence FROM fillwire_exec.outcomes
-    WHERE claim_id = c.claim_id ORDER BY observed_at DESC, observation_id DESC LIMIT 1
+    WHERE claim_id = c.claim_id
+    ORDER BY (c.leg = 'cancel' AND outcome = 'cancelled') DESC, observed_at DESC, observation_id DESC LIMIT 1
 ) o ON true
 LEFT JOIN LATERAL (
-    SELECT filled_qty FROM fillwire_exec.outcomes
+    SELECT filled_qty, observed_at, observation_id FROM fillwire_exec.outcomes
     WHERE claim_id = c.claim_id AND filled_qty IS NOT NULL
+      AND (c.leg <> 'cancel' OR (outcome = 'cancelled' AND filled_qty > 0))
     ORDER BY observed_at DESC, observation_id DESC LIMIT 1
 ) f ON true
 WHERE c.plan_id = $1 AND c.version = $2
@@ -45,7 +49,7 @@ ORDER BY c.claimed_at, c.seq, c.claim_id`, key.ID, key.Version)
 	}
 	orders, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (OrderEvidence, error) {
 		var o OrderEvidence
-		err := row.Scan(&o.Claim, &o.Leg, &o.Seq, &o.ClaimedAt, &o.CancelOf, &o.Status, &o.Price, &o.Filled, &o.Unsent)
+		err := row.Scan(&o.Claim, &o.Leg, &o.Seq, &o.ClaimedAt, &o.CancelOf, &o.Status, &o.Price, &o.Filled, &o.FillAt, &o.FillObservationID, &o.Unsent)
 		return o, err
 	})
 	if err != nil {

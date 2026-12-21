@@ -139,7 +139,7 @@ SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND vers
 		})
 	})
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions"} {
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions", "plan_snapshots"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
@@ -165,13 +165,13 @@ SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND vers
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass, 'fillwire_exec.plan_snapshots'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A"}) {
-		t.Fatalf("expected five ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A", "A"}) {
+		t.Fatalf("expected six ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {
@@ -265,6 +265,30 @@ SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND vers
 			t.Fatal(err)
 		}
 		assertReport(t, tx, plan, "cancelled", "2", &price)
+		evidence, err := OrdersForPreview(ctx, tx, plan)
+		if err != nil || len(evidence) != 2 {
+			t.Fatalf("cancel evidence rows: %+v, %v", evidence, err)
+		}
+		for _, row := range evidence {
+			if row.Leg == Cancel && (row.Status != Cancelled || row.CancelOf == nil || *row.CancelOf != entry.ID ||
+				row.Filled != qty || row.FillAt == nil || row.FillObservationID == nil) {
+				t.Fatalf("cancel evidence: %+v", row)
+			}
+		}
+		if err := store.RecordPlanSnapshot(ctx, plan, []byte(`{"symbol":"005930"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordPlanSnapshot(ctx, plan, []byte(`{"symbol":"000660"}`)); err != nil {
+			t.Fatal(err)
+		}
+		plans, err := Plans(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		index := slices.IndexFunc(plans, func(r PlanRecord) bool { return r.Key == plan })
+		if index < 0 || !strings.Contains(plans[index].Snapshot, "005930") {
+			t.Fatalf("original snapshot not retained: %+v", plans)
+		}
 
 		target, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Target}, payload)
 		if err != nil {

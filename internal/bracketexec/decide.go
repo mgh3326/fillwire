@@ -131,6 +131,8 @@ func (in Input) quoteProblem() Reason {
 
 type Reason string
 
+const RecordedPlanUnavailable Reason = "recorded_plan_unavailable"
+
 const (
 	EntryReady          Reason = "entry_ready"
 	EntryExpired        Reason = "entry_expired"

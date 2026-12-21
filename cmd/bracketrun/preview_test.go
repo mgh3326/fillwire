@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/mgh3326/fillwire/internal/bracketexec"
 	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
@@ -126,5 +128,85 @@ func TestDryRunPreviewsExitsOnlyFromRecordedOrders(t *testing.T) {
 		if err != nil || len(previews) != 1 || previews[0].Kind != tc.kind || previews[0].Quantity != 1 {
 			t.Fatalf("exit preview: %+v, %v", previews, err)
 		}
+	}
+}
+
+func TestConfirmedCancelReopensProtectiveExitPreview(t *testing.T) {
+	p, calendar := previewFixture(t, `{}`)
+	plan, err := bracketexec.ParsePlan(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID := plan.Key.ID
+	for _, tc := range []struct {
+		name, direct, cancel string
+		want                 int64
+	}{
+		{"zero fill retains prior fill", "1", "0", 1},
+		{"cancel proves first fill", "0", "1", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orders, err := previewOrders([]bracketjournal.OrderEvidence{
+				{Claim: entryID, Leg: bracketjournal.Entry, ClaimedAt: fixtureTime().Add(-time.Minute), Status: bracketjournal.Accepted, Filled: tc.direct},
+				{Leg: bracketjournal.Cancel, CancelOf: &entryID, ClaimedAt: fixtureTime(), Status: bracketjournal.Cancelled, Filled: tc.cancel},
+			}, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := []bracketexec.Decision{{Plan: plan, Claimed: true, Orders: orders}}
+			read := func(_ context.Context, _ string, now func() time.Time) (kisread.Orderbook, error) {
+				return kisread.Orderbook{Bid: 69000, Ask: 69100, At: now()}, nil
+			}
+			got, err := previewPlans(t.Context(), rows, read, calendar, fixtureTime)
+			if err != nil || len(got) != 1 || got[0].Kind != "would_stop" || got[0].Price != 69000 || got[0].Quantity != tc.want {
+				t.Fatalf("confirmed entry cancellation did not release the stop: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestConfirmedTargetCancelCountsItsFillOnceAndLeavesStopRemainder(t *testing.T) {
+	p, calendar := previewFixture(t, `{}`)
+	p.Quantity = "3"
+	plan, err := bracketexec.ParsePlan(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID, targetID := uuid.New(), uuid.New()
+	at := fixtureTime().Add(-time.Second)
+	obsID := int64(2)
+	orders, err := previewOrders([]bracketjournal.OrderEvidence{
+		{Claim: entryID, Leg: bracketjournal.Entry, Status: bracketjournal.Filled, Filled: "3"},
+		{Claim: targetID, Leg: bracketjournal.Target, Status: bracketjournal.Accepted, Filled: "0"},
+		{Claim: uuid.New(), Leg: bracketjournal.Cancel, CancelOf: &targetID,
+			Status: bracketjournal.Cancelled, Filled: "1", FillAt: &at, FillObservationID: &obsID},
+	}, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []bracketexec.Decision{{Plan: plan, Claimed: true, EntryBlock: true, Orders: orders}}
+	read := func(_ context.Context, _ string, now func() time.Time) (kisread.Orderbook, error) {
+		return kisread.Orderbook{Bid: 69000, Ask: 69100, At: now()}, nil
+	}
+	got, err := previewPlans(t.Context(), rows, read, calendar, fixtureTime)
+	if err != nil || len(got) != 1 || got[0].Kind != "would_stop" || got[0].Quantity != 2 {
+		t.Fatalf("stop remainder after confirmed target cancel: %+v, %v", got, err)
+	}
+}
+
+func TestLegacyClaimWithoutVerifiedPlanWaitsWithoutReadingQuote(t *testing.T) {
+	p, calendar := previewFixture(t, `{}`)
+	plan, err := bracketexec.ParsePlan(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := bracketexec.Evaluate(nil, []bracketjournal.PlanRecord{{Key: plan.Key, Claimed: true}}, fixtureTime())
+	read := func(context.Context, string, func() time.Time) (kisread.Orderbook, error) {
+		t.Fatal("unknown plan reached quote source")
+		return kisread.Orderbook{}, nil
+	}
+	got, err := previewPlans(t.Context(), rows, read, calendar, fixtureTime)
+	if err != nil || len(got) != 1 || got[0].Reason != "recorded_plan_unavailable" {
+		t.Fatalf("expected explicit wait for unverifiable plan: %+v, %v", got, err)
 	}
 }

@@ -1,6 +1,7 @@
 package bracketexec
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -13,12 +14,13 @@ import (
 // plan may wait for its entry. Plan and SHA256 also describe a claimed
 // version eligible for an exit preview; its entry refusal still applies.
 type Decision struct {
-	Source  bracketplan.Plan
-	Plan    Plan
-	SHA256  string
-	Refusal error
-	Claimed bool // exact approved version may preview exits from existing recorded orders
-	Orders  []Order
+	Source     bracketplan.Plan
+	Plan       Plan
+	SHA256     string
+	Refusal    error
+	Claimed    bool // this recorded version may need an exit preview
+	EntryBlock bool
+	Orders     []Order
 }
 
 // MaxClockSkew is how far the clock that filtered the list may be from now.
@@ -61,6 +63,7 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 	}
 
 	judged := map[bracketjournal.PlanKey]bool{}
+	firstIndex := map[bracketjournal.PlanKey]int{}
 	var decisions []Decision
 	for _, p := range listed {
 		d := Decision{Source: p}
@@ -70,6 +73,9 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		if parseErr == nil && hashErr == nil {
 			repeated := judged[plan.Key]
 			judged[plan.Key] = true
+			if !repeated {
+				firstIndex[plan.Key] = len(decisions)
+			}
 			record, seen := known[plan.Key]
 			same := len(bodies[plan.Key]) == 1 && (!seen || sha == record.SHA256)
 			switch {
@@ -81,7 +87,6 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 			case plan.Key.Version != newest[plan.Key.ID]:
 				refusal = errors.New("더 새로운 버전이 있습니다")
 			case claimed[plan.Key.ID]:
-				d.Claimed = record.Claimed && !record.Ended
 				refusal = errors.New("이 계획의 주문 클레임이 이미 있습니다")
 			case record.Ended:
 				refusal = errors.New("진입 없이 끝난 것으로 기록된 버전입니다")
@@ -92,11 +97,45 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 				refusal = err
 			}
 		}
-		if refusal == nil || d.Claimed {
+		if refusal == nil {
 			d.Plan, d.SHA256 = plan, sha
 		}
 		d.Refusal = refusal
 		decisions = append(decisions, d)
+	}
+
+	// Exit eligibility comes from the exact journal version. The live list
+	// can block a working entry, but cannot replace its protective prices.
+	for _, record := range recorded {
+		if !record.Claimed {
+			continue
+		}
+		index, listed := firstIndex[record.Key]
+		exit := Decision{
+			Plan: Plan{Key: record.Key}, SHA256: record.SHA256, Claimed: true, EntryBlock: true,
+			Source:  bracketplan.Plan{ID: record.Key.ID.String(), Version: record.Key.Version, Account: bracketplan.MockAccount},
+			Refusal: errors.New("이 계획의 주문 클레임이 이미 있습니다"),
+		}
+		var snapshot bracketplan.Plan
+		if json.Unmarshal([]byte(record.Snapshot), &snapshot) == nil {
+			if plan, ok := exactRecordedPlan(snapshot, record); ok {
+				exit.Plan, exit.Source = plan, snapshot
+			}
+		}
+		if listed {
+			current := decisions[index]
+			if plan, ok := exactRecordedPlan(current.Source, record); ok {
+				if exit.Plan.Symbol == "" {
+					exit.Plan, exit.Source = plan, current.Source
+				}
+				exit.EntryBlock = record.Ended || newest[record.Key.ID] > record.Key.Version ||
+					len(bodies[record.Key]) != 1 || current.Source.Refusal(now) != nil
+			}
+			exit.Refusal = current.Refusal
+			decisions[index] = exit
+		} else {
+			decisions = append(decisions, exit)
+		}
 	}
 
 	var ends []End
@@ -113,4 +152,15 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		}
 	}
 	return decisions, ends
+}
+
+// exactRecordedPlan checks the original plan's armability just before its
+// deadline. Current expiry is an entry gate, never a restriction on exits.
+func exactRecordedPlan(source bracketplan.Plan, record bracketjournal.PlanRecord) (Plan, bool) {
+	plan, err := ParsePlan(source)
+	if err != nil || plan.Key != record.Key || source.Refusal(plan.ValidUntil.Add(-time.Nanosecond)) != nil {
+		return Plan{}, false
+	}
+	sha, err := source.SHA256()
+	return plan, err == nil && sha == record.SHA256
 }
