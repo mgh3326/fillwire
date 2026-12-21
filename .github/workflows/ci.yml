@@ -144,6 +144,15 @@ jobs:
           CRYPTO_NOTICES_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           CRYPTO_NOTICES_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/cryptonotices -run '^TestPostgresCryptoNotices'
+      # hk 9632: KR trading flags write guard and compare-flags against the AT
+      # schema snapshot; the fixture simulates the AT hk 9631 grants (SELECT,
+      # INSERT and the upsert's column UPDATEs) and checks the missing-grant
+      # path fails closed.
+      - name: Verify KR trading flags writer and compare against Auto Trader schema
+        env:
+          KR_TRADING_FLAGS_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          KR_TRADING_FLAGS_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krtradingflags -run '^TestPostgresKRTradingFlags'
       - name: Verify event scheduler checkpoint migration
         env:
           FILLWIRE_EVENT_SCHEDULER_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
