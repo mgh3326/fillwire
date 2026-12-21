@@ -1,15 +1,17 @@
-# 브래킷 계획 dry run
+# 브래킷 계획 실행
 
-`bracketrun`은 Factortrail의 `bracket-plan/v1` 계획을 읽고 현재 시각에
-진입 대기가 가능한지 판정합니다. 출력의 `armed`는 dry run 판정입니다.
-브로커 연결, 주문 전송, 웹소켓 구독, 저널 쓰기는 발생하지 않습니다.
-실행 상태 머신, 트리거, KIS 모의 주문 전송과 저널 연결은 hk 9561에서 다룹니다.
+`bracketrun`은 Factortrail의 `bracket-plan/v1` 계획을 읽습니다. 기본 동작은
+dry run이며 현재 시각에 진입 대기가 가능한지 판정만 합니다. dry run에서는
+브로커 연결, 주문 전송, 웹소켓 구독, 저널 쓰기가 발생하지 않습니다.
+`-send`와 `enabled = true`를 모두 지정하면 KIS 모의계좌(`kis_mock`)의 KRX
+정규장에서 계획을 실행합니다. 실계좌 주문 경로는 없습니다.
 
 ## 설정과 실행
 
 다른 fillwire 설정과 같은 TOML에 `[bracket]`을 둘 수 있습니다.
 `account`는 정확히 `kis_mock`이어야 합니다. `enabled`의 기본값은 `false`이며
-`true`일 때만 Factortrail을 조회합니다. 항상 `-dry-run`을 명시해야 합니다.
+`true`일 때만 Factortrail을 조회합니다. `-send`가 없으면 항상 dry run입니다.
+`-dry-run`은 이 기본 동작을 명시할 때 씁니다.
 
 ```toml
 [bracket]
@@ -34,9 +36,82 @@ go run ./cmd/bracketrun -dry-run -config /path/to/fillwire.toml
 `-plans`는 아래 API와 같은 응답 객체를 읽습니다. 설정 파일을 생략할 수
 있으며, 설정을 함께 주어도 토큰을 읽거나 HTTP를 호출하지 않습니다.
 Factortrail 조회에서 `-config`를 생략하면 `fillwire.toml`을 사용합니다.
+응답에 `next_cursor`가 있으면 다음 페이지를 끝까지 읽습니다. 일부 페이지를
+읽지 못하면 전체 조회를 실패로 처리합니다.
 출력은 입력 순서로 계획마다 한 줄입니다. `refused`에는 거부 사유가 붙습니다.
 개별 계획의 거부는 정상 판정이며, 파일이나 API 응답을 읽을 수 없으면 종료
 코드 1, 잘못된 명령줄 옵션은 종료 코드 2입니다.
+
+## 모의 주문 전송
+
+```toml
+[bracket]
+account = "kis_mock"
+enabled = true
+factortrail_url = "https://factortrail.example"
+token_file = "/run/secrets/bracket-plans-token"
+auto_stop = false
+calendar_file = "/etc/fillwire/calendar.json"
+hts_id = "모의투자 HTS ID"
+journal_dsn_env = "BRACKET_JOURNAL_DSN"
+```
+
+```sh
+go run ./cmd/bracketrun -send -config /path/to/fillwire.toml
+```
+
+| 설정 | 의미 |
+| --- | --- |
+| `auto_stop` | 손절 주문 전송 여부. 기본값은 `false` |
+| `calendar_file` | KRX 휴장일 JSON 파일. 정규장 판정에 사용 |
+| `hts_id` | KIS 모의 체결 통보를 구독할 HTS ID |
+| `journal_dsn_env` | 실행 저널 Postgres DSN이 들어 있는 환경 변수 이름 |
+
+KIS 모의 접속 정보는 `KIS_MOCK_APP_KEY`, `KIS_MOCK_APP_SECRET`,
+`KIS_MOCK_ACCOUNT_NO`, `REDIS_URL` 환경 변수에서 읽습니다. 접근 토큰은 다른
+모의 주문 경로가 Redis에 저장한 값을 읽기만 하며 새로 발급하지 않습니다.
+호가는 `bookfeed`가 Redis에 기록한 KRX 호가를 사용합니다.
+
+`enabled = false`이면 `-send`를 지정해도 주문을 보내지 않고 dry run 경로로
+돌아갑니다. 이때는 Factortrail도 조회하지 않으므로 종료 코드 1로 끝납니다.
+`-send`는 `-dry-run`, `-plans`와 함께 쓸 수 없습니다. 한 저널에는
+`bracketrun -send` 하나만 실행됩니다. 두 번째 프로세스는 DB 잠금을 얻지 못해
+종료합니다. 같은 앱 키로 `fillwire kis-mock-ws`를 함께 실행하지 마십시오.
+KIS는 앱 키당 웹소켓 세션 하나만 허용합니다.
+
+### 규칙
+
+- **진입**: 계획 버전마다 지정가 매수를 한 번만 보냅니다. 가격은 진입가를
+  호가 단위로 내린 값이며 그보다 높게 사지 않습니다. `none`은 정규장에
+  바로 보냅니다. `ask_at_or_below`는 5초 이내 최우선 매도호가가 진입가
+  이하일 때 보냅니다. 이때 매수호가가 이미 손절가 이하이면 보내지 않습니다.
+- **체결**: 웹소켓 통보는 주문 조회를 앞당기는 신호입니다. 체결 수량은 KIS
+  일별 주문 조회로 확인한 값만 기록합니다. 주문 응답은 체결 증거가 아닙니다.
+- **목표**: 진입 주문이 끝나면 체결된 수량만큼 당일 지정가 매도를 보냅니다.
+  체결되지 않고 만료되면 다음 거래일에 새 주문 ID로 다시 보냅니다.
+- **손절**: 첫 체결부터 감시합니다. 5초 이내 최우선 매수호가가 손절가 이하이면
+  저널에 `stop_latched`를 기록하고 진입·목표 주문을 취소합니다. 조회로 취소를
+  확인한 뒤 남은 수량을 `min(매수호가, 손절가)`에 매도합니다. 이후 매수호가가
+  주문 가격보다 내려가면 취소를 확인하고 다시 보내며, 최대 3회입니다.
+- **`auto_stop = false`**: 손절 조건에 닿으면 `stop_triggered_manual`을 한 번
+  기록하고 로그로 남깁니다. 손절 주문과 취소를 보내지 않습니다.
+- **만료, 취소, 새 버전**: 미체결 진입 주문만 취소합니다. 목표와 손절은 저널에
+  저장한 원래 계획으로 계속 실행합니다. 새 버전은 이전 버전의 진입 주문이
+  끝난 뒤 시작하며, 이전 버전이 조금이라도 체결됐으면 진입하지 않습니다.
+
+모든 주문과 취소는 클레임을 먼저 커밋한 뒤 한 번만 보냅니다. 결과가 불분명하면
+`uncertain`으로 기록하고 다시 보내지 않습니다. 그 계획은 조회로 결과가 확정될
+때까지 새 주문을 보내지 않습니다. HTTP 401, 403, 429를 받으면 종료 코드 1로
+실행을 끝냅니다. 계획 조회가 실패하면 새 진입을 보류하고 기존 주문은 계속
+관리합니다. 체결 통보 연결이 끝나면 새 진입을 보류하고 30초 뒤 다시 연결합니다.
+
+### 운영자 확인이 필요한 상태
+
+- `주문 조회에 이 주문이 없음`이 계속되면 KIS 화면에서 해당 주문을 확인합니다.
+  조건이 같은 주문이 둘 이상이면 자동으로 연결하지 않습니다.
+- `손절 주문 3회 소진`과 `취소 3회 거절` 뒤에는 자동 주문을 보내지 않습니다.
+- `stop_triggered_manual` 뒤에는 운영자가 직접 매도 여부를 정합니다. 목표 주문은
+  그대로 남아 있습니다.
 
 ## Factortrail 계약
 
@@ -98,13 +173,14 @@ Goose 마이그레이션은 `internal/bracketjournal/migrations`에 있습니다
 | --- | --- |
 | `plans_seen` | 진입 대기가 가능한 계획의 ID, 버전, 해시, 최초 기록 시각 |
 | `claims` | 클레임 UUID, 계획 키, 단계, 순번, 결정적 주문 ID, 요청 JSON, 클레임 시각, 취소 대상 클레임 UUID |
+| `plan_events` | 계획 버전별 `stop_latched`, `stop_triggered_manual`의 증거와 관찰 시각. 종류마다 한 번 |
 | `outcomes` | 클레임별 관찰 ID, 결과, 브로커 주문 ID, 누적 체결 수량과 평균가, 증거 JSON, 관찰 시각 |
 
 단계는 `entry`, `target`, `stop`, `cancel`입니다. 주문 ID는
 `plan_id/version/leg/seq`를 UTF-8로 인코딩해 SHA-256으로 만든 소문자
 16진수입니다. 순번은 0부터 시작할 수 있습니다. DB가 계획 버전,
 단계, 순번의 중복을 막으며, 저장소는 중복 클레임에 사용 가능한 ID를
-반환하지 않습니다. 향후 발신자는 주문 전 클레임 커밋을 확인해야 합니다.
+반환하지 않습니다. 발신자는 주문 전에 클레임 커밋을 확인합니다.
 불확실한 클레임은 브로커 조회로만 해소하고 재전송하지 않습니다.
 취소는 `InsertCancelClaim`으로 같은 계획 버전의 대상 클레임과 연결합니다.
 
@@ -117,7 +193,8 @@ ID, 평균 체결가, 비어 있지 않은 증거 객체를 요구합니다. 같
 트리거는 `UPDATE`, `DELETE`, `TRUNCATE`를 거부합니다. 런타임 역할에
 테이블이나 스키마 소유권, DDL 권한을 부여하지 않습니다. DDL 권한을 가진
 관리자는 트리거를 변경할 수 있습니다. 쓰기 역할에는 스키마 `USAGE`,
-저널 테이블 `INSERT`, 충돌 대상 키의 `SELECT`를 부여합니다.
-애플리케이션을 롤백할 때 기존 저널을 보존합니다. Goose Down은 세
+저널 테이블의 `INSERT`와 `SELECT`를 부여합니다. 재시작할 때 저널 전체를 읽어
+상태를 복원합니다.
+애플리케이션을 롤백할 때 기존 저널을 보존합니다. Goose Down은
 저널 테이블에 배타 잠금을 획득한 뒤 데이터가 없는 경우에만 스키마를
 제거합니다.

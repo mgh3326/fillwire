@@ -16,6 +16,12 @@ type bracketConfig struct {
 	FactortrailURL string `toml:"factortrail_url"`
 	TokenFile      string `toml:"token_file"`
 	TokenEnv       string `toml:"token_env"`
+	// AutoStop lets -send place stop orders. Off, a stop condition is only
+	// recorded and logged.
+	AutoStop      bool   `toml:"auto_stop"`
+	CalendarFile  string `toml:"calendar_file"`
+	HTSID         string `toml:"hts_id"`
+	JournalDSNEnv string `toml:"journal_dsn_env"`
 }
 
 func loadConfig(path string) (bracketConfig, error) {

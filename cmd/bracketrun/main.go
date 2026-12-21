@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -23,21 +24,40 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func() time.Time) int {
 	flags := flag.NewFlagSet("bracketrun", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	dryRun := flags.Bool("dry-run", false, "계획을 검증하고 진입 대기 가능 여부를 출력합니다")
+	dryRun := flags.Bool("dry-run", false, "주문 없이 계획의 진입 대기 가능 여부만 출력합니다 (-send가 없으면 기본 동작)")
+	sendOrders := flags.Bool("send", false, "KIS 모의 주문을 보냅니다. [bracket] enabled = true도 필요합니다")
 	plans := flags.String("plans", "", "Factortrail 응답 형식의 로컬 JSON 파일")
 	config := flags.String("config", "", "TOML 설정 파일 (Factortrail 조회 기본값 fillwire.toml)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		flags.SetOutput(stdout)
-		fmt.Fprintln(stdout, "사용법: bracketrun -dry-run [-plans FILE] [-config FILE]")
+		fmt.Fprintln(stdout, "사용법: bracketrun [-dry-run] [-plans FILE] [-config FILE]\n       bracketrun -send [-config FILE]")
 		flags.PrintDefaults()
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "명령줄 옵션이 올바르지 않습니다. -h로 도움말을 확인하세요.")
 		return 2
 	}
-	if !*dryRun {
-		fmt.Fprintln(stderr, "이 버전에서는 -dry-run이 필요합니다.")
-		return 2
+	if *sendOrders {
+		if *dryRun || *plans != "" {
+			fmt.Fprintln(stderr, "-send는 -dry-run 또는 -plans와 함께 쓸 수 없습니다.")
+			return 2
+		}
+		if *config == "" {
+			*config = "fillwire.toml"
+		}
+		cfg, err := loadConfig(*config)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if cfg.Enabled {
+			if err := send(ctx, cfg, slog.New(slog.NewTextHandler(stderr, nil))); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Fprintln(stderr, "[bracket] enabled = false이므로 주문을 보내지 않고 dry run으로 실행합니다.")
 	}
 
 	response, err := readPlans(ctx, *plans, *config)

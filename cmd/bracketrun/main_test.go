@@ -100,10 +100,60 @@ func TestDryRunFactortrailConfig(t *testing.T) {
 	}
 }
 
-func TestRequiresDryRunBeforeReadingPlans(t *testing.T) {
-	var stderr bytes.Buffer
-	code := run(t.Context(), []string{"-plans", "missing.json"}, &bytes.Buffer{}, &stderr, fixtureTime)
-	if code != 2 || !strings.Contains(stderr.String(), "-dry-run") {
-		t.Fatalf("exit %d: %s", code, &stderr)
+func TestDryRunIsTheDefault(t *testing.T) {
+	var output, stderr bytes.Buffer
+	code := run(t.Context(), []string{"-plans", "testdata/plans.json"}, &output, &stderr, fixtureTime)
+	if code != 0 || !strings.HasPrefix(output.String(), "armed ") {
+		t.Fatalf("exit %d: %s%s", code, &output, &stderr)
+	}
+}
+
+func TestSendRefusesBeforeAnyConnection(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer server.Close()
+	for _, name := range []string{"KIS_MOCK_APP_KEY", "KIS_MOCK_APP_SECRET", "KIS_MOCK_ACCOUNT_NO", "REDIS_URL"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("BRACKET_TEST_TOKEN", "stub-token")
+	calendar := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(calendar, []byte(`{"kr_closed":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	common := fmt.Sprintf("account = \"kis_mock\"\nfactortrail_url = %q\ntoken_env = \"BRACKET_TEST_TOKEN\"\n", server.URL)
+	full := common + fmt.Sprintf("calendar_file = %q\nhts_id = \"fixture\"\njournal_dsn_env = \"BRACKET_TEST_DSN\"\n", calendar)
+	for _, tc := range []struct {
+		name, fields, message string
+		args                  []string
+		code                  int
+	}{
+		{"disabled falls back to a dry run", full, "dry run으로 실행", nil, 1},
+		{"with dry run", full, "함께 쓸 수 없습니다", []string{"-dry-run"}, 2},
+		{"with a local plan file", full, "함께 쓸 수 없습니다", []string{"-plans", "testdata/plans.json"}, 2},
+		{"incomplete settings", common + "enabled = true\n", "calendar_file", nil, 1},
+		{"no mock credentials", full + "enabled = true\n", "configuration_missing", nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output, stderr bytes.Buffer
+			args := append([]string{"-send", "-config", writeConfig(t, tc.fields)}, tc.args...)
+			code := run(t.Context(), args, &output, &stderr, fixtureTime)
+			if code != tc.code || !strings.Contains(stderr.String(), tc.message) {
+				t.Fatalf("exit %d: %s", code, &stderr)
+			}
+		})
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("a refused send made %d requests", got)
+	}
+}
+
+func TestSplitAccount(t *testing.T) {
+	for raw, want := range map[string][2]string{"12345678": {"12345678", "01"}, "12345678-22": {"12345678", "22"}, "1234567801": {"12345678", "01"}} {
+		if account, product, ok := splitAccount(raw); !ok || account != want[0] || product != want[1] {
+			t.Errorf("%s = %s/%s, %t", raw, account, product, ok)
+		}
+	}
+	if _, _, ok := splitAccount("1234"); ok {
+		t.Error("short account accepted")
 	}
 }
