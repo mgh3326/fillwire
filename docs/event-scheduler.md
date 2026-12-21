@@ -523,13 +523,90 @@ hk 9648 (`market_events` 열별 UPDATE 권한과 hk 9607 비공지 행 갱신 �
 확장)을 적용해야 합니다. 스케줄러는 `at_marketdata_writer`의 권한과 활성 가드에서
 `dart`, `finnhub` 지원을 시작 시 읽기 전용으로 확인합니다.
 
+가드 검사 계약(hk 9648이 지켜야 하는 형태)은 다음과 같습니다. 활성 트리거의 함수
+본문을 아래 조회로 읽습니다. 행이 없으면 거부합니다.
+
+```sql
+SELECT p.prosrc FROM pg_catalog.pg_trigger t
+JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+WHERE t.tgrelid=pg_catalog.to_regclass('public.market_events')
+AND t.tgname='trg_market_events_writer_notice_source_guard' AND t.tgenabled IN ('O','A')
+AND (t.tgtype & 19)=19;
+```
+
+본문은 주석을 버리고 SQL 토큰으로 읽습니다. `OLD.source NOT IN`은 정확히 한 번만
+나와야 하고 다음 형태여야 합니다. 목록에는 일반 문자열 리터럴만 씁니다.
+
+```sql
+AND (OLD.source NOT IN ('upbit_notice', 'bithumb_notice', 'dart', 'finnhub')
+     OR NEW.source IS DISTINCT FROM OLD.source) THEN RAISE EXCEPTION
+```
+
+`dart`·`finnhub`의 열 제한은 `OLD.source IN (...)` 조건의 별도 문장으로 씁니다. 이
+검사는 출처 목록만 증명하며, 함수의 다른 문장이 행을 거부하지 않는다는 것은 AT
+마이그레이션 시험이 증명해야 합니다.
+
 DART의 07:00 KST 실행은 전일·당일, 18:30 KST 실행은 당일을 처리합니다.
 두 시각의 재시도 및 재시작 복구는 각 슬롯의 15분 창에 한정됩니다. 이 창을
-지났거나 접수 시각 수집이 끝내 `pending`으로 남은 날짜는 기존 AT Python
-일일 수집기를 해당 날짜 범위로 수동 재실행해 복구합니다.
+지났거나 접수 시각 수집이 끝내 `pending`으로 남은 날짜는 아래 "DART 수동 복구"
+절차로 복구합니다.
 
 Finnhub는 15:41 KST에 오늘 −7일부터 +60일까지를 확인하며 이미 성공한 날짜는
 건너뜁니다. 성공 처리한 빈 미래 날짜를 포함해 Finnhub 파티션을 저장소에서 다시
 채울 때는 기존 AT Python CLI에 `--force`를 사용합니다. Go의 수동
 `event-scheduler market-events -force`는 대조용 전체 창을 출력하며 DB에
 쓰지 않습니다. 스케줄 전환 뒤에도 이 두 AT 수동 복구 경로를 유지합니다.
+
+#### DART 수동 복구
+
+AT 수동 재실행이 성공해도 접수 시각이 저장됐다는 뜻은 아닙니다. 상세 조회가 빈
+자본 공시는 AT가 저장된 `raw_payload_json`을 그대로 두므로(`preserve_dart_detail`),
+날짜만 있던 `rcept_dt`는 시각을 받아 와도 날짜만 남고 파티션은 `succeeded`가 됩니다.
+그래서 재실행 뒤에는 항상 저장된 값을 확인합니다. 예시 날짜는 2026-11-24입니다.
+
+1. AT 저장소에서 해당 날짜 범위를 다시 수집합니다. 저장된 상세는 유지됩니다.
+
+   ```sh
+   uv run python -m scripts.ingest_market_events \
+     --source dart --category disclosure --market kr \
+     --from-date 2026-11-24 --to-date 2026-11-24
+   ```
+
+2. 접수 시각이 없는 행을 조회합니다. 0행이면 끝입니다.
+
+   ```sql
+   SELECT source_event_id, raw_payload_json->>'rcept_dt' AS rcept_dt, title
+   FROM public.market_events
+   WHERE source = 'dart' AND left(source_event_id, 8) BETWEEN '20261124' AND '20261124'
+     AND coalesce(raw_payload_json->>'rcept_dt', '') !~ '[T ][0-9]{2}:[0-9]{2}'
+   ORDER BY source_event_id;
+   ```
+
+3. 남은 행의 시각은 Go 수동 실행에서 읽습니다. 이 명령은 DB에 쓰지 않고 OpenDART
+   요청 예산은 씁니다. `dart_daily`가 켜진 설정 파일과 `OPENDART_API_KEY`가 필요합니다.
+   그 날짜의 18:30 슬롯을 씁니다.
+
+   ```sh
+   event-scheduler market-events -source dart -slot 2026-11-24T18:30:00+09:00 \
+     -config event-scheduler.toml > dart-2026-11-24.json
+   jq -r '.partitions[].filings[]?.event | [.source_event_id, .raw_payload_json.rcept_dt] | @tsv' \
+     dart-2026-11-24.json
+   ```
+
+4. 출력에 시각(`YYYY-MM-DD HH:MM:00`)이 있는 행만, AT 수집기가 쓰는 DB 역할로 한
+   건씩 고칩니다. `rcept_dt`만 바꾸고 날짜 정밀도 발행 값은 비웁니다. 각 문장은
+   `UPDATE 1`이어야 합니다. 시각이 없는 행은 추정해 넣지 말고 나중에 3번부터 다시
+   합니다.
+
+   ```sql
+   UPDATE public.market_events SET
+     raw_payload_json = jsonb_set(raw_payload_json, '{rcept_dt}', to_jsonb('2026-11-24 09:15:00'::text)),
+     published_date = CASE WHEN published_precision = 'date' THEN NULL ELSE published_date END,
+     published_offset = CASE WHEN published_precision = 'date' THEN NULL ELSE published_offset END,
+     published_precision = nullif(published_precision, 'date'),
+     updated_at = now()
+   WHERE source = 'dart' AND source_event_id = '20261124000001'
+     AND coalesce(raw_payload_json->>'rcept_dt', '') !~ '[T ][0-9]{2}:[0-9]{2}';
+   ```
+
+5. 2번 조회를 다시 실행해 고친 행이 빠졌는지 확인합니다.
