@@ -134,20 +134,6 @@ func TestCycleSavesCursorOnSuccessAndFailure(t *testing.T) {
 	}
 }
 
-func TestCyclePersistsRecoveryCursorAfterCancellation(t *testing.T) {
-	store := newMemStore()
-	scheduler := NewScheduler(store, nil, time.Now)
-	scheduler.register("naver_disclosures")
-	source := &scriptedSource{cursor: json.RawMessage(`{"005930":{"frontier":"2026-12-20T00:00:00Z","next_page":1}}`), err: context.Canceled}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	scheduler.cycle(ctx, Spec{Name: "naver_disclosures", Interval: time.Minute, Source: source})
-	cp, err := store.Load(context.Background(), "naver_disclosures")
-	if err != nil || store.failures != 1 || string(cp.Cursor) != string(source.cursor) {
-		t.Fatalf("checkpoint=%+v failures=%d err=%v", cp, store.failures, err)
-	}
-}
-
 func TestCycleKeepsPreviousCursorWhenFailureReturnsNone(t *testing.T) {
 	store := newMemStore()
 	store.cps["crypto_notices"] = Checkpoint{Source: "crypto_notices", Cursor: json.RawMessage(`{"keep":"yes"}`)}

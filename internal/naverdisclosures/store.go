@@ -3,7 +3,6 @@ package naverdisclosures
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,36 +13,8 @@ import (
 
 type PGStore struct{ pool *pgxpool.Pool }
 
-func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
-	if strings.TrimSpace(dsn) == "" {
-		return nil, errors.New("naver_disclosures: writer DSN is empty")
-	}
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		return nil, errors.New("naver_disclosures: writer DSN refused")
-	}
-	cfg.MaxConns = 2
-	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
-		if _, err := c.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-			return errors.New("naver_disclosures: writer role refused")
-		}
-		var current string
-		if err := c.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil || current != role {
-			return errors.New("naver_disclosures: writer role refused")
-		}
-		return nil
-	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, errors.New("naver_disclosures: writer connection failed")
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, errors.New("naver_disclosures: writer connection failed")
-	}
-	return &PGStore{pool}, nil
-}
-func (s *PGStore) Close() { s.pool.Close() }
+func NewPGStore(pool *pgxpool.Pool) *PGStore { return &PGStore{pool: pool} }
+func (s *PGStore) Close()                    { s.pool.Close() }
 func (s *PGStore) Newest(ctx context.Context, symbol string) (*time.Time, error) {
 	var at pgtype.Timestamptz
 	err := s.pool.QueryRow(ctx, `SELECT max(provider_created_at) FROM public.market_events WHERE source='naver_disclosure' AND category='disclosure' AND market='kr' AND symbol=$1`, symbol).Scan(&at)
@@ -75,7 +46,7 @@ func (s *PGStore) DART(ctx context.Context, symbol, day, title string) ([]string
 	return out, dbErr(rows.Err())
 }
 
-const dartMatchQuery = `SELECT source_event_id,COALESCE(title,'') FROM public.market_events WHERE source='dart' AND category IN ('disclosure','earnings') AND market='kr' AND symbol=$1 AND event_date=$2::date AND source_event_id IS NOT NULL`
+const dartMatchQuery = `SELECT source_event_id,COALESCE(title,'') FROM public.market_events WHERE source='dart' AND category='disclosure' AND market='kr' AND symbol=$1 AND event_date=$2::date AND source_event_id IS NOT NULL`
 
 func (s *PGStore) InsertBatch(ctx context.Context, events []Event) (int, error) {
 	tx, err := s.pool.Begin(ctx)

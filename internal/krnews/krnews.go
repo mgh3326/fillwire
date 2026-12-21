@@ -177,15 +177,17 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 			return Article{}, false
 		}
 		u = "https://n.news.naver.com/mnews/article/" + officeID + "/" + articleID
+	} else {
+		title = html.UnescapeString(title)
 	}
-	if u == "" || title == "" {
+	if u == "" || title == "" || len([]rune(u)) > 2048 {
 		return Article{}, false
 	}
 	parsed, err := url.Parse(u)
 	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || !(parsed.Host == "n.news.naver.com" || parsed.Host == "news.naver.com" || parsed.Host == "stock.naver.com" || parsed.Host == "m.stock.naver.com") {
 		return Article{}, false
 	}
-	pubRaw := text(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate", "dt")
+	pubRaw, hasPubRaw := firstString(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate", "dt")
 	a := Article{URL: u, Title: title, FeedSource: feed, Symbol: symbol, ReceivedAt: received.UTC()}
 	if source := text(row, "press", "officeHname", "officeName", "source", "pressName", "publisher", "ohnm"); source != "" {
 		a.Source = &source
@@ -202,12 +204,25 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	} else if officeID, articleID := firstID(row, "officeId", "oid"), firstID(row, "articleId", "aid"); officeID != "" && articleID != "" {
 		a.ProviderArticleID = officeID + ":" + articleID
 	}
-	if pubRaw != "" {
+	if hasPubRaw {
 		a.PublishedRaw = &pubRaw
 		at, precision, reason := ParsePublishTime(pubRaw)
 		a.PublishedAt, a.Precision, a.Reason = at, precision, reason
+	} else {
+		reason := "missing_or_non_string"
+		a.Reason = &reason
 	}
 	return a, true
+}
+
+func firstString(row map[string]any, keys ...string) (string, bool) {
+	for _, key := range keys {
+		value, ok := row[key].(string)
+		if ok {
+			return strings.TrimSpace(value), true
+		}
+	}
+	return "", false
 }
 
 func firstID(row map[string]any, keys ...string) string {

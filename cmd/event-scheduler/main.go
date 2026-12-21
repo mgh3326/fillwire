@@ -248,27 +248,29 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
 		targets := krnews.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}
 		if cfg.KRNews.Enabled {
-			store, openErr := krnews.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			pool, openErr := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
 			if openErr != nil {
 				for _, fn := range cleanupFns {
 					fn()
 				}
 				fmt.Fprintln(stderr, openErr)
-				return nil, nil, exitConfiguration
+				return nil, nil, writerOpenExit(openErr)
 			}
-			cleanupFns = append(cleanupFns, store.Close)
+			store := krnews.NewPGStore(pool)
+			cleanupFns = append(cleanupFns, pool.Close)
 			newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
 		}
 		if cfg.NaverDisclosures.Enabled {
-			store, openErr := naverdisclosures.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			pool, openErr := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
 			if openErr != nil {
 				for _, fn := range cleanupFns {
 					fn()
 				}
 				fmt.Fprintln(stderr, openErr)
-				return nil, nil, exitConfiguration
+				return nil, nil, writerOpenExit(openErr)
 			}
-			cleanupFns = append(cleanupFns, store.Close)
+			store := naverdisclosures.NewPGStore(pool)
+			cleanupFns = append(cleanupFns, pool.Close)
 			disclosureSource = &naverdisclosures.Source{Client: &naverdisclosures.HTTPClient{Gate: naverGate}, Targets: naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}, Store: store}
 		}
 	}
@@ -315,21 +317,24 @@ func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	readCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	reference, err := krnews.OpenPG(readCtx, pythonDSN, *role)
+	reference, err := krmovers.OpenPG(readCtx, pythonDSN, *role)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare-news: reference database connection failed")
-		return exitFailed
+		return writerOpenExit(err)
 	}
 	defer reference.Close()
-	candidate, err := krnews.OpenPG(readCtx, goDSN, *role)
+	candidate, err := krmovers.OpenPG(readCtx, goDSN, *role)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare-news: candidate database connection failed")
-		return exitFailed
+		return writerOpenExit(err)
 	}
 	defer candidate.Close()
-	report, err := krnews.CompareDBs(readCtx, reference.Pool(), candidate.Pool(), krnews.CompareWindow{From: from.UTC(), To: to.UTC()})
+	report, err := krnews.CompareDBs(readCtx, reference, candidate, krnews.CompareWindow{From: from.UTC(), To: to.UTC()})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		if errors.Is(err, krnews.ErrSameDatabase) {
+			return exitConfiguration
+		}
 		return exitFailed
 	}
 	encoded, err := krnews.EncodeCompareReport(report)
@@ -346,6 +351,10 @@ func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func usMoversWriterExit(err error) int {
+	return writerOpenExit(err)
+}
+
+func writerOpenExit(err error) int {
 	if errors.Is(err, krmovers.ErrDSN) || errors.Is(err, krmovers.ErrWrongRole) {
 		return exitConfiguration
 	}
@@ -409,30 +418,24 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	readCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	pythonStore, err := cryptonotices.OpenPG(readCtx, pythonDSN, *role)
+	pythonStore, err := krmovers.OpenPG(readCtx, pythonDSN, *role)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database connection failed")
-		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
-			return exitConfiguration
-		}
-		return exitFailed
+		return writerOpenExit(err)
 	}
 	defer pythonStore.Close()
-	goStore, err := cryptonotices.OpenPG(readCtx, goDSN, *role)
+	goStore, err := krmovers.OpenPG(readCtx, goDSN, *role)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: go database connection failed")
-		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
-			return exitConfiguration
-		}
-		return exitFailed
+		return writerOpenExit(err)
 	}
 	defer goStore.Close()
-	if err := krnews.EnsureDistinctDatabases(readCtx, pythonStore.Pool(), goStore.Pool()); err != nil {
+	if err := krnews.EnsureDistinctDatabases(readCtx, pythonStore, goStore); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitConfiguration
 	}
 	window := cryptonotices.Window{From: from.UTC(), To: to.UTC()}
-	pythonConn, err := pythonStore.Pool().Acquire(readCtx)
+	pythonConn, err := pythonStore.Acquire(readCtx)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database connection failed")
 		return exitFailed
@@ -443,7 +446,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, "event-scheduler compare: python database snapshot failed")
 		return exitFailed
 	}
-	goConn, err := goStore.Pool().Acquire(readCtx)
+	goConn, err := goStore.Acquire(readCtx)
 	if err != nil {
 		pythonReader.Close(readCtx)
 		pythonConn.Release()

@@ -118,20 +118,24 @@ Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에
 
 `naver_disclosures`는 대상 종목별 Naver disclosure feed를 읽고
 `(naver_disclosure, disclosure, kr, disclosureId)` identity로 저장합니다.
-timezone 없는 시각은 KST로 해석합니다. 페이지 탐색은 저장된 frontier까지 이어지며
-주기마다 최대 5페이지를 읽습니다. 다음 주기에는 저장된 cursor의 frontier와 겹치는
-페이지부터 이어서 읽습니다. 페이지 요청, DART 조회 또는 쓰기가 실패한 종목은
-이전 frontier를 유지하고 실패 페이지보다 한 페이지 앞부터 다시 시도합니다.
-같은 종목·KST 날짜·정규화 제목의 DART 결과가 하나인 경우에만 receipt를 기록합니다.
+timezone 없는 시각은 KST로 해석합니다. 주기마다 최대 5페이지를 메모리에 읽은 뒤
+종목별 단일 트랜잭션으로 저장합니다. 빈 페이지 또는 저장된 최신 시각 이하의 행을
+포함하는 첫 페이지에서 멈춥니다. 페이지 요청, DART 조회 또는 쓰기가 실패한 종목은
+해당 주기에 아무 행도 쓰지 않으며, 다음 주기에 1페이지부터 다시 읽습니다. 형식이
+잘못된 행은 건너뛰고 요약의 `skipped` 수에 기록합니다. 5페이지 내에 저장된 시각에
+닿지 못하면 `truncated`에 종목을 기록합니다. DART receipt는 같은 종목·KST 날짜·
+정규화 제목의 결과가 하나일 때만 기록하며 category는 `disclosure`만 조회합니다.
 
-`event-scheduler compare-news`는 별도의 읽기 전용 비교 role을 사용합니다. 해당 role은
+`event-scheduler compare-news`는 뉴스 행과 링크만 비교합니다. 별도의 읽기 전용 비교 role은
 `news_articles` 전체와 `symbol_news_relevance`의 `article_id, market, symbol, feed_source,
 status, first_seen_at, hints`, `news_article_related_symbols`의 `article_id, market,
 symbol, display_name, source, matched_term, score, rank, relation_type, raw,
 relation_evidence, created_at`
-열을 읽을 수 있어야 합니다. Naver 뉴스와
-공시의 전환 증거는 별도 Python 기준 DB와 Go 후보 DB의 전체 KST 날짜 비교입니다.
+열을 읽을 수 있어야 합니다. Naver 뉴스의 전환 증거는 별도 Python 기준 DB와 Go 후보 DB의
+전체 KST 날짜 비교입니다.
 예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
+공시는 기존 event 비교 명령을 사용합니다.
+예: `event-scheduler compare -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_EVENTS_DSN -go-dsn-env GO_EVENTS_DSN -sources naver_disclosure -category disclosure -market kr`.
 
 ### 상태 엔드포인트
 

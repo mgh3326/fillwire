@@ -14,6 +14,8 @@ import (
 )
 
 type CompareWindow struct{ From, To time.Time }
+
+var ErrSameDatabase = errors.New("kr_news: comparison databases are identical")
 type NewsSnapshot struct {
 	URL                string            `json:"url"`
 	Title              string            `json:"title"`
@@ -94,7 +96,7 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 		return CompareReport{}, err
 	}
 	if sameDatabaseIdentity(refIdentity, candidateIdentity) {
-		return CompareReport{}, errors.New("kr_news: reference and candidate must be separate databases")
+		return CompareReport{}, ErrSameDatabase
 	}
 	refKeys, refFeeds, err := eligibleKeys(ctx, refTx, window)
 	if err != nil {

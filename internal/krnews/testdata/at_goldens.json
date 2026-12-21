@@ -1,0 +1,129 @@
+{
+  "disclosure": {
+    "event": {
+      "category": "disclosure",
+      "company_name": null,
+      "country": "KR",
+      "event_date": "2026-12-21",
+      "fetched_at": "2026-12-21T01:02:00+00:00",
+      "first_received_at": "2026-12-21T01:02:00+00:00",
+      "fiscal_quarter": null,
+      "fiscal_year": null,
+      "importance": null,
+      "market": "kr",
+      "provider_created_at": "2026-12-21T00:00:00+00:00",
+      "provider_created_raw": "2026-12-21T09:00:00",
+      "raw_payload_json": {
+        "dart_rcept_no": "dart-rcept-1",
+        "datetime": "2026-12-21T09:00:00",
+        "disclosureId": "naver-1",
+        "fixture": "golden",
+        "title": "  삼성전자 분기 보고서  "
+      },
+      "release_time_local": null,
+      "release_time_utc": null,
+      "source": "naver_disclosure",
+      "source_event_id": "naver-1",
+      "source_timezone": "Asia/Seoul",
+      "source_url": null,
+      "status": "released",
+      "symbol": "005930",
+      "time_hint": "unknown",
+      "title": "삼성전자 분기 보고서"
+    },
+    "stats": {
+      "inserted": 1,
+      "observed": 1,
+      "pages": 2
+    }
+  },
+  "existing_article_update": {
+    "changed_columns": [
+      "feed_source",
+      "provider_article_id",
+      "published_at",
+      "published_at_raw",
+      "published_precision",
+      "revised_at",
+      "source",
+      "summary",
+      "title"
+    ]
+  },
+  "hints": {
+    "alias_match": [
+      "삼성전자"
+    ],
+    "invest_keywords": [
+      "반도체"
+    ]
+  },
+  "item_news": {
+    "dedupe_url": "https://stock.naver.com/news/item/100",
+    "published": {
+      "precision": "second",
+      "raw": "20261221100203",
+      "reason": null,
+      "value": "2026-12-21T01:02:03+00:00"
+    },
+    "source": "연합뉴스",
+    "title": "삼성전자 \"사업\"",
+    "url": "https://stock.naver.com/news/item/100?from=feed&utm_source=x"
+  },
+  "mainnews": {
+    "dedupe_url": "https://n.news.naver.com/article/001/100",
+    "provider_article_id": "001:100",
+    "provider_raw_ids": {
+      "aid": "100",
+      "oid": "001"
+    },
+    "published": {
+      "precision": null,
+      "raw": null,
+      "reason": "missing_or_non_string",
+      "value": null
+    },
+    "source": "연합뉴스",
+    "summary": "분기 요약",
+    "title": "\"삼성전자 실적\"",
+    "url": "https://n.news.naver.com/mnews/article/001/100"
+  },
+  "matcher": [
+    {
+      "canonical_name": "한화",
+      "matched_term": "한화",
+      "symbol": "000880"
+    },
+    {
+      "canonical_name": "한화오션",
+      "matched_term": "한화오션",
+      "symbol": "042660"
+    }
+  ],
+  "publish_times": {
+    "empty": {
+      "precision": null,
+      "raw": "",
+      "reason": "empty",
+      "value": null
+    },
+    "minute": {
+      "precision": "minute",
+      "raw": "202612211002",
+      "reason": null,
+      "value": "2026-12-21T01:02:00+00:00"
+    },
+    "missing": {
+      "precision": null,
+      "raw": null,
+      "reason": "missing_or_non_string",
+      "value": null
+    },
+    "unparseable": {
+      "precision": null,
+      "raw": "soon",
+      "reason": "unparseable",
+      "value": null
+    }
+  }
+}

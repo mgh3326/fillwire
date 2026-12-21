@@ -189,19 +189,6 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 	}
 	next, summary, pollErr := spec.Source.Poll(ctx, previous)
 	if ctx.Err() != nil {
-		cursor := next
-		if len(cursor) == 0 {
-			cursor = previous
-		}
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		if pollErr != nil {
-			if saveErr := s.store.SaveFailure(saveCtx, spec.Name, cursor, attemptAt, errorCode(pollErr)); saveErr != nil {
-				s.logger.Error("checkpoint save after cancellation failed", "source", spec.Name, "code", "checkpoint_save")
-			}
-		} else if saveErr := s.store.SaveSuccess(saveCtx, spec.Name, cursor, attemptAt); saveErr != nil {
-			s.logger.Error("checkpoint save after cancellation failed", "source", spec.Name, "code", "checkpoint_save")
-		}
 		return
 	}
 	cursor := next

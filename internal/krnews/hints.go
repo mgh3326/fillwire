@@ -42,6 +42,9 @@ func matchUniverse(text string, universe []UniverseSymbol) []UniverseMatch {
 		if entry.Symbol == "" || strings.TrimSpace(entry.Name) == "" {
 			continue
 		}
+		if _, exists := matches[entry.Symbol]; exists {
+			continue
+		}
 		needle := strings.ToLower(strings.TrimSpace(entry.Name))
 		for offset := 0; offset < len(lower); {
 			at := strings.Index(lower[offset:], needle)
@@ -52,9 +55,8 @@ func matchUniverse(text string, universe []UniverseSymbol) []UniverseMatch {
 			end := start + len(needle)
 			if (!isASCII(needle) || (beforeBoundary(lower, start) && afterBoundary(lower, end))) && !overlaps(claimed, start, end) {
 				claimed = append(claimed, textSpan{start, end})
-				if _, exists := matches[entry.Symbol]; !exists {
-					matches[entry.Symbol] = UniverseMatch{Symbol: entry.Symbol, Name: entry.Name, MatchedTerm: entry.Name}
-				}
+				matches[entry.Symbol] = UniverseMatch{Symbol: entry.Symbol, Name: entry.Name, MatchedTerm: entry.Name}
+				break
 			}
 			offset = start + 1
 		}

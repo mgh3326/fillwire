@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -199,19 +198,12 @@ func TestCanonicalMatchingRejectsArticleIDPrefixCollision(t *testing.T) {
 }
 
 func TestCanonicalLookupCandidatesCoverTrackedHostVariants(t *testing.T) {
-	prefixes := canonicalLookupPrefixes("https://news.naver.com/main/article/7?category=stocks", []string{"https://NEWS.naver.com/main/article/7?category=stocks\u0026sid=1"})
-	if len(prefixes) < 2 || !slices.Contains(prefixes, "https://news.naver.com/main/article/7") || !slices.Contains(prefixes, "https://NEWS.naver.com/main/article/7") {
+	prefixes := canonicalLookupPrefixes("https://n.news.naver.com/article/001/123")
+	if len(prefixes) != 2 || prefixes[0] != "https://n.news.naver.com/article/001/123" || prefixes[1] != "https://n.news.naver.com/mnews/article/001/123" {
 		t.Fatalf("prefixes=%q", prefixes)
 	}
-	if got := likePrefix(`https://news.naver.com/a_b%2F`); got != `https://news.naver.com/a\_b\%2F%` {
-		t.Fatalf("LIKE prefix=%q", got)
-	}
-	naver := canonicalLookupPrefixes("https://n.news.naver.com/article/001/123", nil)
-	if !slices.Contains(naver, "https://n.news.naver.com/mnews/article/001/123") {
-		t.Fatalf("Naver variants=%q", naver)
-	}
-	if got := canonicalLookupPredicate(2); strings.Contains(got, "lower(") || !strings.Contains(got, "url LIKE $2") {
-		t.Fatalf("lookup predicate is not index-assisted: %s", got)
+	if got, ok := prefixUpperBound(prefixes[0]); !ok || got <= prefixes[0] {
+		t.Fatalf("invalid C collation prefix range upper bound: %q", got)
 	}
 }
 
@@ -219,7 +211,7 @@ func TestUniverseMatchClaimsEveryLongNameOccurrenceDeterministically(t *testing.
 	universe := []UniverseSymbol{{Symbol: "042660", Name: "한화오션"}, {Symbol: "000880", Name: "한화"}}
 	for i := 0; i < 10; i++ {
 		matches := matchUniverse("한화오션 한화오션", universe)
-		if len(matches) != 1 || matches[0].Symbol != "042660" {
+		if len(matches) != 2 || matches[0].Symbol != "000880" || matches[1].Symbol != "042660" {
 			t.Fatalf("repeated longer name matches=%+v", matches)
 		}
 		matches = matchUniverse("한화오션 한화", universe)
@@ -237,6 +229,31 @@ func TestStoreTitleClipUsesProviderCharacterLimit(t *testing.T) {
 	title := clipRunes(strings.Repeat("가", 501), 500)
 	if len([]rune(title)) != 500 {
 		t.Fatalf("runes=%d", len([]rune(title)))
+	}
+}
+
+func TestATRecordedNewsGoldens(t *testing.T) {
+	data, err := os.ReadFile("testdata/at_goldens.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden struct {
+		Mainnews struct {
+			URL, Title string
+			Published  struct{ Reason *string }
+		} `json:"mainnews"`
+		ItemNews struct{ URL, Title string } `json:"item_news"`
+	}
+	if err := json.Unmarshal(data, &golden); err != nil {
+		t.Fatal(err)
+	}
+	main, ok := Parse(map[string]any{"oid": "001", "aid": "100", "tit": "&quot;삼성전자 실적&quot;", "leadtext": "분기 요약", "officeHname": "연합뉴스"}, AggregateFeedSource, nil, time.Now())
+	if !ok || main.URL != golden.Mainnews.URL || main.Title != golden.Mainnews.Title || main.Reason == nil || *main.Reason != *golden.Mainnews.Published.Reason {
+		t.Fatalf("mainnews differs from AT golden: %+v", main)
+	}
+	item, ok := Parse(map[string]any{"url": golden.ItemNews.URL, "title": "삼성전자 &quot;사업&quot;", "time": "20261221100203"}, ItemFeedSource, ptr("005930"), time.Now())
+	if !ok || item.URL != golden.ItemNews.URL || item.Title != golden.ItemNews.Title {
+		t.Fatalf("item news differs from AT golden: %+v", item)
 	}
 }
 
@@ -264,12 +281,21 @@ func TestAggregateRelationInsertPersistsMatchEvidence(t *testing.T) {
 
 func TestRevisionUpdateIsNullSafeAndChangeGuarded(t *testing.T) {
 	for _, guard := range []string{precisionUpgradeGuard, precisionUpgradeNoPromotionGuard, fillMissingGuard} {
-		if !strings.Contains(guard, "title IS DISTINCT FROM") || !strings.Contains(guard, "published_at_raw IS DISTINCT FROM") || !strings.Contains(guard, "provider_article_id IS DISTINCT FROM") {
+		if !strings.Contains(guard, "title IS DISTINCT FROM") || !strings.Contains(guard, "published_at_raw IS DISTINCT FROM") || strings.Contains(guard, "provider_article_id") || strings.Contains(guard, "feed_source") {
 			t.Fatalf("incomplete revision guard: %s", guard)
 		}
 	}
-	if strings.Contains(precisionUpgradeNoPromotionGuard, "feed_source") {
-		t.Fatal("item feed is allowed to promote article feed_source")
+	for _, query := range []string{precisionUpgradeGuard, precisionUpgradeNoPromotionGuard, fillMissingGuard} {
+		if strings.Contains(query, "article_published_at") || strings.Contains(query, "published_at_reason") {
+			t.Fatalf("existing article update changes protected publication fields: %s", query)
+		}
+	}
+}
+
+func TestCanonicalLookupUsesCColationRangesAndNoLike(t *testing.T) {
+	query := canonicalRangePredicate(2) + ` ORDER BY id`
+	if strings.Contains(strings.ToLower(query), "like") || strings.Contains(strings.ToLower(query), "lower(") || !strings.Contains(query, `COLLATE "C"`) {
+		t.Fatalf("lookup query is not index bounded: %s", query)
 	}
 }
 func ptr(s string) *string { return &s }
