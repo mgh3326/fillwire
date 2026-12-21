@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -45,12 +46,27 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 	if err := empty.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	store := NewStore(tx)
-	hash := strings.Repeat("a", 64)
-	if err := store.RecordPlan(ctx, testPlan, hash); err != nil {
+	limited, err := tx.Begin(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("b", 64)); !errors.Is(err, ErrPlanSeen) {
+	if err := LimitTransaction(ctx, limited); err != nil {
+		t.Fatal(err)
+	}
+	var idle, statement string
+	if err := limited.QueryRow(ctx, "SELECT current_setting('idle_in_transaction_session_timeout'), current_setting('statement_timeout')").
+		Scan(&idle, &statement); err != nil || idle != "1min" || statement != "30s" {
+		t.Fatalf("transaction limits %q, %q: %v", idle, statement, err)
+	}
+	if err := limited.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(tx)
+	hash := strings.Repeat("a", 64)
+	if err := store.RecordPlan(ctx, testPlan, hash, testDeadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("b", 64), testDeadline); !errors.Is(err, ErrPlanSeen) {
 		t.Fatalf("plan version must never be overwritten: %v", err)
 	}
 	key := ClaimKey{Plan: testPlan, Leg: Entry, Sequence: 0}
@@ -96,10 +112,10 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			gotHash, state, gotQty, priceMatches, exits, lastEvent, err)
 	}
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes"} {
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
-		if table != "plans_seen" {
+		if table == "claims" || table == "outcomes" {
 			column = "claim_id"
 		}
 		for _, statement := range []string{
@@ -122,13 +138,13 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A"}) {
-		t.Fatalf("expected three ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A"}) {
+		t.Fatalf("expected four ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {
@@ -140,10 +156,39 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		t.Fatalf("populated downgrade changed the claims: %d, %v", claims, err)
 	}
 
+	t.Run("PlanWithoutAnOrderEnds", func(t *testing.T) {
+		for version, want := range map[int64]struct {
+			kind  EventKind
+			state string
+		}{11: {EntryCancelled, "cancelled"}, 12: {EntrySuperseded, "cancelled"}, 13: {EntryExpired, "expired"}} {
+			plan := PlanKey{ID: testPlan.ID, Version: version}
+			if err := store.RecordPlan(t.Context(), plan, hash, testDeadline); err != nil {
+				t.Fatal(err)
+			}
+			assertReport(t, tx, plan, "armed", "0", nil)
+			if err := store.RecordEvent(t.Context(), plan, want.kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordEvent(t.Context(), plan, EntryCancelled); err != nil { // the first end stays
+				t.Fatal(err)
+			}
+			assertReport(t, tx, plan, want.state, "0", nil)
+		}
+		plans, err := Plans(t.Context(), tx)
+		if err != nil || len(plans) != 4 || plans[0] != (PlanRecord{Key: testPlan, SHA256: hash, ValidUntil: testDeadline, Claimed: true}) {
+			t.Fatalf("recorded plans %+v: %v", plans, err)
+		}
+		for _, record := range plans[1:] {
+			if !record.Ended || record.Claimed || record.SHA256 != hash || record.ValidUntil != testDeadline {
+				t.Fatalf("ended plan %+v", record)
+			}
+		}
+	})
+
 	t.Run("CancelledEntryCarriesFirstFill", func(t *testing.T) {
 		ctx := t.Context()
 		plan := PlanKey{ID: testPlan.ID, Version: 2}
-		if err := store.RecordPlan(ctx, plan, hash); err != nil {
+		if err := store.RecordPlan(ctx, plan, hash, testDeadline); err != nil {
 			t.Fatal(err)
 		}
 		entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
@@ -170,7 +215,7 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 	t.Run("ConfirmedCancelClosesOnlyItsLinkedOrder", func(t *testing.T) {
 		ctx := t.Context()
 		plan := PlanKey{ID: testPlan.ID, Version: 3}
-		if err := store.RecordPlan(ctx, plan, hash); err != nil {
+		if err := store.RecordPlan(ctx, plan, hash, testDeadline); err != nil {
 			t.Fatal(err)
 		}
 		entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
@@ -233,17 +278,28 @@ func expectPostgresError(t *testing.T, tx pgx.Tx, code string, run func(pgx.Tx) 
 	}
 }
 
+// journalMigration returns every Up in order and every Down in reverse.
 func journalMigration(t *testing.T) (string, string) {
 	t.Helper()
-	raw, err := os.ReadFile("migrations/20261221000100_bracket_journal.sql")
-	if err != nil {
-		t.Fatal(err)
+	files, err := filepath.Glob("migrations/*.sql")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("journal migrations: %v, %v", files, err)
 	}
-	up, down, ok := strings.Cut(string(raw), "-- +goose Down")
-	if !ok || !strings.HasPrefix(up, "-- +goose Up") {
-		t.Fatal("missing goose migration sections")
+	slices.Sort(files)
+	var ups, downs string
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		up, down, ok := strings.Cut(string(raw), "-- +goose Down")
+		if !ok || !strings.HasPrefix(up, "-- +goose Up") {
+			t.Fatalf("%s: missing goose migration sections", file)
+		}
+		ups += up
+		downs = down + "\n" + downs
 	}
-	return up, down
+	return ups, downs
 }
 
 func TestConcurrentDuplicateClaimAgainstPostgres(t *testing.T) {
@@ -281,7 +337,7 @@ func TestConcurrentDuplicateClaimAgainstPostgres(t *testing.T) {
 	}
 	defer tx.Rollback(context.Background())
 	store := NewStore(tx)
-	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("a", 64)); err != nil {
+	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("a", 64), testDeadline); err != nil {
 		t.Fatal(err)
 	}
 	key := ClaimKey{Plan: testPlan, Leg: Entry}

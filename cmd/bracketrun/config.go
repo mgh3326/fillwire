@@ -16,6 +16,9 @@ type bracketConfig struct {
 	FactortrailURL string `toml:"factortrail_url"`
 	TokenFile      string `toml:"token_file"`
 	TokenEnv       string `toml:"token_env"`
+	// JournalDSNEnv names the environment variable with the journal DSN.
+	// Empty, a dry run records nothing.
+	JournalDSNEnv string `toml:"journal_dsn_env"`
 }
 
 func loadConfig(path string) (bracketConfig, error) {

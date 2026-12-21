@@ -6,12 +6,15 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var testPlan = PlanKey{ID: uuid.MustParse("6f8656e0-9960-4541-a719-d3696f5994bf"), Version: 1}
+
+var testDeadline = time.Date(2026, 12, 21, 6, 0, 0, 0, time.UTC)
 
 type execFunc func(context.Context, string, ...any) (pgconn.CommandTag, error)
 
