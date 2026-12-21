@@ -28,6 +28,7 @@ import (
 
 const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
+       event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
 `
 
 const (
@@ -446,6 +447,12 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		pythonConn.Release()
 		fmt.Fprintln(stderr, "event-scheduler compare: go database connection failed")
 		return exitFailed
+	}
+	if err := krnews.EnsureDistinctConnections(readCtx, pythonConn.Conn(), goConn.Conn()); err != nil {
+		goConn.Release()
+		pythonConn.Release()
+		fmt.Fprintln(stderr, err)
+		return exitConfiguration
 	}
 	goReader, err := cryptonotices.OpenWindowReader(readCtx, goConn.Conn())
 	if err != nil {

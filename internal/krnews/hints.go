@@ -7,7 +7,18 @@ import (
 
 type textSpan struct{ start, end int }
 
+type UniverseMatch struct{ Symbol, Name, MatchedTerm string }
+
 func matchUniverseSymbols(text string, universe []UniverseSymbol) []string {
+	matches := matchUniverse(text, universe)
+	out := make([]string, 0, len(matches))
+	for _, match := range matches {
+		out = append(out, match.Symbol)
+	}
+	return out
+}
+
+func matchUniverse(text string, universe []UniverseSymbol) []UniverseMatch {
 	if text == "" {
 		return nil
 	}
@@ -15,9 +26,12 @@ func matchUniverseSymbols(text string, universe []UniverseSymbol) []string {
 	ordered := append([]UniverseSymbol(nil), universe...)
 	sort.Slice(ordered, func(i, j int) bool { return len([]rune(ordered[i].Name)) > len([]rune(ordered[j].Name)) })
 	claimed := []textSpan{}
-	matches := map[string]bool{}
+	matches := map[string]UniverseMatch{}
 	for _, entry := range ordered {
-		if entry.Symbol == "" || strings.TrimSpace(entry.Name) == "" || matches[entry.Symbol] {
+		if entry.Symbol == "" || strings.TrimSpace(entry.Name) == "" {
+			continue
+		}
+		if _, exists := matches[entry.Symbol]; exists {
 			continue
 		}
 		needle := strings.ToLower(strings.TrimSpace(entry.Name))
@@ -30,17 +44,17 @@ func matchUniverseSymbols(text string, universe []UniverseSymbol) []string {
 			end := start + len(needle)
 			if (!isASCII(needle) || (beforeBoundary(lower, start) && afterBoundary(lower, end))) && !overlaps(claimed, start, end) {
 				claimed = append(claimed, textSpan{start, end})
-				matches[entry.Symbol] = true
+				matches[entry.Symbol] = UniverseMatch{Symbol: entry.Symbol, Name: entry.Name, MatchedTerm: entry.Name}
 				break
 			}
 			offset = start + 1
 		}
 	}
-	out := make([]string, 0, len(matches))
-	for symbol := range matches {
-		out = append(out, symbol)
+	out := make([]UniverseMatch, 0, len(matches))
+	for _, match := range matches {
+		out = append(out, match)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Symbol < out[j].Symbol })
 	return out
 }
 func beforeBoundary(s string, index int) bool { return index == 0 || !wordByte(s[index-1]) }

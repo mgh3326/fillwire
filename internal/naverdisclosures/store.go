@@ -74,7 +74,29 @@ func (s *PGStore) DART(ctx context.Context, symbol, day, title string) ([]string
 	}
 	return out, dbErr(rows.Err())
 }
-func (s *PGStore) Insert(ctx context.Context, e Event) (bool, error) {
+func (s *PGStore) InsertBatch(ctx context.Context, events []Event) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, errors.New("naver_disclosures: transaction failed")
+	}
+	defer tx.Rollback(ctx)
+	inserted := 0
+	for _, e := range events {
+		added, err := insertEvent(ctx, tx, e)
+		if err != nil {
+			return 0, err
+		}
+		if added {
+			inserted++
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, errors.New("naver_disclosures: transaction failed")
+	}
+	return inserted, nil
+}
+
+func insertEvent(ctx context.Context, tx pgx.Tx, e Event) (bool, error) {
 	raw := map[string]any{}
 	for k, v := range e.Raw {
 		raw[k] = v
@@ -83,7 +105,7 @@ func (s *PGStore) Insert(ctx context.Context, e Event) (bool, error) {
 	if e.DartReceipt != nil {
 		raw["dart_rcept_no"] = *e.DartReceipt
 	}
-	tag, err := s.pool.Exec(ctx, `INSERT INTO public.market_events (category, market, country, symbol, title, event_date, source_timezone, time_hint, status, source, source_event_id, raw_payload_json, first_received_at, fetched_at, provider_created_at, provider_created_raw) VALUES ('disclosure','kr','KR',$1,$2,$3::date,'Asia/Seoul','unknown','released','naver_disclosure',$4,$5::jsonb,$6,$6,$7,$8) ON CONFLICT (source,category,market,source_event_id) WHERE source_event_id IS NOT NULL DO NOTHING`, e.Symbol, e.Title, e.EventDate, e.ID, raw, e.ReceivedAt, e.ProviderAt, e.RawTime)
+	tag, err := tx.Exec(ctx, `INSERT INTO public.market_events (category, market, country, symbol, title, event_date, source_timezone, time_hint, status, source, source_event_id, raw_payload_json, first_received_at, fetched_at, provider_created_at, provider_created_raw) VALUES ('disclosure','kr','KR',$1,$2,$3::date,'Asia/Seoul','unknown','released','naver_disclosure',$4,$5::jsonb,$6,$6,$7,$8) ON CONFLICT (source,category,market,source_event_id) WHERE source_event_id IS NOT NULL DO NOTHING`, e.Symbol, e.Title, e.EventDate, e.ID, raw, e.ReceivedAt, e.ProviderAt, e.RawTime)
 	if err != nil {
 		return false, dbErr(err)
 	}

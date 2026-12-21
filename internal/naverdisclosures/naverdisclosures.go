@@ -40,13 +40,18 @@ type Event struct {
 type Store interface {
 	Newest(context.Context, string) (*time.Time, error)
 	DART(context.Context, string, string, string) ([]string, error)
-	Insert(context.Context, Event) (bool, error)
+	InsertBatch(context.Context, []Event) (int, error)
 }
 type Source struct {
 	Client  Client
 	Targets TargetSource
 	Store   Store
 	Now     func() time.Time
+}
+
+type scanCursor struct {
+	Frontier *time.Time `json:"frontier,omitempty"`
+	NextPage int        `json:"next_page"`
 }
 
 func Parse(symbol string, row map[string]any) (Disclosure, error) {
@@ -79,7 +84,7 @@ func normTitle(s string) string {
 	return strings.Join(strings.Fields(norm.NFKC.String(s)), " ")
 }
 
-func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
+func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMessage, any, error) {
 	if s.Client == nil || s.Targets == nil || s.Store == nil {
 		return nil, nil, errors.New("naver_disclosures: dependency unavailable")
 	}
@@ -94,34 +99,62 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	if len(symbols) > 30 {
 		symbols = symbols[:30]
 	}
-	inserted, observed, pages, errorsN := 0, 0, 0, 0
-	for _, symbol := range symbols {
-		frontier, err := s.Store.Newest(ctx, symbol)
-		if err != nil {
-			errorsN++
-			continue
+	cursors := map[string]scanCursor{}
+	if len(previous) > 0 {
+		if err := json.Unmarshal(previous, &cursors); err != nil {
+			return previous, map[string]any{"symbols": len(symbols), "errors": 1}, errors.New("naver_disclosures: scan cursor invalid")
 		}
-		for page := 1; page <= 5; page++ {
+		for _, state := range cursors {
+			if state.NextPage < 1 {
+				return previous, map[string]any{"symbols": len(symbols), "errors": 1}, errors.New("naver_disclosures: scan cursor invalid")
+			}
+		}
+	}
+	inserted, observed, pages, errorsN := 0, 0, 0, 0
+	completed := 0
+	for _, symbol := range symbols {
+		state, hasState := cursors[symbol]
+		if !hasState {
+			frontier, err := s.Store.Newest(ctx, symbol)
+			if err != nil {
+				errorsN++
+				continue
+			}
+			state = scanCursor{Frontier: frontier, NextPage: 1}
+		}
+		page := state.NextPage
+		failed := false
+		for count := 0; count < 5; count++ {
 			rows, err := s.Client.Page(ctx, symbol, page)
 			pages++
 			if err != nil {
 				errorsN++
+				cursors[symbol] = scanCursor{Frontier: state.Frontier, NextPage: maxInt(1, page-1)}
+				failed = true
 				break
 			}
 			if len(rows) == 0 {
+				delete(cursors, symbol)
+				completed++
 				break
 			}
 			parsedRows := make([]Disclosure, 0, len(rows))
-			stop := false
 			receivedAt := now().UTC()
 			for _, row := range rows {
 				d, parseErr := Parse(symbol, row)
 				if parseErr != nil {
 					errorsN++
-					continue
+					failed = true
+					break
 				}
 				parsedRows = append(parsedRows, d)
 			}
+			if failed {
+				cursors[symbol] = scanCursor{Frontier: state.Frontier, NextPage: maxInt(1, page-1)}
+				break
+			}
+			batch := make([]Event, 0, len(parsedRows))
+			stop := false
 			for _, d := range parsedRows {
 				observed++
 				var receipt *string
@@ -130,6 +163,8 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 					receipt = &darts[0]
 				} else if matchErr != nil {
 					errorsN++
+					failed = true
+					break
 				}
 				var raw map[string]any
 				for _, candidate := range rows {
@@ -139,22 +174,54 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 					}
 				}
 				ev := Event{Symbol: symbol, ID: d.ID, Title: d.Title, EventDate: d.EventDate(), RawTime: d.RawTime, ProviderAt: d.ProviderAt, ReceivedAt: receivedAt, Raw: raw, DartReceipt: receipt}
-				added, writeErr := s.Store.Insert(ctx, ev)
-				if writeErr != nil {
-					errorsN++
-				} else if added {
-					inserted++
-				}
-				if frontier != nil && !d.ProviderAt.After(*frontier) {
+				batch = append(batch, ev)
+				if state.Frontier != nil && !d.ProviderAt.After(*state.Frontier) {
 					stop = true
 				}
 			}
-			if stop {
+			if failed {
+				cursors[symbol] = scanCursor{Frontier: state.Frontier, NextPage: maxInt(1, page-1)}
 				break
 			}
+			added, writeErr := s.Store.InsertBatch(ctx, batch)
+			if writeErr != nil {
+				errorsN++
+				cursors[symbol] = scanCursor{Frontier: state.Frontier, NextPage: maxInt(1, page-1)}
+				failed = true
+				break
+			}
+			inserted += added
+			if stop {
+				delete(cursors, symbol)
+				completed++
+				break
+			}
+			page++
+			if count == 4 {
+				cursors[symbol] = scanCursor{Frontier: state.Frontier, NextPage: maxInt(1, page-1)}
+				completed++
+			}
+		}
+		if !failed && !hasState && page == 1 {
+			delete(cursors, symbol)
 		}
 	}
-	return json.RawMessage(`{}`), map[string]any{"symbols": len(symbols), "pages": pages, "observed": observed, "inserted": inserted, "errors": errorsN}, nil
+	next, _ := json.Marshal(cursors)
+	summary := map[string]any{"symbols": len(symbols), "pages": pages, "observed": observed, "inserted": inserted, "errors": errorsN}
+	if len(symbols) > 0 && completed == 0 {
+		return next, summary, errors.New("naver_disclosures: all symbol scans failed")
+	}
+	if errorsN > 0 {
+		return next, summary, errors.New("naver_disclosures: partial scan failed")
+	}
+	return next, summary, nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 func (d Disclosure) EventDate() string {
 	return d.ProviderAt.In(time.FixedZone("Asia/Seoul", 9*60*60)).Format("2006-01-02")
@@ -186,7 +253,7 @@ func (c *HTTPClient) pace(ctx context.Context) error {
 }
 
 func (c *HTTPClient) Page(ctx context.Context, symbol string, page int) ([]map[string]any, error) {
-	if len(symbol) != 6 || page < 1 || page > 5 {
+	if len(symbol) != 6 || page < 1 || page > 500 {
 		return nil, errors.New("naver_disclosures: request refused")
 	}
 	if err := c.pace(ctx); err != nil {

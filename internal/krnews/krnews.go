@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,9 +21,9 @@ import (
 )
 
 const (
-	AggregateURL        = "https://stock.naver.com/api/domestic/news/aggregate/home"
+	AggregateURL        = "https://m.stock.naver.com/api/news/list"
 	SymbolNewsURL       = "https://m.stock.naver.com/api/news/stock"
-	AggregateFeedSource = "http_naver_stock_aggregate"
+	AggregateFeedSource = "http_naver_mstock_mainnews"
 	ItemFeedSource      = "naver_item_news"
 	TargetTokenHeader   = krcandles.DefaultTargetsTokenHeader
 )
@@ -36,6 +38,7 @@ type Article struct {
 	PublishedRaw, Precision, Reason *string
 	ProviderArticleID, FeedSource   string
 	Symbol                          *string
+	RelatedName, MatchedTerm        string
 	ReceivedAt                      time.Time
 }
 
@@ -75,6 +78,7 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	report := map[string]any{"aggregate": map[string]any{}, "symbols": []any{}}
 	items, err := s.Client.Aggregate(ctx)
+	successfulFeeds := 0
 	aggregateReceived := now().UTC()
 	aggregate := make([]Article, 0, len(items))
 	if err == nil {
@@ -88,14 +92,15 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 				if a.Summary != nil {
 					text += "\n" + *a.Summary
 				}
-				matches := matchUniverseSymbols(text, universe)
+				matches := matchUniverse(text, universe)
 				if len(matches) == 0 {
 					aggregate = append(aggregate, a)
 					continue
 				}
-				for _, symbol := range matches {
+				for _, match := range matches {
 					copy := a
-					copy.Symbol = &symbol
+					copy.Symbol = &match.Symbol
+					copy.RelatedName, copy.MatchedTerm = match.Name, match.MatchedTerm
 					aggregate = append(aggregate, copy)
 				}
 			}
@@ -104,6 +109,9 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	newArticles, newLinks := 0, 0
 	if err == nil {
 		newArticles, newLinks, err = s.Store.Upsert(ctx, aggregate)
+		if err == nil {
+			successfulFeeds++
+		}
 	}
 	aggregateReport := map[string]any{"fetched": len(items), "valid": len(aggregate), "new": newArticles, "links": newLinks}
 	if err != nil {
@@ -137,9 +145,13 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 			results = append(results, map[string]any{"symbol": symbol, "error": "store"})
 			continue
 		}
+		successfulFeeds++
 		results = append(results, map[string]any{"symbol": symbol, "fetched": len(rows), "valid": len(batch), "new": added, "links": links})
 	}
 	report["symbols"] = results
+	if successfulFeeds == 0 {
+		return nil, report, errors.New("kr_news: all provider and store operations failed")
+	}
 	return json.RawMessage(`{}`), report, nil
 }
 
@@ -156,6 +168,15 @@ func text(row map[string]any, keys ...string) string {
 func Parse(row map[string]any, feed string, symbol *string, received time.Time) (Article, bool) {
 	u := text(row, "url", "articleUrl", "link", "mobileNewsUrl", "urlToArticle")
 	title := text(row, "title", "titleFull", "newsTitle")
+	if feed == AggregateFeedSource {
+		title = text(row, "tit")
+		title = html.UnescapeString(title)
+		officeID, articleID := idText(row["oid"]), idText(row["aid"])
+		if officeID == "" || articleID == "" || title == "" {
+			return Article{}, false
+		}
+		u = "https://n.news.naver.com/mnews/article/" + officeID + "/" + articleID
+	}
 	if u == "" || title == "" {
 		return Article{}, false
 	}
@@ -163,9 +184,9 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || !(parsed.Host == "n.news.naver.com" || parsed.Host == "news.naver.com" || parsed.Host == "stock.naver.com" || parsed.Host == "m.stock.naver.com") {
 		return Article{}, false
 	}
-	pubRaw := text(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate")
+	pubRaw := text(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate", "dt")
 	a := Article{URL: u, Title: title, FeedSource: feed, Symbol: symbol, ReceivedAt: received.UTC()}
-	if source := text(row, "press", "officeHname", "officeName", "source", "pressName", "publisher"); source != "" {
+	if source := text(row, "press", "officeHname", "officeName", "source", "pressName", "publisher", "ohnm"); source != "" {
 		a.Source = &source
 	}
 	summaryKeys := []string{"leadtext", "subcontent", "summary", "body", "description"}
@@ -177,7 +198,7 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	}
 	if id := text(row, "provider_article_id"); id != "" {
 		a.ProviderArticleID = id
-	} else if officeID, articleID := text(row, "officeId"), text(row, "articleId"); officeID != "" && articleID != "" {
+	} else if officeID, articleID := firstID(row, "officeId", "oid"), firstID(row, "articleId", "aid"); officeID != "" && articleID != "" {
 		a.ProviderArticleID = officeID + ":" + articleID
 	}
 	if pubRaw != "" {
@@ -186,6 +207,32 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 		a.PublishedAt, a.Precision, a.Reason = at, precision, reason
 	}
 	return a, true
+}
+
+func firstID(row map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value := idText(row[key]); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func idText(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case json.Number:
+		return v.String()
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	default:
+		return ""
+	}
 }
 
 // CanonicalURL matches AT's Naver identity, ignoring sid/tracking query fields.
@@ -297,33 +344,26 @@ func rowsFrom(v any) []map[string]any {
 	return out
 }
 func (c *HTTPClient) Aggregate(ctx context.Context) ([]map[string]any, error) {
-	q := url.Values{"flashNewsSize": {"100"}, "mainNewsSize": {"100"}, "rankingNewsSize": {"100"}, "focusSize": {"100"}}
+	q := url.Values{"category": {"mainnews"}, "page": {"1"}, "pageSize": {"50"}}
 	v, err := c.get(ctx, AggregateURL, q)
 	if err != nil {
 		return nil, err
 	}
-	obj, ok := v.(map[string]any)
+	rows, ok := v.([]any)
 	if !ok {
 		return nil, errors.New("kr_news: aggregate response shape")
 	}
 	out := []map[string]any{}
 	seen := map[string]bool{}
-	for _, key := range []string{"flashNews", "mainNews", "rankingNews"} {
-		for _, row := range rowsFrom(obj[key]) {
-			id := text(row, "url", "articleUrl", "link")
-			if !seen[id] {
-				seen[id] = true
-				out = append(out, row)
-			}
+	for _, raw := range rows {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			continue
 		}
-	}
-	for _, focus := range rowsFrom(obj["newsFocus"]) {
-		for _, row := range rowsFrom(focus["news"]) {
-			id := text(row, "url", "articleUrl", "link")
-			if !seen[id] {
-				seen[id] = true
-				out = append(out, row)
-			}
+		id := idText(row["oid"]) + ":" + idText(row["aid"])
+		if id != ":" && !seen[id] {
+			seen[id] = true
+			out = append(out, row)
 		}
 	}
 	return out, nil
@@ -357,7 +397,10 @@ func (c *HTTPClient) SymbolNews(ctx context.Context, symbol string) ([]map[strin
 		}
 		for _, raw := range rows {
 			if row, ok := raw.(map[string]any); ok {
-				row["provider_article_id"] = fmt.Sprintf("%v:%v", row["officeId"], row["articleId"])
+				officeID, articleID := firstID(row, "officeId"), firstID(row, "articleId")
+				if officeID != "" && articleID != "" {
+					row["provider_article_id"] = officeID + ":" + articleID
+				}
 				out = append(out, row)
 			}
 		}

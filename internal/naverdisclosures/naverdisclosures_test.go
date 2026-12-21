@@ -3,10 +3,12 @@ package naverdisclosures
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,28 +20,51 @@ type fakeTargets []string
 func (f fakeTargets) Symbols(context.Context) ([]string, error) { return []string(f), nil }
 
 type fakeClient struct {
-	calls map[string][]int
-	pages map[string]map[int][]map[string]any
+	calls    map[string][]int
+	pages    map[string]map[int][]map[string]any
+	failOnce map[string]bool
 }
 
 func (f *fakeClient) Page(_ context.Context, s string, p int) ([]map[string]any, error) {
 	f.calls[s] = append(f.calls[s], p)
+	key := s + ":" + strconv.Itoa(p)
+	if f.failOnce[key] {
+		delete(f.failOnce, key)
+		return nil, errors.New("fixture timeout")
+	}
 	return f.pages[s][p], nil
 }
 
 type fakeStore struct {
-	newest map[string]*time.Time
-	darts  map[string][]string
-	events []Event
+	newest  map[string]*time.Time
+	darts   map[string][]string
+	events  []Event
+	dartErr bool
 }
 
 func (f *fakeStore) Newest(_ context.Context, s string) (*time.Time, error) { return f.newest[s], nil }
 func (f *fakeStore) DART(_ context.Context, _, _, _ string) ([]string, error) {
+	if f.dartErr {
+		return nil, errors.New("fixture DART failure")
+	}
 	return f.darts["match"], nil
 }
-func (f *fakeStore) Insert(_ context.Context, e Event) (bool, error) {
-	f.events = append(f.events, e)
-	return true, nil
+func (f *fakeStore) InsertBatch(_ context.Context, events []Event) (int, error) {
+	added := 0
+	for _, e := range events {
+		found := false
+		for _, old := range f.events {
+			if old.ID == e.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			f.events = append(f.events, e)
+			added++
+		}
+	}
+	return added, nil
 }
 
 func TestParseKSTAndID(t *testing.T) {
@@ -119,5 +144,47 @@ func TestPaginationStopsAtStoredFrontierAndOnlyLinksUniqueDARTTitle(t *testing.T
 	}
 	if summary.(map[string]any)["inserted"] != 1 {
 		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestFailedPagePersistsFrontierAndRetriesWithoutSkipping(t *testing.T) {
+	frontier := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	store := &fakeStore{newest: map[string]*time.Time{"005930": &frontier}, darts: map[string][]string{"match": {}}}
+	client := &fakeClient{calls: map[string][]int{}, failOnce: map[string]bool{"005930:2": true}, pages: map[string]map[int][]map[string]any{"005930": {
+		1: {{"disclosureId": "new", "title": "신규", "datetime": "2026-12-21T09:00:00"}},
+		2: {{"disclosureId": "old", "title": "경계", "datetime": "2026-12-20T09:00:00"}},
+	}}}
+	src := Source{Client: client, Targets: fakeTargets{"005930"}, Store: store, Now: time.Now}
+	cursor, _, err := src.Poll(context.Background(), json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatal("page failure reported success")
+	}
+	_, _, err = src.Poll(context.Background(), cursor)
+	if err != nil || len(store.events) != 2 {
+		t.Fatalf("err=%v events=%+v calls=%v", err, store.events, client.calls)
+	}
+}
+
+func TestDARTFailureRetriesBeforeFirstWrite(t *testing.T) {
+	store := &fakeStore{newest: map[string]*time.Time{}, darts: map[string][]string{"match": {"r-1"}}, dartErr: true}
+	client := &fakeClient{calls: map[string][]int{}, pages: map[string]map[int][]map[string]any{"005930": {1: {{"disclosureId": "n1", "title": "실적", "datetime": "2026-12-21T09:00:00"}}}}}
+	src := Source{Client: client, Targets: fakeTargets{"005930"}, Store: store, Now: time.Now}
+	cursor, _, err := src.Poll(context.Background(), json.RawMessage(`{}`))
+	if err == nil || len(store.events) != 0 {
+		t.Fatalf("err=%v events=%+v", err, store.events)
+	}
+	store.dartErr = false
+	_, _, err = src.Poll(context.Background(), cursor)
+	if err != nil || len(store.events) != 1 || store.events[0].DartReceipt == nil || *store.events[0].DartReceipt != "r-1" {
+		t.Fatalf("err=%v events=%+v", err, store.events)
+	}
+}
+
+func TestMalformedCursorFailsAndIsPreserved(t *testing.T) {
+	src := Source{Client: &fakeClient{calls: map[string][]int{}}, Targets: fakeTargets{"005930"}, Store: &fakeStore{newest: map[string]*time.Time{}}}
+	previous := json.RawMessage(`not-json`)
+	next, _, err := src.Poll(context.Background(), previous)
+	if err == nil || string(next) != string(previous) {
+		t.Fatalf("next=%s err=%v", next, err)
 	}
 }

@@ -2,6 +2,7 @@ package krnews
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -12,6 +13,12 @@ import (
 
 // PGStore writes only columns granted by AT hk 9626.
 type PGStore struct{ pool *pgxpool.Pool }
+
+const relevanceInsertSQL = `INSERT INTO public.symbol_news_relevance (article_id, market, symbol, feed_source, first_seen_at, hints, created_at, updated_at) VALUES ($1,'kr',$2,$3,now(),$4,now(),now()) ON CONFLICT (article_id,market,symbol) DO NOTHING`
+const relatedSymbolInsertSQL = `INSERT INTO public.news_article_related_symbols (article_id, market, symbol, display_name, source, matched_term, score, rank, raw, relation_type, relation_evidence, created_at) VALUES ($1,'kr',$2,$3,'kr_symbol_universe_name',$4,NULL,NULL,$5::jsonb,'direct',$6::jsonb,now()) ON CONFLICT (article_id,market,symbol,source) DO NOTHING`
+const precisionUpgradeGuard = `title IS DISTINCT FROM $2 OR source IS DISTINCT FROM COALESCE($3,source) OR summary IS DISTINCT FROM COALESCE($4,summary) OR article_published_at IS DISTINCT FROM COALESCE($5::timestamptz AT TIME ZONE 'Asia/Seoul',article_published_at) OR published_at_raw IS DISTINCT FROM COALESCE($6,published_at_raw) OR published_at IS DISTINCT FROM COALESCE($5,published_at) OR published_precision IS DISTINCT FROM COALESCE($7,published_precision) OR published_at_reason IS DISTINCT FROM $8 OR provider_article_id IS DISTINCT FROM COALESCE($9,provider_article_id) OR feed_source IS DISTINCT FROM $10`
+const precisionUpgradeNoPromotionGuard = `title IS DISTINCT FROM $2 OR source IS DISTINCT FROM COALESCE($3,source) OR summary IS DISTINCT FROM COALESCE($4,summary) OR article_published_at IS DISTINCT FROM COALESCE($5::timestamptz AT TIME ZONE 'Asia/Seoul',article_published_at) OR published_at_raw IS DISTINCT FROM COALESCE($6,published_at_raw) OR published_at IS DISTINCT FROM COALESCE($5,published_at) OR published_precision IS DISTINCT FROM COALESCE($7,published_precision) OR published_at_reason IS DISTINCT FROM $8 OR provider_article_id IS DISTINCT FROM COALESCE($9,provider_article_id)`
+const fillMissingGuard = `title IS DISTINCT FROM $2 OR source IS DISTINCT FROM COALESCE($3,source) OR summary IS DISTINCT FROM COALESCE($4,summary) OR article_published_at IS DISTINCT FROM COALESCE(article_published_at,$5::timestamptz AT TIME ZONE 'Asia/Seoul') OR published_at_raw IS DISTINCT FROM COALESCE(published_at_raw,$6) OR published_at IS DISTINCT FROM COALESCE(published_at,$5) OR published_precision IS DISTINCT FROM COALESCE(published_precision,$7) OR published_at_reason IS DISTINCT FROM COALESCE(published_at_reason,$8) OR provider_article_id IS DISTINCT FROM COALESCE(provider_article_id,$9)`
 
 func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 	if strings.TrimSpace(dsn) == "" {
@@ -77,47 +84,70 @@ func (s *PGStore) Upsert(ctx context.Context, articles []Article) (int, int, err
 	added, links := 0, 0
 	for _, a := range articles {
 		var id int64
+		if len([]rune(a.URL)) > 2048 {
+			return 0, 0, errors.New("kr_news: article URL exceeds storage limit")
+		}
 		canonical, candidates, canonErr := CanonicalURL(a.URL)
 		if canonErr != nil {
 			return 0, 0, canonErr
 		}
-		mobilePrefix := strings.Replace(canonical, "/article/", "/mnews/article/", 1)
-		var priorPrecision *string
-		findSQL := `SELECT id,published_precision FROM public.news_articles WHERE url=ANY($1) OR url LIKE $2 || '%' OR url LIKE $3 || '%' ORDER BY CASE WHEN url=$4 THEN 0 ELSE 1 END LIMIT 1`
-		err := tx.QueryRow(ctx, findSQL, candidates, canonical, mobilePrefix, a.URL).Scan(&id, &priorPrecision)
-		found := err == nil
-		if errors.Is(err, pgx.ErrNoRows) {
+		title := clipRunes(a.Title, 500)
+		source := a.Source
+		if source != nil {
+			clipped := clipRunes(*source, 100)
+			source = &clipped
+		}
+		id, priorPrecision, found, err := findCanonical(ctx, tx, canonical, candidates)
+		if err != nil {
+			return 0, 0, dbErr(err)
+		}
+		if !found {
 			err = tx.QueryRow(ctx, `INSERT INTO public.news_articles
 (url, title, source, summary, market, article_published_at, published_at_raw, published_at, published_precision, published_at_reason, provider_article_id, feed_source, first_received_at, scraped_at, created_at, updated_at)
 VALUES ($1,$2,$3,$4,'kr',$5::timestamptz AT TIME ZONE 'Asia/Seoul',$6,$5,$7,$8,$9,$10,$11,now(),now(),now())
-		ON CONFLICT (url) DO NOTHING RETURNING id`, a.URL, a.Title, a.Source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID), a.FeedSource, a.ReceivedAt).Scan(&id)
+				ON CONFLICT (url) DO NOTHING RETURNING id`, canonical, title, source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID), a.FeedSource, a.ReceivedAt).Scan(&id)
 			if errors.Is(err, pgx.ErrNoRows) {
-				err = tx.QueryRow(ctx, findSQL, candidates, canonical, mobilePrefix, a.URL).Scan(&id, &priorPrecision)
-				found = err == nil
+				id, priorPrecision, found, err = findCanonical(ctx, tx, canonical, candidates)
+				if err == nil && !found {
+					return 0, 0, errors.New("kr_news: canonical article conflict could not be resolved")
+				}
 			} else if err == nil {
 				added++
 			}
-		} else if err != nil {
-			return 0, 0, dbErr(err)
 		}
 		if err != nil {
 			return 0, 0, dbErr(err)
 		}
 		if found {
 			if precisionRank(a.Precision) > precisionRank(priorPrecision) {
-				_, err = tx.Exec(ctx, `UPDATE public.news_articles SET title=$2, source=COALESCE($3,source), summary=COALESCE($4,summary), article_published_at=COALESCE($5::timestamptz AT TIME ZONE 'Asia/Seoul',article_published_at), published_at_raw=COALESCE($6,published_at_raw), published_at=COALESCE($5,published_at), published_precision=COALESCE($7,published_precision), published_at_reason=$8, provider_article_id=COALESCE($9,provider_article_id), feed_source=$10, revised_at=now(), updated_at=now() WHERE id=$1`, id, a.Title, a.Source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID), a.FeedSource)
+				if a.FeedSource == AggregateFeedSource {
+					query := `UPDATE public.news_articles SET title=$2, source=COALESCE($3,source), summary=COALESCE($4,summary), article_published_at=COALESCE($5::timestamptz AT TIME ZONE 'Asia/Seoul',article_published_at), published_at_raw=COALESCE($6,published_at_raw), published_at=COALESCE($5,published_at), published_precision=COALESCE($7,published_precision), published_at_reason=$8, provider_article_id=COALESCE($9,provider_article_id), feed_source=$10, revised_at=now(), updated_at=now() WHERE id=$1 AND (` + precisionUpgradeGuard + `)`
+					_, err = tx.Exec(ctx, query, id, title, source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID), a.FeedSource)
+				} else {
+					query := `UPDATE public.news_articles SET title=$2, source=COALESCE($3,source), summary=COALESCE($4,summary), article_published_at=COALESCE($5::timestamptz AT TIME ZONE 'Asia/Seoul',article_published_at), published_at_raw=COALESCE($6,published_at_raw), published_at=COALESCE($5,published_at), published_precision=COALESCE($7,published_precision), published_at_reason=$8, provider_article_id=COALESCE($9,provider_article_id), revised_at=now(), updated_at=now() WHERE id=$1 AND (` + precisionUpgradeNoPromotionGuard + `)`
+					_, err = tx.Exec(ctx, query, id, title, source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID))
+				}
 			} else {
-				_, err = tx.Exec(ctx, `UPDATE public.news_articles SET title=$2, source=COALESCE($3,source), summary=COALESCE($4,summary), article_published_at=COALESCE(article_published_at,$5::timestamptz AT TIME ZONE 'Asia/Seoul'), published_at_raw=COALESCE(published_at_raw,$6), published_at=COALESCE(published_at,$5), published_precision=COALESCE(published_precision,$7), published_at_reason=COALESCE(published_at_reason,$8), provider_article_id=COALESCE(provider_article_id,$9), revised_at=now(), updated_at=now() WHERE id=$1`, id, a.Title, a.Source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID))
+				query := `UPDATE public.news_articles SET title=$2, source=COALESCE($3,source), summary=COALESCE($4,summary), article_published_at=COALESCE(article_published_at,$5::timestamptz AT TIME ZONE 'Asia/Seoul'), published_at_raw=COALESCE(published_at_raw,$6), published_at=COALESCE(published_at,$5), published_precision=COALESCE(published_precision,$7), published_at_reason=COALESCE(published_at_reason,$8), provider_article_id=COALESCE(provider_article_id,$9), revised_at=now(), updated_at=now() WHERE id=$1 AND (` + fillMissingGuard + `)`
+				_, err = tx.Exec(ctx, query, id, title, source, a.Summary, a.PublishedAt, a.PublishedRaw, a.Precision, a.Reason, nullString(a.ProviderArticleID))
 			}
 			if err != nil {
 				return 0, 0, dbErr(err)
 			}
 		}
 		if a.Symbol != nil {
-			if commandTagCount, err := tx.Exec(ctx, `INSERT INTO public.symbol_news_relevance (article_id, market, symbol, feed_source, first_seen_at, status, hints, created_at, updated_at) VALUES ($1,'kr',$2,$3,now(),'pending',$4,now(),now()) ON CONFLICT (article_id,market,symbol) DO NOTHING`, id, *a.Symbol, a.FeedSource, relevanceHints(*a.Symbol, a.Title, a.Summary)); err != nil {
+			if commandTagCount, err := tx.Exec(ctx, relevanceInsertSQL, id, *a.Symbol, a.FeedSource, relevanceHints(*a.Symbol, title, a.Summary)); err != nil {
 				return 0, 0, dbErr(err)
 			} else {
 				links += int(commandTagCount.RowsAffected())
+			}
+			if a.RelatedName != "" && a.MatchedTerm != "" {
+				raw, _ := json.Marshal(map[string]string{"matcher": "kr_symbol_universe_name"})
+				evidence, _ := json.Marshal(map[string]string{"kind": "title_or_summary_name_match", "matched_term": clipRunes(a.MatchedTerm, 120)})
+				_, err := tx.Exec(ctx, relatedSymbolInsertSQL, id, *a.Symbol, clipRunes(a.RelatedName, 120), clipRunes(a.MatchedTerm, 120), string(raw), string(evidence))
+				if err != nil {
+					return 0, 0, dbErr(err)
+				}
 			}
 		}
 	}
@@ -125,6 +155,49 @@ VALUES ($1,$2,$3,$4,'kr',$5::timestamptz AT TIME ZONE 'Asia/Seoul',$6,$5,$7,$8,$
 		return 0, 0, dbErr(err)
 	}
 	return added, links, nil
+}
+
+func findCanonical(ctx context.Context, tx pgx.Tx, canonical string, candidates []string) (int64, *string, bool, error) {
+	args := []any{candidates}
+	query := `SELECT id,url,published_precision FROM public.news_articles WHERE url=ANY($1)`
+	if strings.HasPrefix(canonical, "https://n.news.naver.com/article/") {
+		mobile := strings.Replace(canonical, "/article/", "/mnews/article/", 1)
+		query += ` OR url LIKE $2 || '%' OR url LIKE $3 || '%'`
+		args = append(args, canonical, mobile)
+	}
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var foundID int64
+		var storedURL string
+		var precision *string
+		if err := rows.Scan(&foundID, &storedURL, &precision); err != nil {
+			return 0, nil, false, err
+		}
+		if canonicalMatches(storedURL, canonical) {
+			return foundID, precision, true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, false, err
+	}
+	return 0, nil, false, nil
+}
+
+func canonicalMatches(storedURL, wanted string) bool {
+	canonical, _, err := CanonicalURL(storedURL)
+	return err == nil && canonical == wanted
+}
+
+func clipRunes(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) > limit {
+		return string(runes[:limit])
+	}
+	return value
 }
 
 func precisionRank(v *string) int {
