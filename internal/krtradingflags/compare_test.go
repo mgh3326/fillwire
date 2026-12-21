@@ -1,0 +1,232 @@
+package krtradingflags
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+)
+
+var (
+	windowFrom = time.Date(2026, 12, 21, 7, 0, 0, 0, time.UTC)
+	windowTo   = time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
+	window     = CompareWindow{From: windowFrom, To: windowTo}
+)
+
+func sampleRow(symbol, category, state, source string, observedAt time.Time) Row {
+	return Row{
+		Symbol: symbol, Category: category, State: state, Source: source, ObservedAt: observedAt,
+		RawCode: strPtr("Y"), EffectiveDate: strPtr("2026-06-10"), ReasonCode: strPtr("6045"),
+	}
+}
+
+func TestCompareRowsParityNeedsBothSidesAndCoverage(t *testing.T) {
+	at := windowFrom.Add(time.Minute)
+	rows := []Row{
+		sampleRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, at),
+		sampleRow("005930", CategoryManagement, "designated", SourceNaverIntraday, at),
+		sampleRow("224060", CategoryMarketAlert, "caution", SourceNaverIntraday, at),
+	}
+	report := CompareRows(rows, rows, window, []string{SourceNaverIntraday})
+	if !report.Parity || !report.CoverageComplete || report.Inconclusive {
+		t.Fatalf("self compare report %+v", report)
+	}
+	if report.ReferenceRows != 3 || report.CandidateRows != 3 {
+		t.Fatalf("counts %+v", report)
+	}
+	if len(report.PythonOnly) != 0 || len(report.GoOnly) != 0 || len(report.Differences) != 0 {
+		t.Fatalf("unexpected diffs %+v", report)
+	}
+	if len(report.Coverage) != 1 || report.Coverage[0].Source != SourceNaverIntraday ||
+		report.Coverage[0].ReferenceRows != 3 || report.Coverage[0].CandidateRows != 3 || !report.Coverage[0].Complete {
+		t.Fatalf("coverage %+v", report.Coverage)
+	}
+
+	empty := CompareRows(nil, nil, window, []string{SourceKISMaster, SourceNaverIntraday})
+	if empty.Parity || empty.CoverageComplete || !empty.Inconclusive {
+		t.Fatalf("empty compare must be inconclusive: %+v", empty)
+	}
+
+	partial := CompareRows(rows, rows, window, []string{SourceKISMaster, SourceNaverIntraday})
+	if partial.Parity || partial.CoverageComplete || !partial.Inconclusive {
+		t.Fatalf("missing source must be inconclusive: %+v", partial)
+	}
+	if partial.Coverage[0].Complete || !partial.Coverage[1].Complete {
+		t.Fatalf("coverage complete flags %+v", partial.Coverage)
+	}
+}
+
+func TestCompareRowsReportsKeysAndFieldDifferences(t *testing.T) {
+	at := windowFrom.Add(time.Minute)
+	reference := []Row{
+		sampleRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, at),
+		sampleRow("005931", CategoryManagement, "designated", SourceNaverIntraday, at),
+	}
+	candidateRow := Row{
+		Symbol: "005930", Category: CategoryTradingHalt, State: "none", Source: SourceKISMaster,
+		RawCode: strPtr("N"), ReasonCode: nil, EffectiveDate: nil, ObservedAt: at.Add(30 * time.Second),
+	}
+	candidate := []Row{
+		candidateRow,
+		sampleRow("005932", CategoryTradingHalt, "halted", SourceNaverIntraday, at),
+	}
+	report := CompareRows(reference, candidate, window, []string{SourceNaverIntraday})
+	if report.Parity {
+		t.Fatalf("report %+v", report)
+	}
+	if !reflect.DeepEqual(report.PythonOnly, []RowKey{{Symbol: "005931", Category: CategoryManagement}}) {
+		t.Fatalf("python_only %+v", report.PythonOnly)
+	}
+	if !reflect.DeepEqual(report.GoOnly, []RowKey{{Symbol: "005932", Category: CategoryTradingHalt}}) {
+		t.Fatalf("go_only %+v", report.GoOnly)
+	}
+	if len(report.Differences) != 1 || report.Differences[0].Symbol != "005930" || report.Differences[0].Category != CategoryTradingHalt {
+		t.Fatalf("differences %+v", report.Differences)
+	}
+	fields := map[string][2]any{}
+	for _, field := range report.Differences[0].Fields {
+		fields[field.Field] = [2]any{field.Reference, field.Candidate}
+	}
+	wantFields := []string{"state", "raw_code", "reason_code", "effective_date", "source"}
+	if len(fields) != len(wantFields) {
+		t.Fatalf("fields %+v", fields)
+	}
+	for _, name := range wantFields {
+		if _, ok := fields[name]; !ok {
+			t.Fatalf("field %s missing from %+v", name, fields)
+		}
+	}
+	if fields["state"] != [2]any{"halted", "none"} || fields["raw_code"] != [2]any{"Y", "N"} {
+		t.Fatalf("field values %+v", fields)
+	}
+}
+
+func TestCompareRowsIgnoresObservedAtValueButFiltersWindow(t *testing.T) {
+	reference := []Row{sampleRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, windowFrom)}
+	candidate := []Row{sampleRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, windowTo.Add(-time.Second))}
+	if report := CompareRows(reference, candidate, window, []string{SourceNaverIntraday}); !report.Parity {
+		t.Fatalf("observed_at value changed parity: %+v", report)
+	}
+	outside := []Row{sampleRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, windowTo)}
+	report := CompareRows(reference, outside, window, []string{SourceNaverIntraday})
+	if report.CandidateRows != 0 || report.Parity || report.CoverageComplete || report.Inconclusive {
+		t.Fatalf("window boundary report %+v", report)
+	}
+	if !reflect.DeepEqual(report.PythonOnly, []RowKey{{Symbol: "005930", Category: CategoryTradingHalt}}) {
+		t.Fatalf("window boundary python_only %+v", report.PythonOnly)
+	}
+	before := []Row{sampleRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, windowFrom.Add(-time.Nanosecond))}
+	if report := CompareRows(before, nil, window, []string{SourceNaverIntraday}); report.ReferenceRows != 0 {
+		t.Fatalf("row before window kept: %+v", report)
+	}
+}
+
+func TestCompareRowsTreatsNullAndEmptyRawCodeAsDifferent(t *testing.T) {
+	at := windowFrom.Add(time.Minute)
+	reference := Row{Symbol: "005930", Category: CategoryTradingHalt, State: "none", Source: SourceKISMaster, ObservedAt: at}
+	candidate := reference
+	candidate.RawCode = strPtr("")
+	report := CompareRows([]Row{reference}, []Row{candidate}, window, []string{SourceKISMaster})
+	if len(report.Differences) != 1 || len(report.Differences[0].Fields) != 1 || report.Differences[0].Fields[0].Field != "raw_code" {
+		t.Fatalf("differences %+v", report.Differences)
+	}
+}
+
+func TestDryRunOutputRoundTripsThroughCompare(t *testing.T) {
+	summary, err := SyncNaverIntraday(context.Background(), fixtureFetcher(t), newFakeWriter(), testObservedAt, DefaultNaverPageSize, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "naver-dry-run.json")
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := LoadDryRunRows(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rows, summary.Rows) {
+		t.Fatalf("loaded rows differ: %+v", rows)
+	}
+	sources := RowSources(rows)
+	if !reflect.DeepEqual(sources, []string{SourceNaverIntraday}) {
+		t.Fatalf("sources %v", sources)
+	}
+	compareWindow := CompareWindow{From: testObservedAt.Add(-time.Minute), To: testObservedAt.Add(time.Minute)}
+	report := CompareRows(summary.Rows, rows, compareWindow, sources)
+	if !report.Parity || !report.CoverageComplete || report.Inconclusive {
+		t.Fatalf("dry-run parity report %+v", report)
+	}
+}
+
+func TestLoadDryRunRowsRefusesBadFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	writeSummary, err := SyncNaverIntraday(context.Background(), fixtureFetcher(t), newFakeWriter(), testObservedAt, DefaultNaverPageSize, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeEncoded, err := json.Marshal(writeSummary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		path   string
+		reason string
+	}{
+		"missing file": {filepath.Join(dir, "missing.json"), "bad_dry_run_file"},
+		"not json":     {write("bad.json", "not json"), "bad_dry_run_file"},
+		"write output": {write("write.json", string(writeEncoded)), "bad_dry_run_file"},
+		"no rows":      {write("norows.json", `{"dry_run":true}`), "bad_dry_run_file"},
+		"invalid row":  {write("badrow.json", `{"dry_run":true,"rows":[{"symbol":"12","category":"trading_halt","state":"halted","source":"kis_master","observed_at":"2026-12-21T07:00:00Z"}]}`), "invalid_row"},
+	}
+	for name, tc := range cases {
+		_, err := LoadDryRunRows(tc.path)
+		var flagErr *Error
+		if !errors.As(err, &flagErr) || flagErr.Reason != tc.reason {
+			t.Errorf("%s: error %v", name, err)
+		}
+	}
+}
+
+func TestCompareDryRunValidatesBeforeDatabase(t *testing.T) {
+	summary, err := SyncNaverIntraday(context.Background(), fixtureFetcher(t), newFakeWriter(), testObservedAt, DefaultNaverPageSize, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "dry.json")
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = CompareDryRun(context.Background(), nil, path, CompareWindow{From: testObservedAt, To: testObservedAt}, nil)
+	var flagErr *Error
+	if !errors.As(err, &flagErr) || flagErr.Reason != "bad_window" {
+		t.Fatalf("bad window error %v", err)
+	}
+	emptyPath := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(emptyPath, []byte(`{"dry_run":true,"rows":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = CompareDryRun(context.Background(), nil, emptyPath, window, nil)
+	if !errors.As(err, &flagErr) || flagErr.Reason != "bad_sources" {
+		t.Fatalf("empty dry-run error %v", err)
+	}
+}

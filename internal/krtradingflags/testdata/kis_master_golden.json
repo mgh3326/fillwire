@@ -1,0 +1,185 @@
+{
+  "observations": [
+    {
+      "category": "delisting_trade",
+      "effective_date": null,
+      "raw_code": "X",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "unmapped",
+      "symbol": "005930"
+    },
+    {
+      "category": "management",
+      "effective_date": null,
+      "raw_code": "Y",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "designated",
+      "symbol": "005930"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "99",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "unmapped",
+      "symbol": "005930"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "unmapped",
+      "symbol": "005930"
+    },
+    {
+      "category": "delisting_trade",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "031860"
+    },
+    {
+      "category": "management",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "031860"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "00",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "031860"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "Y",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "halted",
+      "symbol": "031860"
+    },
+    {
+      "category": "delisting_trade",
+      "effective_date": null,
+      "raw_code": "Y",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "in_progress",
+      "symbol": "068270"
+    },
+    {
+      "category": "management",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "068270"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "03",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "risk",
+      "symbol": "068270"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "068270"
+    },
+    {
+      "category": "delisting_trade",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "224060"
+    },
+    {
+      "category": "management",
+      "effective_date": null,
+      "raw_code": "Y",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "designated",
+      "symbol": "224060"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "01",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "caution",
+      "symbol": "224060"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "224060"
+    },
+    {
+      "category": "delisting_trade",
+      "effective_date": null,
+      "raw_code": "N",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "none",
+      "symbol": "247540"
+    },
+    {
+      "category": "management",
+      "effective_date": null,
+      "raw_code": "Y",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "designated",
+      "symbol": "247540"
+    },
+    {
+      "category": "market_alert",
+      "effective_date": null,
+      "raw_code": "02",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "warning",
+      "symbol": "247540"
+    },
+    {
+      "category": "trading_halt",
+      "effective_date": null,
+      "raw_code": "Y",
+      "reason_code": null,
+      "source": "kis_master",
+      "state": "halted",
+      "symbol": "247540"
+    }
+  ],
+  "skipped_rows": 2
+}
