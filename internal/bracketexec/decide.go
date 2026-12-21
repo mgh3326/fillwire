@@ -216,9 +216,6 @@ func Decide(e Episode, in Input) TickDecision {
 	// The stop watch runs even while an order is unresolved: recording the
 	// trigger sends nothing, and the bid may be gone when the order resolves.
 	problem := in.quoteProblem()
-	if problem == QuoteAhead {
-		return d.hold(QuoteAhead)
-	}
 	fresh := problem == "" && in.Session.Contains(in.Now)
 	if e.Position() > 0 && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
 		if in.AutoStop && !e.Latched {
@@ -235,6 +232,18 @@ func Decide(e Episode, in Input) TickDecision {
 	}
 	if !in.Session.Contains(in.Now) {
 		return d.hold(SessionClosed)
+	}
+	if problem == QuoteAhead {
+		// Cancel a stale entry using its journaled order number, even when
+		// the quote cannot be used to decide an entry or exit.
+		switch {
+		case entry.working() && in.EntryBlock:
+			return d.cancel(e, in, entry, EntryBlocked)
+		case entry.working() && !in.Now.Before(e.Plan.ValidUntil):
+			return d.cancel(e, in, entry, EntryExpired)
+		default:
+			return d.hold(QuoteAhead)
+		}
 	}
 	if e.Latched && in.AutoStop {
 		return d.stop(e, in, entry, problem)

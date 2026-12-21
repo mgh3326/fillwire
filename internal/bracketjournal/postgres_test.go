@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -61,6 +62,23 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 	if err := limited.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("BindOnlyOneBrokerAccount", func(t *testing.T) {
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sp.Rollback(ctx)
+		j := NewJournal(sp)
+		a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		for _, digest := range []string{a, a} {
+			if err := j.BindAccount(ctx, digest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := j.BindAccount(ctx, b); !errors.Is(err, ErrAccountMismatch) {
+			t.Fatalf("different account: %v", err)
+		}
+	})
 	store := NewStore(tx)
 	hash := strings.Repeat("a", 64)
 	if err := store.RecordPlan(ctx, testPlan, hash, testDeadline); err != nil {
@@ -156,11 +174,13 @@ FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1`, armed.ID).Scan(&claime
 		})
 	})
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions"} {
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions", "journal_account", "stop_events"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
 			column = "claim_id"
+		} else if table == "journal_account" {
+			column = "account_sha256"
 		}
 		for _, statement := range []string{
 			"UPDATE " + relation + " SET " + column + " = " + column,
@@ -182,13 +202,13 @@ FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1`, armed.ID).Scan(&claime
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass, 'fillwire_exec.journal_account'::regclass, 'fillwire_exec.stop_events'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A"}) {
-		t.Fatalf("expected five ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A", "A", "A"}) {
+		t.Fatalf("expected seven ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {
@@ -227,6 +247,52 @@ FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1`, armed.ID).Scan(&claime
 				t.Fatalf("ended plan %+v", record)
 			}
 		}
+	})
+
+	t.Run("ClaimGuardAndStopProjection", func(t *testing.T) {
+		plan := PlanKey{ID: uuid.New(), Version: 1}
+		deadline := time.Now().Add(time.Hour)
+		if err := store.RecordPlan(ctx, plan, hash, deadline); err != nil {
+			t.Fatal(err)
+		}
+		key := ClaimKey{Plan: plan, Leg: Entry}
+		check := func(sha string, until time.Time, want bool) {
+			t.Helper()
+			if got, err := MayClaim(ctx, tx, key, sha, until); got != want || err != nil {
+				t.Fatalf("MayClaim = %t, %v, want %t", got, err, want)
+			}
+		}
+		check(strings.Repeat("b", 64), deadline, false)
+		check(hash, time.Now().Add(-time.Minute), false)
+		check(hash, deadline, true)
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := NewStore(sp).RecordEvent(ctx, plan, EntryCancelled); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := MayClaim(ctx, sp, key, hash, deadline); got || err != nil {
+			t.Fatalf("terminal version claimable: %t, %v", got, err)
+		}
+		if err := sp.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c, err := store.InsertClaim(ctx, key, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(hash, deadline, false)
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: c.ID, Kind: Filled, BrokerOrderID: &order,
+			FilledQty: &qty, AvgPrice: &price, Evidence: json.RawMessage(`{"source":"order_readback"}`),
+			ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordStop(ctx, StopEvent{Plan: plan, Kind: StopLatched, QuoteAt: now, Bid: 69_000,
+			StopPrice: 69_000, Position: 2}); err != nil {
+			t.Fatal(err)
+		}
+		assertReport(t, tx, plan, "stop_triggered", "2", &price)
 	})
 
 	t.Run("CancelledEntryCarriesFirstFill", func(t *testing.T) {

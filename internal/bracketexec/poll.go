@@ -19,8 +19,13 @@ func (r *Runner) readOne(ctx context.Context, active []*Episode) error {
 			}
 			last := r.lastRead[o.Claim]
 			for _, c := range e.Orders {
-				if c.CancelOf == o.Claim && c.UpdatedAt.After(last) {
-					last = c.UpdatedAt
+				if c.CancelOf == o.Claim {
+					if c.ClaimedAt.After(last) {
+						last = c.ClaimedAt
+					}
+					if c.UpdatedAt.After(last) {
+						last = c.UpdatedAt
+					}
 				}
 			}
 			if now.Sub(last) >= readEvery && (next == nil || last.Before(oldest)) {

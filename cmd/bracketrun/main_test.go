@@ -113,3 +113,23 @@ func TestRequiresDryRunBeforeReadingPlans(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, &stderr)
 	}
 }
+
+func TestSendRequiresExplicitMockGateAndRejectsFixtures(t *testing.T) {
+	t.Setenv("BRACKET_TEST_TOKEN", "stub-token")
+	config := writeConfig(t, "account = \"kis_mock\"\nenabled = true\nfactortrail_url = \"https://factortrail.example\"\ntoken_env = \"BRACKET_TEST_TOKEN\"\n")
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"-send", "-config", config}, 1, "send_enabled"},
+		{[]string{"-send", "-plans", "missing.json"}, 2, "-plans"},
+		{[]string{"-send", "-dry-run"}, 2, "중 하나"},
+		{[]string{"-send", "-loop"}, 2, "-loop"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(t.Context(), tc.args, &bytes.Buffer{}, &stderr, fixtureTime); code != tc.code || !strings.Contains(stderr.String(), tc.want) {
+			t.Fatalf("%v exit %d: %s", tc.args, code, &stderr)
+		}
+	}
+}

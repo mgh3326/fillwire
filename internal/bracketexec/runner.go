@@ -42,6 +42,7 @@ type ApprovedList struct {
 }
 
 type Runner struct {
+	sleep   func(context.Context, time.Duration) error
 	Journal ExecutionJournal
 	Broker  MockBroker
 	Orders  OrderReader
@@ -152,7 +153,11 @@ func (r *Runner) pace(ctx context.Context) error {
 	if r.lastCall.IsZero() {
 		return ctx.Err()
 	}
-	return ctxwait.Sleep(ctx, callGap-r.Now().Sub(r.lastCall))
+	sleep := r.sleep
+	if sleep == nil {
+		sleep = ctxwait.Sleep
+	}
+	return sleep(ctx, callGap-r.Now().Sub(r.lastCall))
 }
 
 func (r *Runner) execute(ctx context.Context, e Episode, wire Decision, in Input, a Action) error {
@@ -168,6 +173,12 @@ func (r *Runner) execute(ctx context.Context, e Episode, wire Decision, in Input
 	}
 	if a.Leg == bracketjournal.Entry {
 		payload.Plan = &wire.Source
+		// The target has the highest limit. Verify that selling the maximum
+		// possible fill will fit the same fixed cap before buying any shares.
+		if e.Plan.Target > kismockedge.MaxOrderNotionalKRW/payload.Quantity {
+			r.Logger.Warn("목표 매도 금액이 KIS 모의 주문 한도를 넘어서 진입을 보류합니다", "plan_id", e.Plan.Key.ID)
+			return nil
+		}
 	}
 
 	var send func(context.Context) (bracketjournal.OutcomeKind, string, evidence)
@@ -236,10 +247,8 @@ func (r *Runner) prepareOrder(ctx context.Context, key bracketjournal.ClaimKey, 
 	if code := kismockedge.ValidateCommand(c); code != "" {
 		return nil, code
 	}
-	if c.Side == "buy" {
-		if code := kismockedge.ValidateOrderCaps(c); code != "" {
-			return nil, code
-		}
+	if code := kismockedge.ValidateOrderCaps(c); code != "" {
+		return nil, code
 	}
 	prepared, code := r.Broker.Prepare(ctx, c)
 	if prepared == nil || code != "" {
