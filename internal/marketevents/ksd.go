@@ -46,6 +46,8 @@ type KSDKindResult struct {
 }
 
 func (s *Source) collectKSD(ctx context.Context, capture Capture, from, to time.Time) (Capture, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	p := Partition{Date: capture.To, Status: "succeeded", Started: true}
 	clock := s.Clock
 	if clock == nil {
@@ -77,16 +79,18 @@ func (s *Source) collectKSD(ctx context.Context, capture Capture, from, to time.
 		}
 		malformed += result.Malformed
 	}
+	var runErr error
+	if malformed > ksdMalformedThreshold {
+		p.Status, p.Error = "failed", "malformed_threshold"
+		runErr = fmt.Errorf("KSD malformed rows %d exceed threshold %d", malformed, ksdMalformedThreshold)
+	}
 	capture.Partitions = append(capture.Partitions, p)
 	if s.Writer != nil {
 		if err := s.Writer.Save(ctx, KISKSD, p, false); err != nil {
 			return capture, err
 		}
 	}
-	if malformed > ksdMalformedThreshold {
-		return capture, fmt.Errorf("KSD malformed rows %d exceed threshold %d", malformed, ksdMalformedThreshold)
-	}
-	return capture, nil
+	return capture, runErr
 }
 
 func visitKSDWindows(ctx context.Context, fetch KSDFetch, kind string, from, to time.Time, accept func([]map[string]any, *KSDWindow)) error {
@@ -299,7 +303,11 @@ func normalizeKSDCorporate(event *KSDEvent, spec ksdSpec, row map[string]any, de
 		}})
 	}
 	for _, metric := range spec.amounts {
-		amount, err := ksdAmountText(row[metric.field])
+		raw := row[metric.field]
+		if number, ok := raw.(json.Number); ok && strings.ContainsAny(number.String(), ".eE") {
+			return errKSDMalformed
+		}
+		amount, err := ksdAmountText(raw)
 		if err != nil {
 			return err
 		}

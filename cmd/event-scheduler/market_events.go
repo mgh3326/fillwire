@@ -19,21 +19,23 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
-func newMarketEventSource(name string, cfg eventscheduler.DailyMarketEventConfig) (*marketevents.Source, error) {
+func newMarketEventSource(name string, cfg eventscheduler.DailyMarketEventConfig) (*marketevents.Source, func(), error) {
 	source := &marketevents.Source{Name: name}
 	switch name {
+	case marketevents.KISKSD:
+		return newKSDSource()
 	case marketevents.DART:
 		key := strings.TrimSpace(os.Getenv("OPENDART_API_KEY"))
 		if key == "" {
-			return nil, errors.New("OPENDART_API_KEY is required")
+			return nil, nil, errors.New("OPENDART_API_KEY is required")
 		}
 		data, err := os.ReadFile(cfg.CalendarFile)
 		if err != nil {
-			return nil, errors.New("DART calendar file unreadable")
+			return nil, nil, errors.New("DART calendar file unreadable")
 		}
 		calendar, err := marketminute.LoadCalendar(data)
 		if err != nil {
-			return nil, errors.New("DART calendar file invalid")
+			return nil, nil, errors.New("DART calendar file invalid")
 		}
 		source.Session = func(day time.Time) (bool, bool) {
 			date := day.In(kst.Zone).Format(time.DateOnly)
@@ -43,13 +45,13 @@ func newMarketEventSource(name string, cfg eventscheduler.DailyMarketEventConfig
 	case marketevents.FinnhubEarnings:
 		key := strings.TrimSpace(os.Getenv("FINNHUB_API_KEY"))
 		if key == "" {
-			return nil, errors.New("FINNHUB_API_KEY is required")
+			return nil, nil, errors.New("FINNHUB_API_KEY is required")
 		}
 		source.Earnings = marketevents.Finnhub{Key: key}.Fetch
 	default:
-		return nil, errors.New("unknown market events source")
+		return nil, nil, errors.New("unknown market events source")
 	}
-	return source, nil
+	return source, func() {}, nil
 }
 
 func buildMarketEventSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig) ([]eventscheduler.Spec, func(), error) {
@@ -64,15 +66,16 @@ func buildMarketEventSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig
 		name   string
 		label  string
 		config eventscheduler.DailyMarketEventConfig
-	}{{marketevents.DART, "dart_daily", cfg.DARTDaily}, {marketevents.FinnhubEarnings, "finnhub_earnings", cfg.FinnhubEarnings}} {
+	}{{marketevents.DART, "dart_daily", cfg.DARTDaily}, {marketevents.FinnhubEarnings, "finnhub_earnings", cfg.FinnhubEarnings}, {marketevents.KISKSD, marketevents.KISKSD, cfg.KISKSD}} {
 		if !item.config.Enabled {
 			continue
 		}
-		source, err := newMarketEventSource(item.name, item.config)
+		source, closeSource, err := newMarketEventSource(item.name, item.config)
 		if err != nil {
 			closeAll()
 			return nil, nil, err
 		}
+		closes = append(closes, closeSource)
 		if item.config.Write {
 			if cfg.WriterRole != krmovers.DefaultRole {
 				closeAll()
@@ -85,7 +88,11 @@ func buildMarketEventSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig
 			}
 			closes = append(closes, pool.Close)
 			writer := marketevents.PGStore{Pool: pool}
-			if err := writer.CheckWriter(ctx); err != nil {
+			check := writer.CheckWriter
+			if item.name == marketevents.KISKSD {
+				check = writer.CheckKSDWriter
+			}
+			if err := check(ctx); err != nil {
 				closeAll()
 				return nil, nil, err
 			}
@@ -99,7 +106,7 @@ func buildMarketEventSpecs(ctx context.Context, cfg eventscheduler.RuntimeConfig
 func runMarketEvents(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("event-scheduler market-events", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	name := flags.String("source", "", "dart or finnhub_earnings")
+	name := flags.String("source", "", "dart, finnhub_earnings, or kis_ksd")
 	slotRaw := flags.String("slot", "", "scheduled slot (RFC3339)")
 	configPath := flags.String("config", "event-scheduler.toml", "configuration file")
 	dsnEnv := flags.String("python-dsn-env", "", "optional reference DSN environment variable for Finnhub succeeded partitions")
@@ -112,7 +119,7 @@ func runMarketEvents(ctx context.Context, args []string, stdout, stderr io.Write
 		return exitUsage
 	}
 	slot, err := time.Parse(time.RFC3339, *slotRaw)
-	if err != nil || flags.NArg() != 0 || (*name != marketevents.DART && *name != marketevents.FinnhubEarnings) {
+	if err != nil || flags.NArg() != 0 || (*name != marketevents.DART && *name != marketevents.FinnhubEarnings && *name != marketevents.KISKSD) {
 		fmt.Fprintln(stderr, "market-events: source and RFC3339 slot are required")
 		return exitUsage
 	}
@@ -122,24 +129,29 @@ func runMarketEvents(ctx context.Context, args []string, stdout, stderr io.Write
 		return exitUsage
 	}
 	var cfg eventscheduler.DailyMarketEventConfig
-	if *name == marketevents.DART {
+	if *name == marketevents.DART || *name == marketevents.KISKSD {
 		data, err := os.ReadFile(*configPath)
 		if err != nil {
 			fmt.Fprintln(stderr, "market-events: configuration file unreadable")
 			return exitConfiguration
 		}
 		runtime, err := eventscheduler.ParseConfig(data)
-		if err != nil || !runtime.DARTDaily.Enabled {
-			fmt.Fprintln(stderr, "market-events: valid enabled dart_daily configuration required")
+		label := "dart_daily"
+		cfg = runtime.DARTDaily
+		if *name == marketevents.KISKSD {
+			cfg, label = runtime.KISKSD, marketevents.KISKSD
+		}
+		if err != nil || !cfg.Enabled {
+			fmt.Fprintf(stderr, "market-events: valid enabled %s configuration required\n", label)
 			return exitConfiguration
 		}
-		cfg = runtime.DARTDaily
 	}
-	source, err := newMarketEventSource(*name, cfg)
+	source, closeSource, err := newMarketEventSource(*name, cfg)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitConfiguration
 	}
+	defer closeSource()
 	if *dsnEnv != "" && *name == marketevents.FinnhubEarnings && !*force {
 		pool, err := krmovers.OpenPG(ctx, os.Getenv(*dsnEnv), *role)
 		if err != nil {

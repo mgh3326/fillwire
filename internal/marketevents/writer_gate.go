@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 var errWriterNotReady = errors.New("market events writer requires AT hk 9645 grants and hk 9648 update grants and guard")
@@ -22,12 +24,32 @@ var writerGrants = []tableGrant{
 	{"market_event_ingestion_partitions", "source category market partition_date", "status started_at finished_at event_count last_error retry_count updated_at", "id source category market partition_date status started_at finished_at event_count retry_count"},
 }
 
+var errKSDWriterNotReady = errors.New("KSD writer requires AT column grants, value DELETE and an active kis_ksd update guard")
+
+var ksdWriterGrants = []tableGrant{
+	{"market_events", "source category market country currency symbol company_name title event_date source_timezone time_hint status source_event_id raw_payload_json first_received_at fetched_at",
+		"country currency symbol company_name title event_date source_timezone time_hint status raw_payload_json fetched_at updated_at", ""},
+	writerGrants[1],
+}
+
 // CheckWriter verifies the grants and known AT trigger before operator-enabled
 // polling can spend provider quota. It requires no database mutations.
 func (s PGStore) CheckWriter(ctx context.Context) error {
-	for _, grant := range writerGrants {
+	return checkWriter(ctx, s.Pool.QueryRow, false)
+}
+
+func (s PGStore) CheckKSDWriter(ctx context.Context) error {
+	return checkWriter(ctx, s.Pool.QueryRow, true)
+}
+
+func checkWriter(ctx context.Context, query func(context.Context, string, ...any) pgx.Row, ksd bool) error {
+	grants, refusal := writerGrants, errWriterNotReady
+	if ksd {
+		grants, refusal = ksdWriterGrants, errKSDWriterNotReady
+	}
+	for _, grant := range grants {
 		var permitted bool
-		err := s.Pool.QueryRow(ctx, `SELECT current_user='at_marketdata_writer'
+		err := query(ctx, `SELECT current_user='at_marketdata_writer'
 AND coalesce(pg_catalog.has_sequence_privilege(pg_catalog.to_regclass($1 || '_id_seq'),'USAGE'),false)
 AND (cardinality($4::text[])<>0 OR coalesce(pg_catalog.has_table_privilege(pg_catalog.to_regclass($1),'SELECT'),false))
 AND NOT EXISTS (
@@ -37,17 +59,25 @@ AND NOT EXISTS (
  WHERE NOT coalesce(pg_catalog.has_column_privilege(pg_catalog.to_regclass($1),column_name,privilege),false)
 )`, "public."+grant.table, grantColumns(grant.insert), grantColumns(grant.update), grantColumns(grant.selectCols)).Scan(&permitted)
 		if err != nil || !permitted {
-			return errWriterNotReady
+			return refusal
+		}
+	}
+	if ksd {
+		var permitted bool
+		err := query(ctx, `SELECT pg_catalog.has_table_privilege(
+pg_catalog.to_regclass('public.market_event_values'),'DELETE')`).Scan(&permitted)
+		if err != nil || !permitted {
+			return refusal
 		}
 	}
 	var guard string
-	err := s.Pool.QueryRow(ctx, `SELECT p.prosrc FROM pg_catalog.pg_trigger t
+	err := query(ctx, `SELECT p.prosrc FROM pg_catalog.pg_trigger t
 JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
 WHERE t.tgrelid=pg_catalog.to_regclass('public.market_events')
 AND t.tgname='trg_market_events_writer_notice_source_guard' AND t.tgenabled IN ('O','A')
 AND (t.tgtype & 19)=19`).Scan(&guard)
-	if err != nil || !guardSupportsDailyEvents(guard) {
-		return errWriterNotReady
+	if err != nil || !guardSupportsSources(guard, ksd) {
+		return refusal
 	}
 	return nil
 }
@@ -67,6 +97,10 @@ func grantColumns(raw string) []string {
 // Anything else is refused. The check proves the source list, not that no other
 // statement in the function rejects a row.
 func guardSupportsDailyEvents(body string) bool {
+	return guardSupportsSources(body, false)
+}
+
+func guardSupportsSources(body string, ksd bool) bool {
 	tokens, ok := sqlTokens(body)
 	if !ok {
 		return false
@@ -97,7 +131,7 @@ func guardSupportsDailyEvents(body string) bool {
 			"old", ".", "source", ")", "then", "raise", "exception"}) {
 			return false
 		}
-		return allowed["'upbit_notice'"] && allowed["'bithumb_notice'"] && allowed["'dart'"] && allowed["'finnhub'"]
+		return allowed["'upbit_notice'"] && allowed["'bithumb_notice'"] && allowed["'dart'"] && allowed["'finnhub'"] && (!ksd || allowed["'kis_ksd'"])
 	}
 	return false
 }

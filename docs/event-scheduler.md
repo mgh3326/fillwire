@@ -610,3 +610,26 @@ AT 수동 재실행이 성공해도 접수 시각이 저장됐다는 뜻은 아�
    ```
 
 5. 2번 조회를 다시 실행해 고친 행이 빠졌는지 확인합니다.
+
+### KIS KSD 배당과 기업 일정
+
+`sources.kis_ksd`는 기본 꺼짐입니다. `enabled = true`인 경우 매일 06:15 KST에
+당일 포함 최근 8일의 배당과 기업 일정 11종을 조회합니다. 라이브 KIS 앱 키와
+시크릿은 `KIS_APP_KEY`, `KIS_APP_SECRET`을 사용합니다. `KIS_TOKEN_REDIS_URL`이
+가리키는 캐시에서 기존 라이브 토큰 키 `kis:access_token`을 읽습니다.
+
+DB 적재는 `write = true`를 함께 설정한 경우에만 실행됩니다. 시작 시
+`at_marketdata_writer`의 열별 권한, `market_event_values`의 DELETE 권한,
+활성 UPDATE 가드의 `kis_ksd` 허용을 확인합니다. 재수집은 같은 이벤트의
+`first_received_at`을 보존하고 이번 응답에서 사라진 지표를 제거합니다.
+
+아래 명령은 KIS 조회 결과를 파일로 저장한 뒤 AT가 적재한 행과 비교합니다.
+`sources.kis_ksd.enabled = true`인 설정을 사용합니다. 조회 JSON의
+`ksd_results`에는 종류별 `malformed`, `skipped_unscheduled`, `truncated_windows`가
+기록됩니다. 집계한 `malformed`가 5건을 초과하면 실행이 실패합니다.
+
+```sh
+event-scheduler market-events -source kis_ksd -slot 2026-12-22T06:15:00+09:00 \
+  -config event-scheduler.toml > kis-ksd.json
+event-scheduler compare-market-events -dry-run-file kis-ksd.json -python-dsn-env AT_REFERENCE_DSN
+```
