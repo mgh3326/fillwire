@@ -22,6 +22,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
+	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/usmovers"
@@ -417,10 +418,25 @@ func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer
 
 const krTradingFlagsUsage = `usage: event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]`
 
+// cliNow is the clock the manual lever stamps observed_at with and gates KIS
+// master writes on; tests replace it.
+var cliNow = time.Now
+
+// kisMasterWriteWindow reports whether at is inside the scheduled KIS master
+// window (weekday 07:00-07:59 KST). A manual -write outside it is refused so a
+// recovery command cannot stamp a morning baseline over the same day's Naver
+// overlay.
+func kisMasterWriteWindow(at time.Time) bool {
+	local := at.In(kst.Zone)
+	return local.Weekday() != time.Saturday && local.Weekday() != time.Sunday && local.Hour() == 7
+}
+
 // runKRTradingFlags is the manual lever mirroring auto_trader
 // scripts/sync_kr_trading_flags.py. Without -write it is a dry run that prints
 // the rows it would write and opens no database; with -write it writes through
-// the guarded upsert as the configured writer role.
+// the guarded upsert as the configured writer role. A KIS master write is
+// allowed only inside the weekday 07:00-07:59 KST window; the dry run stays
+// available for capture and diagnostics at any time.
 func runKRTradingFlags(ctx context.Context, args []string, stdout, stderr io.Writer, fetcher krtradingflags.Fetcher) int {
 	flags := flag.NewFlagSet("event-scheduler kr-trading-flags", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -441,6 +457,11 @@ func runKRTradingFlags(ctx context.Context, args []string, stdout, stderr io.Wri
 	if *source == "naver-intraday" && (*pageSize < 1 || *pageSize > krtradingflags.MaxNaverPageSize) {
 		fmt.Fprintln(stderr, "event-scheduler kr-trading-flags: -page-size is out of range")
 		return exitUsage
+	}
+	observedAt := cliNow().UTC()
+	if *source == "kis-master" && *write && !kisMasterWriteWindow(observedAt) {
+		fmt.Fprintln(stderr, "event-scheduler kr-trading-flags: KIS master -write is allowed only on weekdays 07:00-07:59 KST; use the dry run for diagnostics")
+		return exitFailed
 	}
 	var writer krtradingflags.Writer
 	cleanup := func() {}
@@ -477,7 +498,6 @@ func runKRTradingFlags(ctx context.Context, args []string, stdout, stderr io.Wri
 		}
 		fetcher = client
 	}
-	observedAt := time.Now().UTC()
 	var summary krtradingflags.Summary
 	var err error
 	if *source == "kis-master" {
@@ -534,11 +554,19 @@ func compareFlagsExit(err error) int {
 }
 
 // warnOutsideWindow makes an out-of-window capture explicit on stderr: a
-// dry-run file stamped outside [from, to) contributes zero candidate rows.
+// dry-run file stamped outside [from, to) contributes zero candidate rows, and
+// an empty capture outside the window is diagnosed from its envelope timestamp.
 func warnOutsideWindow(stderr io.Writer, report krtradingflags.CompareReport) {
 	window := "[" + report.Window.From.UTC().Format(time.RFC3339) + ", " + report.Window.To.UTC().Format(time.RFC3339) + ")"
 	if report.CandidateOutsideWindow > 0 {
 		fmt.Fprintf(stderr, "event-scheduler compare-flags: %d candidate rows are outside the compare window %s\n", report.CandidateOutsideWindow, window)
+	}
+	if report.CandidateCaptureOutsideWindow && report.CandidateOutsideWindow == 0 {
+		at := "unknown time"
+		if report.CandidateCaptureAt != nil {
+			at = report.CandidateCaptureAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(stderr, "event-scheduler compare-flags: candidate capture at %s is outside the compare window %s\n", at, window)
 	}
 	if report.ReferenceOutsideWindow > 0 {
 		fmt.Fprintf(stderr, "event-scheduler compare-flags: %d reference rows are outside the compare window %s\n", report.ReferenceOutsideWindow, window)

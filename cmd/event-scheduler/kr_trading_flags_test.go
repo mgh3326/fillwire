@@ -105,6 +105,61 @@ func TestWarnOutsideWindowSurfacesOutOfWindowCapture(t *testing.T) {
 	if stderr.Len() != 0 {
 		t.Fatalf("quiet report warned %q", stderr.String())
 	}
+	captureAt := time.Date(2026, 12, 21, 12, 13, 0, 0, time.UTC)
+	stderr.Reset()
+	warnOutsideWindow(&stderr, krtradingflags.CompareReport{
+		Window:                        report.Window,
+		CandidateCaptureAt:            &captureAt,
+		CandidateCaptureOutsideWindow: true,
+	})
+	if !strings.Contains(stderr.String(), "candidate capture at 2026-12-21T12:13:00Z is outside the compare window") {
+		t.Fatalf("out-of-window empty capture stderr %q", stderr.String())
+	}
+	stderr.Reset()
+	warnOutsideWindow(&stderr, krtradingflags.CompareReport{
+		Window:                        report.Window,
+		CandidateOutsideWindow:        2,
+		CandidateCaptureAt:            &captureAt,
+		CandidateCaptureOutsideWindow: true,
+	})
+	if strings.Contains(stderr.String(), "candidate capture at") {
+		t.Fatalf("row-count warning duplicated as capture warning %q", stderr.String())
+	}
+}
+
+func TestKRTradingFlagsCLIKISMasterWriteRequiresMorningWindow(t *testing.T) {
+	original := cliNow
+	defer func() { cliNow = original }()
+	missing := filepath.Join(t.TempDir(), "missing.toml")
+
+	// 10:30 KST Monday: refused before reading config.
+	cliNow = func() time.Time { return time.Date(2026, 12, 21, 1, 30, 0, 0, time.UTC) }
+	var stdout, stderr bytes.Buffer
+	if code := runKRTradingFlags(context.Background(), []string{"-source", "kis-master", "-write", "-config", missing}, &stdout, &stderr, newFixtureFetcher(t)); code != exitFailed || !strings.Contains(stderr.String(), "07:00-07:59 KST") {
+		t.Fatalf("outside-window write code %d stderr %s", code, stderr.String())
+	}
+	// The dry run stays available outside the window.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runKRTradingFlags(context.Background(), []string{"-source", "kis-master"}, &stdout, &stderr, newFixtureFetcher(t)); code != exitOK {
+		t.Fatalf("dry run outside window code %d stderr %s", code, stderr.String())
+	}
+
+	// 07:30 KST Monday: the gate passes and the missing config is reached.
+	cliNow = func() time.Time { return time.Date(2026, 12, 20, 22, 30, 0, 0, time.UTC) }
+	stdout.Reset()
+	stderr.Reset()
+	if code := runKRTradingFlags(context.Background(), []string{"-source", "kis-master", "-write", "-config", missing}, &stdout, &stderr, newFixtureFetcher(t)); code != exitConfiguration {
+		t.Fatalf("in-window write config code %d stderr %s", code, stderr.String())
+	}
+
+	// Sunday 07:30 KST is outside the weekday window.
+	cliNow = func() time.Time { return time.Date(2026, 12, 19, 22, 30, 0, 0, time.UTC) }
+	stdout.Reset()
+	stderr.Reset()
+	if code := runKRTradingFlags(context.Background(), []string{"-source", "kis-master", "-write", "-config", missing}, &stdout, &stderr, newFixtureFetcher(t)); code != exitFailed {
+		t.Fatalf("weekend write code %d stderr %s", code, stderr.String())
+	}
 }
 
 func TestKRTradingFlagsCLIWriteNeedsConfigAndWriterDSN(t *testing.T) {

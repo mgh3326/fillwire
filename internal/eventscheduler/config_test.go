@@ -26,7 +26,7 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.KRNews.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval {
 		t.Fatalf("KR news source defaults: %+v", cfg.KRNews)
 	}
-	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != DefaultKRTradingFlagsKISMasterInterval {
+	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != DefaultKRTradingFlagsKISMasterInterval || DefaultKRTradingFlagsKISMasterInterval != 5*time.Minute {
 		t.Fatalf("KR trading flags KIS master defaults %+v", cfg.KRTradingFlagsKISMaster)
 	}
 	if cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != DefaultKRTradingFlagsNaverIntradayInterval || cfg.KRTradingFlagsNaverIntraday.PageSize != DefaultKRTradingFlagsNaverPageSize {
@@ -61,7 +61,7 @@ interval = "3m"
 
 [sources.kr_trading_flags_kis_master]
 enabled = true
-interval = "30m"
+interval = "2m"
 
 [sources.kr_trading_flags_naver_intraday]
 enabled = true
@@ -86,7 +86,7 @@ page_size = 250
 	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute {
 		t.Fatalf("KR news source=%+v", cfg.KRNews)
 	}
-	if !cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != 30*time.Minute {
+	if !cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != 2*time.Minute {
 		t.Fatalf("KR trading flags KIS master %+v", cfg.KRTradingFlagsKISMaster)
 	}
 	if !cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != 5*time.Minute || cfg.KRTradingFlagsNaverIntraday.PageSize != 250 {
@@ -136,5 +136,31 @@ enabled = "yes"`,
 		if _, err := ParseConfig([]byte(input)); err == nil {
 			t.Errorf("accepted invalid config %q", strings.TrimSpace(input))
 		}
+	}
+}
+
+func TestParseConfigClampsKRTradingFlagsKISMasterInterval(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`[sources.kr_trading_flags_kis_master]
+enabled = true
+interval = "1h"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.KRTradingFlagsKISMaster.Interval != MaxKRTradingFlagsKISMasterInterval {
+		t.Fatalf("hourly KIS interval not clamped to the maximum: %+v", cfg.KRTradingFlagsKISMaster)
+	}
+	if cfg.KRTradingFlagsKISMaster.Interval != 5*time.Minute {
+		t.Fatalf("KIS maximum interval is not five minutes: %v", cfg.KRTradingFlagsKISMaster.Interval)
+	}
+	fast, err := ParseConfig([]byte(`[sources.kr_trading_flags_kis_master]
+enabled = true
+interval = "2m"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fast.KRTradingFlagsKISMaster.Interval != 2*time.Minute {
+		t.Fatalf("short KIS interval changed: %+v", fast.KRTradingFlagsKISMaster)
 	}
 }

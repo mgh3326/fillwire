@@ -137,7 +137,8 @@ const (
 	DefaultCryptoPages      = 5
 	DefaultUSMoversInterval = 2 * time.Minute
 
-	DefaultKRTradingFlagsKISMasterInterval     = time.Hour
+	DefaultKRTradingFlagsKISMasterInterval     = 5 * time.Minute
+	MaxKRTradingFlagsKISMasterInterval         = 5 * time.Minute
 	DefaultKRTradingFlagsNaverIntradayInterval = 10 * time.Minute
 	DefaultKRTradingFlagsNaverPageSize         = 500
 	MaxKRTradingFlagsNaverPageSize             = 1000
@@ -242,6 +243,12 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d < minInterval {
 			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.kr_trading_flags_kis_master.interval must be a duration of at least %s", minInterval)
+		}
+		// The baseline window is 07:00-07:59 KST: a longer cadence could not
+		// retry a transient failure inside the window, so clamp the effective
+		// interval (an existing interval = "1h" configuration still retries).
+		if d > MaxKRTradingFlagsKISMasterInterval {
+			d = MaxKRTradingFlagsKISMasterInterval
 		}
 		out.KRTradingFlagsKISMaster.Interval = d
 	}

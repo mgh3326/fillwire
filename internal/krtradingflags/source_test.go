@@ -20,21 +20,22 @@ func fixedClock(at time.Time) func() time.Time {
 
 func TestKISMasterSourceSkipsOutsideWindowWithoutFetching(t *testing.T) {
 	cases := []struct {
-		name string
-		at   time.Time
-		want string
+		name   string
+		at     time.Time
+		cursor string
+		want   string
 	}{
-		{"saturday", kstTime(2026, 12, 19, 7, 30), "non_trading_day"},
-		{"sunday", kstTime(2026, 12, 20, 7, 30), "non_trading_day"},
-		{"before 07:00", kstTime(2026, 12, 21, 6, 59), "before_window"},
-		{"after 07:59", kstTime(2026, 12, 21, 8, 0), "after_window"},
-		{"after the Naver window", kstTime(2026, 12, 21, 16, 30), "after_window"},
+		{"saturday", kstTime(2026, 12, 19, 7, 30), `{"last_success_date":"2026-12-18"}`, "non_trading_day"},
+		{"sunday", kstTime(2026, 12, 20, 7, 30), `{"last_success_date":"2026-12-18"}`, "non_trading_day"},
+		{"before 07:00", kstTime(2026, 12, 21, 6, 59), `{"last_success_date":"2026-12-18"}`, "before_window"},
+		{"after 07:59 completed", kstTime(2026, 12, 21, 8, 0), `{"last_success_date":"2026-12-21"}`, "after_window"},
+		{"after the Naver window completed", kstTime(2026, 12, 21, 16, 30), `{"last_success_date":"2026-12-21"}`, "after_window"},
 	}
 	for _, tc := range cases {
 		fetcher := fixtureFetcher(t)
 		writer := newFakeWriter()
 		source := NewKISMasterSource(fetcher, writer, fixedClock(tc.at), nil)
-		previous := json.RawMessage(`{"last_success_date":"2026-12-18"}`)
+		previous := json.RawMessage(tc.cursor)
 		cursor, summary, err := source.Poll(context.Background(), previous)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -48,6 +49,31 @@ func TestKISMasterSourceSkipsOutsideWindowWithoutFetching(t *testing.T) {
 		}
 		if len(fetcher.zipCalls) != 0 || writer.calls != 0 {
 			t.Fatalf("%s: fetched %v writer %d", tc.name, fetcher.zipCalls, writer.calls)
+		}
+	}
+}
+
+func TestKISMasterSourceReportsMissedBaselineAfterWindow(t *testing.T) {
+	cases := []struct {
+		name   string
+		at     time.Time
+		cursor string
+	}{
+		{"08:00 missed", kstTime(2026, 12, 21, 8, 0), `{"last_success_date":"2026-12-18"}`},
+		{"10:30 missed", kstTime(2026, 12, 21, 10, 30), `{"last_success_date":"2026-12-18"}`},
+		{"08:00 never ran", kstTime(2026, 12, 21, 8, 0), `{}`},
+	}
+	for _, tc := range cases {
+		fetcher := fixtureFetcher(t)
+		writer := newFakeWriter()
+		source := NewKISMasterSource(fetcher, writer, fixedClock(tc.at), nil)
+		cursor, _, err := source.Poll(context.Background(), json.RawMessage(tc.cursor))
+		var flagErr *Error
+		if !errors.As(err, &flagErr) || flagErr.Reason != "baseline_missed" || flagErr.Code() != "baseline_missed" {
+			t.Fatalf("%s: error %v", tc.name, err)
+		}
+		if cursor != nil || len(fetcher.zipCalls) != 0 || writer.calls != 0 {
+			t.Fatalf("%s: cursor=%s fetches=%v writer=%d", tc.name, cursor, fetcher.zipCalls, writer.calls)
 		}
 	}
 }
@@ -95,19 +121,17 @@ func TestKISMasterSourceRunsOncePerKSTDateInsideThe0700Hour(t *testing.T) {
 
 func TestKISMasterSourceDoesNotCatchUpAfterTheWindow(t *testing.T) {
 	// A missed 07:00 baseline must not run at 10:30: a later observed_at would
-	// let the morning baseline replace the same day's Naver overlay.
+	// let the morning baseline replace the same day's Naver overlay. It is
+	// reported as a visible baseline_missed failure instead.
 	fetcher := fixtureFetcher(t)
 	writer := newFakeWriter()
 	source := NewKISMasterSource(fetcher, writer, fixedClock(kstTime(2026, 12, 21, 10, 30)), nil)
-	cursor, summary, err := source.Poll(context.Background(), json.RawMessage(`{"last_success_date":"2026-12-18"}`))
-	if err != nil {
-		t.Fatal(err)
+	cursor, _, err := source.Poll(context.Background(), json.RawMessage(`{"last_success_date":"2026-12-18"}`))
+	var flagErr *Error
+	if !errors.As(err, &flagErr) || flagErr.Reason != "baseline_missed" {
+		t.Fatalf("error %v", err)
 	}
-	skip, ok := summary.(SkipSummary)
-	if !ok || skip.Skipped != "after_window" {
-		t.Fatalf("summary %+v", summary)
-	}
-	if len(cursor) == 0 || writer.calls != 0 || len(fetcher.zipCalls) != 0 {
+	if cursor != nil || writer.calls != 0 || len(fetcher.zipCalls) != 0 {
 		t.Fatalf("cursor=%s writer=%d fetches=%v", cursor, writer.calls, fetcher.zipCalls)
 	}
 }
@@ -116,7 +140,7 @@ func TestKISMasterSourceRetriesAfterFailure(t *testing.T) {
 	fetcher := fixtureFetcher(t)
 	fetcher.zipErr = map[string]error{KOSPIZipName: httpError("timeout", "KIS master request timed out")}
 	writer := newFakeWriter()
-	source := NewKISMasterSource(fetcher, writer, fixedClock(kstTime(2026, 12, 21, 7, 0)), nil)
+	source := NewKISMasterSource(fetcher, writer, fixedClock(kstTime(2026, 12, 21, 7, 5)), nil)
 	cursor, _, err := source.Poll(context.Background(), json.RawMessage(`{}`))
 	if err == nil || cursor != nil {
 		t.Fatalf("cursor=%s err=%v", cursor, err)
@@ -133,6 +157,66 @@ func TestKISMasterSourceRetriesAfterFailure(t *testing.T) {
 	}
 	if writer.calls != 1 || len(next) == 0 {
 		t.Fatalf("retry summary %+v cursor %s", summary, next)
+	}
+	// The success cursor stops further provider calls on the same date.
+	third := NewKISMasterSource(fixtureFetcher(t), writer, fixedClock(kstTime(2026, 12, 21, 7, 15)), nil)
+	if _, summary, err := third.Poll(context.Background(), next); err != nil {
+		t.Fatal(err)
+	} else if skip, ok := summary.(SkipSummary); !ok || skip.Skipped != "already_ran_today" {
+		t.Fatalf("post-success poll summary %+v", summary)
+	}
+	if writer.calls != 1 {
+		t.Fatalf("post-success poll wrote: %d", writer.calls)
+	}
+}
+
+type slowKISFetcher struct {
+	inner   *fakeFetcher
+	onFetch func()
+}
+
+func (s *slowKISFetcher) KISMasterZip(ctx context.Context, zipName string) ([]byte, error) {
+	if s.onFetch != nil {
+		s.onFetch()
+	}
+	return s.inner.KISMasterZip(ctx, zipName)
+}
+
+func (s *slowKISFetcher) NaverStatus(ctx context.Context, pageSize int) ([]byte, error) {
+	return s.inner.NaverStatus(ctx, pageSize)
+}
+
+func TestKISMasterSourceKeepsPollStartReceiptTimeOnSlowDownload(t *testing.T) {
+	start := kstTime(2026, 12, 21, 7, 5)
+	now := start
+	advanced := false
+	fetcher := &slowKISFetcher{inner: fixtureFetcher(t), onFetch: func() {
+		if !advanced {
+			advanced = true
+			now = now.Add(20 * time.Minute)
+		}
+	}}
+	writer := newFakeWriter()
+	source := NewKISMasterSource(fetcher, writer, func() time.Time { return now }, nil)
+	cursor, _, err := source.Poll(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writer.calls != 1 || len(writer.rows) != 20 {
+		t.Fatalf("writer calls=%d rows=%d", writer.calls, len(writer.rows))
+	}
+	want := start.UTC()
+	for _, row := range writer.rows {
+		if !row.ObservedAt.Equal(want) {
+			t.Fatalf("observed_at %v, want poll start %v", row.ObservedAt, want)
+		}
+	}
+	var decoded sourceCursor
+	if err := json.Unmarshal(cursor, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.LastSuccessDate != "2026-12-21" {
+		t.Fatalf("cursor %+v", decoded)
 	}
 }
 

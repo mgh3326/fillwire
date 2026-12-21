@@ -110,13 +110,16 @@ func skipSummary(source, reason string, local time.Time) SkipSummary {
 
 // Poll runs one scheduled cycle.
 //
-// kis-master: on a weekday inside 07:00-07:59 KST, once per KST date. A poll
-// before 07:00 (before_window) or after 07:59 (after_window) skips, so a
-// catch-up can never stamp a morning baseline with an afternoon observed_at
-// over the same day's Naver overlay. A failed run inside the hour leaves the
-// cursor's date untouched, so the next poll in that hour retries; a later poll
-// on the same date after success skips (already_ran_today). Outside the window
-// no provider request is made.
+// kis-master: on a weekday inside 07:00-07:59 KST, once per KST date. The
+// receipt timestamp is taken at the start of the poll, before the download, so
+// a slow download keeps its morning ordering. A poll before 07:00 skips
+// (before_window). Inside the hour a failed run leaves the cursor's date
+// untouched, so the next poll (the config clamps the cadence to at most five
+// minutes) retries; after success the same date skips (already_ran_today).
+// After 07:59 no provider request is made: a completed day skips (after_window)
+// and a missed day reports a baseline_missed failure so the gap stays visible.
+// A catch-up can therefore never stamp a morning baseline with an afternoon
+// observed_at over the same day's Naver overlay.
 //
 // naver-intraday: on a weekday inside 09:00-15:59 KST only; outside the window
 // no provider request is made.
@@ -137,7 +140,10 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 			return previous, skipSummary(SourceKISMaster, "before_window", local), nil
 		}
 		if local.Hour() > kisMasterRunHour {
-			return previous, skipSummary(SourceKISMaster, "after_window", local), nil
+			if cursor.LastSuccessDate == local.Format("2006-01-02") {
+				return previous, skipSummary(SourceKISMaster, "after_window", local), nil
+			}
+			return nil, nil, guardError("baseline_missed", "KIS master baseline was not completed in the 07:00 KST window")
 		}
 		if cursor.LastSuccessDate == local.Format("2006-01-02") {
 			return previous, skipSummary(SourceKISMaster, "already_ran_today", local), nil

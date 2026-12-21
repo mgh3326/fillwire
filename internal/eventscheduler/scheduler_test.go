@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -462,5 +464,118 @@ func TestKRFlagsFailedPollThenOutOfWindowSkipKeepsError(t *testing.T) {
 	skip, ok := status.LastSummary.(krtradingflags.SkipSummary)
 	if !ok || skip.Skipped != "outside_window" {
 		t.Fatalf("skip summary %+v", status.LastSummary)
+	}
+}
+
+type flagsTestWriter struct {
+	calls int
+	rows  []krtradingflags.Row
+}
+
+func (w *flagsTestWriter) Upsert(_ context.Context, rows []krtradingflags.Row) (krtradingflags.WriteStats, error) {
+	w.calls++
+	w.rows = append(w.rows, rows...)
+	return krtradingflags.WriteStats{Attempted: len(rows), Written: len(rows)}, nil
+}
+
+type flakyKISFetcher struct {
+	fail  bool
+	calls int
+	zips  map[string][]byte
+}
+
+func (f *flakyKISFetcher) KISMasterZip(_ context.Context, zipName string) ([]byte, error) {
+	f.calls++
+	if f.fail {
+		return nil, &krtradingflags.Error{Kind: krtradingflags.KindHTTP, Reason: "http_5xx", Message: "provider returned HTTP 503"}
+	}
+	return f.zips[zipName], nil
+}
+
+func (f *flakyKISFetcher) NaverStatus(context.Context, int) ([]byte, error) {
+	return nil, errors.New("unused")
+}
+
+func loadFlagsFixtures(t *testing.T) map[string][]byte {
+	t.Helper()
+	zips := map[string][]byte{}
+	for _, name := range []string{krtradingflags.KOSPIZipName, krtradingflags.KOSDAQZipName} {
+		data, err := os.ReadFile(filepath.Join("..", "krtradingflags", "testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zips[name] = data
+	}
+	return zips
+}
+
+func TestKRFlagsKISFailureRetriesInsideWindowThenSkips(t *testing.T) {
+	store := newMemStore()
+	clockTime := time.Date(2026, 12, 20, 22, 5, 0, 0, time.UTC) // 07:05 KST Monday
+	clock := func() time.Time { return clockTime }
+	scheduler := NewScheduler(store, nil, clock)
+	name := krtradingflags.SourceNameKISMaster
+	scheduler.register(name)
+	fetcher := &flakyKISFetcher{fail: true, zips: loadFlagsFixtures(t)}
+	writer := &flagsTestWriter{}
+	source := krtradingflags.NewKISMasterSource(fetcher, writer, clock, nil)
+	spec := Spec{Name: name, Interval: 5 * time.Minute, Source: source}
+
+	scheduler.cycle(context.Background(), spec) // 07:05: transient failure
+	if store.failures != 1 || store.successes != 0 || writer.calls != 0 {
+		t.Fatalf("failure cycle failures=%d successes=%d writer=%d", store.failures, store.successes, writer.calls)
+	}
+	scheduler.mu.Lock()
+	status := *scheduler.statuses[name]
+	scheduler.mu.Unlock()
+	if status.LastError != "http_5xx" || status.ConsecutiveFailures != 1 {
+		t.Fatalf("status after failure %+v", status)
+	}
+
+	fetcher.fail = false
+	clockTime = clockTime.Add(5 * time.Minute) // 07:10: retry inside the window succeeds
+	scheduler.cycle(context.Background(), spec)
+	if store.successes != 1 || writer.calls != 1 || len(writer.rows) != 20 {
+		t.Fatalf("retry cycle successes=%d writer=%d rows=%d", store.successes, writer.calls, len(writer.rows))
+	}
+	if !writer.rows[0].ObservedAt.Equal(clockTime) {
+		t.Fatalf("observed_at %v, want poll start %v", writer.rows[0].ObservedAt, clockTime)
+	}
+	scheduler.mu.Lock()
+	status = *scheduler.statuses[name]
+	scheduler.mu.Unlock()
+	if status.LastError != "" || status.ConsecutiveFailures != 0 || status.LastSuccessAt == nil || !status.LastSuccessAt.Equal(clockTime) {
+		t.Fatalf("status after retry %+v", status)
+	}
+
+	// A later poll on the same date skips without a provider request.
+	clockTime = clockTime.Add(5 * time.Minute) // 07:15
+	fetches := fetcher.calls
+	scheduler.cycle(context.Background(), spec)
+	if fetcher.calls != fetches || writer.calls != 1 || store.successes != 1 || store.failures != 1 {
+		t.Fatalf("post-success poll fetches=%d writer=%d successes=%d failures=%d", fetcher.calls, writer.calls, store.successes, store.failures)
+	}
+	if skip, ok := scheduler.statuses[name].LastSummary.(krtradingflags.SkipSummary); !ok || skip.Skipped != "already_ran_today" {
+		t.Fatalf("post-success summary %+v", scheduler.statuses[name].LastSummary)
+	}
+
+	// After the window a completed day skips; no provider request.
+	clockTime = time.Date(2026, 12, 20, 23, 0, 0, 0, time.UTC) // 08:00 KST
+	scheduler.cycle(context.Background(), spec)
+	if fetcher.calls != fetches || store.failures != 1 || store.successes != 1 {
+		t.Fatalf("after-window completed poll fetches=%d failures=%d successes=%d", fetcher.calls, store.failures, store.successes)
+	}
+	if skip, ok := scheduler.statuses[name].LastSummary.(krtradingflags.SkipSummary); !ok || skip.Skipped != "after_window" {
+		t.Fatalf("after-window summary %+v", scheduler.statuses[name].LastSummary)
+	}
+
+	// Next weekday after the window with yesterday's cursor: a visible failure, no catch-up fetch.
+	clockTime = time.Date(2026, 12, 21, 23, 0, 0, 0, time.UTC) // 2026-12-22 08:00 KST
+	scheduler.cycle(context.Background(), spec)
+	if fetcher.calls != fetches || store.failures != 2 {
+		t.Fatalf("missed-baseline poll fetches=%d failures=%d", fetcher.calls, store.failures)
+	}
+	if status := scheduler.statuses[name]; status.LastError != "baseline_missed" {
+		t.Fatalf("missed-baseline status %+v", status)
 	}
 }

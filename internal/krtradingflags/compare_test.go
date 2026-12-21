@@ -315,7 +315,7 @@ func TestEmptyDryRunCaptureInfersSummarySource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capture.Source != SourceNaverIntraday || capture.Rows == nil || len(capture.Rows) != 0 {
+	if capture.Source != SourceNaverIntraday || capture.Rows == nil || len(capture.Rows) != 0 || !capture.ObservedAt.Equal(testObservedAt) {
 		t.Fatalf("capture %+v", capture)
 	}
 	if sources := dryRunSources(capture, nil); !reflect.DeepEqual(sources, []string{SourceNaverIntraday}) {
@@ -326,12 +326,39 @@ func TestEmptyDryRunCaptureInfersSummarySource(t *testing.T) {
 	}
 	compareWindow := CompareWindow{From: testObservedAt.Add(-time.Minute), To: testObservedAt.Add(time.Minute)}
 	reference := []Row{sampleRow("724900", CategoryManagement, "designated", SourceNaverIntraday, testObservedAt)}
-	report := CompareRows(reference, capture.Rows, compareWindow, dryRunSources(capture, nil))
+	report := applyCaptureEnvelope(CompareRows(reference, capture.Rows, compareWindow, dryRunSources(capture, nil)), capture, compareWindow)
 	if report.CandidateRows != 0 || len(report.PythonOnly) != 1 || report.Parity || report.CoverageComplete || report.Inconclusive {
 		t.Fatalf("empty capture with reference report %+v", report)
 	}
-	empty := CompareRows(nil, capture.Rows, compareWindow, dryRunSources(capture, nil))
-	if empty.Parity || empty.CoverageComplete || !empty.Inconclusive {
-		t.Fatalf("empty capture report %+v", empty)
+	if report.CandidateCaptureAt == nil || !report.CandidateCaptureAt.Equal(testObservedAt) || report.CandidateCaptureOutsideWindow {
+		t.Fatalf("in-window empty capture envelope %+v", report)
+	}
+	empty := applyCaptureEnvelope(CompareRows(nil, capture.Rows, compareWindow, dryRunSources(capture, nil)), capture, compareWindow)
+	if empty.Parity || empty.CoverageComplete || !empty.Inconclusive || empty.CandidateCaptureOutsideWindow {
+		t.Fatalf("in-window empty capture stays a normal zero-row result: %+v", empty)
+	}
+}
+
+func TestApplyCaptureEnvelopeDiagnosesOutOfWindowEmptyCapture(t *testing.T) {
+	compareWindow := CompareWindow{From: testObservedAt.Add(-time.Minute), To: testObservedAt.Add(time.Minute)}
+	empty := []Row{}
+	base := func(at time.Time) CompareReport {
+		capture := DryRunCapture{Source: SourceNaverIntraday, DryRun: true, ObservedAt: at, Rows: empty}
+		return applyCaptureEnvelope(CompareRows(nil, capture.Rows, compareWindow, []string{SourceNaverIntraday}), capture, compareWindow)
+	}
+	after := base(compareWindow.To.Add(time.Minute))
+	if !after.CandidateCaptureOutsideWindow || after.CandidateCaptureAt == nil || !after.CandidateCaptureAt.Equal(compareWindow.To.Add(time.Minute)) {
+		t.Fatalf("late empty capture envelope %+v", after)
+	}
+	if after.CandidateOutsideWindow != 0 || after.Parity || after.CoverageComplete || !after.Inconclusive {
+		t.Fatalf("late empty capture result %+v", after)
+	}
+	before := base(compareWindow.From.Add(-time.Nanosecond))
+	if !before.CandidateCaptureOutsideWindow {
+		t.Fatalf("early empty capture envelope %+v", before)
+	}
+	unset := base(time.Time{})
+	if unset.CandidateCaptureAt != nil || unset.CandidateCaptureOutsideWindow {
+		t.Fatalf("missing envelope timestamp flagged %+v", unset)
 	}
 }

@@ -65,7 +65,7 @@ interval = "5m"
 
 [sources.kr_trading_flags_kis_master]
 enabled = false     # 기본 false. 평일 07:00–07:59 KST 일 기준값
-interval = "1h"     # 폴링 주기. 07:00 KST 시간대 안에서 KST 날짜당 한 번 실행
+interval = "5m"     # 폴링 주기. 5분을 넘게 설정해도 5분으로 낮춤(창 안 재시도 보장)
 
 [sources.kr_trading_flags_naver_intraday]
 enabled = false     # 기본 false. 평일 09:00–15:59 KST 10분 간격 보조
@@ -146,8 +146,8 @@ relation_evidence, created_at`
 * `last_error`는 닫힌 코드(`http_5xx`, `http_4xx`, `quota`, `redirect_refused`,
   `timeout`, `transport`, `not_json`, `invalid_json`, `bad_response`,
   `host_allowlist`, `rate_limited`, `store`, `revision_conflict`,
-  `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `shape`,
-  `invalid_row`, `bad_cursor`, `bad_request`, `not_configured`, `error`).
+  `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `baseline_missed`,
+  `shape`, `invalid_row`, `bad_cursor`, `bad_request`, `not_configured`, `error`).
 * 비밀·DSN·URL·키는 로그와 상태에 넣지 않습니다.
 
 ## 첫 소스: 암호화폐 거래소 공지
@@ -276,14 +276,18 @@ auto_trader `scripts/sync_kr_trading_flags.py`와
 | `kr_trading_flags_naver_intraday` | Naver 관리·거래정지·경보 status 목록 | 평일 09:00–15:59 KST, `interval`(기본 10m) |
 
 * **일정 게이트.** `kr_trading_flags_kis_master`는 평일 07:00–07:59 KST 안에서
-  KST 날짜당 한 번 실행합니다. 07:00 전이면 `before_window`, 07:59 뒤면
-  `after_window`, 주말은 `non_trading_day`, 같은 날 이미 성공했으면(체크포인트
-  커서 `last_success_date`) `already_ran_today`로 건너뜁니다. 창 안에서 실패하면
-  커서 날짜가 남지 않아 같은 시간대의 다음 폴에서 다시 시도하고, 창을 벗어난
-  재시도(캐치업)는 하지 않습니다. 기준값 창이 Naver 창(09:00)보다 먼저 끝나므로
-  기준값의 `observed_at`은 언제나 같은 날 장중 관측보다 이전이고, 쓰기 가드가
-  아침 기준값으로 장중 상태를 덮지 않습니다. 프로세스가 07:00 시간대에 떠 있지
-  않았으면 그 날 기준값은 건너뜁니다(auto_trader Dagu 07:00 실행과 같은 동작).
+  KST 날짜당 한 번 실행합니다. 07:00 전이면 `before_window`, 주말은
+  `non_trading_day`, 같은 날 이미 성공했으면(체크포인트 커서 `last_success_date`)
+  `already_ran_today`로 건너뜁니다. 폴링 간격은 기본 5분이고 설정값이 5분을
+  넘어도 5분으로 낮추므로(`interval = "1h"`인 기존 설정 포함), 07:05처럼 일시적
+  실패가 나도 같은 시간대 안에서(예: 07:10) 다시 시도합니다. 기준값의
+  `observed_at`은 폴을 시작한 시각(다운로드 전)이라 느린 다운로드도 아침 순서를
+  지킵니다. 창 안에서 실패하면 커서 날짜가 남지 않아 다음 폴에서 다시 시도하고,
+  07:59 뒤에는 공급자 요청을 하지 않습니다: 그 날 이미 성공했으면
+  `after_window`로 건너뛰고, 완료하지 못했으면 `baseline_missed` 오류로 남겨
+  누락을 health에 드러냅니다(창 밖 재시도·캐치업은 없음). 기준값 창이 Naver
+  창(09:00)보다 먼저 끝나므로 기준값의 `observed_at`은 언제나 같은 날 장중
+  관측보다 이전이고, 쓰기 가드가 아침 기준값으로 장중 상태를 덮지 않습니다.
   `kr_trading_flags_naver_intraday`는 평일 09:00–15:59 KST 밖이면
   `outside_window`로 건너뜁니다. 건너뛴 폴은 공급자 요청과 DB 쓰기를 하지 않고,
   스케줄러에서 `eventscheduler.Skip`으로 보고되어 체크포인트를 쓰지 않으며
@@ -328,8 +332,11 @@ auto_trader `scripts/sync_kr_trading_flags.py`와
   않습니다. 빈 응답(예: 빈 Naver 목록)의 드라이런도 `"rows": []`를 출력합니다
   (쓰기 요약은 `"rows": null`). `-write`만 `-config`(기본
   `event-scheduler.toml`)의 `writer_dsn_env`·`writer_role`로
-  `at_marketdata_writer` 연결을 열어 가드된 upsert를 실행합니다. 설정
-  파일·DSN·역할 문제는 78, 가져오기·형식·가드 오류는 1, 사용법 오류는 2입니다.
+  `at_marketdata_writer` 연결을 열어 가드된 upsert를 실행합니다. KIS master의
+  `-write`는 평일 07:00–07:59 KST 안에서만 허용하고(밖이면 종료 코드 1, 설정을
+  읽기 전에 거부) 같은 날 장중 관측을 덮지 않습니다. 드라이런은 언제든 쓸 수
+  있습니다. 설정 파일·DSN·역할 문제는 78, 가져오기·형식·가드 오류는 1, 사용법
+  오류는 2입니다.
 * **권한 — AT hk 9631(머지 가정).** 쓰기는 `at_marketdata_writer`로 하며,
   `public.kr_symbol_trading_flags`의 `SELECT`, `INSERT`와 `state`, `raw_code`,
   `reason_code`, `effective_date`, `source`, `observed_at`, `updated_at` 열의
@@ -339,13 +346,17 @@ auto_trader `scripts/sync_kr_trading_flags.py`와
   ```sh
   # 드라이런 행 vs auto_trader 저장 행.
   # 드라이런은 실행 시각(time.Now())을 observed_at으로 찍으므로, 비교 창
-  # [from, to)은 반드시 그 드라이런의 observed_at을 포함해야 합니다.
+  # [from, to)은 반드시 그 드라이런의 observed_at을 포함해야 합니다. 아래는
+  # 캡처의 observed_at에서 ±5분 창을 계산해 넘기는 명령입니다.
   # 과거 세션 창을 비교하려면 그 세션 안에서 저장해 둔 드라이런 출력을 쓰거나
-  # Go writer로 채운 후보 DB를 비교합니다. 아래 창은 캡처의 observed_at이
-  # 12:13Z일 때의 예시입니다.
+  # Go writer로 채운 후보 DB를 비교합니다.
   event-scheduler kr-trading-flags -source naver-intraday > /tmp/naver-dry.json
+  bounds=$(python3 -c 'import json,sys,datetime as d
+  t=d.datetime.strptime(json.load(open(sys.argv[1]))["observed_at"][:19],"%Y-%m-%dT%H:%M:%S")
+  print((t-d.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),(t+d.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"))' /tmp/naver-dry.json)
+  FROM=${bounds% *}; TO=${bounds#* }
   event-scheduler compare-flags \
-    -from 2026-12-21T12:00:00Z -to 2026-12-21T13:00:00Z \
+    -from "$FROM" -to "$TO" \
     -python-dsn-env AT_READ_DSN -dry-run-file /tmp/naver-dry.json -role READ_ONLY_ROLE
 
   # 후보 DB(Go writer로 채운 DB) vs auto_trader 기준 DB (한 세션 창)
@@ -360,15 +371,20 @@ auto_trader `scripts/sync_kr_trading_flags.py`와
   요청한 소스 안에서만 계산하므로 단일 소스 비교가 다른 소스 행을 불일치로
   보고하지 않습니다. 창 밖의 요청 소스 행은 버리지 않고
   `reference_outside_window`·`candidate_outside_window`로 보고하며, 0이 아니면
-  compare-flags가 stderr에도 경고를 출력합니다(창 밖에서 만든 드라이런 캡처는
-  후보 행 0으로 coverage 미달이 됩니다). 공통 키에 대해 `state`, `raw_code`,
+  compare-flags가 stderr에도 경고를 출력합니다. 드라이런 요약의 `observed_at`은
+  `candidate_capture_at`으로 보고하고 창 밖이면
+  `candidate_capture_outside_window`가 true가 되며 stderr에도 경고합니다(행이
+  0개인 빈 캡처도 이 타임스탬프로 진단하고, 창 안의 정상 빈 캡처는 후보 행 0의
+  보통 coverage 미달로 남습니다). 현재 DB 읽기는 창 안 행만 읽으므로 DB 쪽 창 밖
+  행 집계는 후속 hk 9639에서 보강합니다. 공통 키에 대해 `state`, `raw_code`,
   `reason_code`, `effective_date`, `source`를 비교하고, `observed_at`은 실행마다
   다른 수신 시계라 값으로 비교하지 않습니다. 보고서는 `reference_rows`,
   `candidate_rows`, `reference_outside_window`, `candidate_outside_window`,
-  `python_only`, `go_only`, `differences`, 소스별 `coverage`(양쪽 모두 창 안 행
-  1개 이상), `coverage_complete`, `inconclusive`, `parity`입니다. 차이가 없어도
-  coverage가 비면 `inconclusive`이며 `parity`는 false입니다. 같은 DB를 양쪽에
-  주면 `ErrSameDatabase`로 거부합니다(종료 코드 78). 종료 코드는 0 parity,
+  `candidate_capture_at`, `candidate_capture_outside_window`, `python_only`,
+  `go_only`, `differences`, 소스별 `coverage`(양쪽 모두 창 안 행 1개 이상),
+  `coverage_complete`, `inconclusive`, `parity`입니다. 차이가 없어도 coverage가
+  비면 `inconclusive`이며 `parity`는 false입니다. 같은 DB를 양쪽에 주면
+  `ErrSameDatabase`로 거부합니다(종료 코드 78). 종료 코드는 0 parity,
   3 차이·inconclusive, 1 DB 읽기 실패, 2 사용법, 78 설정·DSN·역할·동일 DB입니다.
   `-role` 기본값은 `at_marketdata_writer`이며 읽기 전용 역할이 따로 있으면 그
   이름을, DSN 로그인이 이미 읽기 전용이면 `-role ""`을 줍니다.

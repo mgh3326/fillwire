@@ -55,19 +55,24 @@ type SourceCoverage struct {
 // reference_outside_window / candidate_outside_window and compared by neither
 // side (a dry-run capture made outside the window shows up here).
 type CompareReport struct {
-	Window                 CompareWindow    `json:"window"`
-	Sources                []string         `json:"sources"`
-	ReferenceRows          int              `json:"reference_rows"`
-	CandidateRows          int              `json:"candidate_rows"`
-	ReferenceOutsideWindow int              `json:"reference_outside_window"`
-	CandidateOutsideWindow int              `json:"candidate_outside_window"`
-	PythonOnly             []RowKey         `json:"python_only"`
-	GoOnly                 []RowKey         `json:"go_only"`
-	Differences            []RowDifference  `json:"differences"`
-	Coverage               []SourceCoverage `json:"coverage"`
-	CoverageComplete       bool             `json:"coverage_complete"`
-	Inconclusive           bool             `json:"inconclusive"`
-	Parity                 bool             `json:"parity"`
+	Window                 CompareWindow `json:"window"`
+	Sources                []string      `json:"sources"`
+	ReferenceRows          int           `json:"reference_rows"`
+	CandidateRows          int           `json:"candidate_rows"`
+	ReferenceOutsideWindow int           `json:"reference_outside_window"`
+	CandidateOutsideWindow int           `json:"candidate_outside_window"`
+	// CandidateCaptureAt and CandidateCaptureOutsideWindow carry the dry-run
+	// summary's observed_at envelope timestamp: an empty capture has no rows
+	// to count, so its timestamp is how an out-of-window capture is diagnosed.
+	CandidateCaptureAt            *time.Time       `json:"candidate_capture_at,omitempty"`
+	CandidateCaptureOutsideWindow bool             `json:"candidate_capture_outside_window,omitempty"`
+	PythonOnly                    []RowKey         `json:"python_only"`
+	GoOnly                        []RowKey         `json:"go_only"`
+	Differences                   []RowDifference  `json:"differences"`
+	Coverage                      []SourceCoverage `json:"coverage"`
+	CoverageComplete              bool             `json:"coverage_complete"`
+	Inconclusive                  bool             `json:"inconclusive"`
+	Parity                        bool             `json:"parity"`
 }
 
 func rowKey(row Row) RowKey {
@@ -354,11 +359,12 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 
 // DryRunCapture is the parsed event-scheduler kr-trading-flags dry-run
 // output. Rows is an array (possibly empty) for a dry run; a write summary has
-// rows null and is refused.
+// rows null and is refused. ObservedAt is the capture's envelope timestamp.
 type DryRunCapture struct {
-	Source string `json:"source"`
-	DryRun bool   `json:"dry_run"`
-	Rows   []Row  `json:"rows"`
+	Source     string    `json:"source"`
+	DryRun     bool      `json:"dry_run"`
+	ObservedAt time.Time `json:"observed_at"`
+	Rows       []Row     `json:"rows"`
 }
 
 // LoadDryRunCapture reads and validates an event-scheduler kr-trading-flags
@@ -439,7 +445,24 @@ func CompareDryRun(ctx context.Context, reference *pgxpool.Pool, dryRunPath stri
 	if err := refTx.Commit(ctx); err != nil {
 		return CompareReport{}, contractError("compare_read", "compare reference snapshot failed")
 	}
-	return CompareRows(refRows, candidateRows, window, sources), nil
+	report := CompareRows(refRows, candidateRows, window, sources)
+	return applyCaptureEnvelope(report, capture, window), nil
+}
+
+// applyCaptureEnvelope records the dry-run summary's observed_at and flags a
+// capture made outside [from, to). For an empty capture this is the only
+// out-of-window evidence; an in-window empty capture stays a normal zero-row
+// coverage result.
+func applyCaptureEnvelope(report CompareReport, capture DryRunCapture, window CompareWindow) CompareReport {
+	if capture.ObservedAt.IsZero() {
+		return report
+	}
+	at := capture.ObservedAt.UTC()
+	report.CandidateCaptureAt = &at
+	if at.Before(window.From) || !at.Before(window.To) {
+		report.CandidateCaptureOutsideWindow = true
+	}
+	return report
 }
 
 // IsSameDatabase reports whether err is the same-database refusal.
