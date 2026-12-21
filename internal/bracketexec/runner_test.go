@@ -89,7 +89,10 @@ func (j *memoryJournal) InsertCancelClaim(_ context.Context, plan bracketjournal
 	return j.insert(bracketjournal.ClaimKey{Plan: plan, Leg: bracketjournal.Cancel, Sequence: seq}, payload, target)
 }
 
-func (j *memoryJournal) AppendOutcome(_ context.Context, o bracketjournal.Outcome) error {
+func (j *memoryJournal) AppendOutcome(ctx context.Context, o bracketjournal.Outcome) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if (o.FilledQty == nil) != (o.AvgPrice == nil) || (o.FilledQty != nil && o.BrokerOrderID == nil) ||
 		((o.Kind == bracketjournal.Filled || o.Kind == bracketjournal.Partial) && o.FilledQty == nil) {
 		return fmt.Errorf("outcome violates the schema: %+v", o)
@@ -268,11 +271,18 @@ func (h *harness) restart() {
 		Book:    func(context.Context, string) (bookfeed.Snapshot, bool, error) { return h.book, h.hasBook, nil },
 		Books: func(_ context.Context, _, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error) {
 			from, err := strconv.Atoi(id)
-			if err != nil { // a clock-based id: the runner filters by time
-				from = 0
+			if err != nil {
+				return nil, id, false, err
 			}
 			end := min(len(h.stream), from+int(limit))
 			return h.stream[from:end], strconv.Itoa(end), end-from == int(limit), nil
+		},
+		BookStart: func(_ context.Context, _ string, since time.Time) (string, error) {
+			from := slices.IndexFunc(h.stream, func(s bookfeed.Snapshot) bool { return !s.Received.Before(since) })
+			if from < 0 {
+				from = len(h.stream)
+			}
+			return strconv.Itoa(from), nil
 		},
 		Broker: kismockedge.KISMockBroker{Transport: h.exchange, Tokens: cachedToken{}, LoadConfig: func() (kismockread.Config, string) {
 			return kismockread.Config{BaseURL: kismockread.MockBaseURL, AppKey: "fixture-key", AppSecret: "fixture-secret",
@@ -701,6 +711,109 @@ func TestStopCrossingWhileTheFirstFillAwaitsReadback(t *testing.T) {
 				h.wantPosts("buy 10@71000", "sell 10@75000")
 			}
 		})
+	}
+}
+
+func TestStopWatchStartsWhenTheNoticeArrived(t *testing.T) {
+	for name, late := range map[string]bool{"before the readback": false, "after the readback": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, at("10:00:00"), true)
+			h.setBook(70900, 71000)
+			h.passes(1)
+			notice := h.exchange.fill(1, 10, 71000)
+			notice.ReceivedAt = h.now
+			h.now = h.now.Add(time.Second)
+			h.setBook(68900, 69000)
+			h.now = h.now.Add(time.Second)
+			h.setBook(70900, 71000)
+			h.now = h.now.Add(2 * time.Second)
+			if late {
+				h.passes(6) // a routine read proves the fill and starts the watch
+				h.wantPosts("buy 10@71000", "sell 10@75000")
+			}
+			h.runner.OnFill(notice) // it waited in the event buffer
+			h.setBook(70900, 71000)
+			h.passes(2)
+			if got := h.exchange.posts[len(h.exchange.posts)-1]; got != "sell 10@69000" && got != "cancel 2" {
+				t.Fatalf("crossing before the delayed notice was lost: %q", h.exchange.posts)
+			}
+		})
+	}
+}
+
+func TestTimedOutSendStillRecordsItsOutcome(t *testing.T) {
+	timeout := func(string) (int, string, bool) { time.Sleep(60 * time.Millisecond); return 0, "", true }
+	last := func(h *harness) []bracketjournal.Outcome {
+		return h.journal.snapshot.Claims[len(h.journal.snapshot.Claims)-1].Outcomes
+	}
+	t.Run("order", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.runner.sendTimeout = 30 * time.Millisecond
+		h.setBook(70900, 71000)
+		h.exchange.reply = timeout
+		h.passes(1)
+		if got := last(h); len(got) != 1 || got[0].Kind != uncertain {
+			t.Fatalf("outcomes %+v", got)
+		}
+	})
+	t.Run("shutdown during the send", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.setBook(70900, 71000)
+		ctx, stop := context.WithCancel(t.Context())
+		h.exchange.reply = func(string) (int, string, bool) { stop(); return 200, "", true }
+		_ = h.runner.Pass(ctx)
+		if got := last(h); len(got) != 1 || got[0].Kind != accepted {
+			t.Fatalf("outcomes %+v", got)
+		}
+	})
+	t.Run("cancel", func(t *testing.T) {
+		h := hold(t, true)
+		h.runner.sendTimeout = 30 * time.Millisecond
+		h.exchange.reply = timeout
+		h.setBook(68900, 69000)
+		h.passes(1)
+		h.wantPosts("buy 10@71000", "sell 10@75000", "cancel 2")
+		if got := last(h); len(got) != 1 || got[0].Kind != uncertain {
+			t.Fatalf("outcomes %+v", got)
+		}
+	})
+}
+
+func TestFeedLossDuringTheSendStopsTheEntry(t *testing.T) {
+	t.Run("while pacing", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.setBook(70900, 71000)
+		h.runner.lastCall = h.now
+		h.runner.cfg.Sleep = func(context.Context, time.Duration) error { h.runner.SetFeed(false); return nil }
+		h.passes(1)
+		h.wantPosts()
+	})
+	t.Run("while the claim commits", func(t *testing.T) {
+		h := newHarness(t, at("10:00:00"), true)
+		h.setBook(70900, 71000)
+		h.journal.claimed = func() { h.runner.SetFeed(false) }
+		h.passes(1)
+		if got := h.journal.snapshot.Claims[0].Outcomes; len(h.exchange.posts) != 0 || len(got) != 1 || !strings.Contains(string(got[0].Evidence), "not_sent") {
+			t.Fatalf("posts %q outcomes %+v", h.exchange.posts, got)
+		}
+	})
+}
+
+func TestStuckCancelDoesNotStarveOtherReads(t *testing.T) {
+	h := hold(t, true)
+	h.exchange.reply = func(string) (int, string, bool) { return 0, "", false } // the cancel never arrives
+	h.setBook(68900, 69000)
+	h.passes(1)
+	h.exchange.reply = nil
+	second := wirePlan()
+	second.ID = "6f8656e0-9960-4541-a719-d3696f5994b0"
+	h.plans = append(h.plans, second)
+	h.setBook(70900, 71000)
+	h.passes(1)
+	h.exchange.fill(3, 10, 71000) // its notice was lost
+	h.passes(10)
+	if got := h.exchange.posts[len(h.exchange.posts)-1]; got != "sell 10@75000" || len(h.exchange.posts) != 5 {
+		t.Fatalf("the second fill was never read: %q", h.exchange.posts)
 	}
 }
 

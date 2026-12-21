@@ -213,3 +213,32 @@ func After(ctx context.Context, r redis.Cmdable, symbol, id string, limit int64)
 	}
 	return books, next, int64(len(streams[0].Messages)) == limit, nil
 }
+
+// Before returns the id of a stream entry to pass to After so that no book
+// received at or after since is missed. It compares the books' own receive
+// times: stream ids come from the Redis clock, which may differ. slack covers
+// books that were stored out of receive order.
+func Before(ctx context.Context, r redis.Cmdable, symbol string, since time.Time, slack time.Duration) (string, error) {
+	if !SymbolOK(symbol) {
+		return "", errors.New("bookfeed: invalid symbol")
+	}
+	const batch = 500
+	end := "+"
+	for {
+		rows, err := r.XRevRangeN(ctx, "book:kis:"+symbol, end, "-", batch).Result()
+		if err != nil {
+			return "", errors.New("bookfeed: Redis read failed")
+		}
+		for _, row := range rows {
+			raw, _ := row.Values["ts_received"].(string)
+			if at, err := time.Parse(time.RFC3339Nano, raw); err == nil && at.Before(since.Add(-slack)) {
+				return row.ID, nil
+			}
+		}
+		// Each batch starts with the last entry of the one before it.
+		if len(rows) < batch {
+			return "0-0", nil
+		}
+		end = rows[len(rows)-1].ID
+	}
+}

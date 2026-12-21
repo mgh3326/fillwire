@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/bracketexec"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 )
 
 func fixtureTime() time.Time {
@@ -166,6 +171,33 @@ func TestAccountDigestIgnoresOnlyTheNotation(t *testing.T) {
 	}
 	if accountDigest("12345678-01") == accountDigest("12345679-01") || accountDigest("12345678-01") == accountDigest("12345678-02") {
 		t.Fatal("two accounts share a digest")
+	}
+}
+
+type unavailableKey struct{}
+
+func (unavailableKey) ApprovalKey(context.Context) (string, error) {
+	return "", errors.New("fixture outage")
+}
+func (unavailableKey) Reissue(context.Context) (string, error) {
+	return "", errors.New("fixture outage")
+}
+
+func TestEveryFillSessionHasItsOwnApprovalProvider(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	providers := 0
+	fillFeed{htsID: "fixture", retry: time.Millisecond, relink: time.Millisecond,
+		dialer: ws.DialerFunc(func(context.Context, string) (ws.Transport, error) { return nil, errors.New("not reached") }),
+		runner: bracketexec.NewRunner(bracketexec.Config{}), logger: slog.New(slog.DiscardHandler),
+		approval: func() (ws.ApprovalKeyProvider, error) {
+			if providers++; providers == 3 {
+				cancel()
+			}
+			return unavailableKey{}, nil
+		}}.run(ctx)
+	if providers != 3 {
+		t.Fatalf("%d providers for 3 sessions", providers)
 	}
 }
 

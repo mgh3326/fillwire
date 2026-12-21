@@ -35,8 +35,11 @@ const (
 	// closeGrace keeps reading after the close for closing-auction fills.
 	closeGrace  = 10 * time.Minute
 	sendTimeout = 15 * time.Second
-	readTimeout = 15 * time.Second // all pages; each request has its own limit
-	watchBatch  = 500
+	// journalTimeout is separate, so that a send that used all of its time can
+	// still record its result.
+	journalTimeout = 10 * time.Second
+	readTimeout    = 15 * time.Second // all pages; each request has its own limit
+	watchBatch     = 500
 )
 
 // ErrAborted ends the run: the broker refused the credential or the rate.
@@ -64,14 +67,17 @@ type Config struct {
 	Journal Journal
 	Book    func(context.Context, string) (bookfeed.Snapshot, bool, error)
 	// Books returns the books after a stream id, in order (bookfeed.After).
-	Books    func(ctx context.Context, symbol, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error)
-	Broker   Broker
-	Orders   OrderReader
-	Calendar *marketminute.Calendar
-	AutoStop bool
-	Logger   *slog.Logger
-	Now      func() time.Time
-	Sleep    func(context.Context, time.Duration) error
+	Books func(ctx context.Context, symbol, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error)
+	// BookStart returns the stream id from which Books misses nothing received
+	// since a time (bookfeed.Before).
+	BookStart func(ctx context.Context, symbol string, since time.Time) (string, error)
+	Broker    Broker
+	Orders    OrderReader
+	Calendar  *marketminute.Calendar
+	AutoStop  bool
+	Logger    *slog.Logger
+	Now       func() time.Time
+	Sleep     func(context.Context, time.Duration) error
 }
 
 // Runner is the only writer of its journal, so it keeps the last snapshot and
@@ -85,11 +91,14 @@ type Runner struct {
 	plans    []bracketjournal.PlanKey        // every recorded version
 	ended    map[bracketjournal.PlanKey]bool // versions that ended without an entry
 	started  time.Time
-	cursor   map[bracketjournal.PlanKey]string // last book stream id checked for a stop
+	cursor   map[bracketjournal.PlanKey]watchCursor
 	lastRead map[uuid.UUID]time.Time
 	proven   map[uuid.UUID]time.Time // last read that found the order
 	lastCall time.Time
-	notes    map[string]string
+	// repeated marks that the last read was urgent but not for a new notice.
+	repeated    bool
+	sendTimeout time.Duration
+	notes       map[string]string
 
 	mu      sync.Mutex
 	feedUp  bool
@@ -100,6 +109,13 @@ type Runner struct {
 	filledAt map[string]time.Time
 }
 
+// watchCursor is the last book stream id checked for a stop, and the time the
+// watch began.
+type watchCursor struct {
+	id    string
+	start time.Time
+}
+
 func NewRunner(cfg Config) *Runner {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -108,7 +124,7 @@ func NewRunner(cfg Config) *Runner {
 		cfg.Sleep = ctxwait.Sleep
 	}
 	return &Runner{cfg: cfg, stale: true, started: cfg.Now(), recorded: map[bracketjournal.PlanKey]bool{},
-		cursor: map[bracketjournal.PlanKey]string{}, filledAt: map[string]time.Time{},
+		sendTimeout: sendTimeout, cursor: map[bracketjournal.PlanKey]watchCursor{}, filledAt: map[string]time.Time{},
 		lastRead: map[uuid.UUID]time.Time{}, proven: map[uuid.UUID]time.Time{}, notes: map[string]string{}, noticed: map[string]time.Time{}}
 }
 
@@ -119,8 +135,14 @@ func (r *Runner) OnFill(fill kismockws.Fill) {
 	defer r.mu.Unlock()
 	now := r.cfg.Now()
 	r.noticed[orderNumber(fill.OrderNo)] = now
-	if key := noticeKey(now, fill.OrderNo, fill.Symbol); r.filledAt[key].IsZero() {
-		r.filledAt[key] = now
+	// The notice may have waited in a buffer; the watch starts at its arrival.
+	at := fill.ReceivedAt
+	if at.IsZero() || at.After(now) {
+		at = now
+	}
+	key := noticeKey(at, fill.OrderNo, fill.Symbol)
+	if first := r.filledAt[key]; first.IsZero() || at.Before(first) {
+		r.filledAt[key] = at
 	}
 }
 
@@ -379,23 +401,29 @@ func (r *Runner) crossing(ctx context.Context, e Episode) *Quote {
 	if start.Before(r.started) {
 		start = r.started
 	}
-	id, ok := r.cursor[e.Plan.Key]
-	if !ok {
-		// The stream id is Redis's clock; the exact start is checked below.
-		id = fmt.Sprintf("%d-0", start.Add(-QuoteMaxAge).UnixMilli())
-	}
 	note := "watch/" + e.Plan.Symbol
+	watch, ok := r.cursor[e.Plan.Key]
+	if !ok || start.Before(watch.start) { // a late notice moves the start back
+		startCtx, cancel := context.WithTimeout(ctx, readTimeout)
+		id, err := r.cfg.BookStart(startCtx, e.Plan.Symbol, start)
+		cancel()
+		if err != nil {
+			r.note(note, "손절 감시용 호가 조회 실패: "+err.Error())
+			return nil
+		}
+		watch = watchCursor{id: id, start: start}
+	}
 	for {
 		readCtx, cancel := context.WithTimeout(ctx, time.Second)
-		books, next, more, err := r.cfg.Books(readCtx, e.Plan.Symbol, id, watchBatch)
+		books, next, more, err := r.cfg.Books(readCtx, e.Plan.Symbol, watch.id, watchBatch)
 		cancel()
 		if err != nil {
 			r.note(note, "손절 감시용 호가 조회 실패: "+err.Error())
 			return nil // the cursor stays, so the next pass reads these again
 		}
 		r.note(note, "")
-		id = next
-		r.cursor[e.Plan.Key] = id
+		watch.id = next
+		r.cursor[e.Plan.Key] = watch
 		for _, book := range books {
 			at, lag := book.At(), book.Received.Sub(book.Exchange)
 			if !book.Received.Before(start) && r.session(at).contains(at) && lag >= -quoteClockSkew && lag <= QuoteMaxAge &&
@@ -475,7 +503,7 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 		return err
 	}
 	// From here a shutdown must not cut a send short and lose its answer.
-	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.sendTimeout)
 	defer cancel()
 	prepared, code := r.cfg.Broker.Prepare(sendCtx, command)
 	if code != "" || prepared == nil {
@@ -483,7 +511,7 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 		return nil
 	}
 	if !r.sendable(e, a) {
-		r.note(note, "주문 직전 호가, 만료 시각 또는 정규장 조건이 맞지 않아 보류")
+		r.note(note, "주문 직전 호가, 만료 시각, 정규장 또는 체결 통보 연결 조건이 맞지 않아 보류")
 		return nil
 	}
 	payload := claimPayload{Symbol: e.Plan.Symbol, Side: a.Side, Quantity: a.Qty, Price: a.Price, Reason: a.Reason}
@@ -512,7 +540,7 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 			return err
 		}
 		r.note(note, "클레임 커밋 중 전송 조건이 만료되어 주문을 보내지 않음", "claim_id", claim.ID)
-		return r.cfg.Journal.AppendOutcome(sendCtx, bracketjournal.Outcome{ClaimID: claim.ID,
+		return r.append(ctx, bracketjournal.Outcome{ClaimID: claim.ID,
 			Kind: bracketjournal.Rejected, Evidence: raw, ObservedAt: r.cfg.Now()})
 	}
 	result := prepared.Send(sendCtx)
@@ -526,14 +554,24 @@ func (r *Runner) place(ctx context.Context, e Episode, a Action) error {
 	case refused(result.Rejection):
 		outcome.Kind = bracketjournal.Rejected
 	}
-	return r.answered(sendCtx, e, a, outcome, detail, result.ErrorCode, result.Rejection)
+	return r.answered(ctx, e, a, outcome, detail, result.ErrorCode, result.Rejection)
 }
 
-// sendable repeats the time limits of a decision, which waiting can outlive.
+// append records what happened to a claim with its own time limit.
+func (r *Runner) append(ctx context.Context, outcome bracketjournal.Outcome) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalTimeout)
+	defer cancel()
+	return r.cfg.Journal.AppendOutcome(ctx, outcome)
+}
+
+// sendable repeats the limits of a decision, which waiting can outlive.
 func (r *Runner) sendable(e Episode, a Action) bool {
 	now := r.cfg.Now()
+	r.mu.Lock()
+	feedUp := r.feedUp
+	r.mu.Unlock()
 	return r.session(now).contains(now) && (a.QuoteAt.IsZero() || now.Sub(a.QuoteAt) <= QuoteMaxAge) &&
-		(a.Leg != bracketjournal.Entry || now.Before(e.Plan.ValidUntil))
+		(a.Leg != bracketjournal.Entry || feedUp && now.Before(e.Plan.ValidUntil))
 }
 
 // needsRead reports a cancel that KIS refused after the order was last read.
@@ -555,7 +593,7 @@ func (r *Runner) cancel(ctx context.Context, e Episode, a Action) error {
 	if err := r.pace(ctx); err != nil {
 		return err
 	}
-	sendCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	sendCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), r.sendTimeout)
 	defer stop()
 	remaining := o.Qty - o.Filled
 	prepared, code := r.cfg.Broker.PrepareCancel(sendCtx, kismockedge.CancelTarget{
@@ -588,7 +626,7 @@ func (r *Runner) cancel(ctx context.Context, e Episode, a Action) error {
 	case result.State == kismockedge.CancelStateRejectedThrottled || refused(result.Rejection):
 		outcome.Kind = bracketjournal.Rejected
 	}
-	return r.answered(sendCtx, e, a, outcome, evidence{Source: "cancel_response", Reason: a.Reason}, result.ErrorCode, result.Rejection)
+	return r.answered(ctx, e, a, outcome, evidence{Source: "cancel_response", Reason: a.Reason}, result.ErrorCode, result.Rejection)
 }
 
 // refused reports a definite business refusal: KIS answered 2xx with its own
@@ -618,7 +656,7 @@ func (r *Runner) answered(ctx context.Context, e Episode, a Action, outcome brac
 	r.cfg.Logger.Info("KIS 모의 주문 응답", "plan_id", e.Plan.Key.ID, "version", e.Plan.Key.Version, "symbol", e.Plan.Symbol,
 		"leg", string(a.Leg), "seq", a.Seq, "qty", a.Qty, "price", a.Price, "reason", a.Reason,
 		"outcome", string(outcome.Kind), "code", code, "msg_cd", detail.MsgCd)
-	if err := r.cfg.Journal.AppendOutcome(ctx, outcome); err != nil {
+	if err := r.append(ctx, outcome); err != nil {
 		return err
 	}
 	if abortStatus(detail.HTTPStatus) {
@@ -651,8 +689,10 @@ func (r *Runner) readBroker(ctx context.Context) error {
 			delete(r.noticed, number)
 		}
 	}
-	var order *Order
-	var orderUrgent bool
+	// One candidate per class: a routine read, an urgent one that may repeat
+	// (an open or refused cancel, an unconfirmed notice), a notice not read yet.
+	const routine, repeat, fresh = 0, 1, 2
+	var due [3]*Order
 	for _, e := range r.episodes {
 		for i := range e.Orders {
 			o := &e.Orders[i]
@@ -666,22 +706,36 @@ func (r *Runner) readBroker(ctx context.Context) error {
 					"claim_id", o.Claim, "leg", string(o.Leg), "symbol", o.Symbol, "side", o.Side, "qty", o.Qty, "price", o.Price)
 				continue
 			}
-			_, urgent := r.noticed[orderNumber(o.BrokerID)]
+			noticed, urgent := r.noticed[orderNumber(o.BrokerID)]
 			for _, c := range e.legs(bracketjournal.Cancel) {
 				urgent = urgent || c.CancelOf == o.Claim && !c.terminal()
 			}
 			urgent = urgent || r.needsRead(*e, *o)
-			if last := r.lastRead[o.Claim]; !urgent && !last.IsZero() && now.Sub(last) < readEvery {
+			last, class := r.lastRead[o.Claim], routine
+			switch {
+			case !noticed.IsZero() && !last.After(noticed):
+				class = fresh
+			case urgent:
+				class = repeat
+			case !last.IsZero() && now.Sub(last) < readEvery:
 				continue
 			}
-			// A fill or an open cancel goes ahead of every routine read.
-			if order == nil || urgent && !orderUrgent ||
-				urgent == orderUrgent && r.lastRead[o.Claim].Before(r.lastRead[order.Claim]) {
-				order, orderUrgent = o, urgent
+			if due[class] == nil || last.Before(r.lastRead[due[class].Claim]) {
+				due[class] = o
 			}
 		}
 	}
 	r.mu.Unlock()
+	order := due[fresh]
+	if order == nil {
+		// An urgent order can stay unchanged for hours, so it alternates with
+		// routine reads that are due.
+		order = due[repeat]
+		if order == nil || r.repeated && due[routine] != nil {
+			order = due[routine]
+		}
+		r.repeated = order != nil && order == due[repeat]
+	}
 	if order == nil {
 		return nil
 	}

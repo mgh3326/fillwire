@@ -34,7 +34,9 @@ const (
 	passEvery = time.Second
 	// planTimeout keeps a slow Factortrail from delaying the stop watch.
 	planTimeout = 2 * time.Second
-	feedRetry   = 30 * time.Second
+	// A dropped socket is replaced at once; any other failure waits longer.
+	feedRelink = time.Second
+	feedRetry  = 30 * time.Second
 	// journalLock is the Postgres advisory lock that keeps one sender per
 	// journal. It lasts as long as the connection that writes the claims.
 	journalLock = 9561
@@ -82,7 +84,9 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 	if err != nil {
 		return err
 	}
-	approval, err := approvalProvider(mock, cache, logger)
+	feed := fillFeed{htsID: cfg.HTSID, dialer: ws.NewDialer(), relink: feedRelink, retry: feedRetry, logger: logger,
+		approval: func() (ws.ApprovalKeyProvider, error) { return approvalProvider(mock, cache, logger) }}
+	_, err = feed.approval() // refuse bad settings before opening the journal
 	if err != nil {
 		return err
 	}
@@ -115,6 +119,9 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 		Books: func(ctx context.Context, symbol, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error) {
 			return bookfeed.After(ctx, cache, symbol, id, limit)
 		},
+		BookStart: func(ctx context.Context, symbol string, since time.Time) (string, error) {
+			return bookfeed.Before(ctx, cache, symbol, since, bracketexec.QuoteMaxAge)
+		},
 		Broker: kismockedge.KISMockBroker{
 			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
 			Tokens:     kismockedge.RedisCachedTokenLoader{},
@@ -130,7 +137,8 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 	feedDone := make(chan struct{})
 	go func() {
 		defer close(feedDone)
-		followFills(runCtx, cfg.HTSID, approval, runner, logger)
+		feed.runner = runner
+		feed.run(runCtx)
 	}()
 	ticker := time.NewTicker(passEvery)
 	defer ticker.Stop()
@@ -140,20 +148,38 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 	return err
 }
 
-// followFills keeps the fill-notice session up. The runner works without it,
-// on slower readbacks and with no new entries, so a failure is retried here
+// fillFeed keeps the fill-notice session up. The runner works without it, on
+// slower readbacks and with no new entries, so a failure is retried here
 // instead of leaving open positions unwatched.
-func followFills(ctx context.Context, htsID string, approval ws.ApprovalKeyProvider, runner *bracketexec.Runner, logger *slog.Logger) {
-	for {
-		err := kismockws.RunFills(ctx, kismockws.FillsConfig{HTSID: htsID, Approval: approval, Dialer: ws.NewDialer(),
-			Logger: logger, OnConnected: func() { runner.SetFeed(true) },
-			OnDisconnected: func() { runner.SetFeed(false) }, OnFill: runner.OnFill})
-		runner.SetFeed(false)
+type fillFeed struct {
+	htsID string
+	// approval makes a provider for one session. A provider remembers its
+	// first failure for good, so a reused one would end every later session.
+	approval      func() (ws.ApprovalKeyProvider, error)
+	dialer        ws.Dialer
+	relink, retry time.Duration
+	runner        *bracketexec.Runner
+	logger        *slog.Logger
+}
+
+func (f fillFeed) run(ctx context.Context) {
+	for ctx.Err() == nil {
+		approval, err := f.approval()
+		if err == nil {
+			err = kismockws.RunFills(ctx, kismockws.FillsConfig{HTSID: f.htsID, Approval: approval, Dialer: f.dialer, Logger: f.logger,
+				OnConnected:    func() { f.runner.SetFeed(true) },
+				OnDisconnected: func() { f.runner.SetFeed(false) }, OnFill: f.runner.OnFill})
+		}
+		f.runner.SetFeed(false)
 		if ctx.Err() != nil {
 			return
 		}
-		logger.Error("KIS 모의 체결 통보 연결이 끝났습니다. 새 진입을 보류하고 다시 연결합니다", "error", err)
-		if ctxwait.Sleep(ctx, feedRetry) != nil {
+		f.logger.Error("KIS 모의 체결 통보 연결이 끝났습니다. 새 진입을 보류하고 다시 연결합니다", "error", err)
+		wait := f.retry
+		if errors.Is(err, kismockws.ErrFillsLost) {
+			wait = f.relink
+		}
+		if ctxwait.Sleep(ctx, wait) != nil {
 			return
 		}
 	}
