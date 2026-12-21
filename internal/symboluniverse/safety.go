@@ -84,6 +84,15 @@ func ValidateApprovedSnapshot(market Market, snapshot, existing map[string]Row, 
 	if market == Upbit && observation.Before(latest) {
 		return false, failure("universe_stale_observation")
 	}
+	if approvedDigest != "" {
+		digest, err := snapshotDigest(market, snapshot)
+		if err != nil {
+			return false, err
+		}
+		if digest == approvedDigest {
+			return true, nil
+		}
+	}
 	names := make([]string, 0, len(groups))
 	for group := range groups {
 		names = append(names, group)
@@ -96,9 +105,6 @@ func ValidateApprovedSnapshot(market Market, snapshot, existing map[string]Row, 
 			digest, err := snapshotDigest(market, snapshot)
 			if err != nil {
 				return false, err
-			}
-			if approvedDigest == digest {
-				return true, nil
 			}
 			return false, &CoverageError{Group: group, Missing: count.missing, Active: count.active, Digest: digest}
 		}

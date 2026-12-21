@@ -19,6 +19,7 @@ type Source struct {
 	Store          Store
 	ApprovedSlot   time.Time
 	ApprovedDigest string
+	SaveApproval   func(ctx context.Context, key string, cursor json.RawMessage, authorizedAt time.Time) error
 }
 
 var kst = time.FixedZone("KST", 9*60*60)
@@ -51,9 +52,32 @@ func (s Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, a
 		return nil, nil, errors.Join(failure("universe_snapshot"), err)
 	}
 	var approvedDigest string
+	cursor := json.RawMessage(`{}`)
 	slot, scheduled := eventscheduler.ScheduledSlot(ctx)
-	if scheduled && slot.Equal(s.ApprovedSlot) {
-		approvedDigest = s.ApprovedDigest
+	if scheduled && slot.Equal(s.ApprovedSlot) && s.ApprovedDigest != "" {
+		digest, err := snapshotDigest(s.Market, rows)
+		if err != nil {
+			return nil, nil, errors.Join(failure("universe_snapshot"), err)
+		}
+		if digest == s.ApprovedDigest {
+			if s.SaveApproval == nil {
+				return nil, nil, failure("universe_approval_record")
+			}
+			slot = slot.UTC()
+			cursor, err = json.Marshal(struct {
+				Digest string    `json:"approved_snapshot_sha256"`
+				Slot   time.Time `json:"approved_slot"`
+			}{Digest: digest, Slot: slot})
+			if err != nil {
+				return nil, nil, errors.Join(failure("universe_approval_record"), err)
+			}
+			// Keep each authorization independently of the mutable daily checkpoint.
+			key := string(s.Market) + "_symbol_universe:approval:" + slot.Format(time.RFC3339) + ":" + digest
+			if err := s.SaveApproval(ctx, key, cursor, time.Now().UTC()); err != nil {
+				return nil, nil, errors.Join(failure("universe_approval_record"), err)
+			}
+			approvedDigest = digest
+		}
 	}
 	counts, err := s.Store.Apply(ctx, s.Market, rows, approvedDigest)
 	if err != nil {
@@ -68,18 +92,10 @@ func (s Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, a
 		return nil, nil, errors.Join(failure("universe_store"), err)
 	}
 	if counts.ApprovedSnapshotSHA256 != "" {
-		audit := struct {
-			Digest string    `json:"approved_snapshot_sha256"`
-			Slot   time.Time `json:"approved_slot"`
-		}{Digest: counts.ApprovedSnapshotSHA256, Slot: slot}
-		cursor, err := json.Marshal(audit)
-		if err != nil {
-			return nil, nil, err
-		}
 		return cursor, struct {
 			Counts
 			ApprovedSlot time.Time `json:"approved_slot"`
 		}{Counts: counts, ApprovedSlot: slot}, nil
 	}
-	return nil, counts, nil
+	return cursor, counts, nil
 }
