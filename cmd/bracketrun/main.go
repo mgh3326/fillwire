@@ -51,9 +51,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 	if dsnEnv != "" {
 		decisions, ends, err = journalPlans(ctx, os.Getenv(dsnEnv), list, now)
 	} else {
-		var listed []bracketplan.Plan
-		listed, err = list(ctx)
-		decisions, _ = bracketexec.Evaluate(listed, nil, now())
+		var response bracketplan.Response
+		response, err = list(ctx)
+		decisions, _ = bracketexec.Evaluate(response.Plans, nil, now())
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -99,22 +99,20 @@ func planSource(path, config string) (planList, string, error) {
 		}
 	}
 	if path != "" {
-		return func(context.Context) ([]bracketplan.Plan, error) {
+		return func(context.Context) (bracketplan.Response, error) {
 			file, err := os.Open(path)
 			if err != nil {
-				return nil, errors.New("계획 파일을 읽을 수 없습니다")
+				return bracketplan.Response{}, errors.New("계획 파일을 읽을 수 없습니다")
 			}
 			defer file.Close()
-			response, err := bracketplan.Read(file)
-			return response.Plans, err
+			return bracketplan.Read(file)
 		}, "", nil
 	}
 	client, err := cfg.client()
 	if err != nil {
 		return nil, "", err
 	}
-	return func(ctx context.Context) ([]bracketplan.Plan, error) {
-		response, err := client.Approved(ctx, cfg.Account)
-		return response.Plans, err
+	return func(ctx context.Context) (bracketplan.Response, error) {
+		return client.Approved(ctx, cfg.Account)
 	}, cfg.JournalDSNEnv, nil
 }

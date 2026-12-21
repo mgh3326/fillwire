@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -18,6 +19,8 @@ type recordingTx struct {
 	steps     []string
 	commitErr error
 	committed bool
+	// rollbackOK: the last rollback had a live context with a short deadline.
+	rollbackOK bool
 }
 
 func (tx *recordingTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -37,7 +40,11 @@ func (tx *recordingTx) Commit(context.Context) error {
 	tx.committed = tx.commitErr == nil
 	return tx.commitErr
 }
-func (tx *recordingTx) Rollback(context.Context) error { return nil }
+func (tx *recordingTx) Rollback(ctx context.Context) error {
+	deadline, bounded := ctx.Deadline()
+	tx.rollbackOK = ctx.Err() == nil && bounded && time.Until(deadline) <= closeTimeout
+	return nil
+}
 
 type goneRows struct {
 	pgx.Rows
@@ -60,7 +67,7 @@ func TestDryRunRecordsDecisionsButNoClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := &recordingTx{}
-	decisions, ends, err := evaluateRecorded(t.Context(), tx, func(ctx context.Context) ([]bracketplan.Plan, error) {
+	decisions, ends, err := evaluateRecorded(t.Context(), tx, func(ctx context.Context) (bracketplan.Response, error) {
 		tx.steps = append(tx.steps, "list")
 		return list(ctx)
 	}, fixtureTime)
@@ -75,12 +82,40 @@ func TestDryRunRecordsDecisionsButNoClaim(t *testing.T) {
 func TestDryRunJournalFailures(t *testing.T) {
 	tx := &recordingTx{}
 	failed := errors.New("incomplete list")
-	if _, _, err := evaluateRecorded(t.Context(), tx, func(context.Context) ([]bracketplan.Plan, error) { return nil, failed }, fixtureTime); !errors.Is(err, failed) || tx.committed || slices.Contains(tx.steps, "plan_events") {
+	if _, _, err := evaluateRecorded(t.Context(), tx, func(context.Context) (bracketplan.Response, error) { return bracketplan.Response{}, failed }, fixtureTime); !errors.Is(err, failed) || tx.committed || slices.Contains(tx.steps, "plan_events") {
 		t.Fatalf("a failed list was recorded: %q, %v", tx.steps, err)
 	}
 	tx = &recordingTx{commitErr: errors.New("lost connection")}
-	empty := func(context.Context) ([]bracketplan.Plan, error) { return nil, nil }
+	empty := func(context.Context) (bracketplan.Response, error) {
+		return bracketplan.Response{ReadAt: "2026-12-21T01:00:00Z"}, nil
+	}
 	if decisions, ends, err := evaluateRecorded(t.Context(), tx, empty, fixtureTime); err == nil || decisions != nil || ends != nil {
 		t.Fatalf("an uncommitted result was returned: %v", err)
+	}
+}
+
+func TestDryRunRollbackIsBoundedAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	tx := &recordingTx{}
+	_, _, err := evaluateRecorded(ctx, tx, func(ctx context.Context) (bracketplan.Response, error) {
+		cancel()
+		return bracketplan.Response{}, ctx.Err()
+	}, fixtureTime)
+	if !errors.Is(err, context.Canceled) || !tx.rollbackOK {
+		t.Fatalf("rollback had no live, bounded context: %v", err)
+	}
+}
+
+func TestDryRunRecordsNothingWhenClocksDisagree(t *testing.T) {
+	for skew, want := range map[time.Duration]bool{
+		-time.Hour: false, -121 * time.Second: false, -2 * time.Minute: true, 0: true, 2 * time.Minute: true, 121 * time.Second: false,
+	} {
+		tx := &recordingTx{}
+		_, ends, err := evaluateRecorded(t.Context(), tx, func(context.Context) (bracketplan.Response, error) {
+			return bracketplan.Response{ReadAt: fixtureTime().Add(skew).Format(time.RFC3339)}, nil
+		}, fixtureTime)
+		if (err == nil) != want || tx.committed != want || (len(ends) == 1) != want || slices.Contains(tx.steps, "plan_events") != want {
+			t.Errorf("skew %s: committed %v, steps %q, %v", skew, tx.committed, tx.steps, err)
+		}
 	}
 }
