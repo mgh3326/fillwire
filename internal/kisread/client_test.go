@@ -3,7 +3,6 @@ package kisread
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -48,22 +47,5 @@ func TestMockReadPacingHonorsCancellation(t *testing.T) {
 	err := c.Read(ctx, "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn", "FHKST01010200", nil, &struct{}{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("pacing ignored cancellation: %v", err)
-	}
-}
-
-func TestReadPageSendsAndReturnsTheContinuation(t *testing.T) {
-	var sent []string
-	c := Client{Mock: true, AppKey: "fixture", AppSecret: "fixture", Token: func() string { return "fixture" }, HTTP: &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
-		sent = append(sent, r.Header.Get("tr_cont"))
-		return &http.Response{StatusCode: 200, Header: http.Header{"Tr_cont": {"M"}}, Body: io.NopCloser(strings.NewReader(`{"rt_cd":"0"}`))}, nil
-	})}}
-	for _, next := range []bool{false, true} {
-		more, err := c.ReadPage(t.Context(), "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", "VTTC0081R", nil, next, &struct{}{})
-		if err != nil || more != "M" {
-			t.Fatalf("continuation %q, %v", more, err)
-		}
-	}
-	if len(sent) != 2 || sent[0] != "" || sent[1] != "N" {
-		t.Fatalf("sent tr_cont %q", sent)
 	}
 }

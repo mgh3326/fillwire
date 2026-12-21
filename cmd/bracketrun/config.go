@@ -16,15 +16,9 @@ type bracketConfig struct {
 	FactortrailURL string `toml:"factortrail_url"`
 	TokenFile      string `toml:"token_file"`
 	TokenEnv       string `toml:"token_env"`
-	// AutoStop lets -send place stop orders. Off, a stop condition is only
-	// recorded and logged.
-	AutoStop      bool   `toml:"auto_stop"`
-	CalendarFile  string `toml:"calendar_file"`
-	HTSID         string `toml:"hts_id"`
+	// JournalDSNEnv names the environment variable with the journal DSN.
+	// Empty, a dry run records nothing.
 	JournalDSNEnv string `toml:"journal_dsn_env"`
-	// BookSession is the kis_book_tape session, "live" or "mock", whose KRX
-	// books -send judges on.
-	BookSession string `toml:"book_session"`
 }
 
 func loadConfig(path string) (bracketConfig, error) {

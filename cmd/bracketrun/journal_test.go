@@ -1,0 +1,86 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/mgh3326/fillwire/internal/bracketplan"
+)
+
+// recordingTx is a journal whose only recorded version is absent from the list.
+type recordingTx struct {
+	steps     []string
+	commitErr error
+	committed bool
+}
+
+func (tx *recordingTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	for _, part := range []string{"pg_advisory_xact_lock", "plans_seen", "plan_events", "claims", "outcomes"} {
+		if strings.Contains(sql, part) {
+			tx.steps = append(tx.steps, part)
+			break
+		}
+	}
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+func (tx *recordingTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	tx.steps = append(tx.steps, "read")
+	return &goneRows{}, nil
+}
+func (tx *recordingTx) Commit(context.Context) error {
+	tx.committed = tx.commitErr == nil
+	return tx.commitErr
+}
+func (tx *recordingTx) Rollback(context.Context) error { return nil }
+
+type goneRows struct {
+	pgx.Rows
+	read bool
+}
+
+func (r *goneRows) Next() bool                                   { first := !r.read; r.read = true; return first }
+func (r *goneRows) Close()                                       {}
+func (r *goneRows) Err() error                                   { return nil }
+func (r *goneRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *goneRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *goneRows) Scan(dst ...any) error {
+	*dst[0].(*string), *dst[1].(*int64), *dst[2].(*string) = "6f8656e0-9960-4541-a719-d3696f5994bf", 3, strings.Repeat("a", 64)
+	return nil
+}
+
+func TestDryRunRecordsDecisionsButNoClaim(t *testing.T) {
+	list, _, err := planSource("testdata/plans.json", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &recordingTx{}
+	decisions, ends, err := evaluateRecorded(t.Context(), tx, func(ctx context.Context) ([]bracketplan.Plan, error) {
+		tx.steps = append(tx.steps, "list")
+		return list(ctx)
+	}, fixtureTime)
+	if err != nil || len(decisions) != 5 || len(ends) != 1 || !tx.committed {
+		t.Fatalf("%d decisions, ends %+v, committed %v: %v", len(decisions), ends, tx.committed, err)
+	}
+	if want := []string{"pg_advisory_xact_lock", "list", "read", "plans_seen", "plan_events"}; !slices.Equal(tx.steps, want) {
+		t.Fatalf("journal steps %q, want %q", tx.steps, want)
+	}
+}
+
+func TestDryRunJournalFailures(t *testing.T) {
+	tx := &recordingTx{}
+	failed := errors.New("incomplete list")
+	if _, _, err := evaluateRecorded(t.Context(), tx, func(context.Context) ([]bracketplan.Plan, error) { return nil, failed }, fixtureTime); !errors.Is(err, failed) || tx.committed || slices.Contains(tx.steps, "plan_events") {
+		t.Fatalf("a failed list was recorded: %q, %v", tx.steps, err)
+	}
+	tx = &recordingTx{commitErr: errors.New("lost connection")}
+	empty := func(context.Context) ([]bracketplan.Plan, error) { return nil, nil }
+	if decisions, ends, err := evaluateRecorded(t.Context(), tx, empty, fixtureTime); err == nil || decisions != nil || ends != nil {
+		t.Fatalf("an uncommitted result was returned: %v", err)
+	}
+}

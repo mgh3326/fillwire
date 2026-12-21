@@ -46,15 +46,6 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 	if err := empty.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	digest := strings.Repeat("c", 64)
-	for range 2 {
-		if err := NewJournal(tx).BindAccount(ctx, digest); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := NewJournal(tx).BindAccount(ctx, strings.Repeat("d", 64)); !errors.Is(err, ErrAccountMismatch) {
-		t.Fatalf("another account was accepted: %v", err)
-	}
 	store := NewStore(tx)
 	hash := strings.Repeat("a", 64)
 	if err := store.RecordPlan(ctx, testPlan, hash); err != nil {
@@ -106,50 +97,11 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			gotHash, state, gotQty, priceMatches, exits, lastEvent, err)
 	}
 
-	journal := NewJournal(tx)
-	for range 2 { // the second write must keep the first observation
-		if err := journal.RecordEvent(ctx, testPlan, StopLatched, json.RawMessage(`{"bid":69000}`), now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cancelClaim, err := store.InsertCancelClaim(ctx, testPlan, 0, exit.ID, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := journal.Load(ctx)
-	if err != nil || len(snapshot.Claims) != 3 || len(snapshot.Events) != 1 ||
-		len(snapshot.Plans) != 1 || snapshot.Plans[0] != (PlanRecord{Key: testPlan, SHA256: hash}) ||
-		snapshot.Events[0] != (EventRecord{Plan: testPlan, Kind: StopLatched}) {
-		t.Fatalf("loaded journal %+v: %v", snapshot, err)
-	}
-	for _, record := range snapshot.Claims {
-		switch record.ID {
-		case claim.ID:
-			if record.Key != key || record.ClientOrderID != claim.ClientOrderID || len(record.Outcomes) != 1 ||
-				record.Outcomes[0].Kind != Filled || *record.Outcomes[0].FilledQty != qty || *record.Outcomes[0].BrokerOrderID != order {
-				t.Fatalf("loaded entry %+v", record)
-			}
-		case exit.ID:
-			if len(record.Outcomes) != 1 || record.Outcomes[0].FilledQty != nil {
-				t.Fatalf("loaded target %+v", record)
-			}
-		case cancelClaim.ID:
-			if record.CancelTarget != exit.ID || record.Key.Leg != Cancel || len(record.Outcomes) != 0 {
-				t.Fatalf("loaded cancel %+v", record)
-			}
-		default:
-			t.Fatalf("unexpected claim %+v", record)
-		}
-	}
-
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "journal_account"} {
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
 			column = "claim_id"
-		}
-		if table == "journal_account" {
-			column = "singleton"
 		}
 		for _, statement := range []string{
 			"UPDATE " + relation + " SET " + column + " = " + column,
@@ -171,13 +123,13 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A"}) {
-		t.Fatalf("expected three ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A"}) {
+		t.Fatalf("expected four ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {
@@ -185,21 +137,9 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		return err
 	})
 	var claims int
-	if err := tx.QueryRow(ctx, "SELECT count(*) FROM fillwire_exec.claims").Scan(&claims); err != nil || claims != 3 {
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM fillwire_exec.claims").Scan(&claims); err != nil || claims != 2 {
 		t.Fatalf("populated downgrade changed the claims: %d, %v", claims, err)
 	}
-
-	expectPostgresError(t, tx, "P0001", func(sp pgx.Tx) error {
-		// A journal with claims but no binding cannot adopt an account.
-		if _, err := sp.Exec(ctx, "ALTER TABLE fillwire_exec.journal_account DISABLE TRIGGER USER; DELETE FROM fillwire_exec.journal_account"); err != nil {
-			return err
-		}
-		if err := NewJournal(sp).BindAccount(ctx, digest); !errors.Is(err, ErrAccountUnbound) {
-			t.Fatalf("a populated journal adopted an account: %v", err)
-		}
-		_, err := sp.Exec(ctx, "DO $$ BEGIN RAISE EXCEPTION 'undo'; END $$")
-		return err
-	})
 
 	t.Run("PlanWithoutAnOrderEnds", func(t *testing.T) {
 		for version, want := range map[int64]struct {
@@ -211,10 +151,22 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 				t.Fatal(err)
 			}
 			assertReport(t, tx, plan, "armed", "0", nil)
-			if err := store.RecordEvent(t.Context(), plan, want.kind, json.RawMessage(`{}`), now); err != nil {
+			if err := store.RecordEvent(t.Context(), plan, want.kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordEvent(t.Context(), plan, EntryCancelled); err != nil { // the first end stays
 				t.Fatal(err)
 			}
 			assertReport(t, tx, plan, want.state, "0", nil)
+		}
+		plans, err := Plans(t.Context(), tx)
+		if err != nil || len(plans) != 4 || plans[0] != (PlanRecord{Key: testPlan, SHA256: hash, Claimed: true}) {
+			t.Fatalf("recorded plans %+v: %v", plans, err)
+		}
+		for _, record := range plans[1:] {
+			if !record.Ended || record.Claimed || record.SHA256 != hash {
+				t.Fatalf("ended plan %+v", record)
+			}
 		}
 	})
 
@@ -364,12 +316,6 @@ func TestConcurrentDuplicateClaimAgainstPostgres(t *testing.T) {
 		t.Fatal("could not open second CI Postgres connection")
 	}
 	defer second.Close(context.Background())
-	if err := Lock(ctx, first); err != nil {
-		t.Fatalf("direct connection: %v", err)
-	}
-	if err := Lock(ctx, second); !errors.Is(err, ErrLocked) {
-		t.Fatalf("second sender: %v", err)
-	}
 	tx, err := first.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

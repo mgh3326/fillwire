@@ -28,25 +28,12 @@ type Client struct {
 	HTTP              *http.Client
 }
 
-// HTTPError is a non-200 answer. The status lets a caller stop on a refused
-// credential or a rate limit; the message carries no response content.
-type HTTPError struct{ Status int }
-
-func (*HTTPError) Error() string { return "kisread: read HTTP failure" }
-
 func (c *Client) Read(ctx context.Context, path, tr string, query map[string]string, out any) error {
-	_, err := c.ReadPage(ctx, path, tr, query, false, out)
-	return err
-}
-
-// ReadPage is Read for a transaction that continues over pages. next marks a
-// request for a following page; the result is KIS's tr_cont response header.
-func (c *Client) ReadPage(ctx context.Context, path, tr string, query map[string]string, next bool, out any) (string, error) {
 	quotation := path == "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn" && tr == "FHKST01010200"
 	ccnl := path == "/uapi/domestic-stock/v1/quotations/inquire-ccnl" && tr == "FHKST01010300"
 	history := c.Mock && path == "/uapi/domestic-stock/v1/trading/inquire-daily-ccld" && tr == "VTTC0081R"
 	if !quotation && !ccnl && !history {
-		return "", errors.New("kisread: read endpoint refused")
+		return errors.New("kisread: read endpoint refused")
 	}
 	// Reserve at most one request per second from this mock read client,
 	// leaving room for the separate producer's 2s quotation poll.
@@ -55,7 +42,7 @@ func (c *Client) ReadPage(ctx context.Context, path, tr string, query map[string
 	if c.Mock {
 		if delay := time.Until(c.next); delay > 0 {
 			if err := ctxwait.Sleep(ctx, delay); err != nil {
-				return "", err
+				return err
 			}
 		}
 		c.next = time.Now().Add(time.Second)
@@ -70,23 +57,20 @@ func (c *Client) ReadPage(ctx context.Context, path, tr string, query map[string
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, host+path+"?"+q.Encode(), nil)
 	if err != nil {
-		return "", errors.New("kisread: invalid read request")
+		return errors.New("kisread: invalid read request")
 	}
 	if c.Token == nil {
-		return "", errors.New("kisread: cached token required")
+		return errors.New("kisread: cached token required")
 	}
 	token := c.Token()
 	if token == "" || c.AppKey == "" || c.AppSecret == "" || strings.ContainsAny(token+c.AppKey+c.AppSecret, "\r\n") {
-		return "", errors.New("kisread: credentials unavailable")
+		return errors.New("kisread: credentials unavailable")
 	}
 	req.Header.Set("authorization", "Bearer "+token)
 	req.Header.Set("appkey", c.AppKey)
 	req.Header.Set("appsecret", c.AppSecret)
 	req.Header.Set("tr_id", tr)
 	req.Header.Set("custtype", "P")
-	if next {
-		req.Header.Set("tr_cont", "N")
-	}
 	hc := http.Client{Timeout: time.Second}
 	if c.HTTP != nil {
 		hc = *c.HTTP
@@ -97,22 +81,22 @@ func (c *Client) ReadPage(ctx context.Context, path, tr string, query map[string
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", errors.New("kisread: read transport failed")
+		return errors.New("kisread: read transport failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return "", &HTTPError{Status: resp.StatusCode}
+		return errors.New("kisread: read HTTP failure")
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", errors.New("kisread: read response unreadable")
+		return errors.New("kisread: read response unreadable")
 	}
 	var envelope kis.Envelope
 	if json.Unmarshal(data, &envelope) != nil || envelope.RTCD != "0" {
-		return "", errors.New("kisread: read refused")
+		return errors.New("kisread: read refused")
 	}
 	if json.Unmarshal(data, out) != nil {
-		return "", errors.New("kisread: read response invalid")
+		return errors.New("kisread: read response invalid")
 	}
-	return strings.TrimSpace(resp.Header.Get("tr_cont")), nil
+	return nil
 }
