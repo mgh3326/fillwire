@@ -49,6 +49,7 @@ type Report struct {
 	Category                   string          `json:"category"`
 	Analyst                    *string         `json:"analyst"`
 	PublishedAtText            *string         `json:"published_at_text"`
+	PublishedDate              *string         `json:"published_date"`
 	SummaryText                string          `json:"summary_text"`
 	DetailTitle                *string         `json:"detail_title"`
 	DetailSubtitle             *string         `json:"detail_subtitle"`

@@ -275,6 +275,9 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		if err != nil || d < minInterval {
 			return RuntimeConfig{}, fmt.Errorf("event-scheduler: sources.%s.interval must be a duration of at least %s", name, minInterval)
 		}
+		if name == "naver_research" && d != 30*time.Minute {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.naver_research.interval must be 30m")
+		}
 		pair.out.Interval = d
 	}
 	if raw := strings.TrimSpace(cfg.Sources.CryptoNotices.Interval); raw != "" {

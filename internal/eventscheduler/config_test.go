@@ -67,7 +67,7 @@ interval = "3m"
 
 [sources.naver_research]
 enabled = true
-interval = "45m"
+interval = "30m"
 
 [sources.kr_trading_flags_kis_master]
 enabled = true
@@ -100,7 +100,7 @@ write = true
 	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute {
 		t.Fatalf("KR news source=%+v", cfg.KRNews)
 	}
-	if !cfg.NaverResearch.Enabled || cfg.NaverResearch.Interval != 45*time.Minute {
+	if !cfg.NaverResearch.Enabled || cfg.NaverResearch.Interval != 30*time.Minute {
 		t.Fatalf("Naver research source=%+v", cfg.NaverResearch)
 	}
 	if !cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != 2*time.Minute {
@@ -184,5 +184,12 @@ interval = "2m"
 	}
 	if fast.KRTradingFlagsKISMaster.Interval != 2*time.Minute {
 		t.Fatalf("short KIS interval changed: %+v", fast.KRTradingFlagsKISMaster)
+	}
+}
+
+func TestParseConfigRejectsNaverResearchIntervalOverride(t *testing.T) {
+	_, err := ParseConfig([]byte("[sources.naver_research]\nenabled=true\ninterval=\"45m\"\n"))
+	if err == nil {
+		t.Fatal("unsupported Naver research cadence accepted")
 	}
 }

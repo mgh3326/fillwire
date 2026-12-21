@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -44,7 +47,7 @@ func TestCategoryFixturesMapContractRows(t *testing.T) {
 				id := strings.TrimPrefix(req.URL.Path, "/api/stockSecurity/researches/v2/"+category+"/")
 				return response(req, `{"nid":"`+id+`"}`), nil
 			})
-			client := &HTTPClient{HTTP: &http.Client{Transport: transport}, Now: func() time.Time { return time.Unix(2, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+			client := &HTTPClient{HTTP: &http.Client{Transport: transport}, Gate: naverbudget.New(time.Nanosecond)}
 			page, err := client.List(context.Background(), category, 20, 0)
 			if err != nil || len(page.Items) == 0 {
 				t.Fatalf("page=%+v err=%v", page, err)
@@ -109,7 +112,7 @@ func TestHTTPClientUsesOffsetIndexAndAcceptsFlatDetail(t *testing.T) {
 		}
 		return response(r, `{"hasNext":false,"index":20,"size":20,"totalCount":21,"items":[{"nid":"42","title":"x","writeDate":"2026-11-27"}]}`), nil
 	})}
-	c := &HTTPClient{HTTP: httpClient, Now: func() time.Time { return time.Unix(100, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+	c := &HTTPClient{HTTP: httpClient, Gate: naverbudget.New(time.Nanosecond)}
 	page, err := c.List(context.Background(), "company", 20, 20)
 	if err != nil || page.Index != 20 || len(page.Items) != 1 {
 		t.Fatalf("page=%+v err=%v", page, err)
@@ -126,7 +129,7 @@ func TestHTTPClientUsesOffsetIndexAndAcceptsFlatDetail(t *testing.T) {
 func TestHTTPClientRejectsNIDMismatch(t *testing.T) {
 	c := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return response(r, `{"researchContent":{"nid":"42"}}`), nil
-	})}, Now: func() time.Time { return time.Unix(1, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+	})}, Gate: naverbudget.New(time.Nanosecond)}
 	if _, err := c.Detail(context.Background(), "company", "43"); err == nil || err.Error() != "detail_nid_mismatch" {
 		t.Fatalf("err=%v", err)
 	}
@@ -135,7 +138,7 @@ func TestHTTPClientRejectsNIDMismatch(t *testing.T) {
 func TestHTTPClientAcceptsLegacyWrappedDetail(t *testing.T) {
 	c := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return response(r, `{"researchContent":{"nid":"42","goalPrice":"1.25"}}`), nil
-	})}, Now: func() time.Time { return time.Unix(1, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+	})}, Gate: naverbudget.New(time.Nanosecond)}
 	detail, err := c.Detail(context.Background(), "company", "42")
 	if err != nil || detail.NID != "42" || detail.GoalPrice != "1.25" {
 		t.Fatalf("detail=%+v err=%v", detail, err)
@@ -294,15 +297,191 @@ func TestFixtureCaptureParityOverWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	observed := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
-	capture := Capture{Rows: []CapturedRow{{ReceivedAt: observed, Report: report}}}
-	result, err := CompareCaptures(capture, capture, observed.Add(-time.Hour), observed.Add(time.Hour))
+	from, to := observed.Add(-time.Hour), observed.Add(time.Hour)
+	baseline := from
+	categories := map[string]bool{}
+	for _, category := range Categories {
+		categories[category] = true
+	}
+	capture := Capture{Rows: []CapturedRow{{ReceivedAt: observed, Report: report}}, BaselineBefore: &baseline, Observations: []Observation{{At: from, Categories: categories}, {At: from.Add(30 * time.Minute), Categories: categories}, {At: from.Add(time.Hour), Categories: categories}, {At: from.Add(90 * time.Minute), Categories: categories}}}
+	result, err := CompareCaptures(capture, capture, from, to)
 	if err != nil || !result.Parity || result.ReferenceRows != 1 || result.CandidateRows != 1 {
 		t.Fatalf("report=%+v err=%v", result, err)
 	}
 }
 
+func TestCompareRejectsZeroReceiptAndNormalizesJSONNull(t *testing.T) {
+	if _, err := inWindow([]CapturedRow{{Report: Report{DedupKey: "k"}}}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("zero receipt accepted")
+	}
+	if !canonicalJSONEqual(nil, []byte("null")) || !canonicalJSONEqual([]byte("null"), nil) {
+		t.Fatal("absent and SQL NULL JSON differ")
+	}
+}
+
+func TestCappedCategoryIsNotWrittenUntilBoundaryIsReached(t *testing.T) {
+	pages := map[int]Page{}
+	details := map[string]Detail{}
+	for i := 0; i < 6; i++ {
+		id := string(rune('1' + i))
+		pages[i] = Page{Index: i, Items: []Item{{NID: id, Title: id}}, HasNext: i < 5}
+		details[id] = Detail{NID: id}
+	}
+	client := &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	source := &SourceCollector{Client: client, Store: store, PageSize: 1}
+	cursor, _, err := source.Poll(context.Background(), json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatal("page cap not reported")
+	}
+	if len(store.reports) != 1 || len(store.reports[0]) != 0 {
+		t.Fatalf("partial capped rows were written: %+v", store.reports)
+	}
+	if string(cursor) != `{"market":10}` {
+		t.Fatalf("cursor=%s", cursor)
+	}
+	_, _, err = source.Poll(context.Background(), cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.reports) != 2 || len(store.reports[1]) != 6 {
+		t.Fatalf("complete rows=%+v", store.reports)
+	}
+}
+
+func TestPreviewCursorExpandsCappedCategoryOnNextCapture(t *testing.T) {
+	pages := map[int]Page{}
+	details := map[string]Detail{}
+	for i := 0; i < 6; i++ {
+		id := string(rune('1' + i))
+		pages[i] = Page{Index: i, Items: []Item{{NID: id}}, HasNext: i < 5}
+		details[id] = Detail{NID: id}
+	}
+	source := &SourceCollector{Client: &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}, Store: &fakeStore{known: map[string]map[string]struct{}{}}, PageSize: 1}
+	first, partial, cursor := source.PreviewWithCursor(context.Background(), nil)
+	if first == nil || !partial || string(cursor) != `{"market":10}` {
+		t.Fatalf("preview=%+v partial=%v cursor=%s", first, partial, cursor)
+	}
+	second, partial, cursor := source.PreviewWithCursor(context.Background(), cursor)
+	if second == nil || partial || len(second.Rows) != 6 || string(cursor) != "{}" {
+		t.Fatalf("preview=%+v partial=%v cursor=%s", second, partial, cursor)
+	}
+}
+
+func TestShortPageAdvancesByReturnedItemCount(t *testing.T) {
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Items: []Item{{NID: "a"}}, HasNext: true}, 1: {Index: 1, Items: []Item{{NID: "b"}}}}}, details: map[string]Detail{"a": {NID: "a"}, "b": {NID: "b"}}}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	_, err := (&SourceCollector{Client: client, Store: store, PageSize: 2}).collectCategory(context.Background(), "market", 2, 5)
+	if err != nil || len(client.calls) != 2 || !strings.Contains(client.calls[1], string(rune(1))) {
+		t.Fatalf("calls=%q err=%v", client.calls, err)
+	}
+}
+
+func TestPublishedDateIsMappedAtDatePrecision(t *testing.T) {
+	row, err := MapReport("market", Item{NID: "1", WriteDate: "2026-11-27"}, Detail{NID: "1"})
+	if err != nil || row.PublishedDate == nil || *row.PublishedDate != "2026-11-27" {
+		t.Fatalf("row=%+v err=%v", row, err)
+	}
+}
+
+func TestPublishedDateAndFirstReceiptArePersistedSeparately(t *testing.T) {
+	if !strings.Contains(researchReportInsertSQL, "published_date") || !strings.Contains(researchReportInsertSQL, "first_received_at") || !strings.Contains(researchReportInsertSQL, "$9,NULL,$10") {
+		t.Fatalf("insert SQL=%s", researchReportInsertSQL)
+	}
+}
+
+func TestHTMLBlocksKeepWordSeparation(t *testing.T) {
+	row, err := MapReport("market", Item{NID: "1", Content: "<h2>시장</h2><p>돌파</p>"}, Detail{NID: "1"})
+	if err != nil || row.SummaryText != "시장 돌파" {
+		t.Fatalf("summary=%q err=%v", row.SummaryText, err)
+	}
+}
+
+func TestCompareEmptyWindowWithoutCoverageIsInconclusive(t *testing.T) {
+	from := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	baseline := from
+	result, err := CompareCaptures(Capture{}, Capture{BaselineBefore: &baseline}, from, from.Add(30*time.Minute))
+	if err != nil || !result.Inconclusive || result.Parity || len(result.Uncovered) == 0 {
+		t.Fatalf("report=%+v err=%v", result, err)
+	}
+}
+
+func TestCompareLegacyReceiptRowsAreInconclusive(t *testing.T) {
+	from := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	baseline := from
+	categories := map[string]bool{}
+	for _, category := range Categories {
+		categories[category] = true
+	}
+	observations := []Observation{{At: from, Categories: categories}}
+	ref := Capture{Observations: observations, LegacyReceipt: true}
+	candidate := Capture{BaselineBefore: &baseline, Observations: observations}
+	result, err := CompareCaptures(ref, candidate, from, from.Add(30*time.Minute))
+	if err != nil || !result.Inconclusive || result.Parity {
+		t.Fatalf("report=%+v err=%v", result, err)
+	}
+}
+
+func TestSourceUsesBaselineFilteredKnownIDs(t *testing.T) {
+	baseline := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	store := &baselineStore{fakeStore: fakeStore{known: map[string]map[string]struct{}{}}, want: baseline}
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Items: []Item{{NID: "new", Title: "new"}, {NID: "in_window", Title: "candidate"}}}}}, details: map[string]Detail{"new": {NID: "new"}, "in_window": {NID: "in_window"}}}
+	source := &SourceCollector{Client: client, Store: store, PageSize: 2, BaselineBefore: &baseline}
+	result, err := source.collectCategory(context.Background(), "market", 2, MaxPages)
+	if err != nil || !store.called || !store.got.Equal(baseline) || len(result.rows) != 2 {
+		t.Fatalf("result=%+v called=%v got=%v err=%v", result, store.called, store.got, err)
+	}
+}
+
+type baselineStore struct {
+	fakeStore
+	want   time.Time
+	got    time.Time
+	called bool
+}
+
+func (s *baselineStore) KnownIDsBefore(_ context.Context, _ string, before time.Time) (map[string]struct{}, error) {
+	s.called = true
+	s.got = before
+	return map[string]struct{}{}, nil
+}
+
+func TestRequiredPrivilegePreflightNamesWriteAndCaptureColumns(t *testing.T) {
+	privileges := RequiredColumnPrivileges()
+	if len(privileges["research_reports"]) != 3 || len(privileges["research_report_ingestion_runs"]) != 3 {
+		t.Fatalf("privileges=%+v", privileges)
+	}
+	joined := strings.Join(privileges["research_reports"], ";")
+	for _, column := range []string{"published_date", "first_received_at", "symbol_candidates", "updated_at"} {
+		if !strings.Contains(joined, column) {
+			t.Errorf("required privilege missing %s", column)
+		}
+	}
+}
+
+func TestPrivilegePreflightRejectsMissingGrant(t *testing.T) {
+	missing := "first_received_at"
+	checks := 0
+	err := validateRequiredPrivileges(func(_ string, column, _ string) (bool, error) { checks++; return column != missing, nil }, func(string) (bool, error) { return true, nil })
+	if !errors.Is(err, ErrMissingPrivilege) || checks == 0 {
+		t.Fatalf("err=%v checks=%d", err, checks)
+	}
+}
+
+func TestWriterRoleErrorsStaySeparateFromConnectionErrors(t *testing.T) {
+	if !errors.Is(classifyRoleSetupError(&pgconn.PgError{Code: "42501"}), ErrWrongRole) {
+		t.Fatal("role permission failure not classified")
+	}
+	if !errors.Is(classifyRoleSetupError(errors.New("connection reset")), ErrConnection) {
+		t.Fatal("transport failure not classified separately")
+	}
+}
+
 func TestSourceNextPollMatchesDailyKSTWindow(t *testing.T) {
 	source := &SourceCollector{}
+	if source.RecoveryWindow() != 30*time.Minute {
+		t.Fatalf("recovery window=%s", source.RecoveryWindow())
+	}
 	cases := []struct{ after, want string }{
 		{"2026-11-27T06:59:59+09:00", "2026-11-27T07:00:00+09:00"},
 		{"2026-11-27T07:00:00+09:00", "2026-11-27T07:30:00+09:00"},

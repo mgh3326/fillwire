@@ -385,7 +385,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 				fn()
 			}
 			fmt.Fprintln(stderr, "event-scheduler: Naver research writer unavailable")
-			if errors.Is(err, naverresearch.ErrDSN) || errors.Is(err, naverresearch.ErrWrongRole) {
+			if errors.Is(err, naverresearch.ErrDSN) || errors.Is(err, naverresearch.ErrWrongRole) || errors.Is(err, naverresearch.ErrMissingPrivilege) {
 				return nil, nil, exitConfiguration
 			}
 			return nil, nil, exitFailed

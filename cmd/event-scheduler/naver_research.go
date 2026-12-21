@@ -18,12 +18,18 @@ func runNaverResearchPreview(ctx context.Context, args []string, stdout, stderr 
 	flags := flag.NewFlagSet("naver-research-preview", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	out := flags.String("out", "", "정규화한 미리보기 행을 저장할 파일")
+	baselineText := flags.String("baseline-before", "", "기준 수신 시각 하한(포함 전, RFC3339)")
 	configPath := flags.String("config", "event-scheduler.toml", "event-scheduler TOML 설정 파일")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() != 0 || *out == "" {
-		fmt.Fprintln(stderr, "사용법: event-scheduler naver-research-preview -out FILE [-config FILE]")
+	if flags.NArg() != 0 || *out == "" || *baselineText == "" {
+		fmt.Fprintln(stderr, "사용법: event-scheduler naver-research-preview -baseline-before RFC3339 -out FILE [-config FILE]")
+		return exitUsage
+	}
+	baseline, err := time.Parse(time.RFC3339, *baselineText)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 기준 시각이 잘못되었습니다")
 		return exitUsage
 	}
 	contents, err := os.ReadFile(*configPath)
@@ -40,22 +46,49 @@ func runNaverResearchPreview(ctx context.Context, args []string, stdout, stderr 
 	store, err := naverresearch.OpenPG(ctx, dsn, cfg.WriterRole)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 기준 저장소에 연결할 수 없습니다")
-		if errors.Is(err, naverresearch.ErrDSN) || errors.Is(err, naverresearch.ErrWrongRole) {
+		if errors.Is(err, naverresearch.ErrDSN) || errors.Is(err, naverresearch.ErrWrongRole) || errors.Is(err, naverresearch.ErrMissingPrivilege) {
 			return exitConfiguration
 		}
 		return exitFailed
 	}
 	defer store.Close()
 	now := time.Now().UTC()
-	source := &naverresearch.SourceCollector{Client: naverresearch.NewHTTPClient(), Store: store, Now: func() time.Time { return now }}
-	preview, partial := source.Preview(ctx)
+	source := &naverresearch.SourceCollector{Client: naverresearch.NewHTTPClient(), Store: store, Now: func() time.Time { return now }, BaselineBefore: &baseline}
+	prior, priorErr := readResearchCapture(*out)
+	if priorErr != nil {
+		prior = naverresearch.Capture{}
+	}
+	cursor := prior.Cursor
+	if prior.BaselineBefore == nil || !prior.BaselineBefore.Equal(baseline) {
+		cursor = nil
+	}
+	preview, partial, nextCursor := source.PreviewWithCursor(ctx, cursor)
 	if preview == nil {
 		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 미리보기에 실패했습니다")
 		return exitFailed
 	}
-	capture := naverresearch.Capture{Rows: make([]naverresearch.CapturedRow, 0, len(preview.Rows))}
+	capture := naverresearch.Capture{Rows: make([]naverresearch.CapturedRow, 0, len(preview.Rows)), BaselineBefore: &baseline, Cursor: nextCursor}
 	for _, row := range preview.Rows {
 		capture.Rows = append(capture.Rows, naverresearch.CapturedRow{ReceivedAt: now, Report: row})
+	}
+	statuses := map[string]bool{}
+	for _, category := range preview.Categories {
+		statuses[category.Category] = category.Error == "" && !category.Truncated
+	}
+	capture.Observations = []naverresearch.Observation{{At: now, Categories: statuses}}
+	if prior.BaselineBefore != nil && prior.BaselineBefore.Equal(baseline) {
+		byKey := map[string]naverresearch.CapturedRow{}
+		for _, row := range append(prior.Rows, capture.Rows...) {
+			existing, ok := byKey[row.Report.DedupKey]
+			if !ok || row.ReceivedAt.Before(existing.ReceivedAt) {
+				byKey[row.Report.DedupKey] = row
+			}
+		}
+		capture.Rows = make([]naverresearch.CapturedRow, 0, len(byKey))
+		for _, row := range byKey {
+			capture.Rows = append(capture.Rows, row)
+		}
+		capture.Observations = append(prior.Observations, capture.Observations...)
 	}
 	data, err := json.MarshalIndent(capture, "", "  ")
 	if err != nil {
@@ -127,7 +160,7 @@ func runCompareResearch(ctx context.Context, args []string, stdout, stderr io.Wr
 		store, openErr := naverresearch.OpenPG(ctx, dsn, cfg.WriterRole)
 		if openErr != nil {
 			fmt.Fprintln(stderr, "event-scheduler compare-research: AT 기준 저장소를 사용할 수 없습니다")
-			if errors.Is(openErr, naverresearch.ErrDSN) || errors.Is(openErr, naverresearch.ErrWrongRole) {
+			if errors.Is(openErr, naverresearch.ErrDSN) || errors.Is(openErr, naverresearch.ErrWrongRole) || errors.Is(openErr, naverresearch.ErrMissingPrivilege) {
 				return exitConfiguration
 			}
 			return exitFailed

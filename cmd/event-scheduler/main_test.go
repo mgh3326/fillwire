@@ -15,6 +15,8 @@ import (
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
+	"github.com/mgh3326/fillwire/internal/krtradingflags"
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/naverresearch"
 )
 
@@ -30,6 +32,17 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	code := run(ctx, []string{"-config", path}, &stdout, &stderr)
 	if code != exitOK {
 		t.Fatalf("code %d stderr %s", code, stderr.String())
+	}
+}
+
+func TestNaverResearchAndIntradayClientsShareHostGate(t *testing.T) {
+	research := naverresearch.NewHTTPClient()
+	flags, err := krtradingflags.NewHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if research.Gate != naverbudget.Default() || flags.Gate != naverbudget.Default() || research.Gate != flags.Gate {
+		t.Fatal("stock.naver.com clients do not share the process gate")
 	}
 }
 
@@ -92,7 +105,17 @@ func TestCompareIdentityExitSeparatesRefusalFromReadFailure(t *testing.T) {
 func TestCompareResearchCommandReportsFixtureParity(t *testing.T) {
 	at := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
 	report := naverresearch.Report{DedupKey: "naver_research:market:7", SourceReportID: "7", Source: "naver_research", Category: "market", Title: "fixture"}
-	capture := naverresearch.Capture{Rows: []naverresearch.CapturedRow{{ReceivedAt: at, Report: report}}}
+	from, to := at.Add(-time.Hour), at.Add(time.Hour)
+	baseline := from
+	categories := map[string]bool{}
+	for _, category := range naverresearch.Categories {
+		categories[category] = true
+	}
+	observations := []naverresearch.Observation{}
+	for slot := from; slot.Before(to); slot = slot.Add(30 * time.Minute) {
+		observations = append(observations, naverresearch.Observation{At: slot, Categories: categories})
+	}
+	capture := naverresearch.Capture{Rows: []naverresearch.CapturedRow{{ReceivedAt: at, Report: report}}, BaselineBefore: &baseline, Observations: observations}
 	data, err := json.Marshal(capture)
 	if err != nil {
 		t.Fatal(err)

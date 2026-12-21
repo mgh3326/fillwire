@@ -102,7 +102,7 @@ func MapReport(category string, item Item, detail Detail) (Report, error) {
 	if len(note) > 0 {
 		subtitle = stringPtr(strings.Join(note, "; "))
 	}
-	return Report{DedupKey: Source + ":" + category + ":" + item.NID, ReportType: "equity_research", Source: Source, SourceReportID: item.NID, Title: item.Title, Category: category, Analyst: analyst, PublishedAtText: published, SummaryText: content, DetailTitle: stringPointerOrNil(opinion), DetailSubtitle: subtitle, DetailExcerpt: excerpt, PDFURL: pdfURL, PDFFilename: pdfName, SymbolCandidates: candidates, RawTextPolicy: "metadata_only; naver content truncated to summary/excerpt limits", AttributionPublisher: publisher, AttributionCopyrightNotice: "Naver research report; metadata and short excerpt only"}, nil
+	return Report{DedupKey: Source + ":" + category + ":" + item.NID, ReportType: "equity_research", Source: Source, SourceReportID: item.NID, Title: item.Title, Category: category, Analyst: analyst, PublishedAtText: published, PublishedDate: published, SummaryText: content, DetailTitle: stringPointerOrNil(opinion), DetailSubtitle: subtitle, DetailExcerpt: excerpt, PDFURL: pdfURL, PDFFilename: pdfName, SymbolCandidates: candidates, RawTextPolicy: "metadata_only; naver content truncated to summary/excerpt limits", AttributionPublisher: publisher, AttributionCopyrightNotice: "Naver research report; metadata and short excerpt only"}, nil
 }
 
 func stripHTML(s string) string {
@@ -113,6 +113,7 @@ func stripTags(s string) string {
 	in := false
 	for _, r := range s {
 		if r == '<' {
+			out = append(out, ' ')
 			in = true
 			continue
 		}

@@ -12,8 +12,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
 const (
@@ -28,15 +29,14 @@ type HTTPDoer interface {
 }
 
 type HTTPClient struct {
-	HTTP  HTTPDoer
-	mu    sync.Mutex
-	last  time.Time
-	Now   func() time.Time
-	Sleep func(context.Context, time.Duration) error
+	HTTP HTTPDoer
+	Gate interface {
+		Acquire(context.Context) (func(), error)
+	}
 }
 
 func NewHTTPClient() *HTTPClient {
-	return &HTTPClient{HTTP: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, Now: time.Now, Sleep: sleepContext}
+	return &HTTPClient{HTTP: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, Gate: naverbudget.Default()}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -54,22 +54,15 @@ func (c *HTTPClient) get(ctx context.Context, path string, q url.Values) ([]byte
 	if c.HTTP == nil {
 		return nil, errors.New("client_unconfigured")
 	}
-	now := time.Now
-	if c.Now != nil {
-		now = c.Now
+	gate := c.Gate
+	if gate == nil {
+		gate = naverbudget.Default()
 	}
-	sleep := sleepContext
-	if c.Sleep != nil {
-		sleep = c.Sleep
+	release, err := gate.Acquire(ctx)
+	if err != nil {
+		return nil, errors.New("request_cancelled")
 	}
-	c.mu.Lock()
-	delay := 500*time.Millisecond - now().Sub(c.last)
-	c.mu.Unlock()
-	if delay > 0 {
-		if err := sleep(ctx, delay); err != nil {
-			return nil, errors.New("request_cancelled")
-		}
-	}
+	defer release()
 	u, _ := url.Parse(APIBaseURL + "/" + strings.TrimLeft(path, "/"))
 	if q != nil {
 		u.RawQuery = q.Encode()
@@ -80,9 +73,6 @@ func (c *HTTPClient) get(ctx context.Context, path string, q url.Values) ([]byte
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
-	c.mu.Lock()
-	c.last = now()
-	c.mu.Unlock()
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, errors.New("transport")
