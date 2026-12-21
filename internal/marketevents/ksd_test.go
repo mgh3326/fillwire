@@ -158,22 +158,66 @@ func TestKSDTransportFailureDoesNotSavePartialRun(t *testing.T) {
 }
 
 func TestKSDStartupWriterGate(t *testing.T) {
+	ksdUpdateGuard := strings.Replace(dailyGuard(), "'finnhub'", "'finnhub','kis_ksd'", 1)
+	// Mirrors public.reject_non_ksd_market_event_value_delete from AT
+	// migration 20261222_hk9663_ksd_updates.
+	ksdDeleteGuard := `
+        DECLARE
+            writer_member boolean;
+        BEGIN
+            SELECT pg_catalog.pg_has_role(current_user, writer.oid, 'member')
+                   AND NOT active_role.rolsuper
+              INTO writer_member
+              FROM pg_catalog.pg_roles AS writer
+              JOIN pg_catalog.pg_roles AS active_role
+                ON active_role.rolname = current_user
+             WHERE writer.rolname = 'at_marketdata_writer';
+
+            IF COALESCE(writer_member, false) THEN
+                IF NOT EXISTS (
+                    SELECT 1
+                      FROM public.market_events AS event
+                     WHERE event.id = OLD.event_id AND event.source = 'kis_ksd'
+                       FOR SHARE
+                ) THEN
+                    RAISE EXCEPTION 'at_marketdata_writer may delete only KIS KSD event values';
+                END IF;
+            END IF;
+            RETURN OLD;
+        END;
+        `
 	for _, tc := range []struct {
-		name, guard string
-		deleteGrant bool
-		want        error
+		name          string
+		guard         string
+		deleteGrant   bool
+		deleteGuard   string
+		deleteGuardOn bool
+		want          error
 	}{
-		{"active DART and Finnhub guard", dailyGuard(), true, errKSDWriterNotReady},
-		{"KSD mentioned in comment", dailyGuard() + " -- 'kis_ksd'", true, errKSDWriterNotReady},
-		{"missing active trigger", "", true, errKSDWriterNotReady},
-		{"missing DELETE", strings.Replace(dailyGuard(), "'finnhub'", "'finnhub','kis_ksd'", 1), false, errKSDWriterNotReady},
-		{"active KSD guard", strings.Replace(dailyGuard(), "'finnhub'", "'finnhub','kis_ksd'", 1), true, nil},
+		{"active DART and Finnhub guard", dailyGuard(), true, ksdDeleteGuard, true, errKSDWriterNotReady},
+		{"KSD mentioned in comment", dailyGuard() + " -- 'kis_ksd'", true, ksdDeleteGuard, true, errKSDWriterNotReady},
+		{"missing active trigger", "", true, ksdDeleteGuard, true, errKSDWriterNotReady},
+		{"missing DELETE", ksdUpdateGuard, false, ksdDeleteGuard, true, errKSDWriterNotReady},
+		{"missing value-delete guard", ksdUpdateGuard, true, "", true, errKSDWriterNotReady},
+		{"disabled value-delete guard", ksdUpdateGuard, true, ksdDeleteGuard, false, errKSDWriterNotReady},
+		{"kis_ksd only in a line comment", ksdUpdateGuard, true,
+			strings.Replace(ksdDeleteGuard, "event.source = 'kis_ksd'", "event.source = 'dart' -- 'kis_ksd'", 1), true, errKSDWriterNotReady},
+		{"kis_ksd only in a block comment", ksdUpdateGuard, true,
+			strings.Replace(ksdDeleteGuard, "event.source = 'kis_ksd'", "event.source = 'dart' /* 'kis_ksd' */", 1), true, errKSDWriterNotReady},
+		{"active KSD guard and value-delete guard", ksdUpdateGuard, true, ksdDeleteGuard, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var guardSQL string
 			query := func(_ context.Context, sql string, _ ...any) pgx.Row {
 				return funcRow(func(values ...any) error {
 					switch {
-					case strings.Contains(sql, "pg_catalog.pg_trigger"):
+					case strings.Contains(sql, "trg_market_event_values_writer_ksd_delete_guard"):
+						guardSQL = sql
+						if tc.deleteGuard == "" || !tc.deleteGuardOn {
+							return pgx.ErrNoRows
+						}
+						*values[0].(*string) = tc.deleteGuard
+					case strings.Contains(sql, "trg_market_events_writer_notice_source_guard"):
 						if tc.guard == "" {
 							return pgx.ErrNoRows
 						}
@@ -188,6 +232,9 @@ func TestKSDStartupWriterGate(t *testing.T) {
 			}
 			if err := checkWriter(context.Background(), query, true); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if guardSQL != "" && !strings.Contains(guardSQL, "tgenabled IN ('O','A')") {
+				t.Fatal("value-delete guard query does not require an enabled trigger")
 			}
 		})
 	}

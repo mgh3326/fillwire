@@ -684,8 +684,12 @@ AT 수동 재실행이 성공해도 접수 시각이 저장됐다는 뜻은 아�
 
 DB 적재는 `write = true`를 함께 설정한 경우에만 실행됩니다. 시작 시
 `at_marketdata_writer`의 열별 권한, `market_event_values`의 DELETE 권한,
-활성 UPDATE 가드의 `kis_ksd` 허용을 확인합니다. 재수집은 같은 이벤트의
-`first_received_at`을 보존하고 이번 응답에서 사라진 지표를 제거합니다.
+활성 UPDATE 가드의 `kis_ksd` 허용을 확인하고, `market_event_values`의
+`trg_market_event_values_writer_ksd_delete_guard` BEFORE DELETE 트리거가
+활성이며 함수 본문이 주석이 아닌 코드에서 `kis_ksd`를 명명하는지도
+확인합니다. 어느 확인이든 실패하면 쓰기는 거부됩니다. 재수집은 같은
+이벤트의 `first_received_at`을 보존하고 이번 응답에서 사라진 지표를
+제거합니다.
 
 아래 명령은 KIS 조회 결과를 파일로 저장한 뒤 AT가 적재한 행과 비교합니다.
 `sources.kis_ksd.enabled = true`인 설정을 사용합니다. 조회 JSON의
