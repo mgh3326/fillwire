@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -161,9 +162,9 @@ VALUES ($1,$2,$3,$4,'kr',$5::timestamptz AT TIME ZONE 'Asia/Seoul',$6,$5,$7,$8,$
 func findCanonical(ctx context.Context, tx pgx.Tx, canonical string, candidates []string) (int64, *string, bool, error) {
 	args := []any{candidates}
 	query := `SELECT id,url,published_precision FROM public.news_articles WHERE url=ANY($1)`
-	for _, prefix := range canonicalLookupPrefixes(canonical) {
+	for _, prefix := range canonicalLookupPrefixes(canonical, candidates) {
 		args = append(args, likePrefix(prefix))
-		query += ` OR lower(url) LIKE lower($` + strconv.Itoa(len(args)) + `) ESCAPE '\'`
+		query += canonicalLookupPredicate(len(args))
 	}
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
@@ -187,11 +188,34 @@ func findCanonical(ctx context.Context, tx pgx.Tx, canonical string, candidates 
 	return 0, nil, false, nil
 }
 
-func canonicalLookupPrefixes(canonical string) []string {
-	base := strings.SplitN(canonical, "?", 2)[0]
-	prefixes := []string{base}
-	if strings.HasPrefix(base, "https://n.news.naver.com/article/") {
-		prefixes = append(prefixes, strings.Replace(base, "/article/", "/mnews/article/", 1))
+func canonicalLookupPredicate(param int) string {
+	return ` OR url LIKE $` + strconv.Itoa(param) + ` ESCAPE '\'`
+}
+
+func canonicalLookupPrefixes(canonical string, candidates []string) []string {
+	prefixes := []string{}
+	seen := map[string]bool{}
+	add := func(prefix string) {
+		if prefix != "" && !seen[prefix] {
+			seen[prefix] = true
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	values := append(append([]string(nil), candidates...), canonical)
+	for _, value := range values {
+		u, err := url.Parse(value)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		path := u.EscapedPath()
+		add(u.Scheme + "://" + u.Host + path)
+		add(strings.ToUpper(u.Scheme) + "://" + strings.ToUpper(u.Host) + path)
+	}
+	for _, base := range append([]string(nil), prefixes...) {
+		if strings.HasPrefix(base, "https://n.news.naver.com/article/") || strings.HasPrefix(base, "HTTPS://N.NEWS.NAVER.COM/ARTICLE/") {
+			add(strings.Replace(base, "/article/", "/mnews/article/", 1))
+			add(strings.Replace(base, "/ARTICLE/", "/MNEWS/ARTICLE/", 1))
+		}
 	}
 	return prefixes
 }

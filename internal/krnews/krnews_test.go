@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -198,16 +199,19 @@ func TestCanonicalMatchingRejectsArticleIDPrefixCollision(t *testing.T) {
 }
 
 func TestCanonicalLookupCandidatesCoverTrackedHostVariants(t *testing.T) {
-	prefixes := canonicalLookupPrefixes("https://news.naver.com/main/article/7?category=stocks")
-	if len(prefixes) != 1 || likePrefix(prefixes[0]) != `https://news.naver.com/main/article/7%` {
+	prefixes := canonicalLookupPrefixes("https://news.naver.com/main/article/7?category=stocks", []string{"https://NEWS.naver.com/main/article/7?category=stocks\u0026sid=1"})
+	if len(prefixes) < 2 || !slices.Contains(prefixes, "https://news.naver.com/main/article/7") || !slices.Contains(prefixes, "https://NEWS.naver.com/main/article/7") {
 		t.Fatalf("prefixes=%q", prefixes)
 	}
 	if got := likePrefix(`https://news.naver.com/a_b%2F`); got != `https://news.naver.com/a\_b\%2F%` {
 		t.Fatalf("LIKE prefix=%q", got)
 	}
-	naver := canonicalLookupPrefixes("https://n.news.naver.com/article/001/123")
-	if len(naver) != 2 || naver[1] != "https://n.news.naver.com/mnews/article/001/123" {
+	naver := canonicalLookupPrefixes("https://n.news.naver.com/article/001/123", nil)
+	if !slices.Contains(naver, "https://n.news.naver.com/mnews/article/001/123") {
 		t.Fatalf("Naver variants=%q", naver)
+	}
+	if got := canonicalLookupPredicate(2); strings.Contains(got, "lower(") || !strings.Contains(got, "url LIKE $2") {
+		t.Fatalf("lookup predicate is not index-assisted: %s", got)
 	}
 }
 
