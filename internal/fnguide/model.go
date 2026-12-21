@@ -5,7 +5,7 @@ import "time"
 
 const (
 	SourceName        = "fnguide_consensus"
-	Source            = "fnguide"
+	StorageSource     = "fnguide"
 	DatasetStatements = "financial_statements"
 	DatasetEstimates  = "consensus_estimates"
 	MaxConcurrency    = 2

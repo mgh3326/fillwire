@@ -300,7 +300,7 @@ func writePageTx(ctx context.Context, tx pgx.Tx, parsed ParsedPage) (WriteOutcom
 	}
 	var observationID int64
 	err := tx.QueryRow(ctx, observationInsertSQL,
-		Source, DatasetOf(parsed.Page), parsed.Page, parsed.Symbol, dateOnly(parsed.ObservedDate), parsed.FetchedAt, parsed.SourceURL,
+		StorageSource, DatasetOf(parsed.Page), parsed.Page, parsed.Symbol, dateOnly(parsed.ObservedDate), parsed.FetchedAt, parsed.SourceURL,
 		parsed.CompanyName, parsed.Status, parsed.Reason, parsed.ValueCount(),
 	).Scan(&observationID)
 	outcome := WriteOutcome{Symbol: parsed.Symbol, Page: parsed.Page, ObservedDate: dateOnly(parsed.ObservedDate).Format(time.DateOnly)}
@@ -320,7 +320,7 @@ func writePageTx(ctx context.Context, tx pgx.Tx, parsed ParsedPage) (WriteOutcom
 	outcome.ConfirmationRows = confirmations
 	for _, estimate := range parsed.Estimates {
 		if _, err := tx.Exec(ctx, estimateInsertSQL,
-			Source, "kr", parsed.Symbol, estimate.Metric, estimate.Lookback, estimate.SourceLabel,
+			StorageSource, "kr", parsed.Symbol, estimate.Metric, estimate.Lookback, estimate.SourceLabel,
 			numericArg(estimate.Value), estimate.ValueReason, estimate.Unit, estimate.Digit, 1, dateOnly(parsed.ObservedDate), parsed.FetchedAt,
 		); err != nil {
 			return WriteOutcome{}, err
@@ -329,7 +329,7 @@ func writePageTx(ctx context.Context, tx pgx.Tx, parsed ParsedPage) (WriteOutcom
 	}
 	for _, report := range parsed.Reports {
 		if _, err := tx.Exec(ctx, reportInsertSQL,
-			Source, parsed.Symbol, report.ReportHash, report.ReportDate, report.Broker, report.Analyst, report.Title, report.SourceReportID, parsed.FetchedAt,
+			StorageSource, parsed.Symbol, report.ReportHash, report.ReportDate, report.Broker, report.Analyst, report.Title, report.SourceReportID, parsed.FetchedAt,
 		); err != nil {
 			return WriteOutcome{}, err
 		}
@@ -357,7 +357,7 @@ type statementWritePlan struct {
 }
 
 func readRevisionHistory(ctx context.Context, tx pgx.Tx, symbol string, categories []string) (map[FactKey][]confirmedRevision, error) {
-	rows, err := tx.Query(ctx, revisionHistorySQL, Source, symbol, categories)
+	rows, err := tx.Query(ctx, revisionHistorySQL, StorageSource, symbol, categories)
 	if err != nil {
 		return nil, err
 	}
@@ -407,7 +407,7 @@ func writeStatementsTx(ctx context.Context, tx pgx.Tx, parsed ParsedPage, observ
 		fact := plan.Fact
 		var valueID int64
 		if err := tx.QueryRow(ctx, revisionInsertSQL,
-			Source, "kr", parsed.Symbol, fact.Category, fact.AccountCode, fact.AccountName, fact.AccountGroup, fact.Qualifier,
+			StorageSource, "kr", parsed.Symbol, fact.Category, fact.AccountCode, fact.AccountName, fact.AccountGroup, fact.Qualifier,
 			dateOnly(fact.PeriodEnd), fact.PeriodScope, fact.PeriodLabel, numericArg(fact.Value), fact.ValueReason, fact.Unit, fact.Digit,
 			fact.LineLevel, fact.ParentAccountCode, fact.LineSeq, plan.RevisionSeq, dateOnly(parsed.ObservedDate), parsed.FetchedAt,
 		).Scan(&valueID); err != nil {
