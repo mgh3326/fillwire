@@ -3,13 +3,17 @@ package kisread
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 )
@@ -73,6 +77,180 @@ func TestKSDMockRefusesBeforeTokenOrTransport(t *testing.T) {
 			t.Fatalf("accepted mock kind %s", kind)
 		}
 	}
+}
+
+func TestKSDLivePacingSpacesEveryCall(t *testing.T) {
+	clock := newKSDFakeClock()
+	var starts []time.Time
+	client := ksdTestClient(clock, ksdRoundTripper(func(*http.Request) (*http.Response, error) {
+		starts = append(starts, clock.Now())
+		return ksdJSONResponse(`{"rt_cd":"0","output1":[]}`), nil
+	}))
+	for range 3 {
+		if _, err := client.KSD(context.Background(), "dividend", "20261101", "20261108"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(starts) != 3 {
+		t.Fatalf("calls=%d", len(starts))
+	}
+	for i := 1; i < len(starts); i++ {
+		if gap := starts[i].Sub(starts[i-1]); gap != time.Second {
+			t.Fatalf("call %d started after %s, want 1s", i+1, gap)
+		}
+	}
+	if !slices.Equal(clock.Waits(), []time.Duration{time.Second, time.Second}) {
+		t.Fatalf("waits=%v", clock.Waits())
+	}
+}
+
+func TestKSDRetriesRateLimitAndTransportFailureWithinBound(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		failures       int
+		transportError bool
+		wantCalls      int
+		wantErr        bool
+	}{
+		{"rate limit then success", 2, false, 3, false},
+		{"transport failure then success", 1, true, 2, false},
+		{"persistent rate limit stops at bound", 3, false, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newKSDFakeClock()
+			calls := 0
+			client := ksdTestClient(clock, ksdRoundTripper(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls <= tc.failures {
+					if tc.transportError {
+						return nil, errors.New("slow network")
+					}
+					return ksdJSONResponse(`{"rt_cd":"1","msg_cd":"EGW00201","msg1":"throttled"}`), nil
+				}
+				return ksdJSONResponse(`{"rt_cd":"0","output1":[]}`), nil
+			}))
+			_, err := client.KSD(context.Background(), "dividend", "20261101", "20261108")
+			if calls != tc.wantCalls || (err != nil) != tc.wantErr {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+			wantWaits := []time.Duration{time.Second, 2 * time.Second}[:tc.wantCalls-1]
+			if !slices.Equal(clock.Waits(), wantWaits) {
+				t.Fatalf("waits=%v want=%v", clock.Waits(), wantWaits)
+			}
+		})
+	}
+}
+
+func TestKSDLivePacingHonorsCancellation(t *testing.T) {
+	clock := newKSDFakeClock()
+	calls := 0
+	client := ksdTestClient(clock, ksdRoundTripper(func(*http.Request) (*http.Response, error) {
+		calls++
+		return ksdJSONResponse(`{"rt_cd":"0","output1":[]}`), nil
+	}))
+	client.ksdNext = clock.Now().Add(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.KSD(ctx, "dividend", "20261101", "20261108"); !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func TestKSDRetryBackoffHonorsCancellation(t *testing.T) {
+	clock := newKSDFakeClock()
+	calls := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ksdTestClient(clock, ksdRoundTripper(func(*http.Request) (*http.Response, error) {
+		calls++
+		return ksdJSONResponse(`{"rt_cd":"1","msg_cd":"EGW00201","msg1":"throttled"}`), nil
+	}))
+	client.sleep = func(ctx context.Context, d time.Duration) error {
+		cancel()
+		return clock.Sleep(ctx, d)
+	}
+	if _, err := client.KSD(ctx, "dividend", "20261101", "20261108"); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func TestKSDRetriesSlowResponseBodyWithinDeadline(t *testing.T) {
+	clock := newKSDFakeClock()
+	calls := 0
+	client := ksdTestClient(clock, ksdRoundTripper(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: ksdBlockingBody{ctx: r.Context()}}, nil
+	}))
+	client.HTTP.Timeout = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := client.KSD(ctx, "dividend", "20261101", "20261108")
+	if err == nil || calls != 3 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	if !slices.Equal(clock.Waits(), []time.Duration{time.Second, 2 * time.Second}) {
+		t.Fatalf("waits=%v", clock.Waits())
+	}
+}
+
+func TestNewLiveCachedClientSetsKSDHTTPTimeout(t *testing.T) {
+	client := NewLiveCachedClient("key", "secret", &CachedToken{})
+	if client.HTTP == nil || client.HTTP.Timeout != 5*time.Second {
+		t.Fatalf("HTTP timeout=%v", client.HTTP)
+	}
+}
+
+func ksdTestClient(clock *ksdFakeClock, transport http.RoundTripper) *Client {
+	return &Client{
+		AppKey: "test-key", AppSecret: "test-secret", Token: func() string { return "test-token" },
+		HTTP: &http.Client{Transport: transport}, now: clock.Now, sleep: clock.Sleep,
+	}
+}
+
+func ksdJSONResponse(body string) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+type ksdBlockingBody struct{ ctx context.Context }
+
+func (b ksdBlockingBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b ksdBlockingBody) Close() error { return nil }
+
+type ksdFakeClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	waits []time.Duration
+}
+
+func newKSDFakeClock() *ksdFakeClock {
+	return &ksdFakeClock{now: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *ksdFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *ksdFakeClock) Sleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.waits = append(c.waits, d)
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *ksdFakeClock) Waits() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.waits)
 }
 
 type ksdRoundTripper func(*http.Request) (*http.Response, error)

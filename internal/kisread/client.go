@@ -20,11 +20,34 @@ import (
 type Client struct {
 	mu                sync.Mutex
 	next              time.Time
+	ksdNext           time.Time
 	Mock              bool
 	AppKey, AppSecret string
 	Token             func() string
 	cachedToken       func(context.Context) string
 	HTTP              *http.Client
+	now               func() time.Time
+	sleep             func(context.Context, time.Duration) error
+}
+
+var (
+	errReadTransport          = errors.New("kisread: read transport failed")
+	errReadResponseUnreadable = errors.New("kisread: read response unreadable")
+	errReadRateLimited        = errors.New("kisread: read rate limited")
+)
+
+func (c *Client) clockNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) pause(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	return ctxwait.Sleep(ctx, d)
 }
 
 func (c *Client) Read(ctx context.Context, path, tr string, query map[string]string, out any) error {
@@ -52,12 +75,18 @@ func (c *Client) readPage(ctx context.Context, path, tr string, query map[string
 
 func (c *Client) doRead(ctx context.Context, path, tr string, query map[string]string, next bool, out any) (string, error) {
 	// Reserve at most one request per second from this mock read client,
-	// leaving room for the separate producer's 2s quotation poll.
+	// leaving room for the separate producer's 2s quotation poll. Live KSD
+	// uses the same small budget because its app key is shared.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.Mock {
-		if delay := time.Until(c.next); delay > 0 {
-			if err := ctxwait.Sleep(ctx, delay); err != nil {
+	liveKSD := !c.Mock && isKSDEndpoint(path, tr)
+	if c.Mock || liveKSD {
+		reserved := c.next
+		if liveKSD {
+			reserved = c.ksdNext
+		}
+		if delay := reserved.Sub(c.clockNow()); delay > 0 {
+			if err := c.pause(ctx, delay); err != nil {
 				return "", err
 			}
 		}
@@ -102,12 +131,16 @@ func (c *Client) doRead(ctx context.Context, path, tr string, query map[string]s
 	if hc.Timeout <= 0 {
 		hc.Timeout = time.Second
 	}
+	started := c.clockNow()
 	if c.Mock {
-		c.next = time.Now().Add(time.Second)
+		c.next = started.Add(time.Second)
+	}
+	if liveKSD {
+		c.ksdNext = started.Add(ksdLiveInterval)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", errors.New("kisread: read transport failed")
+		return "", errReadTransport
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -115,10 +148,13 @@ func (c *Client) doRead(ctx context.Context, path, tr string, query map[string]s
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", errors.New("kisread: read response unreadable")
+		return "", errReadResponseUnreadable
 	}
 	var envelope kis.Envelope
 	if json.Unmarshal(data, &envelope) != nil || envelope.RTCD != "0" {
+		if envelope.MsgCD == "EGW00201" {
+			return "", errReadRateLimited
+		}
 		return "", errors.New("kisread: read refused")
 	}
 	if json.Unmarshal(data, out) != nil {
