@@ -275,6 +275,10 @@ JOIN public.financial_statement_confirmations c ON c.value_id=v.id
 JOIN public.collection_observations o ON o.id=c.observation_id
 WHERE v.source=$1 AND v.symbol=$2 AND v.category=ANY($3)`
 
+func insertRowsAffected(tag pgconn.CommandTag) int {
+	return int(tag.RowsAffected())
+}
+
 func (s *PGStore) WritePage(ctx context.Context, parsed ParsedPage) (WriteOutcome, error) {
 	if s == nil || s.pool == nil {
 		return WriteOutcome{}, errors.New("fnguide: database unavailable")
@@ -319,21 +323,23 @@ func writePageTx(ctx context.Context, tx pgx.Tx, parsed ParsedPage) (WriteOutcom
 	outcome.StatementsUnchanged = unchanged
 	outcome.ConfirmationRows = confirmations
 	for _, estimate := range parsed.Estimates {
-		if _, err := tx.Exec(ctx, estimateInsertSQL,
+		tag, err := tx.Exec(ctx, estimateInsertSQL,
 			StorageSource, "kr", parsed.Symbol, estimate.Metric, estimate.Lookback, estimate.SourceLabel,
 			numericArg(estimate.Value), estimate.ValueReason, estimate.Unit, estimate.Digit, 1, dateOnly(parsed.ObservedDate), parsed.FetchedAt,
-		); err != nil {
+		)
+		if err != nil {
 			return WriteOutcome{}, err
 		}
-		outcome.EstimateRows++
+		outcome.EstimateRows += insertRowsAffected(tag)
 	}
 	for _, report := range parsed.Reports {
-		if _, err := tx.Exec(ctx, reportInsertSQL,
+		tag, err := tx.Exec(ctx, reportInsertSQL,
 			StorageSource, parsed.Symbol, report.ReportHash, report.ReportDate, report.Broker, report.Analyst, report.Title, report.SourceReportID, parsed.FetchedAt,
-		); err != nil {
+		)
+		if err != nil {
 			return WriteOutcome{}, err
 		}
-		outcome.ReportRows++
+		outcome.ReportRows += insertRowsAffected(tag)
 	}
 	return outcome, nil
 }

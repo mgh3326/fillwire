@@ -45,6 +45,51 @@ func TestSourceNextPollIsWeekday1640KST(t *testing.T) {
 	}
 }
 
+func TestSourceRecoveryWindowCoversPacedUniverseSweep(t *testing.T) {
+	recoverable, ok := any(&Source{}).(interface{ RecoveryWindow() time.Duration })
+	if !ok {
+		t.Fatal("source does not expose a same-day recovery window")
+	}
+	if got := recoverable.RecoveryWindow(); got < 6*time.Hour {
+		t.Fatalf("recovery window=%s", got)
+	}
+}
+
+func TestSourceWriteModeDoesNotCompleteWhenSomePagesFail(t *testing.T) {
+	body := loadFixture(t, "005930_consensus.html")
+	fetcher := fetcherFunc(func(_ context.Context, _ string, symbol string) (FetchResult, error) {
+		if symbol == "724901" {
+			return FetchResult{}, &FetchError{Kind: "http_4xx", Status: 404}
+		}
+		url, _ := BuildURL("Consensus", symbol)
+		return FetchResult{URL: url, Text: body, FetchedAt: testFetched}, nil
+	})
+	writer := &fakeWriter{outcomes: []WriteOutcome{{Inserted: true}, {Inserted: true}}}
+	newSource := func(write bool) *Source {
+		return &Source{
+			Store: &fakeUniverse{symbols: []string{"724900", "724901"}}, Fetcher: fetcher, Writer: writer, Write: write, Pages: []string{"Consensus"},
+			Now: func() time.Time { return time.Date(2026, 11, 25, 16, 40, 0, 0, kst.Zone) },
+		}
+	}
+
+	_, summaryValue, err := newSource(false).Poll(sourceContext(), nil)
+	if err != nil {
+		t.Fatalf("dry-run partial failure err=%v", err)
+	}
+	if summary := summaryValue.(Summary); summary.FailureCount != 1 || summary.ParsedPages != 1 {
+		t.Fatalf("dry-run summary %#v", summary)
+	}
+
+	_, summaryValue, err = newSource(true).Poll(sourceContext(), nil)
+	if err == nil {
+		t.Fatal("write mode completed with a missing page")
+	}
+	summary, ok := summaryValue.(Summary)
+	if !ok || summary.FailureCount != 1 || summary.ParsedPages != 1 {
+		t.Fatalf("write summary %#v err=%v", summaryValue, err)
+	}
+}
+
 func TestSourceDryRunFetchesButNeverWrites(t *testing.T) {
 	body := loadFixture(t, "005930_consensus.html")
 	universe := &fakeUniverse{symbols: []string{"724900"}, excluded: 2}

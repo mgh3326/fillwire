@@ -314,3 +314,12 @@ func TestConsensusLookbackLabelsAreValidated(t *testing.T) {
 		t.Fatalf("facts %#v", facts)
 	}
 }
+
+func TestInvalidReportCalendarDateIsRejected(t *testing.T) {
+	html := `<html><head><title>테스트(724900) | Consensus</title></head><body><script>cnsTrend: {"header":[{"ID":"VAL1","NM":"2026/11/25"}],"data":[{"NAME":"EPS","VAL1":"1"}]};
+{"RPT_TITLE":"전망 점검","DT":"2026/02/30","BRK_NM_KOR":"가상증권","ANL_NM_KOR":"홍길동","RPT_ID":"700003"}</script></body></html>`
+	parsed, err := ParsePage(html, "724900", "Consensus", testObserved, testFetched, "https://wcomp.fnguide.com/x")
+	if err == nil {
+		t.Fatalf("invalid provider date was accepted: %#v", parsed.Reports)
+	}
+}

@@ -151,3 +151,12 @@ func TestPlanHandlesNullMissingCells(t *testing.T) {
 		t.Fatalf("missing-cell plan %#v", plans)
 	}
 }
+
+func TestInsertRowsAffectedCountsOnlyInsertedRows(t *testing.T) {
+	if got := insertRowsAffected(pgconn.NewCommandTag("INSERT 0 1")); got != 1 {
+		t.Fatalf("inserted count=%d", got)
+	}
+	if got := insertRowsAffected(pgconn.NewCommandTag("INSERT 0 0")); got != 0 {
+		t.Fatalf("conflict count=%d", got)
+	}
+}

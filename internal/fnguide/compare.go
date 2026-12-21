@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,10 +40,11 @@ type CompareReport struct {
 }
 
 type compareTableSpec struct {
-	name       string
-	query      string
-	keyIndexes []int
-	windowed   bool
+	name           string
+	query          string
+	keyIndexes     []int
+	numericIndexes []int
+	windowed       bool
 }
 
 var compareTables = []compareTableSpec{
@@ -59,19 +63,21 @@ ORDER BY source,dataset,page,symbol,observed_date`,
 FROM public.financial_statement_values
 WHERE source='fnguide' AND observed_date >= $1::date AND observed_date < $2::date
 ORDER BY source,symbol,category,account_code,account_name,account_group,qualifier,period_end,period_scope,revision_seq`,
-		keyIndexes: []int{0, 2, 3, 4, 5, 6, 7, 8, 9, 10},
-		windowed:   true,
+		keyIndexes:     []int{0, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+		numericIndexes: []int{12},
+		windowed:       true,
 	},
 	{
 		name: "financial_statement_confirmations",
-		query: `SELECT o.source,o.dataset,o.page,o.symbol,o.observed_date::text,v.source,v.symbol,v.category,v.account_code,v.account_name,v.account_group,v.qualifier,v.period_end::text,v.period_scope,v.revision_seq,c.legacy_cell_proven
+		query: `SELECT o.source,o.dataset,o.page,o.symbol,o.observed_date::text,v.source,v.symbol,v.category,v.account_code,v.account_name,v.account_group,v.qualifier,v.period_end::text,v.period_scope,v.revision_seq,c.legacy_cell_proven,v.period_label,v.value::text,v.value_reason,v.unit,v.digit,v.line_level,v.parent_account_code,v.line_seq,v.observed_date::text,v.backfilled
 FROM public.financial_statement_confirmations c
 JOIN public.collection_observations o ON o.id=c.observation_id
 JOIN public.financial_statement_values v ON v.id=c.value_id
 WHERE o.source='fnguide' AND o.observed_date >= $1::date AND o.observed_date < $2::date
 ORDER BY o.source,o.dataset,o.page,o.symbol,o.observed_date,v.source,v.symbol,v.category,v.account_code,v.account_name,v.account_group,v.qualifier,v.period_end,v.period_scope,v.revision_seq`,
-		keyIndexes: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},
-		windowed:   true,
+		keyIndexes:     []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},
+		numericIndexes: []int{17},
+		windowed:       true,
 	},
 	{
 		name: "consensus_estimates",
@@ -79,8 +85,9 @@ ORDER BY o.source,o.dataset,o.page,o.symbol,o.observed_date,v.source,v.symbol,v.
 FROM public.consensus_estimates
 WHERE source='fnguide' AND observed_date >= $1::date AND observed_date < $2::date
 ORDER BY source,symbol,metric,lookback,observed_date,revision_seq`,
-		keyIndexes: []int{0, 2, 3, 4, 5, 6},
-		windowed:   true,
+		keyIndexes:     []int{0, 2, 3, 4, 5, 6},
+		numericIndexes: []int{8},
+		windowed:       true,
 	},
 	{
 		name: "analyst_reports",
@@ -91,6 +98,75 @@ ORDER BY source,symbol,report_hash`,
 		keyIndexes: []int{0, 1, 2},
 		windowed:   false,
 	},
+}
+
+var numericTextPattern = regexp.MustCompile(`^-?([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$`)
+
+// canonicalNumericText removes insignificant numeric scale without rounding.
+// PostgreSQL numeric::text preserves scale, while the writer's decimal equality
+// intentionally ignores it. Invalid or unexpectedly exponent-shaped input is
+// left unchanged rather than collapsed.
+func canonicalNumericText(text string) string {
+	match := numericTextPattern.FindStringSubmatch(text)
+	if match == nil {
+		return text
+	}
+	negative := strings.HasPrefix(text, "-")
+	integerPart, fractionalPart, exponentPart := match[1], match[2], match[3]
+	exponent := 0
+	if exponentPart != "" {
+		parsed, err := strconv.Atoi(exponentPart)
+		if err != nil || parsed > 200000 || parsed < -200000 {
+			return text
+		}
+		exponent = parsed
+	}
+	scale := len(fractionalPart) - exponent
+	digits := strings.TrimLeft(integerPart+fractionalPart, "0")
+	if digits == "" {
+		return "0"
+	}
+	var integer, fraction string
+	switch {
+	case scale <= 0:
+		integer = digits + strings.Repeat("0", -scale)
+	case len(digits) > scale:
+		integer = digits[:len(digits)-scale]
+		fraction = digits[len(digits)-scale:]
+	default:
+		integer = "0"
+		fraction = strings.Repeat("0", scale-len(digits)) + digits
+	}
+	integer = strings.TrimLeft(integer, "0")
+	if integer == "" {
+		integer = "0"
+	}
+	fraction = strings.TrimRight(fraction, "0")
+	result := integer
+	if fraction != "" {
+		result += "." + fraction
+	}
+	if result == "0" {
+		return result
+	}
+	if negative {
+		return "-" + result
+	}
+	return result
+}
+
+func canonicalizeCompareRow(spec compareTableSpec, values []any) {
+	for _, index := range spec.numericIndexes {
+		if index < 0 || index >= len(values) {
+			continue
+		}
+		switch typed := values[index].(type) {
+		case string:
+			values[index] = canonicalNumericText(typed)
+		case []byte:
+			values[index] = canonicalNumericText(string(typed))
+		}
+	}
 }
 
 func canonicalScalar(value any) any {
@@ -167,6 +243,7 @@ func loadCompareRows(ctx context.Context, tx pgx.Tx, spec compareTableSpec, wind
 		if err != nil {
 			return nil, err
 		}
+		canonicalizeCompareRow(spec, values)
 		key := rowKey(values, spec.keyIndexes)
 		if _, exists := out[key]; exists {
 			return nil, fmt.Errorf("duplicate canonical %s row", spec.name)

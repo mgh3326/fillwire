@@ -250,7 +250,10 @@ Python DAG 중지를 검토합니다.
 동시 요청은 최대 2, 요청 시작 간격은 약 1초입니다. 재시도는 timeout, transport,
 5xx만 하고 4xx와 3xx는 즉시 실패합니다. 페이지마다 pacing과 재시도를 포함한
 60초 마감을 두고, transport/timeout이 연속 5건이면 남은 수집을 중단합니다.
-실패한 페이지는 저장하지 않으므로 같은 날 다시 실행해 채울 수 있습니다.
+실패한 페이지는 저장하지 않습니다. write mode에서 일부 페이지만 실패하면 그날 수집을
+완료로 기록하지 않고 `collection_incomplete`로 실패시키며, 스케줄러는 6시간 복구 창
+안에서 같은 slot을 다시 시도합니다. 재시도는 이미 저장된 page-day 키를 no-op으로
+건너뛰고 실패한 페이지만 새로 저장할 수 있게 합니다.
 
 파서는 embedded JavaScript chart object와 flat consensus/report object만 읽고
 원본 HTML이나 embedded JSON을 저장하지 않습니다. 숫자는 페이지의 정확한 십진수
@@ -269,8 +272,9 @@ ID sequence USAGE를 확인하고, 부족하면 깨끗하게 기동을 거부합
 않습니다. 첫 기록은 실제 fetch 시각을 남기고, statement revision은 관측일에
 유효한 값과 달라진 경우에만 넣습니다. accepted page의 모든 statement fact는
 변경 여부와 무관하게 confirmation을 받고 consensus estimate는 관측일별 한 행,
-broker report는 natural hash로 한 번만 기록합니다. dry-run과 write 모드는 별도
-daily checkpoint 이름을 씁니다.
+broker report는 natural hash로 한 번만 기록합니다. `*_rows_written` 수는 PostgreSQL이
+실제로 insert한 행 수이며 `ON CONFLICT DO NOTHING`으로 건너뛴 행은 세지 않습니다.
+dry-run과 write 모드는 별도 daily checkpoint 이름을 씁니다.
 
 수동 캡처는 쓰기 플래그가 없는 아래 명령만 제공합니다. 출력은 scheduler summary이며
 종료 코드는 정상 0, 일부 페이지 실패 3, 아무 페이지도 읽지 못하거나 수집 중단 1입니다.
@@ -283,8 +287,11 @@ event-scheduler fnguide-consensus-dry-run -config FILE > fnguide-summary.json
 창 안의 `collection_observations`, `financial_statement_values`,
 `financial_statement_confirmations`, `consensus_estimates`는 `source='fnguide'`로
 한정하고, observation 연결이 없는 `analyst_reports`는 같은 source의 전체 natural-key
-집합을 비교합니다. surrogate id와 `first_received_at`/`created_at` 같은 수신 시계는
-비교 payload에서 제외하므로 독립 실행의 시각 차이가 차이로 보고되지 않습니다.
+집합을 비교합니다. 창 안 confirmation이 가리키는 statement revision은 원래 관측일이
+창보다 앞서도 그 값과 metadata를 payload에 포함해 비교합니다. numeric payload는 scale만
+다른 같은 값(`100.0`과 `100.00`)을 반올림 없이 같은 canonical text로 비교합니다.
+surrogate id와 `first_received_at`/`created_at` 같은 수신 시계는 비교 payload에서
+제외하므로 독립 실행의 시각 차이가 차이로 보고되지 않습니다.
 
 ```sh
 event-scheduler compare-fnguide-consensus \

@@ -10,7 +10,12 @@ import (
 	"github.com/mgh3326/fillwire/internal/kst"
 )
 
-const maxFailureSamples = 20
+const (
+	maxFailureSamples = 20
+	// RecoveryWindow leaves the weekday slot recoverable for the same duration
+	// as the adjacent paced-universe investor-flow collector.
+	RecoveryWindow = 6 * time.Hour
+)
 
 func CheckpointName(write bool) string {
 	if write {
@@ -33,6 +38,8 @@ type Source struct {
 	PageTimeout time.Duration
 	Now         func() time.Time
 }
+
+func (*Source) RecoveryWindow() time.Duration { return RecoveryWindow }
 
 func (*Source) NextPoll(after time.Time) time.Time {
 	local := after.In(kst.Zone)
@@ -129,6 +136,9 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	if len(collected.Summaries) == 0 {
 		return nil, summary, sourceError{code: "nothing_parsed"}
+	}
+	if s.Write && len(collected.Failures) > 0 {
+		return nil, summary, sourceError{code: "collection_incomplete"}
 	}
 	return nil, summary, nil
 }

@@ -53,3 +53,26 @@ func TestCompareTableSpecsTargetOnlyFnGuideRows(t *testing.T) {
 }
 
 func containsFold(text, needle string) bool { return strings.Contains(text, needle) }
+
+func compareSpec(t *testing.T, name string) compareTableSpec {
+	t.Helper()
+	for _, spec := range compareTables {
+		if spec.name == name {
+			return spec
+		}
+	}
+	t.Fatalf("missing compare spec %s", name)
+	return compareTableSpec{}
+}
+
+func TestConfirmationCompareIncludesReferencedRevisionPayload(t *testing.T) {
+	spec := compareSpec(t, "financial_statement_confirmations")
+	for _, projection := range []string{
+		"v.period_label", "v.value::text", "v.value_reason", "v.unit", "v.digit",
+		"v.line_level", "v.parent_account_code", "v.line_seq", "v.observed_date::text", "v.backfilled",
+	} {
+		if !strings.Contains(spec.query, projection) {
+			t.Errorf("confirmation compare omits %s", projection)
+		}
+	}
+}

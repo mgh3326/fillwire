@@ -365,7 +365,7 @@ func reportHash(reportDate, broker, analyst, title string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func parseReports(text string) []ReportRow {
+func parseReports(text string) ([]ReportRow, error) {
 	seen := map[string]bool{}
 	var reports []ReportRow
 	for _, fragment := range reportObjectPat.FindAllString(text, -1) {
@@ -386,6 +386,9 @@ func parseReports(text string) []ReportRow {
 			year, _ := parseInt(match[1])
 			month, _ := parseInt(match[2])
 			day, _ := parseInt(match[3])
+			if month < 1 || month > 12 || day < 1 || day > daysInMonth(year, time.Month(month)) {
+				return nil, fmt.Errorf("fnguide: invalid report calendar date")
+			}
 			parsed := CivilDate(year, time.Month(month), day)
 			reportDate = &parsed
 		}
@@ -408,7 +411,7 @@ func parseReports(text string) []ReportRow {
 			SourceReportID: reportID,
 		})
 	}
-	return reports
+	return reports, nil
 }
 
 func stringValue(raw any) string {
@@ -632,7 +635,11 @@ func ParsePage(text string, symbol, page string, observedDate, fetchedAt time.Ti
 
 	var reports []ReportRow
 	if page == "Consensus" {
-		reports = parseReports(text)
+		var err error
+		reports, err = parseReports(text)
+		if err != nil {
+			return ParsedPage{}, err
+		}
 	}
 	factSet := CellsToFacts(values)
 	duplicates += factSet.DuplicateKeys
