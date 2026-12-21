@@ -56,22 +56,26 @@ func TestDailyWriterGuardCompatibility(t *testing.T) {
 		}
 	}
 	for name, body := range map[string]string{
-		"notices only":            atGuard,
-		"short notices only":      noticeGuard,
-		"trailing comment":        noticeGuard + " -- planned: 'dart','finnhub'",
-		"line comment in list":    list(notices + " -- 'dart', 'finnhub'\n"),
-		"block comment in list":   list(notices + " /* , 'dart', 'finnhub' */"),
-		"nested comment in list":  list(notices + " /* /* */ , 'dart', 'finnhub' */"),
-		"commented out gate":      "/* " + list(all) + " */" + atGuard,
-		"string mention":          strings.Replace(atGuard, "crypto notice rows", "OLD.source NOT IN (''dart'',''finnhub'')", 1),
-		"one literal names both":  list(notices + `, 'dart'', ''finnhub'`),
-		"dart only":               list(notices + `, 'dart'`),
-		"second source list":      strings.Replace(list(all), "RETURN NEW;", "IF OLD.source NOT IN ('upbit_notice') THEN RAISE EXCEPTION 'x'; END IF; RETURN NEW;", 1),
-		"inverted gate":           strings.Replace(list(all), "OLD.source NOT IN", "NOT OLD.source NOT IN", 1),
-		"narrowed by another and": strings.Replace(list(all), "OR NEW.source IS DISTINCT FROM OLD.source", "OR OLD.source = 'dart'", 1),
-		"unterminated comment":    list(all) + " /*",
-		"unterminated string":     list(all) + " '",
-		"empty":                   "",
+		"notices only":           atGuard,
+		"short notices only":     noticeGuard,
+		"trailing comment":       noticeGuard + " -- planned: 'dart','finnhub'",
+		"line comment in list":   list(notices + " -- 'dart', 'finnhub'\n"),
+		"block comment in list":  list(notices + " /* , 'dart', 'finnhub' */"),
+		"nested comment in list": list(notices + " /* /* */ , 'dart', 'finnhub' */"),
+		"commented out gate":     "/* " + list(all) + " */" + atGuard,
+		"string mention":         strings.Replace(atGuard, "crypto notice rows", "OLD.source NOT IN (''dart'',''finnhub'')", 1),
+		"one literal names both": list(notices + `, 'dart'', ''finnhub'`),
+		"dart only":              list(notices + `, 'dart'`),
+		"finnhub only":           list(notices + `, 'finnhub'`),
+		"notices missing":        list(`'dart', 'finnhub'`),
+		"second source list":     strings.Replace(list(all), "RETURN NEW;", "IF OLD.source NOT IN ('upbit_notice') THEN RAISE EXCEPTION 'x'; END IF; RETURN NEW;", 1),
+		"notice gate plus a widened gate": strings.Replace(atGuard, "RETURN NEW;", "IF TG_OP = 'UPDATE' AND (OLD.source NOT IN ("+all+
+			") OR NEW.source IS DISTINCT FROM OLD.source) THEN RAISE EXCEPTION 'x'; END IF; RETURN NEW;", 1),
+		"inverted gate":        strings.Replace(list(all), "OLD.source NOT IN", "NOT OLD.source NOT IN", 1),
+		"other second operand": strings.Replace(list(all), "OR NEW.source IS DISTINCT FROM OLD.source", "OR OLD.source = 'dart'", 1),
+		"unterminated comment": list(all) + " /*",
+		"unterminated string":  list(all) + " '",
+		"empty":                "",
 	} {
 		if guardSupportsDailyEvents(body) {
 			t.Errorf("%s: accepted", name)
