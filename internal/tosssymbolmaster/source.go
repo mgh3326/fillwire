@@ -128,6 +128,9 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (cursor jso
 	if s.API == nil || s.Store == nil {
 		return nil, nil, errors.New("toss symbol master dependencies unavailable")
 	}
+	if cp.AttemptDate != today {
+		cp.CompletedMarkets = nil
+	}
 	if cp.CompletedMarkets == nil {
 		cp.CompletedMarkets = map[string]bool{}
 	}

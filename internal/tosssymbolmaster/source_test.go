@@ -109,6 +109,29 @@ func TestCheckpointNamesSeparateDryRunAndWriteMode(t *testing.T) {
 	}
 }
 
+func TestCompletedMarketsResetOnNewDay(t *testing.T) {
+	api := &fakeAPI{stockPayload: json.RawMessage(`[]`), pricePayload: json.RawMessage(`[]`)}
+	store := &fakeStore{symbols: map[string][]string{"kr": {"005930"}, "us": {"AAPL"}}}
+	clock := time.Date(2026, 12, 22, 7, 20, 0, 0, time.FixedZone("KST", 9*3600))
+	source := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
+	cursor, _, err := source.Poll(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock = time.Date(2026, 12, 23, 7, 20, 0, 0, time.FixedZone("KST", 9*3600))
+	cursor, _, err = source.Poll(context.Background(), cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if api.stocks != 4 || !reflect.DeepEqual(store.writes, []string{"kr", "us", "kr", "us"}) {
+		t.Fatalf("next-day collection did not rerun both markets: stock reads=%d writes=%v", api.stocks, store.writes)
+	}
+	var saved checkpoint
+	if err := json.Unmarshal(cursor, &saved); err != nil || saved.LastRunDate != "2026-12-23" {
+		t.Fatalf("next-day cursor=%s err=%v", cursor, err)
+	}
+}
+
 func TestDryRunSummaryReportsZeroWrites(t *testing.T) {
 	api := &fakeAPI{
 		stockPayload: json.RawMessage(`[{"symbol":"SQQQ","name":"Inverse","englishName":"Inverse ETF","market":"NASDAQ","currency":"USD","securityType":"ETF","isCommonShare":false,"status":"ACTIVE","sharesOutstanding":"100","leverageFactor":"-1.0","isinCode":"US0000000000"}]`),
