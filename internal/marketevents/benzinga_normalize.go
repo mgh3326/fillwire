@@ -94,8 +94,11 @@ func bzInt(v any) *int {
 	}
 	return &i
 }
+
+var bzSymbolSeparators = strings.NewReplacer("-", ".", "/", ".")
+
 func bzSymbol(s string) string {
-	return strings.ToUpper(strings.NewReplacer("-", ".", "/", ".").Replace(s))
+	return strings.ToUpper(bzSymbolSeparators.Replace(s))
 }
 func bzDate(v any) string {
 	s := bzText(v)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -136,6 +137,12 @@ func benzingaPage(ctx context.Context, client *http.Client, e benzingaEndpoint, 
 	defer res.Body.Close()
 	if res.StatusCode != 200 && res.StatusCode != 404 {
 		return nil, fmt.Errorf("Benzinga HTTP %d", res.StatusCode)
+	}
+	if res.StatusCode == http.StatusOK {
+		mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			return nil, errors.New("Benzinga non-JSON response")
+		}
 	}
 	const limit = 32 << 20
 	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))

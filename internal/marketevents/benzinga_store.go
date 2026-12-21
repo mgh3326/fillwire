@@ -105,13 +105,17 @@ func replaceBenzingaValues(ctx context.Context, tx benzingaTx, id int64, values 
 		return errors.New("Benzinga superseded value removal failed")
 	}
 	for _, v := range values {
+		var details any
+		if v.Details != nil {
+			details = v.Details
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO public.market_event_values
 (event_id,metric_name,period,actual,forecast,previous,surprise,surprise_pct,unit,value_details)
 VALUES ($1,$2,$3,$4::text::numeric,$5::text::numeric,$6::text::numeric,$7::text::numeric,$8::text::numeric,$9,$10)
 ON CONFLICT (event_id,metric_name,(coalesce(period,''))) DO UPDATE SET
 actual=$4::text::numeric,forecast=$5::text::numeric,previous=$6::text::numeric,surprise=$7::text::numeric,
 surprise_pct=$8::text::numeric,unit=$9,value_details=$10,updated_at=now()`,
-			id, v.Metric, v.Period, v.Actual, v.Forecast, v.Previous, v.Surprise, v.SurprisePct, bzPtr(v.Unit), v.Details)
+			id, v.Metric, v.Period, v.Actual, v.Forecast, v.Previous, v.Surprise, v.SurprisePct, bzPtr(v.Unit), details)
 		if err != nil {
 			return errors.New("Benzinga value write failed")
 		}

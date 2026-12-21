@@ -47,9 +47,10 @@ func benzingaSnapshot(ctx context.Context, pool *pgxpool.Pool, from, to string) 
 	queries := []struct{ table, sql string }{
 		{eventsTable, `SELECT jsonb_build_array(e.category,e.source_event_id)::text,row_to_json(p) FROM public.market_events e
 CROSS JOIN LATERAL (SELECT e.country,e.event_date,e.symbol,e.symbols,e.company_name,e.title,e.currency,e.source_url,
-e.status,e.source_timezone,e.time_hint,e.importance,e.fiscal_year,e.fiscal_quarter,e.release_time_utc,e.release_time_local,
-e.provider_created_at,e.provider_created_raw,e.provider_updated_at,e.provider_updated_raw,e.published_date,e.published_precision,
-e.published_at,e.published_offset,e.raw_payload_json,e.first_received_at IS NOT NULL AS first_received,
+e.status,e.source_timezone,e.time_hint,e.importance,e.fiscal_year,e.fiscal_quarter,e.release_time_utc AT TIME ZONE 'UTC' AS release_time_utc,e.release_time_local,
+e.provider_created_at AT TIME ZONE 'UTC' AS provider_created_at,e.provider_created_raw,
+e.provider_updated_at AT TIME ZONE 'UTC' AS provider_updated_at,e.provider_updated_raw,e.published_date,e.published_precision,
+e.published_at AT TIME ZONE 'UTC' AS published_at,e.published_offset,e.raw_payload_json,e.first_received_at IS NOT NULL AS first_received,
 (SELECT r.content_hash FROM public.market_event_revisions r
  WHERE r.source=e.source AND r.market=e.market AND r.category=e.category AND r.source_event_id=e.source_event_id
  ORDER BY r.revision_seq DESC LIMIT 1) AS latest_revision_hash) p

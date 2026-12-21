@@ -130,6 +130,10 @@ func runCompareBenzinga(ctx context.Context, args []string, stdout, stderr io.Wr
 		}
 		return exitUsage
 	}
+	if os.Getenv(benzingaEnabledEnv) != "true" {
+		fmt.Fprintln(stderr, "compare-benzinga-calendars: BENZINGA_CALENDARS_ENABLED=true is required")
+		return exitUsage
+	}
 	f, errFrom := time.Parse(time.DateOnly, *from)
 	t, errTo := time.Parse(time.DateOnly, *to)
 	if errFrom != nil || errTo != nil || t.Before(f) || *ref == "" || *candidate == "" || *role == "" || *timeout <= 0 || flags.NArg() != 0 {
