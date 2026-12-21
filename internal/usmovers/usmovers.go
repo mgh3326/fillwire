@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -32,6 +33,13 @@ const (
 	activePath     = "/v1beta1/screener/stocks/most-actives"
 	benzingaPath   = "/api/v1/market/movers"
 )
+
+var runNamespace = uuid.MustParse("6510c0de-0000-4000-8000-0000006510aa")
+
+// RunIDFor matches auto_trader hk 6510 uuid5(namespace, UTC isoformat).
+func RunIDFor(snapshotAt time.Time) uuid.UUID {
+	return uuid.NewSHA1(runNamespace, []byte(snapshotAt.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")))
+}
 
 type row struct {
 	Symbol     string            `json:"symbol"`
@@ -58,11 +66,16 @@ type summary struct {
 }
 
 type Source struct {
-	HTTP     *http.Client
-	Calendar *marketminute.Calendar
-	Writer   *pgxpool.Pool
-	Now      func() time.Time
+	HTTP             *http.Client
+	Calendar         *marketminute.Calendar
+	Writer           *pgxpool.Pool
+	Now              func() time.Time
+	RegularInterval  time.Duration
+	ExtendedInterval time.Duration
+	nextInterval     time.Duration
 }
+
+func (s *Source) IntervalAfterPoll() time.Duration { return s.nextInterval }
 
 func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMessage, any, error) {
 	if s.Calendar == nil {
@@ -74,19 +87,31 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	}
 	at := now().UTC().Truncate(time.Second)
 	local := at.In(marketminute.Eastern)
+	if s.ExtendedInterval > 0 {
+		s.nextInterval = s.ExtendedInterval
+	} else {
+		s.nextInterval = 5 * time.Minute
+	}
 	tradingDate := local.Format("2006-01-02")
 	openAt, closeAt, open := s.Calendar.USRegularBounds(at)
 	if !open || local.Before(time.Date(local.Year(), local.Month(), local.Day(), 4, 0, 0, 0, marketminute.Eastern)) || !local.Before(time.Date(local.Year(), local.Month(), local.Day(), 20, 0, 0, 0, marketminute.Eastern)) {
 		return previous, summary{TradingDate: tradingDate}, nil
-	}
-	if s.Writer == nil {
-		return nil, nil, errors.New("usmovers: source is not configured")
 	}
 	session := "us_regular"
 	if local.Before(openAt) {
 		session = "us_pre"
 	} else if !local.Before(closeAt) {
 		session = "us_post"
+	}
+	if session == "us_regular" {
+		if s.RegularInterval > 0 {
+			s.nextInterval = s.RegularInterval
+		} else {
+			s.nextInterval = 2 * time.Minute
+		}
+	}
+	if s.Writer == nil {
+		return nil, nil, errors.New("usmovers: source is not configured")
 	}
 	cred, alpacaOK := AlpacaCredentialsFromEnv()
 	benzingaKey := strings.TrimSpace(getenv("BENZINGA_API_KEY"))
@@ -442,7 +467,7 @@ func (s *Source) persist(ctx context.Context, at time.Time, tradingDate string, 
 			}
 			surface.Rows = append(surface.Rows, row)
 		}
-		if _, _, err := krmovers.NewStore(s.Writer).WriteSurface(ctx, krmovers.RunIDFor(at), at, tradingDate, surface); err != nil {
+		if _, _, err := krmovers.NewStore(s.Writer).WriteSurface(ctx, RunIDFor(at), at, tradingDate, surface); err != nil {
 			return errors.New("usmovers: snapshot write failed")
 		}
 	}

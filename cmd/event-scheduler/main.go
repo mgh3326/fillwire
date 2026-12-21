@@ -208,7 +208,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			fmt.Fprintln(stderr, "event-scheduler: US movers writer unavailable")
 			return nil, nil, exitConfiguration
 		}
-		usSource = &usmovers.Source{Calendar: calendar, Writer: writer}
+		usSource = &usmovers.Source{Calendar: calendar, Writer: writer, RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)

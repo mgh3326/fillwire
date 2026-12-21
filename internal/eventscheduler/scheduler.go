@@ -28,6 +28,11 @@ type Spec struct {
 	Source   Source
 }
 
+// adaptiveIntervalSource may adjust the delay after each completed poll.
+// Session based collectors use it to match different pre/post and regular
+// market cadences while keeping one checkpoint loop.
+type adaptiveIntervalSource interface{ IntervalAfterPoll() time.Duration }
+
 // Checkpoint is the fillwire_scheduler.checkpoints row for one source.
 type Checkpoint struct {
 	Source              string
@@ -162,7 +167,11 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 		if ctx.Err() != nil {
 			return
 		}
-		timer.Reset(spec.Interval)
+		interval := spec.Interval
+		if adaptive, ok := spec.Source.(adaptiveIntervalSource); ok && adaptive.IntervalAfterPoll() > 0 {
+			interval = adaptive.IntervalAfterPoll()
+		}
+		timer.Reset(interval)
 	}
 }
 

@@ -14,7 +14,8 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 시세 소켓과 무관하게 자기 소스 목록·주기·체크포인트·writer 연결을 갖고
 독립적으로 재시작/비활성화되어야 하므로 별도 명령으로 둡니다. `internal/eventscheduler`의
 소스 계약(`Spec{Name, Interval, Source}`)은 다음 소스(hk 9602, 9603)를
-같은 루프와 체크포인트 스키마에 추가할 수 있게 작습니다.
+같은 루프와 체크포인트 스키마에 추가할 수 있게 작습니다. hk 9602에서 US
+장중 movers의 Alpaca·Benzinga 소스를 추가했습니다.
 
 ## 구성 요소
 
@@ -48,12 +49,46 @@ checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"  # fillwire_scheduler 스키
 enabled = false     # 기본 false. true일 때만 수집
 interval = "5m"     # 최소 30s. 목표 2m는 정책·부하 확인 뒤 조정
 pages = 5           # 1..20 (auto_trader 기본 5) Upbit 조회 페이지 상한
+
+[sources.us_movers]
+enabled = false     # 기본 false. true일 때만 Alpaca·Benzinga 순위를 수집
+interval = "2m"     # 정규장 주기; pre/post는 5m, XNYS 조기 폐장 반영
+calendar_file = "market-calendar.json" # marketminute calendar JSON
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`는 설정 거부(종료 코드 78)입니다.
 `[sources.crypto_notices] enabled = true`로 켠 경우에만 DSN 두 개를 요구하고
 writer/체크포인트 연결을 엽니다. 꺼 둔 상태에서는 DSN이 없어도 상태 포트만 열고
 `/healthz`를 제공합니다.
+
+US movers를 켜면 `calendar_file`이 필요합니다. 수집기는 04:00–20:00 ET의
+XNYS 세션에서만 요청하며 정규장은 `interval`(기본 2분), pre/post는 5분
+간격으로 체크포인트 루프를 조정합니다. 주말·휴장일·세션 밖에서는 공급자
+요청과 행 쓰기를 하지 않습니다. 장중 행은 AT 소유의 기존
+`public.invest_momentum_event_runs`와 `public.invest_momentum_event_snapshots`
+에 넣으며 스키마나 grant를 바꾸지 않습니다.
+
+이 소스는 hk 9602 결정에 따라 Alpaca와 Benzinga만 연결합니다. Alpaca는
+`ALPACA_DATA_API_KEY_ID`/`ALPACA_DATA_API_SECRET_KEY` 쌍을 먼저 쓰고 둘 다
+없을 때 `ALPACA_PAPER_API_KEY`/`ALPACA_PAPER_API_SECRET` 쌍으로 대체합니다.
+첫 쌍이 일부만 설정되면 대체하지 않고 `source_unavailable`을 기록합니다.
+Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에 쓰지
+않습니다. 키가 없으면 해당 소스·면을 `error`/`source_unavailable`로 남기며
+빈 순위로 취급하지 않습니다.
+
+표면은 `us:alpaca_screener:<session>:<side>`(up/down/active)와
+`us:benzinga_market_movers:<session>:<side>`(up/down)입니다. 거래일은 ET
+날짜, 시장은 `us`, 거래 유형과 market_type은 `US`입니다. 제공하지 않은
+값은 NULL과 닫힌 `field_reasons` 사유로 남깁니다. 거래대금은 공급자 값이
+없으면 같은 행의 가격×거래량을 정확한 십진수로 계산하고
+`raw_payload.trade_value_basis`로 근거를 표시합니다. 자산 분류는
+`us_symbol_universe`에서만 유도합니다. 행과 run 상태는 기존 writer의 단일
+트랜잭션·충돌 시 no-op 규칙을 사용합니다.
+
+이 PR에는 한 세션 전체를 채운 독립 후보 DB와 Python 기준 DB가 없으므로
+실제 세션 비교 결과를 만들지 않았습니다. 비교 전환은 독립된 DB 스냅샷을
+사용해야 합니다. 동일 테이블을 한 번만 읽으면 작성 주체를 구분할 수 없어
+그 결과는 전환 증거가 아닙니다. 본 PR은 Dagu 등록을 변경하지 않습니다.
 
 ### 상태 엔드포인트
 

@@ -42,6 +42,23 @@ func TestPollOutsideSessionMakesNoProviderOrDatabaseCall(t *testing.T) {
 	if !ok || len(got.Surfaces) != 0 {
 		t.Fatalf("closed-session report = %#v", raw)
 	}
+	if source.IntervalAfterPoll() != 5*time.Minute {
+		t.Fatalf("closed interval = %s, want 5m", source.IntervalAfterPoll())
+	}
+}
+
+func TestPollUsesRegularCadenceForXNYSSession(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{"us_closed":[],"us_early_close":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &Source{Calendar: calendar, RegularInterval: 90 * time.Second, Now: func() time.Time { return time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC) }}
+	if _, _, err := source.Poll(context.Background(), json.RawMessage(`{}`)); err == nil {
+		t.Fatal("in-session source without writer should fail closed")
+	}
+	if source.IntervalAfterPoll() != 90*time.Second {
+		t.Fatalf("regular interval = %s", source.IntervalAfterPoll())
+	}
 }
 
 func TestParsersRetainSurfaceStatusesAndExactDollarBasis(t *testing.T) {
@@ -63,5 +80,12 @@ func TestPriceTimesVolumeKeepsProviderDecimalPrecision(t *testing.T) {
 	got := multiply("0.00000000125", 3)
 	if got == nil || *got != "0.00000000375" {
 		t.Fatalf("multiply = %v", got)
+	}
+}
+
+func TestRunIDMatchesAT6510NamespaceAndUTCISOInput(t *testing.T) {
+	at := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	if got := RunIDFor(at).String(); got != "6d696dfb-b17b-5fce-bf17-0f728974f3ff" {
+		t.Fatalf("run id = %s", got)
 	}
 }
