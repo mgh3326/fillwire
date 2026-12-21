@@ -44,6 +44,14 @@ type SourcesConfig struct {
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterConfig     `toml:"kr_trading_flags_kis_master"`
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayConfig `toml:"kr_trading_flags_naver_intraday"`
 	KRInvestorFlow              KRInvestorFlowConfig              `toml:"kr_investor_flow"`
+	TossSymbolMaster            TossSymbolMasterConfig            `toml:"toss_symbol_master"`
+}
+
+type TossSymbolMasterConfig struct {
+	Enabled          bool   `toml:"enabled"`
+	Write            bool   `toml:"write"`
+	GatewaydURL      string `toml:"gatewayd_url"`
+	GatewaydTokenEnv string `toml:"gatewayd_token_env"`
 }
 
 // KRInvestorFlowConfig gates the daily investor-flow source and its writes.
@@ -139,6 +147,12 @@ type RuntimeConfig struct {
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterRuntime
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayRuntime
 	KRInvestorFlow              KRInvestorFlowRuntime
+	TossSymbolMaster            TossSymbolMasterRuntime
+}
+
+type TossSymbolMasterRuntime struct {
+	Enabled, Write                bool
+	GatewaydURL, GatewaydTokenEnv string
 }
 
 type KRInvestorFlowRuntime struct {
@@ -259,7 +273,14 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultKRTradingFlagsNaverIntradayInterval,
 			PageSize: DefaultKRTradingFlagsNaverPageSize,
 		},
-		KRInvestorFlow: KRInvestorFlowRuntime{Enabled: cfg.Sources.KRInvestorFlow.Enabled, Write: cfg.Sources.KRInvestorFlow.Write},
+		KRInvestorFlow:   KRInvestorFlowRuntime{Enabled: cfg.Sources.KRInvestorFlow.Enabled, Write: cfg.Sources.KRInvestorFlow.Write},
+		TossSymbolMaster: TossSymbolMasterRuntime{Enabled: cfg.Sources.TossSymbolMaster.Enabled, Write: cfg.Sources.TossSymbolMaster.Write, GatewaydURL: strings.TrimSpace(cfg.Sources.TossSymbolMaster.GatewaydURL), GatewaydTokenEnv: strings.TrimSpace(cfg.Sources.TossSymbolMaster.GatewaydTokenEnv)},
+	}
+	if out.TossSymbolMaster.Write && !out.TossSymbolMaster.Enabled {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.toss_symbol_master.write requires enabled = true")
+	}
+	if out.TossSymbolMaster.Enabled && (out.TossSymbolMaster.GatewaydURL == "" || out.TossSymbolMaster.GatewaydTokenEnv == "") {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.toss_symbol_master requires gatewayd_url and gatewayd_token_env")
 	}
 	if out.KRInvestorFlow.Write && !out.KRInvestorFlow.Enabled {
 		return RuntimeConfig{}, errors.New("event-scheduler: sources.kr_investor_flow.write requires enabled = true")

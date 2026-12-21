@@ -1,0 +1,119 @@
+package tosssymbolmaster
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"reflect"
+	"testing"
+	"time"
+)
+
+type fakeAPI struct {
+	stocks, prices             int
+	stockPayload, pricePayload json.RawMessage
+}
+
+func (f *fakeAPI) Stocks(context.Context, []string) (json.RawMessage, error) {
+	f.stocks++
+	return f.stockPayload, nil
+}
+func (f *fakeAPI) Prices(context.Context, []string) (json.RawMessage, error) {
+	f.prices++
+	return f.pricePayload, nil
+}
+
+type fakeStore struct {
+	symbols map[string][]string
+	updates []string
+	values  []Valuation
+	skip    map[string]bool
+	pruned  int64
+}
+
+func (f *fakeStore) ActiveSymbols(_ context.Context, market string) ([]string, error) {
+	return append([]string(nil), f.symbols[market]...), nil
+}
+func (f *fakeStore) UpdateMaster(_ context.Context, market string, stock Stock, _ time.Time) (bool, error) {
+	f.updates = append(f.updates, market+":"+stock.Symbol)
+	return true, nil
+}
+func (f *fakeStore) SymbolsWithOtherSource(_ context.Context, _ string, _ time.Time, _ []string) (map[string]bool, error) {
+	return f.skip, nil
+}
+func (f *fakeStore) WriteValuations(_ context.Context, rows []Valuation) (int64, error) {
+	f.values = append(f.values, rows...)
+	return f.pruned, nil
+}
+
+func TestPollUsesRecordedProviderRowsForGapFillAndRetention(t *testing.T) {
+	api := &fakeAPI{
+		stockPayload: json.RawMessage(`[{"symbol":"005930","name":"Samsung","englishName":"SamsungElec","market":"KOSPI","currency":"KRW","securityType":"STOCK","isCommonShare":true,"status":"ACTIVE","sharesOutstanding":"1000","isinCode":"KR7005930003"},{"symbol":"AAPL","name":"Apple","englishName":"APPLE INC","market":"NASDAQ","currency":"USD","isinCode":"US0378331005","securityType":"STOCK","isCommonShare":true,"status":"ACTIVE","sharesOutstanding":"3"}]`),
+		pricePayload: json.RawMessage(`[{"symbol":"005930","timestamp":"2026-12-21T06:00:00Z","lastPrice":"70000.5","currency":"KRW"},{"symbol":"AAPL","timestamp":"2026-12-21T14:00:00Z","lastPrice":"12.25","currency":"USD"}]`),
+	}
+	store := &fakeStore{symbols: map[string][]string{"kr": {"005930"}, "us": {"AAPL"}}, skip: map[string]bool{"AAPL": true}, pruned: 1}
+	clock := time.Date(2026, 12, 22, 7, 20, 0, 0, time.FixedZone("KST", 9*3600))
+	source := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
+	cursor, summary, err := source.Poll(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := os.ReadFile("testdata/python-parity.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected struct {
+		Summary    Summary             `json:"summary"`
+		MarketCaps []map[string]string `json:"market_caps"`
+	}
+	if err := json.Unmarshal(fixture, &expected); err != nil {
+		t.Fatal(err)
+	}
+	if got := summary.(Summary); got != expected.Summary {
+		t.Fatalf("summary=%+v want %+v", got, expected.Summary)
+	}
+	if api.stocks != 2 || api.prices != 2 {
+		t.Fatalf("request counts stocks=%d prices=%d", api.stocks, api.prices)
+	}
+	if got, want := store.updates, []string{"kr:005930", "us:AAPL"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("updates=%v want %v", got, want)
+	}
+	gotCaps := make([]map[string]string, len(store.values))
+	for i, row := range store.values {
+		gotCaps[i] = map[string]string{"market": row.Market, "symbol": row.Symbol, "snapshot_date": row.SnapshotDate.Format(time.DateOnly), "market_cap": row.MarketCap}
+	}
+	if !reflect.DeepEqual(gotCaps, expected.MarketCaps) {
+		t.Fatalf("market caps=%+v want %+v", gotCaps, expected.MarketCaps)
+	}
+	t.Logf("fixture parity output: markets=%d symbols=%d stocks_matched=%d master_updated=%d market_cap=%s skipped_existing=%d pruned=%d", expected.Summary.Markets, expected.Summary.Symbols, expected.Summary.StocksMatched, expected.Summary.MasterUpdated, store.values[0].MarketCap, expected.Summary.ValuationSkipped, expected.Summary.Pruned)
+	var saved checkpoint
+	if err := json.Unmarshal(cursor, &saved); err != nil || saved.LastRunDate != "2026-12-22" {
+		t.Fatalf("cursor=%s err=%v", cursor, err)
+	}
+	if _, summary, err := source.Poll(context.Background(), cursor); err != nil || summary.(Skip).SkipReason() != "already collected today" {
+		t.Fatalf("repeat summary=%v err=%v", summary, err)
+	}
+}
+
+func TestPollSkipsBeforeWeekdaySlotWithoutRequestsOrWrites(t *testing.T) {
+	api := &fakeAPI{}
+	store := &fakeStore{}
+	clock := time.Date(2026, 12, 22, 7, 19, 0, 0, time.FixedZone("KST", 9*3600))
+	source := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
+	_, summary, err := source.Poll(context.Background(), nil)
+	if err != nil || summary.(Skip).SkipReason() == "" {
+		t.Fatalf("summary=%v err=%v", summary, err)
+	}
+	if api.stocks != 0 || api.prices != 0 || len(store.updates) != 0 || len(store.values) != 0 {
+		t.Fatalf("provider or write happened: api=%+v store=%+v", api, store)
+	}
+}
+
+func TestMultiplyDecimalIsExact(t *testing.T) {
+	for _, tc := range []struct{ a, b, want string }{{"5919637922", "70000.25", "414376134449480.5"}, {"3", "12.25", "36.75"}} {
+		got, err := multiplyDecimal(tc.a, tc.b)
+		if err != nil || got != tc.want {
+			t.Errorf("multiplyDecimal(%s,%s)=%s,%v want %s", tc.a, tc.b, got, err, tc.want)
+		}
+	}
+}

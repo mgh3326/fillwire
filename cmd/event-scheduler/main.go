@@ -29,6 +29,11 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/naverresearch"
+	"github.com/mgh3326/fillwire/internal/quote"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/tokenfetch"
+	"github.com/mgh3326/fillwire/internal/tossapi"
+	"github.com/mgh3326/fillwire/internal/tosssymbolmaster"
 	"github.com/mgh3326/fillwire/internal/usmovers"
 )
 
@@ -176,6 +181,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if cfg.KRInvestorFlow.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: investorflow.CheckpointName(cfg.KRInvestorFlow.Write), Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
 	}
+	if cfg.TossSymbolMaster.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: tosssymbolmaster.SourceName, Interval: time.Minute, Source: scheduler.TossSymbolMaster})
+	}
 	specs = append(specs, scheduler.UniverseSpecs...)
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
@@ -215,6 +223,7 @@ type wiredScheduler struct {
 	KRTradingFlagsNaverIntraday eventscheduler.Source
 	KRXOfficialDaily            eventscheduler.Source
 	KRInvestorFlow              eventscheduler.Source
+	TossSymbolMaster            eventscheduler.Source
 	UniverseSpecs               []eventscheduler.Spec
 	MarketEventSpecs            []eventscheduler.Spec
 }
@@ -223,7 +232,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.KRInvestorFlow.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KISKSD.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.KRInvestorFlow.Enabled && !cfg.TossSymbolMaster.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KISKSD.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -238,7 +247,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource, tossSymbolMasterSource eventscheduler.Source
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -433,6 +442,55 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		investorFlowSource = &investorflow.Source{Store: investorflow.NewPGStore(pool), Fetcher: client, Write: cfg.KRInvestorFlow.Write}
 		cleanupFns = append(cleanupFns, pool.Close)
 	}
+	if cfg.TossSymbolMaster.Enabled {
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the Toss symbol master source\n", cfg.WriterDSNEnv)
+			return nil, nil, exitConfiguration
+		}
+		store, err := tosssymbolmaster.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, err)
+			return nil, nil, exitConfiguration
+		}
+		cleanupFns = append(cleanupFns, store.Close)
+		credential := os.Getenv(cfg.TossSymbolMaster.GatewaydTokenEnv)
+		fetcher, err := tokenfetch.NewClient(cfg.TossSymbolMaster.GatewaydURL, credential)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
+			return nil, nil, exitConfiguration
+		}
+		token, err := quote.NewFetchedToken(fetcher, nil)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
+			return nil, nil, exitConfiguration
+		}
+		budget, err := tossSymbolMasterBudget()
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: Toss rate budget configuration failed")
+			return nil, nil, exitConfiguration
+		}
+		api := &tossAPIAdapter{
+			stocks: tossapi.NewClient(tossTokenSource{token}, tossapi.WithLimiter(tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "STOCK|/api/v1/stocks"}})),
+			prices: tossapi.NewClient(tossTokenSource{token}, tossapi.WithLimiter(tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "MARKET_DATA|/api/v1/prices"}})),
+		}
+		tossSymbolMasterSource = &tosssymbolmaster.Source{API: api, Store: store, Write: cfg.TossSymbolMaster.Write}
+	}
 	cleanup = func() {
 		for _, fn := range cleanupFns {
 			fn()
@@ -461,7 +519,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, TossSymbolMaster: tossSymbolMasterSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
