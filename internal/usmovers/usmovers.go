@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,11 +70,16 @@ type summary struct {
 type Source struct {
 	HTTP             *http.Client
 	Calendar         *marketminute.Calendar
-	Writer           *pgxpool.Pool
+	DB               *pgxpool.Pool
+	Store            surfaceWriter
 	Now              func() time.Time
 	RegularInterval  time.Duration
 	ExtendedInterval time.Duration
 	nextInterval     time.Duration
+}
+
+type surfaceWriter interface {
+	WriteSurface(context.Context, uuid.UUID, time.Time, string, krmovers.SurfaceReport) (int, bool, error)
 }
 
 func (s *Source) IntervalAfterPoll() time.Duration { return s.nextInterval }
@@ -110,7 +117,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 			s.nextInterval = 2 * time.Minute
 		}
 	}
-	if s.Writer == nil {
+	if s.Store == nil {
 		return nil, nil, errors.New("usmovers: source is not configured")
 	}
 	cred, alpacaOK := AlpacaCredentialsFromEnv()
@@ -277,7 +284,9 @@ func parseAlpaca(p map[string]any, side string) outcome {
 		if s == "" {
 			return row{}, false
 		}
-		return row{Symbol: s, Rank: rank, Price: decimal(m["price"]), Change: decimal(m["change"]), Rate: decimal(m["percent_change"]), Reasons: missingReasons(map[string]any{"price": m["price"], "change_amount": m["change"], "change_rate": m["percent_change"], "volume": nil, "trade_value": nil}, map[string]bool{"volume": true, "trade_value": true})}, true
+		item := row{Symbol: s, Rank: rank, Price: decimal(m["price"]), Change: decimal(m["change"]), Rate: decimal(m["percent_change"])}
+		item.Reasons = missingReasons(map[string]any{"price": item.Price, "change_amount": item.Change, "change_rate": item.Rate, "volume": nil, "trade_value": nil}, map[string]bool{"volume": true, "trade_value": true})
+		return item, true
 	})
 }
 func parseActives(p map[string]any) outcome {
@@ -286,14 +295,23 @@ func parseActives(p map[string]any) outcome {
 		if s == "" {
 			return row{}, false
 		}
-		return row{Symbol: s, Rank: rank, Volume: integer(m["volume"]), Reasons: missingReasons(map[string]any{"price": nil, "change_amount": nil, "change_rate": nil, "volume": m["volume"], "trade_value": nil}, map[string]bool{"price": true, "change_amount": true, "change_rate": true, "trade_value": true})}, true
+		item := row{Symbol: s, Rank: rank, Volume: integer(m["volume"])}
+		item.Reasons = missingReasons(map[string]any{"price": nil, "change_amount": nil, "change_rate": nil, "volume": item.Volume, "trade_value": nil}, map[string]bool{"price": true, "change_amount": true, "change_rate": true, "trade_value": true})
+		return item, true
 	})
 }
 
 func missingReasons(values map[string]any, notProvided map[string]bool) map[string]string {
 	reasons := map[string]string{}
 	for field, value := range values {
-		if value == nil {
+		missing := value == nil
+		switch v := value.(type) {
+		case *string:
+			missing = v == nil
+		case *int64:
+			missing = v == nil
+		}
+		if missing {
 			if notProvided[field] {
 				reasons[field] = "not_in_payload"
 			} else {
@@ -428,17 +446,42 @@ func multiply(price string, volume int64) *string {
 		return nil
 	}
 	n.Mul(n, new(big.Rat).SetInt64(volume))
-	scale := 0
-	if dot := strings.IndexByte(price, '.'); dot >= 0 {
-		scale = len(price) - dot - 1
-	}
+	scale := decimalScale(price)
 	s := n.FloatString(scale)
-	s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	}
 	return &s
 }
 
+func decimalScale(raw string) int {
+	mantissa, exponentText, hasExponent := strings.Cut(strings.ToLower(raw), "e")
+	exponent := 0
+	if hasExponent {
+		parsed, err := strconv.Atoi(exponentText)
+		if err == nil {
+			exponent = parsed
+		}
+	}
+	fraction := 0
+	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
+		fraction = len(mantissa) - dot - 1
+	}
+	if fraction-exponent > 0 {
+		return fraction - exponent
+	}
+	return 0
+}
+
 func (s *Source) persist(ctx context.Context, at time.Time, tradingDate string, report summary) error {
-	for surfaceKey, result := range report.Surfaces {
+	keys := make([]string, 0, len(report.Surfaces))
+	for surfaceKey := range report.Surfaces {
+		keys = append(keys, surfaceKey)
+	}
+	sort.Strings(keys)
+	var failures []error
+	for _, surfaceKey := range keys {
+		result := report.Surfaces[surfaceKey]
 		source, session, side := parts(surfaceKey)
 		received := result.ReceivedAt
 		if received.IsZero() {
@@ -450,10 +493,23 @@ func (s *Source) persist(ctx context.Context, at time.Time, tradingDate string, 
 			surface.Reason = &reason
 		}
 		for _, item := range result.Rows {
-			asset, assetReason, err := assetType(ctx, s.Writer, item.Symbol)
-			if err != nil {
+			asset, assetReason := "unknown", "unavailable"
+			if s.DB != nil {
+				var err error
+				asset, assetReason, err = assetType(ctx, s.DB, item.Symbol)
+				if err != nil {
+					asset = "unknown"
+					assetReason = "unavailable"
+				}
+			}
+			if asset == "" {
 				asset = "unknown"
+			}
+			if assetReason == "" && asset == "unknown" {
 				assetReason = "unavailable"
+			}
+			if assetReason == "unavailable" {
+				asset = "unknown"
 			}
 			reasons := map[string]string{}
 			for k, v := range item.Reasons {
@@ -462,20 +518,18 @@ func (s *Source) persist(ctx context.Context, at time.Time, tradingDate string, 
 			if assetReason != "" {
 				reasons["asset_type"] = assetReason
 			}
-			var received *time.Time
-			rcv := received.UTC()
-			received = &rcv
-			row := krmovers.Row{SnapshotAt: at, TradingDate: tradingDate, Source: source, Surface: surfaceKey, Market: "us", TradeType: "US", MarketType: "US", OrderType: side, Rank: item.Rank, Symbol: item.Symbol, Name: item.Name, Price: item.Price, ChangeAmount: item.Change, ChangeRate: item.Rate, Volume: item.Volume, TradeValue: item.TradeValue, AssetType: &asset, FirstReceivedAt: received, FieldReasons: reasons}
+			receivedAt := received.UTC()
+			row := krmovers.Row{SnapshotAt: at, TradingDate: tradingDate, Source: source, Surface: surfaceKey, Market: "us", TradeType: "US", MarketType: "US", OrderType: side, Rank: item.Rank, Symbol: item.Symbol, Name: item.Name, Price: item.Price, ChangeAmount: item.Change, ChangeRate: item.Rate, Volume: item.Volume, TradeValue: item.TradeValue, AssetType: &asset, FirstReceivedAt: &receivedAt, FieldReasons: reasons}
 			if item.Basis != "" {
 				row.RawPayload = map[string]string{"trade_value_basis": item.Basis}
 			}
 			surface.Rows = append(surface.Rows, row)
 		}
-		if _, _, err := krmovers.NewStore(s.Writer).WriteSurface(ctx, RunIDFor(at), at, tradingDate, surface); err != nil {
-			return errors.New("usmovers: snapshot write failed")
+		if _, _, err := s.Store.WriteSurface(ctx, RunIDFor(at), at, tradingDate, surface); err != nil {
+			failures = append(failures, fmt.Errorf("usmovers: surface %s write failed", surfaceKey))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func parts(key string) (source, session, side string) {

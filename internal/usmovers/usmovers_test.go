@@ -3,9 +3,12 @@ package usmovers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -77,9 +80,15 @@ func TestParsersRetainSurfaceStatusesAndExactDollarBasis(t *testing.T) {
 }
 
 func TestPriceTimesVolumeKeepsProviderDecimalPrecision(t *testing.T) {
-	got := multiply("0.00000000125", 3)
-	if got == nil || *got != "0.00000000375" {
-		t.Fatalf("multiply = %v", got)
+	for _, tc := range []struct {
+		price  string
+		volume int64
+		want   string
+	}{{"0.00000000125", 3, "0.00000000375"}, {"12", 50, "600"}, {"100", 3, "300"}, {"0", 5, "0"}, {"1e-2", 3, "0.03"}} {
+		got := multiply(tc.price, tc.volume)
+		if got == nil || *got != tc.want {
+			t.Errorf("multiply(%q,%d) = %v, want %s", tc.price, tc.volume, got, tc.want)
+		}
 	}
 }
 
@@ -89,3 +98,56 @@ func TestRunIDMatchesAT6510NamespaceAndUTCISOInput(t *testing.T) {
 		t.Fatalf("run id = %s", got)
 	}
 }
+
+type fakeSurfaceWriter struct {
+	surfaces []krmovers.SurfaceReport
+	fail     map[string]error
+}
+
+func (f *fakeSurfaceWriter) WriteSurface(_ context.Context, _ uuid.UUID, _ time.Time, _ string, surface krmovers.SurfaceReport) (int, bool, error) {
+	f.surfaces = append(f.surfaces, surface)
+	if err := f.fail[surface.Surface]; err != nil {
+		return 0, false, err
+	}
+	return len(surface.Rows), false, nil
+}
+
+func TestPersistKeepsRowsAndFirstReceiptTimestamp(t *testing.T) {
+	received := time.Date(2026, 12, 21, 14, 30, 3, 0, time.UTC)
+	writer := &fakeSurfaceWriter{fail: map[string]error{}}
+	source := &Source{Store: writer}
+	report := summary{Surfaces: map[string]outcome{"us:alpaca_screener:us_regular:up": {Status: "ok", ReceivedAt: received, Rows: []row{{Symbol: "ABC", Rank: 1, Price: ptr("12"), Volume: ptrInt(5), TradeValue: ptr("60"), Basis: "price_times_volume"}}}}}
+	if err := source.persist(context.Background(), received, "2026-12-21", report); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.surfaces) != 1 || len(writer.surfaces[0].Rows) != 1 {
+		t.Fatalf("stored surfaces=%+v", writer.surfaces)
+	}
+	got := writer.surfaces[0].Rows[0]
+	if got.FirstReceivedAt == nil || !got.FirstReceivedAt.Equal(received) || got.RawPayload["trade_value_basis"] != "price_times_volume" {
+		t.Fatalf("stored row=%+v", got)
+	}
+}
+
+func TestPersistAttemptsEverySurfaceAfterWriteFailure(t *testing.T) {
+	writeErr := errors.New("write failed")
+	writer := &fakeSurfaceWriter{fail: map[string]error{"us:alpaca_screener:us_regular:down": writeErr}}
+	source := &Source{Store: writer}
+	report := summary{Surfaces: map[string]outcome{"us:alpaca_screener:us_regular:up": {Status: "empty"}, "us:alpaca_screener:us_regular:down": {Status: "error", Reason: "bad_response"}, "us:benzinga_market_movers:us_regular:up": {Status: "empty"}}}
+	if err := source.persist(context.Background(), time.Now(), "2026-12-21", report); err == nil {
+		t.Fatal("expected aggregate write error")
+	}
+	if len(writer.surfaces) != 3 {
+		t.Fatalf("attempted %d surfaces, want all 3", len(writer.surfaces))
+	}
+}
+
+func TestAlpacaUnparseableFieldsGetReasons(t *testing.T) {
+	got := parseAlpaca(map[string]any{"gainers": []any{map[string]any{"symbol": "ABC", "price": "N/A", "change": "1", "percent_change": "2"}}}, "up")
+	if got.Status != "ok" || len(got.Rows) != 1 || got.Rows[0].Price != nil || got.Rows[0].Reasons["price"] != "unavailable" {
+		t.Fatalf("Alpaca field reason=%+v", got)
+	}
+}
+
+func ptr(v string) *string  { return &v }
+func ptrInt(v int64) *int64 { return &v }

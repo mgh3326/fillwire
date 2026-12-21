@@ -205,10 +205,10 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			for _, fn := range cleanupFns {
 				fn()
 			}
-			fmt.Fprintln(stderr, "event-scheduler: US movers writer unavailable")
-			return nil, nil, exitConfiguration
+			fmt.Fprintln(stderr, err)
+			return nil, nil, usMoversWriterExit(err)
 		}
-		usSource = &usmovers.Source{Calendar: calendar, Writer: writer, RegularInterval: cfg.USMovers.Interval}
+		usSource = &usmovers.Source{Calendar: calendar, DB: writer, Store: krmovers.NewStore(writer), RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
@@ -218,6 +218,13 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		}
 	}
 	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource}, cleanup, exitOK
+}
+
+func usMoversWriterExit(err error) int {
+	if errors.Is(err, krmovers.ErrDSN) || errors.Is(err, krmovers.ErrWrongRole) {
+		return exitConfiguration
+	}
+	return exitFailed
 }
 
 func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) int {
