@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/mgh3326/fillwire/internal/bracketplan"
+	"github.com/mgh3326/fillwire/internal/kisread"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -16,6 +18,7 @@ type bracketConfig struct {
 	FactortrailURL string `toml:"factortrail_url"`
 	TokenFile      string `toml:"token_file"`
 	TokenEnv       string `toml:"token_env"`
+	CalendarFile   string `toml:"calendar_file"`
 	// JournalDSNEnv names the environment variable with the journal DSN.
 	// Empty, a dry run records nothing.
 	JournalDSNEnv string `toml:"journal_dsn_env"`
@@ -67,4 +70,23 @@ func (cfg bracketConfig) client() (*bracketplan.Client, error) {
 		token = os.Getenv(env)
 	}
 	return bracketplan.NewClient(cfg.FactortrailURL, token)
+}
+
+func (cfg bracketConfig) quoteSource(lookup func(string) string) (quoteReader, *marketminute.Calendar, error) {
+	if cfg.CalendarFile == "" {
+		return nil, nil, nil
+	}
+	raw, err := os.ReadFile(cfg.CalendarFile)
+	if err != nil {
+		return nil, nil, errors.New("KRX 휴장일 파일을 읽을 수 없습니다")
+	}
+	calendar, err := marketminute.LoadCalendar(raw)
+	if err != nil {
+		return nil, nil, errors.New("KRX 휴장일 파일이 올바르지 않습니다")
+	}
+	client, err := kisread.NewMockOrderbookClient(lookup("KIS_MOCK_APP_KEY"), lookup("KIS_MOCK_APP_SECRET"), lookup("REDIS_URL"))
+	if err != nil {
+		return nil, nil, errors.New("KIS 모의 호가 설정이 없거나 올바르지 않습니다")
+	}
+	return client.MockOrderbook, calendar, nil
 }

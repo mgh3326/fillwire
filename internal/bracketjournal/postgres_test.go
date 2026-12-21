@@ -112,7 +112,34 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			gotHash, state, gotQty, priceMatches, exits, lastEvent, err)
 	}
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events"} {
+	t.Run("DryRunObservationsPreserveExecutionState", func(t *testing.T) {
+		previews := []Preview{
+			{PlanID: testPlan.ID, Version: testPlan.Version, At: now, Kind: "wait", Reason: "quote_stale"},
+			{PlanID: testPlan.ID, Version: testPlan.Version, At: now.Add(time.Second),
+				Kind: "would_stop", Reason: "stop_ready", QuoteAt: &now, Bid: 68900, Ask: 69000, Quantity: 2, Price: 68900},
+		}
+		if err := store.RecordPreviews(t.Context(), previews); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := tx.QueryRow(t.Context(), `
+SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND version = $2`,
+			testPlan.ID, testPlan.Version).Scan(&count); err != nil || count != 2 {
+			t.Fatalf("preview count %d: %v", count, err)
+		}
+		assertReport(t, tx, testPlan, "exits_armed", "2", &price)
+		orders, err := OrdersForPreview(t.Context(), tx, testPlan)
+		if err != nil || len(orders) != 2 || orders[0].Leg != Entry || orders[0].Status != Filled || orders[0].Filled != qty {
+			t.Fatalf("recorded orders %+v: %v", orders, err)
+		}
+		expectPostgresError(t, tx, "23514", func(sp pgx.Tx) error {
+			invalid := previews[0]
+			invalid.Reason = "unknown_reason"
+			return NewStore(sp).RecordPreviews(t.Context(), []Preview{invalid})
+		})
+	})
+
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
@@ -138,13 +165,13 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A"}) {
-		t.Fatalf("expected four ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A"}) {
+		t.Fatalf("expected five ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {

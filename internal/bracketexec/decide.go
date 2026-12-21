@@ -90,10 +90,10 @@ type Input struct {
 	Session  Session
 	Quote    *kisread.Orderbook
 	QuoteErr error
-	// AutoStop is the default-off switch for sending stop orders.
+	// AutoStop selects the automatic stop rules for this decision.
 	AutoStop bool
-	// EntryBlock, when set, is why this plan must not hold a working entry:
-	// it was cancelled or a newer version replaced it.
+	// EntryBlock marks an episode that may not open or keep a working entry:
+	// for example, a cancelled or superseded plan.
 	EntryBlock bool
 }
 
@@ -138,39 +138,40 @@ func (in Input) quoteProblem() Reason {
 type Reason string
 
 const (
-	EntryReady        Reason = "entry_ready"
-	EntryExpired      Reason = "entry_expired"
-	ExpirySkew        Reason = "entry_expiry_skew"
-	EntryBlocked      Reason = "entry_blocked"
-	EntryWorking      Reason = "entry_working"
-	SessionClosed     Reason = "krx_session_closed"
-	UnknownTrigger    Reason = "unsupported_trigger"
-	QuoteReadFailed   Reason = "quote_read_failed"
-	NoQuote           Reason = "quote_unavailable"
-	NoBookTime        Reason = "no_book_time"
-	QuoteAhead        Reason = "quote_ahead"
-	QuoteStale        Reason = "quote_stale"
-	QuoteOtherSession Reason = "quote_other_session"
-	MissingAsk        Reason = "best_ask_missing"
-	MissingBid        Reason = "best_bid_missing"
-	InvalidLevel      Reason = "invalid_level"
-	CrossedBook       Reason = "crossed_book"
-	AskAboveLimit     Reason = "ask_above_limit"
-	BidAtStop         Reason = "bid_at_or_below_stop"
-	OrderUnresolved   Reason = "order_unresolved"
-	CancelPending     Reason = "cancel_pending"
-	CancelLimit       Reason = "cancel_limit"
-	NoPosition        Reason = "no_position"
-	TargetReady       Reason = "target_ready"
-	TargetWorking     Reason = "target_working"
-	TargetNextSession Reason = "target_next_session"
-	StopReady         Reason = "stop_ready"
-	StopManual        Reason = "stop_manual"
-	StopLatched       Reason = "stop_latched"
-	StopDisabled      Reason = "stop_disabled"
-	StopWorking       Reason = "stop_working"
-	StopLimit         Reason = "stop_limit"
-	StopNeedsNewQuote Reason = "stop_needs_new_quote"
+	EntryReady          Reason = "entry_ready"
+	EntryExpired        Reason = "entry_expired"
+	ExpirySkew          Reason = "entry_expiry_skew"
+	EntryBlocked        Reason = "entry_blocked"
+	EntryWorking        Reason = "entry_working"
+	SessionClosed       Reason = "krx_session_closed"
+	CalendarUnavailable Reason = "calendar_unavailable"
+	UnknownTrigger      Reason = "unsupported_trigger"
+	QuoteReadFailed     Reason = "quote_read_failed"
+	NoQuote             Reason = "quote_unavailable"
+	NoBookTime          Reason = "no_book_time"
+	QuoteAhead          Reason = "quote_ahead"
+	QuoteStale          Reason = "quote_stale"
+	QuoteOtherSession   Reason = "quote_other_session"
+	MissingAsk          Reason = "best_ask_missing"
+	MissingBid          Reason = "best_bid_missing"
+	InvalidLevel        Reason = "invalid_level"
+	CrossedBook         Reason = "crossed_book"
+	AskAboveLimit       Reason = "ask_above_limit"
+	BidAtStop           Reason = "bid_at_or_below_stop"
+	OrderUnresolved     Reason = "order_unresolved"
+	CancelPending       Reason = "cancel_pending"
+	CancelLimit         Reason = "cancel_limit"
+	NoPosition          Reason = "no_position"
+	TargetReady         Reason = "target_ready"
+	TargetWorking       Reason = "target_working"
+	TargetNextSession   Reason = "target_next_session"
+	StopReady           Reason = "stop_ready"
+	StopManual          Reason = "stop_manual"
+	StopLatched         Reason = "stop_latched"
+	StopDisabled        Reason = "stop_disabled"
+	StopWorking         Reason = "stop_working"
+	StopLimit           Reason = "stop_limit"
+	StopNeedsNewQuote   Reason = "stop_needs_new_quote"
 )
 
 type ActionKind int
@@ -194,11 +195,11 @@ type Action struct {
 	Quote  kisread.Orderbook // RecordEvent: the book that reached the stop
 	Reason Reason
 	// QuoteAt is the book that authorized a Place, zero when none was needed.
-	// The runner checks its age again just before it claims.
+	// This records the book that authorized the hypothetical action.
 	QuoteAt time.Time
 }
 
-// Decision is the next actions, or the reason there are none.
+// TickDecision is the next actions, or the reason there are none.
 type TickDecision struct {
 	Actions []Action
 	Reason  Reason
@@ -216,6 +217,9 @@ func Decide(e Episode, in Input) TickDecision {
 	// The stop watch runs even while an order is unresolved: recording the
 	// trigger sends nothing, and the bid may be gone when the order resolves.
 	problem := in.quoteProblem()
+	if problem == QuoteAhead {
+		return d.hold(QuoteAhead)
+	}
 	fresh := problem == "" && in.Session.Contains(in.Now)
 	if e.Position() > 0 && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
 		if in.AutoStop && !e.Latched {
@@ -379,9 +383,6 @@ func (d TickDecision) stop(e Episode, in Input, entry Order, problem Reason) Tic
 		// final leg on the book.
 		if fresh && price < last.Price && sent < MaxStopLegs {
 			return d.cancel(e, in, *last, StopReady)
-		}
-		if problem == QuoteAhead {
-			return d.hold(problem)
 		}
 		return d.hold(StopWorking)
 	}

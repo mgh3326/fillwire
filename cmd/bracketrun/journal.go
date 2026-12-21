@@ -11,6 +11,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/bracketexec"
 	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 const (
@@ -71,7 +72,18 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 	}
 	decisions, ends := bracketexec.Evaluate(response.Plans, recorded, at)
 	store := bracketjournal.NewStore(tx)
-	for _, d := range decisions {
+	for i := range decisions {
+		d := &decisions[i]
+		if d.Claimed {
+			evidence, err := bracketjournal.OrdersForPreview(ctx, tx, d.Plan.Key)
+			if err != nil {
+				return nil, nil, err
+			}
+			d.Orders, err = previewOrders(evidence, d.Plan)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 		if d.Refusal != nil {
 			continue
 		}
@@ -90,29 +102,44 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 	return decisions, ends, nil
 }
 
-func journalPlans(ctx context.Context, dsn string, list planList, now func() time.Time) ([]bracketexec.Decision, []bracketexec.End, error) {
-	ctx, cancel := context.WithTimeout(ctx, journalTimeout)
+func journalPlans(ctx context.Context, dsn string, list planList, read quoteReader,
+	calendar *marketminute.Calendar, now func() time.Time) ([]bracketexec.Decision, []bracketexec.End, []bracketjournal.Preview, error) {
+	journalCtx, cancel := context.WithTimeout(ctx, journalTimeout)
 	defer cancel()
 	config, err := pgx.ParseConfig(dsn)
 	if err != nil || dsn == "" {
-		return nil, nil, errors.New("실행 저널 DSN이 없거나 올바르지 않습니다")
+		return nil, nil, nil, errors.New("실행 저널 DSN이 없거나 올바르지 않습니다")
 	}
 	config.RuntimeParams["application_name"] = "fillwire-bracketrun"
-	db, err := pgx.ConnectConfig(ctx, config)
+	db, err := pgx.ConnectConfig(journalCtx, config)
 	if err != nil {
-		return nil, nil, errors.New("실행 저널 DB에 연결할 수 없습니다")
+		return nil, nil, nil, errors.New("실행 저널 DB에 연결할 수 없습니다")
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 		defer cancel()
 		db.Close(ctx)
 	}()
-	tx, err := db.Begin(ctx)
+	tx, err := db.Begin(journalCtx)
 	if err != nil {
-		return nil, nil, errors.New("실행 저널 트랜잭션을 시작할 수 없습니다")
+		return nil, nil, nil, errors.New("실행 저널 트랜잭션을 시작할 수 없습니다")
 	}
-	if err := bracketjournal.LimitTransaction(ctx, tx); err != nil {
-		return nil, nil, err
+	if err := bracketjournal.LimitTransaction(journalCtx, tx); err != nil {
+		return nil, nil, nil, err
 	}
-	return evaluateRecorded(ctx, tx, list, now)
+	decisions, ends, err := evaluateRecorded(journalCtx, tx, list, now)
+	cancel()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	previews, err := previewPlans(ctx, decisions, read, calendar, now)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, journalTimeout)
+	defer cancelWrite()
+	if err := bracketjournal.NewStore(db).RecordPreviews(writeCtx, previews); err != nil {
+		return nil, nil, nil, err
+	}
+	return decisions, ends, previews, nil
 }

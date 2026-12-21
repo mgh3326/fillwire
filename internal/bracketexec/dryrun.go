@@ -10,12 +10,15 @@ import (
 )
 
 // Decision is the dry-run result for one listed plan. Refusal is nil when the
-// plan may wait for its entry; only then are Plan and SHA256 set.
+// plan may wait for its entry. Plan and SHA256 also describe a claimed
+// version eligible for an exit preview; its entry refusal still applies.
 type Decision struct {
 	Source  bracketplan.Plan
 	Plan    Plan
 	SHA256  string
 	Refusal error
+	Claimed bool // exact approved version may preview exits from existing recorded orders
+	Orders  []Order
 }
 
 // MaxClockSkew is how far the clock that filtered the list may be from now.
@@ -78,6 +81,7 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 			case plan.Key.Version != newest[plan.Key.ID]:
 				refusal = errors.New("더 새로운 버전이 있습니다")
 			case claimed[plan.Key.ID]:
+				d.Claimed = record.Claimed && !record.Ended
 				refusal = errors.New("이 계획의 주문 클레임이 이미 있습니다")
 			case record.Ended:
 				refusal = errors.New("진입 없이 끝난 것으로 기록된 버전입니다")
@@ -88,7 +92,7 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 				refusal = err
 			}
 		}
-		if refusal == nil {
+		if refusal == nil || d.Claimed {
 			d.Plan, d.SHA256 = plan, sha
 		}
 		d.Refusal = refusal
