@@ -18,6 +18,9 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.CryptoNotices.Enabled || cfg.CryptoNotices.Interval != DefaultCryptoInterval || cfg.CryptoNotices.Pages != DefaultCryptoPages {
 		t.Fatalf("source defaults %+v", cfg.CryptoNotices)
 	}
+	if cfg.USMovers.Enabled || cfg.USMovers.Interval != DefaultUSMoversInterval || cfg.USMovers.CalendarFile != "" {
+		t.Fatalf("US movers defaults %+v", cfg.USMovers)
+	}
 	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval || cfg.NaverDisclosures.Interval != DefaultCryptoInterval {
 		t.Fatalf("Naver source defaults: news=%+v disclosures=%+v", cfg.KRNews, cfg.NaverDisclosures)
 	}
@@ -36,6 +39,11 @@ enabled = true
 interval = "2m"
 pages = 3
 
+[sources.us_movers]
+enabled = true
+interval = "2m"
+calendar_file = "calendar.json"
+
 [sources.kr_news]
 enabled = true
 interval = "3m"
@@ -52,6 +60,9 @@ interval = "4m"
 	}
 	if !cfg.CryptoNotices.Enabled || cfg.CryptoNotices.Interval != 2*time.Minute || cfg.CryptoNotices.Pages != 3 {
 		t.Fatalf("source %+v", cfg.CryptoNotices)
+	}
+	if !cfg.USMovers.Enabled || cfg.USMovers.Interval != 2*time.Minute || cfg.USMovers.CalendarFile != "calendar.json" {
+		t.Fatalf("US movers %+v", cfg.USMovers)
 	}
 	if cfg.KRTargetsURL != "https://at.example/trading/api/research-minutes/targets" || cfg.KRTargetsTokenEnv != "RESEARCH_MINUTES_INGEST_TOKEN" || cfg.KRTargetsTokenHeader != "X-Research-Minutes-Ingest-Token" {
 		t.Fatalf("target API config %+v", cfg)
@@ -78,6 +89,14 @@ pages = 0`,
 pages = -1`,
 		`[sources.crypto_notices]
 enabled = "yes"`,
+		`[sources.us_movers]
+enabled = true`,
+		`[sources.kr_news]
+interval = "29s"`,
+		`[sources.naver_disclosures]
+interval = "soon"`,
+		`[sources.us_movers]
+interval = "29s"`,
 	}
 	for _, input := range cases {
 		if _, err := ParseConfig([]byte(input)); err == nil {

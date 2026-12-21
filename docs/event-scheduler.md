@@ -3,9 +3,8 @@
 hk 9599. auto_trader에서 Python 컨테이너로 반복 실행하던 시장·이벤트 수집을
 fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·소스별 주기·공급자
 예산·체크포인트·writer 역할·상태 엔드포인트를 `cmd/event-scheduler`와
-`internal/eventscheduler`에 둡니다. 첫 소스는 암호화폐 거래소 공지
-(`crypto_notices`)였고, 이제 한국 뉴스(`kr_news`)와 네이버 공시
-(`naver_disclosures`)를 추가합니다. **모든 소스는 설정에서 기본 꺼짐이고**,
+`internal/eventscheduler`에 두고, 첫 소스로 암호화폐 거래소 공지
+(`crypto_notices`)를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
 기본 설정으로는 어떤 HTTP 요청도, DB 쓰기도 하지 않습니다.
 
 ## 왜 별도 `cmd/event-scheduler`인가
@@ -15,7 +14,8 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 시세 소켓과 무관하게 자기 소스 목록·주기·체크포인트·writer 연결을 갖고
 독립적으로 재시작/비활성화되어야 하므로 별도 명령으로 둡니다. `internal/eventscheduler`의
 소스 계약(`Spec{Name, Interval, Source}`)은 다음 소스(hk 9602, 9603)를
-같은 루프와 체크포인트 스키마에 추가할 수 있게 작습니다.
+같은 루프와 체크포인트 스키마에 추가할 수 있게 작습니다. hk 9602에서 US
+장중 movers의 Alpaca·Benzinga 소스를 추가했습니다.
 
 ## 구성 요소
 
@@ -44,12 +44,19 @@ health_listen = "127.0.0.1:8793"
 writer_dsn_env = "AT_MARKETDATA_WRITER_DSN"          # at_marketdata_writer DSN 환경변수 이름
 writer_role = "at_marketdata_writer"
 checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"  # fillwire_scheduler 스키마 DSN 환경변수 이름
-kr_targets_url = "https://auto-trader.example/trading/api/research-minutes/targets"
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets?market=kr"
+kr_targets_token_env = "RESEARCH_MINUTES_INGEST_TOKEN"
+kr_targets_token_header = "X-Research-Minutes-Ingest-Token"
 
 [sources.crypto_notices]
 enabled = false     # 기본 false. true일 때만 수집
 interval = "5m"     # 최소 30s. 목표 2m는 정책·부하 확인 뒤 조정
 pages = 5           # 1..20 (auto_trader 기본 5) Upbit 조회 페이지 상한
+
+[sources.us_movers]
+enabled = false     # 기본 false. true일 때만 Alpaca·Benzinga 순위를 수집
+interval = "2m"     # 정규장 주기; pre/post는 5m, XNYS 조기 폐장 반영
+calendar_file = "market-calendar.json" # marketminute calendar JSON
 
 [sources.kr_news]
 enabled = false
@@ -65,36 +72,59 @@ interval = "5m"
 writer/체크포인트 연결을 엽니다. 꺼 둔 상태에서는 DSN이 없어도 상태 포트만 열고
 `/healthz`를 제공합니다.
 
+US movers를 켜면 `calendar_file`이 필요합니다. 수집기는 04:00–20:00 ET의
+XNYS 세션에서만 요청하며 정규장은 `interval`(기본 2분), pre/post는 5분
+간격으로 체크포인트 루프를 조정합니다. 주말·휴장일·세션 밖에서는 공급자
+요청과 행 쓰기를 하지 않습니다. 장중 행은 AT 소유의 기존
+`public.invest_momentum_event_runs`와 `public.invest_momentum_event_snapshots`
+에 넣으며 스키마나 grant를 바꾸지 않습니다.
+
+이 소스는 hk 9602 결정에 따라 Alpaca와 Benzinga만 연결합니다. Alpaca는
+`ALPACA_DATA_API_KEY_ID`/`ALPACA_DATA_API_SECRET_KEY` 쌍을 먼저 쓰고 둘 다
+없을 때 `ALPACA_PAPER_API_KEY`/`ALPACA_PAPER_API_SECRET` 쌍으로 대체합니다.
+첫 쌍이 일부만 설정되면 대체하지 않고 `source_unavailable`을 기록합니다.
+Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에 쓰지
+않습니다. 키가 없으면 해당 소스·면을 `error`/`source_unavailable`로 남기며
+빈 순위로 취급하지 않습니다.
+
+표면은 `us:alpaca_screener:<session>:<side>`(up/down/active)와
+`us:benzinga_market_movers:<session>:<side>`(up/down)입니다. 거래일은 ET
+날짜, 시장은 `us`, 거래 유형과 market_type은 `US`입니다. 제공하지 않은
+값은 NULL과 닫힌 `field_reasons` 사유로 남깁니다. 거래대금은 공급자 값이
+없으면 같은 행의 가격×거래량을 정확한 십진수로 계산하고
+`raw_payload.trade_value_basis`로 근거를 표시합니다. 자산 분류는
+`us_symbol_universe`에서만 유도합니다. 행과 run 상태는 기존 writer의 단일
+트랜잭션·충돌 시 no-op 규칙을 사용합니다.
+
+이 PR에는 한 세션 전체를 채운 독립 후보 DB와 Python 기준 DB가 없으므로
+실제 세션 비교 결과를 만들지 않았습니다. 비교 전환은 독립된 DB 스냅샷을
+사용해야 합니다. 동일 테이블을 한 번만 읽으면 작성 주체를 구분할 수 없어
+그 결과는 전환 증거가 아닙니다. 본 PR은 Dagu 등록을 변경하지 않습니다.
+
 ### 한국 네이버 뉴스·공시
 
 `[sources.kr_news]`와 `[sources.naver_disclosures]`는 각각 기본 꺼짐이고
-`interval` 기본값은 `5m`입니다. 켜면 두 소스가 같은 체크포인트·writer 연결 설정을
-사용합니다. 종목 대상은 매 주기 AT의
-`GET /trading/api/research-minutes/targets?market=kr`에서 읽으며,
-`RESEARCH_MINUTES_INGEST_TOKEN`을 `X-Research-Minutes-Ingest-Token` 헤더로 보냅니다.
-`kr_targets_url`, `kr_targets_token_env`, `kr_targets_token_header`로 설정할 수 있습니다.
-AT 6674/6777 계약의 holdings ∪ watch ∪ 오늘의 first captures 대상 우선순위를 API가
-계산하며, fillwire는 최대 30개를 처리합니다.
+기본 주기는 `5m`입니다. 켜면 `GET /trading/api/research-minutes/targets?market=kr`에서
+대상 종목을 읽습니다. `RESEARCH_MINUTES_INGEST_TOKEN`을
+`X-Research-Minutes-Ingest-Token` 헤더로 전달합니다. API가 holdings, watch,
+당일 최초 수집 종목의 우선순위와 상한 30을 계산합니다.
 
-`kr_news`는 Naver aggregate home의 flash/main/ranking/focus feed와 대상 종목의 Naver
-item news를 수집합니다. aggregate 기사는 active
-`public.kr_symbol_universe`의 전체 회사명으로 longest-match를 계산해
-`symbol_news_relevance`에 연결합니다. 이를 위해 AT 9626이
-`symbol`, `name`, `is_active` 열 `SELECT` 권한을 추가합니다. 저장은 `news_articles`와
-`symbol_news_relevance`에 하고,
-`first_received_at`은 첫 INSERT에만 씁니다. KST 발행 문자열을 원문으로 보존하고
-`published_at`은 UTC로, `article_published_at`은 KST 벽시각으로 기록합니다.
-재수집은 기존 URL 행의 내용을 갱신하고 feed source는 발행 정밀도가 높아질 때 승격합니다.
+`kr_news`는 Naver 집계 뉴스 및 대상 종목별 item news를 저장합니다. 집계 기사는
+활성 `kr_symbol_universe` 회사명을 longest-match해 연결합니다. AT writer role의
+기존 테이블 전체 `SELECT` 권한을 사용합니다. 기사 행은 `news_articles`, 심볼
+연결은 `symbol_news_relevance`와 `news_article_related_symbols`에 저장합니다.
+최초 수신 시각은 첫 INSERT에서만 설정하고, `revised_at`은 실제 내용이 바뀔 때만
+갱신합니다. 한국 시각의 원문 발행 값과 UTC 값, 정밀도를 보존합니다.
 
-`naver_disclosures`는 대상 종목별 `m.stock.naver.com` disclosure feed를 읽고,
-provider ID `(naver_disclosure, disclosure, kr, disclosureId)`로 중복을 막습니다.
-zone-less 시각은 KST로 해석하고 `provider_created_at`과 원문을 적습니다. 페이지는
-최신 저장 시각보다 새 항목만 있을 때 계속하며 최대 5페이지입니다. 같은 종목·KST 날짜·
-공백 정규화 제목의 DART 행이 하나만 있을 때만 `raw_payload_json.dart_rcept_no`를 적습니다.
+`naver_disclosures`는 대상 종목별 Naver disclosure feed를 읽고
+`(naver_disclosure, disclosure, kr, disclosureId)` identity로 저장합니다.
+timezone 없는 시각은 KST로 해석합니다. 페이지 탐색은 저장된 frontier까지 이어지며
+페이지 요청 또는 쓰기가 실패한 종목은 다음 주기에 이전 frontier부터 다시 시도합니다.
+같은 종목·KST 날짜·정규화 제목의 DART 결과가 하나인 경우에만 receipt를 기록합니다.
 
-두 소스는 각각 독립적으로 실패·재시작합니다. AT 9626 권한 적용 뒤 별도 Python 기준 DB와
-Go 후보 DB를 대상으로 전체 KST 하루의 오프라인 비교를 수행해야 전환 근거가 됩니다.
-같은 DB 두 번 비교는 허용하지 않습니다. 이 PR은 Dagu를 수정하지 않습니다.
+`event-scheduler compare-news`는 별도의 읽기 전용 비교 role을 사용합니다. 해당 role은
+뉴스 기사와 심볼 연결을 비교하는 데 필요한 SELECT 권한이 있어야 합니다. Naver 뉴스와
+공시의 전환 증거는 별도 Python 기준 DB와 Go 후보 DB의 전체 KST 날짜 비교입니다.
 
 ### 상태 엔드포인트
 
@@ -269,16 +299,6 @@ event-scheduler compare \
 * 종료 코드: 0 parity(coverage 포함), 3 차이 또는 `inconclusive` 보고, 1 DB 읽기 실패,
   2 사용법, 78 설정/DSN/역할 거부.
 
-네이버 공시는 같은 비교기를 `-sources naver_disclosure -category disclosure -market kr`로
-비교합니다. 뉴스는 `event-scheduler compare-news -from <RFC3339> -to <RFC3339>
--python-dsn-env <NAME> -go-dsn-env <NAME>`을 사용합니다. 두 DB의 `news_articles`와
-`symbol_news_relevance`를 각각 read-only repeatable-read snapshot으로 읽습니다. 창 안에
-최초 수신 또는 내용 수정된 URL 키의 합집합을 만든 뒤 두 DB의 현재 행과 symbol link를
-비교합니다. 수신 시각 값은 DB마다 달라지므로 first-receipt 존재 여부만 비교합니다.
-coverage가 양쪽 모두 비어 있으면 `inconclusive: true`, `parity: false`이고, 같은 DB를
-양쪽에 지정하면 명시적으로 거부합니다. 전체 KST 날짜는 `[D 00:00:00+09:00,
-D+1 00:00:00+09:00)`으로 지정합니다.
-
 ## 실행·전환 런북
 
 1. **마이그레이션.** `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을
@@ -309,7 +329,7 @@ D+1 00:00:00+09:00)`으로 지정합니다.
 ## 시험
 
 ```sh
-GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptonotices ./internal/krnews ./internal/naverdisclosures ./cmd/event-scheduler
+GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptonotices ./cmd/event-scheduler
 ```
 
 * 기록한 픽스처 `internal/cryptonotices/testdata/{upbit_page,upbit_category_all_page,bithumb_notices}.json`은
@@ -329,5 +349,5 @@ GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptono
 
 ## 범위 밖
 
-다른 소스, Dagu 변경·등록, 배포, 운영 DB 쓰기. auto_trader 스키마/역할
-변경은 AT 마이그레이션이 소유합니다. 뉴스 writer grants는 AT hk 9626 적용 뒤 사용할 수 있습니다.
+다른 소스(hk 9602, 9603), Dagu 변경·등록, 배포, 운영 DB 쓰기. auto_trader 스키마/역할
+변경은 AT 마이그레이션이 소유합니다.

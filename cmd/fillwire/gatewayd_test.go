@@ -128,9 +128,11 @@ func TestGatewaydRunNeverCallsLocalIssuer(t *testing.T) {
 	var ensureCalls atomic.Int32
 	var sawPath, sawAuth atomic.Value
 	gatewayd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ensureCalls.Add(1)
 		sawPath.Store(r.URL.Path)
 		sawAuth.Store(r.Header.Get("Authorization"))
+		// Publish the observation count only after the request fields are ready;
+		// the test cancels the runner as soon as it sees this signal.
+		ensureCalls.Add(1)
 		// gatewayd publishes the shared approval key, then acknowledges.
 		approvalRedis.Set("kis_mock:websocket:approval_key", "gatewayd-key")
 		approvalRedis.SetTTL("kis_mock:websocket:approval_key", fillreader.ApprovalCacheTTL)
