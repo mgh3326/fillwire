@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"testing"
@@ -180,4 +181,35 @@ func equal(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+type ackOnWriteTransport struct {
+	Transport
+	onWrite func()
+}
+
+func (t ackOnWriteTransport) Write(context.Context, []byte) error {
+	t.onWrite()
+	return nil
+}
+
+func TestSubscribePreservesAckWhenReaderAlreadyStopped(t *testing.T) {
+	// Force both channels to be ready before request selects between them.
+	// Repeat to cover the select's randomized order on the old implementation.
+	for range 64 {
+		conn := &Conn{stopped: make(chan struct{})}
+		conn.transport = ackOnWriteTransport{onWrite: func() {
+			var ack ackMessage
+			ack.Header.TRID = TRExecutionLive
+			ack.Body.MsgCD = msgCodeSessionOccupied
+			ack.Body.RTCD = "9"
+			if err := conn.applyAck(ack); !errors.Is(err, ErrSessionOccupied) {
+				t.Fatalf("ACK verdict = %v, want ErrSessionOccupied", err)
+			}
+			close(conn.stopped)
+		}}
+		if err := conn.Subscribe(t.Context(), TRExecutionLive, "USERID01"); !errors.Is(err, ErrSessionOccupied) {
+			t.Fatalf("Subscribe error = %v, want ErrSessionOccupied", err)
+		}
+	}
 }

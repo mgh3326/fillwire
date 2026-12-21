@@ -1,0 +1,123 @@
+# 브래킷 계획 dry run
+
+`bracketrun`은 Factortrail의 `bracket-plan/v1` 계획을 읽고 현재 시각에
+진입 대기가 가능한지 판정합니다. 출력의 `armed`는 dry run 판정입니다.
+브로커 연결, 주문 전송, 웹소켓 구독, 저널 쓰기는 발생하지 않습니다.
+실행 상태 머신, 트리거, KIS 모의 주문 전송과 저널 연결은 hk 9561에서 다룹니다.
+
+## 설정과 실행
+
+다른 fillwire 설정과 같은 TOML에 `[bracket]`을 둘 수 있습니다.
+`account`는 정확히 `kis_mock`이어야 합니다. `enabled`의 기본값은 `false`이며
+`true`일 때만 Factortrail을 조회합니다. 항상 `-dry-run`을 명시해야 합니다.
+
+```toml
+[bracket]
+account = "kis_mock"
+enabled = false
+factortrail_url = "https://factortrail.example"
+token_file = "/run/secrets/bracket-plans-token"
+```
+
+`token_file` 또는 `token_env` 중 하나만 지정합니다. `token_env`에는 값 대신
+환경 변수 이름을 넣습니다. 상대 파일 경로는 작업 디렉터리 기준입니다.
+요청 헤더는 `X-Bracket-Plans-Token`입니다. 토큰과 오류 응답 본문은 출력하지
+않습니다. URL은 HTTPS 오리진 또는 테스트용 루프백 HTTP 오리진을 받습니다.
+루프백 HTTP 요청은 프록시를 사용하지 않습니다. 리디렉션을 따르지
+않으며 요청 제한 시간은 5초, 응답 크기 제한은 4 MiB입니다.
+
+```sh
+go run ./cmd/bracketrun -dry-run -plans cmd/bracketrun/testdata/plans.json
+go run ./cmd/bracketrun -dry-run -config /path/to/fillwire.toml
+```
+
+`-plans`는 아래 API와 같은 응답 객체를 읽습니다. 설정 파일을 생략할 수
+있으며, 설정을 함께 주어도 토큰을 읽거나 HTTP를 호출하지 않습니다.
+Factortrail 조회에서 `-config`를 생략하면 `fillwire.toml`을 사용합니다.
+출력은 입력 순서로 계획마다 한 줄입니다. `refused`에는 거부 사유가 붙습니다.
+개별 계획의 거부는 정상 판정이며, 파일이나 API 응답을 읽을 수 없으면 종료
+코드 1, 잘못된 명령줄 옵션은 종료 코드 2입니다.
+
+## Factortrail 계약
+
+계획 조회는 `GET /api/bracket-plans?state=approved&account=kis_mock`를 사용합니다.
+응답은 `{"schema_version":"bracket-plan/v1","read_at":"…","plans":[…]}`입니다.
+알 수 없는 필드, 중복 키, 숫자로 인코딩한 소수 필드, 후행 JSON 값을 거부합니다.
+가격과 수량을 문자열에서 정확한 유리수로 변환해 비교합니다. 진입가는
+손절가보다 높고 목표가보다 낮아야 하며 세 가격 모두 양수여야 합니다.
+진입 대기는 현행 KIS 모의 주문 경로에 맞춰 KRX와 여섯 자리 숫자 종목
+코드만 허용합니다. 진입 수량은 양의 정수 주식 수, 진입가는 원 단위
+정수이며 현행 KIS 호가 단위와 수량·금액 한도를 만족해야 합니다.
+만료 시각부터는 진입을 거부합니다.
+
+승인 해시는 계획의 최상위 `approval` 키를 제거한 후 RFC 8785에 따라 만든
+UTF-8 JSON 바이트의 SHA-256입니다. 계획 필드명은 그대로 사용합니다.
+시각과 소수 문자열은 원래 표기를 유지하므로 `"1.00"`은 `"1"`과 다른 승인
+해시를 만듭니다. `version`은 1부터 2⁵³−1까지의 JSON 정수입니다.
+실계좌 계획을 읽으면 승인 리비전과 해시를 검사해 불일치 사유를 출력합니다.
+승인이 일치하더라도 v1에서는 실계좌를 거부합니다. `kis_mock`은
+`state = "approved"`인 계획의 `approval: null`을 허용합니다.
+
+실행 보고는 Factortrail 계약(hk:doc `design/2026-12-21/bracket-plan-v1`의
+Execution report)에 따라 `fillwire_exec.plan_execution_report` 읽기 전용
+뷰로 제공합니다. 각 행의 키는 `(plan_id, version)`입니다. Factortrail은
+버전을 지정하거나 해당 계획의 여러 버전을 읽을 수 있습니다. 뷰는 `sha256`,
+`state`, `filled_qty`, `avg_price`, `exit_orders`, `last_event_at`,
+`reason`을 제공합니다. `filled_qty`와 `avg_price`는 진입 누적 체결
+수량과 수량 가중 평균가입니다. 청산 주문의 수량과 가격은 `exit_orders`
+배열 안의 소수 문자열입니다. `reason`은 최신 클레임 이벤트의
+`evidence.reason`이 있으면 노출합니다. `last_event_at`은 최초 기록,
+클레임 시각, 관찰 시각 중 최신 시각입니다.
+
+뷰의 상태는 저널 증거에서 계산합니다. 진입 대기 가능 판정 후 저널에
+계획만 등록되면 `armed`입니다. 결과가 없는 클레임 및 최신 결과가
+`uncertain`인 클레임은 `uncertain`으로 표기합니다. 이후 우선순위는
+손절 체결, 목표 체결, 손절 접수, 부분 체결, 목표 접수, 진입 체결,
+진입 접수, 만료, 취소 및 거절입니다. 거절은 `cancelled`로 투영합니다.
+동일 클레임에서 결과는 `observed_at`, 동률이면 `observation_id`로
+정렬합니다. 수량과 평균가가 있는 가장 최근 관찰을 누적 체결값으로
+사용합니다. 취소 확인이 첫 체결 증거여도 반영하고, 후속 관찰에
+체결값이 없으면 이전 체결값을 유지합니다. 취소 클레임의 확인 결과는
+해당 클레임이 지목한 주문에 반영합니다. 뷰를 주문 결정이나 재전송에
+사용하지 않습니다.
+
+운영 DB에서 Factortrail 서비스 역할에는 스키마 `USAGE`와 이 뷰의
+`SELECT`만 부여합니다. DB 관리자가 배포 시 사용하는 권한 예시는 다음과
+같습니다. `factortrail_reader`는 예시 역할 이름입니다.
+
+```sql
+GRANT USAGE ON SCHEMA fillwire_exec TO factortrail_reader;
+GRANT SELECT ON fillwire_exec.plan_execution_report TO factortrail_reader;
+```
+
+## 실행 저널
+
+Goose 마이그레이션은 `internal/bracketjournal/migrations`에 있습니다.
+
+| 테이블 | 추가되는 기록 |
+| --- | --- |
+| `plans_seen` | 진입 대기가 가능한 계획의 ID, 버전, 해시, 최초 기록 시각 |
+| `claims` | 클레임 UUID, 계획 키, 단계, 순번, 결정적 주문 ID, 요청 JSON, 클레임 시각, 취소 대상 클레임 UUID |
+| `outcomes` | 클레임별 관찰 ID, 결과, 브로커 주문 ID, 누적 체결 수량과 평균가, 증거 JSON, 관찰 시각 |
+
+단계는 `entry`, `target`, `stop`, `cancel`입니다. 주문 ID는
+`plan_id/version/leg/seq`를 UTF-8로 인코딩해 SHA-256으로 만든 소문자
+16진수입니다. 순번은 0부터 시작할 수 있습니다. DB가 계획 버전,
+단계, 순번의 중복을 막으며, 저장소는 중복 클레임에 사용 가능한 ID를
+반환하지 않습니다. 향후 발신자는 주문 전 클레임 커밋을 확인해야 합니다.
+불확실한 클레임은 브로커 조회로만 해소하고 재전송하지 않습니다.
+취소는 `InsertCancelClaim`으로 같은 계획 버전의 대상 클레임과 연결합니다.
+
+결과 종류는 `accepted`, `rejected`, `uncertain`, `filled`, `partial`,
+`cancelled`, `expired`입니다. 양의 누적 체결량이 있는 관찰은 브로커 주문
+ID, 평균 체결가, 비어 있지 않은 증거 객체를 요구합니다. 같은 주문의
+각 체결 관찰에는 해당 주문의 누적 수량과 평균가를 기록합니다.
+
+저장소 API는 INSERT만 제공합니다. 각 테이블의 문장 수준 `ENABLE ALWAYS`
+트리거는 `UPDATE`, `DELETE`, `TRUNCATE`를 거부합니다. 런타임 역할에
+테이블이나 스키마 소유권, DDL 권한을 부여하지 않습니다. DDL 권한을 가진
+관리자는 트리거를 변경할 수 있습니다. 쓰기 역할에는 스키마 `USAGE`,
+저널 테이블 `INSERT`, 충돌 대상 키의 `SELECT`를 부여합니다.
+애플리케이션을 롤백할 때 기존 저널을 보존합니다. Goose Down은 세
+저널 테이블에 배타 잠금을 획득한 뒤 데이터가 없는 경우에만 스키마를
+제거합니다.

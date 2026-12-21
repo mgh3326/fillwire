@@ -262,22 +262,27 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		return err
 	}
 
+	var ackErr error
 	select {
-	case err := <-wait.ch:
-		if err != nil {
-			var rejected *SubscribeError
-			if errors.As(err, &rejected) {
-				c.dropSubscriptionOnFailure(trType, tr, key)
-			}
-		}
-		return err
+	case ackErr = <-wait.ch:
 	case <-ctx.Done():
 		c.forget(wait)
 		return ctx.Err()
 	case <-c.stopped:
-		c.forget(wait)
-		return errConnClosed
+		// The reader can deliver a fatal ACK and stop before this caller
+		// resumes. In that case both channels are ready.
+		select {
+		case ackErr = <-wait.ch:
+		default:
+			c.forget(wait)
+			return errConnClosed
+		}
 	}
+	var rejected *SubscribeError
+	if errors.As(ackErr, &rejected) {
+		c.dropSubscriptionOnFailure(trType, tr, key)
+	}
+	return ackErr
 }
 
 // dropSubscriptionOnFailure removes a subscription the server refused, so a

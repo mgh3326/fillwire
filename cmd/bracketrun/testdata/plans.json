@@ -1,0 +1,116 @@
+{
+  "schema_version": "bracket-plan/v1",
+  "read_at": "2026-12-21T01:00:00Z",
+  "plans": [
+    {
+      "plan_id": "ff474eb7-ac11-4b76-b722-592c59b3c001",
+      "version": 1,
+      "created_at": "2026-12-20T01:00:00Z",
+      "created_by": "pickle",
+      "state": "approved",
+      "account": "kis_mock",
+      "market": "kr",
+      "venue": "KRX",
+      "symbol": "005930",
+      "side": "buy",
+      "quantity": "1",
+      "entry": {
+        "type": "limit",
+        "price": "71000",
+        "trigger": "ask_at_or_below"
+      },
+      "stop_price": "69000",
+      "target_price": "75000",
+      "valid_until": "2099-12-21T01:00:00Z",
+      "approval": null
+    },
+    {
+      "plan_id": "ff474eb7-ac11-4b76-b722-592c59b3c002",
+      "version": 1,
+      "created_at": "2026-12-20T01:00:00Z",
+      "created_by": "pickle",
+      "state": "approved",
+      "account": "kis_live",
+      "market": "kr",
+      "venue": "KRX",
+      "symbol": "005930",
+      "side": "buy",
+      "quantity": "1",
+      "entry": {
+        "type": "limit",
+        "price": "71000",
+        "trigger": "ask_at_or_below"
+      },
+      "stop_price": "69000",
+      "target_price": "75000",
+      "valid_until": "2099-12-21T01:00:00Z",
+      "approval": null
+    },
+    {
+      "plan_id": "ff474eb7-ac11-4b76-b722-592c59b3c003",
+      "version": 1,
+      "created_at": "2026-12-20T01:00:00Z",
+      "created_by": "pickle",
+      "state": "approved",
+      "account": "other_mock",
+      "market": "kr",
+      "venue": "KRX",
+      "symbol": "005930",
+      "side": "buy",
+      "quantity": "1",
+      "entry": {
+        "type": "limit",
+        "price": "71000",
+        "trigger": "ask_at_or_below"
+      },
+      "stop_price": "69000",
+      "target_price": "75000",
+      "valid_until": "2099-12-21T01:00:00Z",
+      "approval": null
+    },
+    {
+      "plan_id": "ff474eb7-ac11-4b76-b722-592c59b3c004",
+      "version": 1,
+      "created_at": "2026-12-20T01:00:00Z",
+      "created_by": "pickle",
+      "state": "approved",
+      "account": "kis_mock",
+      "market": "kr",
+      "venue": "KRX",
+      "symbol": "005930",
+      "side": "buy",
+      "quantity": "1",
+      "entry": {
+        "type": "limit",
+        "price": "71000",
+        "trigger": "ask_at_or_below"
+      },
+      "stop_price": "69000",
+      "target_price": "71000",
+      "valid_until": "2099-12-21T01:00:00Z",
+      "approval": null
+    },
+    {
+      "plan_id": "ff474eb7-ac11-4b76-b722-592c59b3c005",
+      "version": 1,
+      "created_at": "2026-12-20T01:00:00Z",
+      "created_by": "pickle",
+      "state": "approved",
+      "account": "kis_mock",
+      "market": "kr",
+      "venue": "KRX",
+      "symbol": "005930",
+      "side": "buy",
+      "quantity": "1",
+      "entry": {
+        "type": "limit",
+        "price": "71000",
+        "trigger": "ask_at_or_below"
+      },
+      "stop_price": "69000",
+      "target_price": "75000",
+      "valid_until": "2026-12-20T02:00:00Z",
+      "approval": null
+    }
+  ]
+}
