@@ -77,6 +77,36 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 `data-plane-*`은 추적 README에서 OCI 배포 제안으로 표기한다. 실제 등록이
 있는 곳에서만 잡을 수정한다.
 
+### KR movers 인수 게이트
+
+`internal/krmovers`와 `fillwire kr-movers collect`가 `at-intraday-movers`의 Go 기록 경로다.
+기본 모드는 `dry`이며, `shadow`는 비교용 JSONL만 쓰고 `write`는 명시적으로 선택해야
+`public.invest_momentum_event_runs`와 `public.invest_momentum_event_snapshots`에 기록한다.
+Python Dagu 등록이나 AT 스키마·grant는 이 경로가 바꾸지 않는다. AT가 소유한 역할과 표를
+그대로 사용한다.
+
+수집 표면은 KST 거래일의 NXT pre 08:00–08:50, 정규 KRX 09:00–15:30, NXT post와
+KRX after 16:00–20:00이다. 정규 세 표면은 Naver의 상승·하락·거래대금 순위, NXT와
+NXT post 두 표면은 Naver 우선이며 지원하지 않는 400/404에만 KIS 국내 순위로 대체한다.
+KRX after는 Naver의 상승·하락·거래대금 세 표면을 기록한다. 각 surface의 run status,
+닫힌 실패 사유, AT 키와 충돌 규칙, 최초 수신시각 및 축소된 `raw_payload` 계약을 유지한다.
+
+`at-intraday-movers`를 중지하기 전에 다음을 별도로 완료한다.
+
+1. 한 거래일 전체의 예정 슬롯에서 Python과 Go를 같은 슬롯에 병행 실행한다. 두 경로가
+   각자 원천을 읽으며, 원천별 호출 예산에 양쪽 조회와 재시도를 함께 차감한다.
+2. `shadow` JSONL을 `fillwire kr-movers compare`로 AT의 해당 기간 행과 대조한다.
+   모든 필수 표면·예정 스냅샷과 행 키, 순위, 값이 일치해야 한다. NXT fallback 출처,
+   빈 결과, 오류 status 및 시간 경계도 검토하고 비교 보고서를 보존한다.
+3. 모든 표면의 한 거래일 비교가 통과하고 AT 소비자 인수 및 Go write 권한이 준비된 뒤,
+   별도 운영 절차에서 Python Dagu 잡을 중지하고 종료를 확인한다. 마지막 커서부터
+   Go 기록을 인수한다. 이 PR은 스케줄을 바꾸거나 write 모드를 활성화하지 않는다.
+
+이 저장소에는 실제 AT run과 snapshot 행의 비교 fixture가 없어 이 변경만으로 한 거래일
+실측 parity를 주장할 수 없다. 허용된 로컬 증거는 fakes·fixture 기반 경계, 정규화, SQL
+idempotency 및 shadow/compare 테스트다. 실측 비교는 AT의 읽기 가능한 복제본과 양쪽
+기록 경로가 준비된 인수 창에서 수행하고 결과를 cutover 결정에 첨부한다.
+
 ### 공급자별 공표 한도와 초기 수집 예산
 
 예산은 pi의 **합산 수집 상한**이다. 확인한 계약 한도와 아래 값 중 작은 값을
