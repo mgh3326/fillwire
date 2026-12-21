@@ -130,15 +130,17 @@ func upsertDART(ctx context.Context, tx pgx.Tx, f Filing) (int64, error) {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", krdisclosure.DailyIdentityLock(e.SourceEventID)); err != nil {
 		return 0, err
 	}
-	rows, err := tx.Query(ctx, `SELECT id,raw_payload_json FROM public.market_events
+	// Read only the stored receipt time: decoding the whole JSONB into a Go map
+	// rounds large numbers, so the stored payload must not pass through Go.
+	rows, err := tx.Query(ctx, `SELECT id,raw_payload_json->>'rcept_dt' FROM public.market_events
 WHERE source='dart' AND source_event_id=$1 FOR UPDATE`, e.SourceEventID)
 	if err != nil {
 		return 0, err
 	}
 	var id int64
-	var prior map[string]any
+	var storedTime *string
 	if rows.Next() {
-		err = rows.Scan(&id, &prior)
+		err = rows.Scan(&id, &storedTime)
 		if err == nil && rows.Next() {
 			err = errors.New("duplicate DART receipt identity")
 		}
@@ -163,7 +165,11 @@ VALUES ('dart',$1,$2,$3,$4,$5,$6,$7,$8::text::date,$9,$10,$11,$12,$13,$14,$15,$1
 			e.SourceTimezone, e.TimeHint, e.Status, e.SourceEventID, e.SourceURL, e.RawPayload, e.FirstReceivedAt).Scan(&id)
 		return id, err
 	}
-	e = dartUpdateEvidence(e, prior, f.PreserveDetail)
+	stored := ""
+	if storedTime != nil {
+		stored = *storedTime
+	}
+	e, patchTime := dartUpdateEvidence(e, stored, f.PreserveDetail)
 	_, err = tx.Exec(ctx, `UPDATE public.market_events SET category=$2,market=$3,country=$4,symbol=coalesce($5,symbol),company_name=$6,title=$7,
 event_date=CASE WHEN $8 THEN event_date ELSE $9 END,
 published_date=CASE WHEN $11::text IS NULL OR published_precision IN ('datetime','minute','second') THEN
@@ -172,29 +178,38 @@ published_precision=CASE WHEN $11 IS NOT NULL AND published_precision IN ('datet
 published_at=CASE WHEN $11 IS NOT NULL AND published_precision IN ('datetime','minute','second') THEN published_at ELSE NULL END,
 published_offset=CASE WHEN $11 IS NOT NULL AND published_precision IN ('datetime','minute','second') THEN published_offset ELSE NULL END,
 group_key=$12,release_time_utc=NULL,release_time_local=NULL,source_timezone=$13,time_hint=$14,importance=NULL,status=$15,
-source_url=$16,raw_payload_json=$17,updated_at=now() WHERE id=$1`,
+source_url=$16,
+raw_payload_json=CASE WHEN NOT $8 THEN $17::jsonb WHEN $18::text IS NULL THEN raw_payload_json
+ ELSE jsonb_set(coalesce(raw_payload_json,'{}'::jsonb),'{rcept_dt}',to_jsonb($18::text)) END,
+updated_at=now() WHERE id=$1`,
 		id, e.Category, e.Market, e.Country, e.Symbol, e.CompanyName, e.Title, f.PreserveDetail, date, e.PublishedDate, e.PublishedPrecision,
-		e.GroupKey, e.SourceTimezone, e.TimeHint, e.Status, e.SourceURL, e.RawPayload)
+		e.GroupKey, e.SourceTimezone, e.TimeHint, e.Status, e.SourceURL, e.RawPayload, patchTime)
 	return id, err
 }
 
 // Update the raw receipt time and publication tuple together, even when
-// the rest of the stored detail must survive an incomplete detail fetch.
-func dartUpdateEvidence(e krdisclosure.Event, prior map[string]any, preserveDetail bool) krdisclosure.Event {
+// the rest of the stored detail must survive an incomplete detail fetch. With
+// preserveDetail the database keeps its payload and the returned time, when
+// non-nil, is the only value to patch into it.
+func dartUpdateEvidence(e krdisclosure.Event, storedTime string, preserveDetail bool) (krdisclosure.Event, *string) {
 	incomingTime := text(e.RawPayload, "rcept_dt")
-	storedTime := text(prior, "rcept_dt")
+	current := incomingTime
+	if preserveDetail {
+		current = storedTime
+	}
 	if !timedReceipt.MatchString(incomingTime) && timedReceipt.MatchString(storedTime) {
 		incomingTime = storedTime
 		e.PublishedDate, e.PublishedPrecision = nil, nil
 	}
+	if !timedReceipt.MatchString(incomingTime) || incomingTime == current {
+		return e, nil
+	}
 	if preserveDetail {
-		e.RawPayload = prior
+		return e, &incomingTime
 	}
-	if timedReceipt.MatchString(incomingTime) && text(e.RawPayload, "rcept_dt") != incomingTime {
-		e.RawPayload = clonePayload(e.RawPayload)
-		e.RawPayload["rcept_dt"] = incomingTime
-	}
-	return e
+	e.RawPayload = clonePayload(e.RawPayload)
+	e.RawPayload["rcept_dt"] = incomingTime
+	return e, nil
 }
 
 func clonePayload(payload map[string]any) map[string]any {
