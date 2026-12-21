@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/krnews"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -45,6 +46,15 @@ func TestWriterOpenExitIsSharedBySourcesAndCompareCommands(t *testing.T) {
 	}
 	if writerOpenExit(errors.New("connection refused")) != exitFailed {
 		t.Fatal("database outage did not map to exit 1")
+	}
+}
+
+func TestCompareIdentityExitSeparatesRefusalFromReadFailure(t *testing.T) {
+	if compareIdentityExit(krnews.ErrSameDatabase) != exitConfiguration {
+		t.Fatal("same-database refusal did not map to exit 78")
+	}
+	if compareIdentityExit(errors.New("identity query failed")) != exitFailed {
+		t.Fatal("identity query failure did not map to exit 1")
 	}
 }
 

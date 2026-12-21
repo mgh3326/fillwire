@@ -89,9 +89,11 @@ func relateArticle(stored, observed storedArticle, mode articleRelationMode) art
 		if observed.PublishedPrecision != nil {
 			appendChange("published_precision", stored.PublishedPrecision, observed.PublishedPrecision, true)
 		}
+		var nextReason any
 		if observed.PublishedAtReason != nil {
-			appendChange("published_at_reason", stored.PublishedAtReason, observed.PublishedAtReason, true)
+			nextReason = observed.PublishedAtReason
 		}
+		appendChange("published_at_reason", stored.PublishedAtReason, nextReason, true)
 		if observed.FeedSource != nil && *observed.FeedSource == AggregateFeedSource && observed.PublishedPrecision != nil && *observed.PublishedPrecision == "second" && observed.PublishedAt != nil {
 			appendChange("feed_source", stored.FeedSource, observed.FeedSource, false)
 		}
@@ -119,7 +121,20 @@ func sameArticleValue(column string, a, b any) bool {
 		right, rightOK := b.(*time.Time)
 		return leftOK && rightOK && sameTime(left, right)
 	}
+	if column == "published_at_reason" {
+		left, leftOK := nullableStringValue(a)
+		right, rightOK := nullableStringValue(b)
+		return leftOK && rightOK && sameNullableString(left, right)
+	}
 	return reflect.DeepEqual(a, b)
+}
+
+func nullableStringValue(value any) (*string, bool) {
+	if value == nil {
+		return nil, true
+	}
+	text, ok := value.(*string)
+	return text, ok
 }
 
 func articleDifferences(a, b storedArticle) []string {
@@ -193,7 +208,7 @@ func applyArticleChanges(stored *storedArticle, changes []articleChange) {
 		case "published_precision":
 			stored.PublishedPrecision = change.value.(*string)
 		case "published_at_reason":
-			stored.PublishedAtReason = change.value.(*string)
+			stored.PublishedAtReason, _ = change.value.(*string)
 		case "provider_article_id":
 			stored.ProviderArticleID = change.value.(*string)
 		case "feed_source":

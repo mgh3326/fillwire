@@ -47,6 +47,62 @@ func TestCompareSQLScopesCoverageToKRNaverFeeds(t *testing.T) {
 	}
 }
 
+func TestCompareCoverageUsesFeedSpecificUTCWindowEvidence(t *testing.T) {
+	parts := strings.Split(eligibleKeysSQL, " UNION ")
+	if len(parts) != 2 {
+		t.Fatalf("expected separate mainnews and item-news branches: %s", eligibleKeysSQL)
+	}
+	mainnews, itemNews := parts[0], parts[1]
+	if strings.Contains(mainnews, "revised_at") || strings.Contains(itemNews, "revised_at") {
+		t.Fatal("a content revision can incorrectly certify either feed")
+	}
+	if !strings.Contains(mainnews, "a.first_received_at >= $1") || !strings.Contains(mainnews, "rs.created_at >= ($1 AT TIME ZONE 'UTC')") {
+		t.Fatalf("mainnews evidence is missing or has session-dependent timezone handling: %s", mainnews)
+	}
+	if !strings.Contains(itemNews, "r.first_seen_at >= ($1 AT TIME ZONE 'UTC')") || strings.Contains(itemNews, "a.first_received_at") {
+		t.Fatalf("item-news evidence is not feed-specific UTC evidence: %s", itemNews)
+	}
+}
+
+func TestCompareCanonicalizesOnlyNNewsAndReportsDuplicates(t *testing.T) {
+	main := "https://n.news.naver.com/article/001/123"
+	mobile := "https://n.news.naver.com/mnews/article/001/123?sid=101"
+	if comparisonIdentity(main) != comparisonIdentity(mobile) {
+		t.Fatalf("canonical Naver variants did not pair: %q != %q", comparisonIdentity(main), comparisonIdentity(mobile))
+	}
+	for _, pair := range [][2]string{
+		{"https://stock.naver.com/news/item/100?from=feed", "https://stock.naver.com/news/item/100"},
+		{"https://news.naver.com/article/001/123?sid=101", "https://news.naver.com/article/001/123"},
+	} {
+		if comparisonIdentity(pair[0]) == comparisonIdentity(pair[1]) {
+			t.Fatalf("comparison widened canonical matching to deferred host variant: %q", pair[0])
+		}
+	}
+	if comparisonIdentity("https://n.news.naver.com/article/001/1234") == comparisonIdentity(main) {
+		t.Fatal("different Naver article IDs were grouped")
+	}
+
+	rows := map[string]NewsSnapshot{
+		main:   {URL: main, Title: "first"},
+		mobile: {URL: mobile, Title: "duplicate"},
+	}
+	grouped, duplicates := groupSnapshots(rows, "reference")
+	identity := comparisonIdentity(main)
+	if len(grouped) != 1 || len(duplicates) != 1 || duplicates[0].Identity != identity || duplicates[0].Side != "reference" || len(duplicates[0].URLs) != 2 {
+		t.Fatalf("grouped=%v duplicates=%+v", grouped, duplicates)
+	}
+}
+
+func TestSnapshotURLPredicateLoadsCanonicalNNewsVariants(t *testing.T) {
+	predicate, args := snapshotURLPredicate([]string{"https://n.news.naver.com/article/001/123"})
+	if strings.Contains(predicate, "OR OR") || strings.Count(predicate, " OR ") != 2 || len(args) != 5 {
+		t.Fatalf("predicate=%q args=%v", predicate, args)
+	}
+	if !strings.Contains(predicate, `COLLATE "C" >= $2`) || !strings.Contains(predicate, `COLLATE "C" >= $4`) {
+		t.Fatalf("canonical variants are not bounded range candidates: %q", predicate)
+	}
+}
+
 func TestCompareIdentityQueryDoesNotFormatConnectionPointers(t *testing.T) {
 	if !strings.Contains(databaseIdentitySQL, "extract(epoch FROM pg_postmaster_start_time())") || !strings.Contains(databaseIdentitySQL, "pg_database") || strings.Contains(databaseIdentitySQL, "inet_server_addr") || strings.Contains(databaseIdentitySQL, "pg_postmaster_start_time()::text") {
 		t.Fatalf("unstable identity query: %s", databaseIdentitySQL)

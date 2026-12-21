@@ -13,8 +13,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 )
 
 type fakeClient struct {
@@ -83,6 +81,13 @@ func TestMainnewsUsesATProviderIdentityAndLabels(t *testing.T) {
 func TestMainnewsUnescapesProviderTitle(t *testing.T) {
 	a, ok := Parse(map[string]any{"oid": "001", "aid": "7", "tit": "A &amp; B"}, AggregateFeedSource, nil, time.Now())
 	if !ok || a.Title != "A & B" {
+		t.Fatalf("article=%+v ok=%v", a, ok)
+	}
+}
+
+func TestMainnewsEmptyDatetimePreservesRawValueAndReason(t *testing.T) {
+	a, ok := Parse(map[string]any{"oid": "001", "aid": "7", "tit": "기사", "dt": ""}, AggregateFeedSource, nil, time.Now())
+	if !ok || a.PublishedRaw == nil || *a.PublishedRaw != "" || a.Reason == nil || *a.Reason != "empty" {
 		t.Fatalf("article=%+v ok=%v", a, ok)
 	}
 }
@@ -263,7 +268,7 @@ func TestATRecordedNewsGoldens(t *testing.T) {
 	if err := json.Unmarshal(data, &sections); err != nil {
 		t.Fatal(err)
 	}
-	wantSections := []string{"disclosure", "existing_article_update", "hints", "item_news", "mainnews", "matcher", "publish_times"}
+	wantSections := []string{"existing_article_update", "hints", "item_news", "mainnews", "matcher", "publish_times"}
 	gotSections := make([]string, 0, len(sections))
 	for name := range sections {
 		gotSections = append(gotSections, name)
@@ -419,32 +424,6 @@ func TestATRecordedNewsGoldens(t *testing.T) {
 		t.Fatalf("existing article update values=%+v incoming=%+v", gotValues, incoming)
 	}
 
-	var disclosureWant struct {
-		Stats struct {
-			Inserted int `json:"inserted"`
-			Observed int `json:"observed"`
-			Pages    int `json:"pages"`
-		} `json:"stats"`
-		Event struct {
-			Symbol             string         `json:"symbol"`
-			SourceEventID      string         `json:"source_event_id"`
-			Title              string         `json:"title"`
-			EventDate          string         `json:"event_date"`
-			ProviderCreatedRaw string         `json:"provider_created_raw"`
-			ProviderCreatedAt  time.Time      `json:"provider_created_at"`
-			RawPayloadJSON     map[string]any `json:"raw_payload_json"`
-		} `json:"event"`
-	}
-	if err := json.Unmarshal(sections["disclosure"], &disclosureWant); err != nil {
-		t.Fatal(err)
-	}
-	disclosure, err := naverdisclosures.Parse(disclosureWant.Event.Symbol, disclosureWant.Event.RawPayloadJSON)
-	if err != nil || disclosure.ID != disclosureWant.Event.SourceEventID || disclosure.Title != disclosureWant.Event.Title || disclosure.EventDate() != disclosureWant.Event.EventDate || disclosure.RawTime != disclosureWant.Event.ProviderCreatedRaw || !disclosure.ProviderAt.Equal(disclosureWant.Event.ProviderCreatedAt) {
-		t.Fatalf("disclosure got=%+v err=%v want=%+v", disclosure, err, disclosureWant.Event)
-	}
-	if disclosureWant.Stats.Inserted != 1 || disclosureWant.Stats.Observed != 1 || disclosureWant.Stats.Pages != 2 {
-		t.Fatalf("disclosure stats golden changed: %+v", disclosureWant.Stats)
-	}
 }
 
 func TestRelevanceInsertUsesGrantedColumnsAndSchemaDefaultStatus(t *testing.T) {
@@ -543,6 +522,19 @@ func TestArticleRelationOwnsLookupMergeAndCompare(t *testing.T) {
 	}
 	if promotion.changes[3].column != "feed_source" || !promotion.revisionChanged {
 		t.Fatalf("precision promotion changes=%+v", promotion.changes)
+	}
+	staleReason := stored
+	staleReason.PublishedAtReason = ptr("unparseable")
+	clearingPromotion := relateArticle(staleReason, promoted, relationMerge)
+	clearsReason := false
+	for _, change := range clearingPromotion.changes {
+		if change.column == "published_at_reason" {
+			clearsReason = change.value == nil
+		}
+	}
+	applyArticleChanges(&staleReason, clearingPromotion.changes)
+	if !clearsReason || staleReason.PublishedAtReason != nil {
+		t.Fatalf("precision promotion retained stale reason: changes=%+v row=%+v", clearingPromotion.changes, staleReason)
 	}
 	secondStored := stored
 	secondStored.PublishedAt = &second

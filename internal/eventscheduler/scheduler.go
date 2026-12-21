@@ -188,7 +188,7 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 		previous = json.RawMessage(`{}`)
 	}
 	next, summary, pollErr := spec.Source.Poll(ctx, previous)
-	if ctx.Err() != nil {
+	if pollErr != nil && ctx.Err() != nil {
 		return
 	}
 	cursor := next

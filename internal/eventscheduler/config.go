@@ -29,10 +29,9 @@ type Config struct {
 // SourcesConfig names every configurable source. A source is off unless its
 // section sets enabled = true.
 type SourcesConfig struct {
-	CryptoNotices    CryptoNoticesConfig `toml:"crypto_notices"`
-	USMovers         USMoversConfig      `toml:"us_movers"`
-	KRNews           EventSourceConfig   `toml:"kr_news"`
-	NaverDisclosures EventSourceConfig   `toml:"naver_disclosures"`
+	CryptoNotices CryptoNoticesConfig `toml:"crypto_notices"`
+	USMovers      USMoversConfig      `toml:"us_movers"`
+	KRNews        EventSourceConfig   `toml:"kr_news"`
 }
 
 // EventSourceConfig configures a Korean Naver event source.
@@ -67,7 +66,6 @@ type RuntimeConfig struct {
 	CryptoNotices        CryptoNoticesRuntime
 	USMovers             USMoversRuntime
 	KRNews               EventSourceRuntime
-	NaverDisclosures     EventSourceRuntime
 }
 
 type EventSourceRuntime struct {
@@ -139,16 +137,14 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultCryptoInterval,
 			Pages:    DefaultCryptoPages,
 		},
-		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
-		KRNews:           EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
-		NaverDisclosures: EventSourceRuntime{Enabled: cfg.Sources.NaverDisclosures.Enabled, Interval: DefaultCryptoInterval},
+		USMovers: USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		KRNews:   EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
 	}
 	for name, pair := range map[string]struct {
 		raw string
 		out *EventSourceRuntime
 	}{
-		"kr_news":           {cfg.Sources.KRNews.Interval, &out.KRNews},
-		"naver_disclosures": {cfg.Sources.NaverDisclosures.Interval, &out.NaverDisclosures},
+		"kr_news": {cfg.Sources.KRNews.Interval, &out.KRNews},
 	} {
 		if strings.TrimSpace(pair.raw) == "" {
 			continue

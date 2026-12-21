@@ -23,7 +23,6 @@ import (
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
-	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 	"github.com/mgh3326/fillwire/internal/usmovers"
 )
 
@@ -92,7 +91,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
 	scheduler.SetDisabled("kr_news")
-	scheduler.SetDisabled("naver_disclosures")
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
@@ -107,9 +105,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.KRNews.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "kr_news", Interval: cfg.KRNews.Interval, Source: scheduler.KRNews})
-	}
-	if cfg.NaverDisclosures.Enabled {
-		specs = append(specs, eventscheduler.Spec{Name: "naver_disclosures", Interval: cfg.NaverDisclosures.Interval, Source: scheduler.NaverDisclosures})
 	}
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
@@ -141,16 +136,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // wiredScheduler keeps the scheduler and the crypto source together.
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
-	CryptoNotices    eventscheduler.Source
-	USMovers         eventscheduler.Source
-	KRNews           eventscheduler.Source
-	NaverDisclosures eventscheduler.Source
+	CryptoNotices eventscheduler.Source
+	USMovers      eventscheduler.Source
+	KRNews        eventscheduler.Source
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.NaverDisclosures.Enabled {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -165,7 +159,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource, disclosureSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource eventscheduler.Source
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -229,7 +223,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		usSource = &usmovers.Source{Calendar: calendar, DB: writer, Store: krmovers.NewStore(writer), RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
-	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled {
+	if cfg.KRNews.Enabled {
 		if cfg.KRTargetsURL == "" {
 			for _, fn := range cleanupFns {
 				fn()
@@ -260,19 +254,6 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			cleanupFns = append(cleanupFns, pool.Close)
 			newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
 		}
-		if cfg.NaverDisclosures.Enabled {
-			pool, openErr := krmovers.OpenPG(ctx, writerDSN, cfg.WriterRole)
-			if openErr != nil {
-				for _, fn := range cleanupFns {
-					fn()
-				}
-				fmt.Fprintln(stderr, openErr)
-				return nil, nil, writerOpenExit(openErr)
-			}
-			store := naverdisclosures.NewPGStore(pool)
-			cleanupFns = append(cleanupFns, pool.Close)
-			disclosureSource = &naverdisclosures.Source{Client: &naverdisclosures.HTTPClient{Gate: naverGate}, Targets: naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}, Store: store}
-		}
 	}
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	cleanup = func() {
@@ -280,7 +261,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			fn()
 		}
 	}
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverDisclosures: disclosureSource}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource}, cleanup, exitOK
 }
 
 func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -352,6 +333,13 @@ func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer
 
 func usMoversWriterExit(err error) int {
 	return writerOpenExit(err)
+}
+
+func compareIdentityExit(err error) int {
+	if errors.Is(err, krnews.ErrSameDatabase) {
+		return exitConfiguration
+	}
+	return exitFailed
 }
 
 func writerOpenExit(err error) int {
@@ -432,7 +420,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	defer goStore.Close()
 	if err := krnews.EnsureDistinctDatabases(readCtx, pythonStore, goStore); err != nil {
 		fmt.Fprintln(stderr, err)
-		return exitConfiguration
+		return compareIdentityExit(err)
 	}
 	window := cryptonotices.Window{From: from.UTC(), To: to.UTC()}
 	pythonConn, err := pythonStore.Acquire(readCtx)
@@ -457,7 +445,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		goConn.Release()
 		pythonConn.Release()
 		fmt.Fprintln(stderr, err)
-		return exitConfiguration
+		return compareIdentityExit(err)
 	}
 	goReader, err := cryptonotices.OpenWindowReader(readCtx, goConn.Conn())
 	if err != nil {

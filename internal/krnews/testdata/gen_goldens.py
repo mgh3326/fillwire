@@ -1,4 +1,4 @@
-"""Generate KR news/disclosure parity goldens from auto_trader origin/main.
+"""Generate KR news parity goldens from auto_trader origin/main.
 
 Run with the auto_trader virtualenv and a clean worktree at the recorded source
 revision. The dummy environment values allow imports only; this script opens no
@@ -25,15 +25,10 @@ os.environ["SECRET_KEY"] = "FillwireGoldenDummySecretKey0000000000000000"
 os.environ["DATABASE_URL"] = "postgresql+asyncpg://golden:golden@127.0.0.1/golden"
 os.environ["KIS_APP_KEY"] = "golden"
 os.environ["KIS_APP_SECRET"] = "golden"
-os.environ["OPENDART_API_KEY"] = "golden"
 os.environ["UPBIT_ACCESS_KEY"] = "golden"
 os.environ["UPBIT_SECRET_KEY"] = "golden"
 
 from app.services.kr_news_collector import normalize_mainnews_item, parse_publish_time
-from app.services.market_events.naver_disclosures import (
-    DartDisclosureMatch,
-    collect_symbol_disclosures,
-)
 from app.services.naver_news_urls import canonicalize_naver_news_url
 from app.services.news_entity_matcher import match_kr_universe_symbols
 from app.services.symbol_news_relevance import build_relevance_hints
@@ -80,48 +75,6 @@ class UpdateCapture:
 
     async def commit(self):
         raise AssertionError("golden generator must not commit")
-
-
-async def disclosure_golden() -> dict[str, Any]:
-    received_at = datetime(2026, 12, 21, 1, 2, tzinfo=UTC)
-    pages = {
-        1: [
-            {
-                "disclosureId": "naver-1",
-                "title": "  삼성전자 분기 보고서  ",
-                "datetime": "2026-12-21T09:00:00",
-                "fixture": "golden",
-            }
-        ],
-        2: [],
-    }
-    events: list[dict[str, Any]] = []
-
-    async def fetch_page(_symbol: str, page: int):
-        return pages[page]
-
-    async def insert_event(event):
-        events.append(event)
-        return True
-
-    stats = await collect_symbol_disclosures(
-        symbol="005930",
-        fetch_page=fetch_page,
-        insert_event=insert_event,
-        newest_stored_at=None,
-        received_at=lambda: received_at,
-        dart_rows=[
-            DartDisclosureMatch(
-                source="dart",
-                symbol="005930",
-                event_date=date(2026, 12, 21),
-                title="삼성전자 분기 보고서",
-                source_event_id="dart-rcept-1",
-            )
-        ],
-        commit=True,
-    )
-    return {"stats": stats, "event": jsonable(events[0])}
 
 
 async def update_golden() -> dict[str, Any]:
@@ -217,7 +170,6 @@ async def main() -> None:
             )
         ),
         "existing_article_update": await update_golden(),
-        "disclosure": await disclosure_golden(),
     }
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "at_goldens.json").write_text(

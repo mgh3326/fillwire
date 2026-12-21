@@ -244,7 +244,7 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 func firstRawString(row map[string]any, keys ...string) (string, bool) {
 	for _, key := range keys {
 		value, ok := row[key].(string)
-		if ok && value != "" {
+		if ok {
 			return value, true
 		}
 	}

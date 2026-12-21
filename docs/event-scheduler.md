@@ -62,9 +62,6 @@ calendar_file = "market-calendar.json" # marketminute calendar JSON
 enabled = false
 interval = "5m"
 
-[sources.naver_disclosures]
-enabled = false
-interval = "5m"
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`는 설정 거부(종료 코드 78)입니다.
@@ -101,10 +98,10 @@ Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에
 사용해야 합니다. 동일 테이블을 한 번만 읽으면 작성 주체를 구분할 수 없어
 그 결과는 전환 증거가 아닙니다. 본 PR은 Dagu 등록을 변경하지 않습니다.
 
-### 한국 네이버 뉴스·공시
+### 한국 네이버 뉴스
 
-`[sources.kr_news]`와 `[sources.naver_disclosures]`는 각각 기본 꺼짐이고
-기본 주기는 `5m`입니다. 켜면 `GET /trading/api/research-minutes/targets?market=kr`에서
+`[sources.kr_news]`는 기본 꺼짐이고 기본 주기는 `5m`입니다. 켜면
+`GET /trading/api/research-minutes/targets?market=kr`에서
 대상 종목을 읽습니다. `RESEARCH_MINUTES_INGEST_TOKEN`을
 `X-Research-Minutes-Ingest-Token` 헤더로 전달합니다. API가 holdings, watch,
 당일 최초 수집 종목의 우선순위와 상한 30을 계산합니다.
@@ -116,16 +113,6 @@ Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에
 최초 수신 시각은 첫 INSERT에서만 설정하고, `revised_at`은 실제 내용이 바뀔 때만
 갱신합니다. 한국 시각의 원문 발행 값과 UTC 값, 정밀도를 보존합니다.
 
-`naver_disclosures`는 대상 종목별 Naver disclosure feed를 읽고
-`(naver_disclosure, disclosure, kr, disclosureId)` identity로 저장합니다.
-timezone 없는 시각은 KST로 해석합니다. 주기마다 최대 5페이지를 메모리에 읽은 뒤
-종목별 단일 트랜잭션으로 저장합니다. 빈 페이지 또는 저장된 최신 시각 이하의 행을
-포함하는 첫 페이지에서 멈춥니다. 페이지 요청, DART 조회 또는 쓰기가 실패한 종목은
-해당 주기에 아무 행도 쓰지 않으며, 다음 주기에 1페이지부터 다시 읽습니다. 형식이
-잘못된 행은 건너뛰고 요약의 `skipped` 수에 기록합니다. 5페이지 내에 저장된 시각에
-닿지 못하면 `truncated`에 종목을 기록합니다. DART receipt는 같은 종목·KST 날짜·
-정규화 제목의 결과가 하나일 때만 기록하며 category는 `disclosure`만 조회합니다.
-
 `event-scheduler compare-news`는 뉴스 행과 링크만 비교합니다. 별도의 읽기 전용 비교 role은
 `news_articles` 전체와 `symbol_news_relevance`의 `article_id, market, symbol, feed_source,
 status, first_seen_at, hints`, `news_article_related_symbols`의 `article_id, market,
@@ -134,8 +121,8 @@ relation_evidence, created_at`
 열을 읽을 수 있어야 합니다. Naver 뉴스의 전환 증거는 별도 Python 기준 DB와 Go 후보 DB의
 전체 KST 날짜 비교입니다.
 예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
-공시는 기존 event 비교 명령을 사용합니다.
-예: `event-scheduler compare -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_EVENTS_DSN -go-dsn-env GO_EVENTS_DSN -sources naver_disclosure -category disclosure -market kr`.
+두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
+종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
 
 ### 상태 엔드포인트
 

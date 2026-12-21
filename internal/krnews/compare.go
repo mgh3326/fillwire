@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -55,20 +58,26 @@ type RowDifference struct {
 	URL    string   `json:"url"`
 	Fields []string `json:"fields"`
 }
+type CanonicalDuplicate struct {
+	Identity string   `json:"identity"`
+	Side     string   `json:"side"`
+	URLs     []string `json:"urls"`
+}
 type CompareReport struct {
-	Window            CompareWindow   `json:"window"`
-	ReferenceRows     int             `json:"reference_rows"`
-	CandidateRows     int             `json:"candidate_rows"`
-	ReferenceObserved int             `json:"reference_observed_in_window"`
-	CandidateObserved int             `json:"candidate_observed_in_window"`
-	PythonOnly        []string        `json:"python_only"`
-	GoOnly            []string        `json:"go_only"`
-	Differences       []RowDifference `json:"differences"`
-	CoverageComplete  bool            `json:"coverage_complete"`
-	Inconclusive      bool            `json:"inconclusive"`
-	Parity            bool            `json:"parity"`
-	ReferenceFeeds    []string        `json:"reference_feeds"`
-	CandidateFeeds    []string        `json:"candidate_feeds"`
+	Window              CompareWindow        `json:"window"`
+	ReferenceRows       int                  `json:"reference_rows"`
+	CandidateRows       int                  `json:"candidate_rows"`
+	ReferenceObserved   int                  `json:"reference_observed_in_window"`
+	CandidateObserved   int                  `json:"candidate_observed_in_window"`
+	PythonOnly          []string             `json:"python_only"`
+	GoOnly              []string             `json:"go_only"`
+	Differences         []RowDifference      `json:"differences"`
+	CanonicalDuplicates []CanonicalDuplicate `json:"canonical_duplicates"`
+	CoverageComplete    bool                 `json:"coverage_complete"`
+	Inconclusive        bool                 `json:"inconclusive"`
+	Parity              bool                 `json:"parity"`
+	ReferenceFeeds      []string             `json:"reference_feeds"`
+	CandidateFeeds      []string             `json:"candidate_feeds"`
 }
 
 // CompareDBs selects keys observed during [from,to), then compares their rows
@@ -132,12 +141,14 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	if err := candidateTx.Commit(ctx); err != nil {
 		return CompareReport{}, errors.New("kr_news: compare candidate snapshot failed")
 	}
-	report := CompareReport{Window: window, ReferenceRows: len(a), CandidateRows: len(b), ReferenceObserved: len(refKeys), CandidateObserved: len(candidateKeys), PythonOnly: []string{}, GoOnly: []string{}, Differences: []RowDifference{}, ReferenceFeeds: sortedFeedNames(refFeeds), CandidateFeeds: sortedFeedNames(candidateFeeds)}
+	aByIdentity, aDuplicates := groupSnapshots(a, "reference")
+	bByIdentity, bDuplicates := groupSnapshots(b, "candidate")
+	report := CompareReport{Window: window, ReferenceRows: len(a), CandidateRows: len(b), ReferenceObserved: len(refKeys), CandidateObserved: len(candidateKeys), PythonOnly: []string{}, GoOnly: []string{}, Differences: []RowDifference{}, CanonicalDuplicates: append(aDuplicates, bDuplicates...), ReferenceFeeds: sortedFeedNames(refFeeds), CandidateFeeds: sortedFeedNames(candidateFeeds)}
 	keys := map[string]bool{}
-	for key := range a {
+	for key := range aByIdentity {
 		keys[key] = true
 	}
-	for key := range b {
+	for key := range bByIdentity {
 		keys[key] = true
 	}
 	ordered := make([]string, 0, len(keys))
@@ -146,8 +157,8 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	}
 	sort.Strings(ordered)
 	for _, key := range ordered {
-		x, xok := a[key]
-		y, yok := b[key]
+		x, xok := aByIdentity[key]
+		y, yok := bByIdentity[key]
 		if !xok {
 			report.GoOnly = append(report.GoOnly, key)
 			continue
@@ -163,8 +174,53 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	}
 	report.CoverageComplete = feedsComplete(refFeeds) && feedsComplete(candidateFeeds)
 	report.Inconclusive = !report.CoverageComplete
-	report.Parity = report.CoverageComplete && len(report.PythonOnly) == 0 && len(report.GoOnly) == 0 && len(report.Differences) == 0
+	report.Parity = report.CoverageComplete && len(report.PythonOnly) == 0 && len(report.GoOnly) == 0 && len(report.Differences) == 0 && len(report.CanonicalDuplicates) == 0
 	return report, nil
+}
+
+func comparisonIdentity(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(parsed.Hostname(), "n.news.naver.com") {
+		return raw
+	}
+	canonical, _, err := CanonicalURL(raw)
+	if err != nil {
+		return raw
+	}
+	return canonical
+}
+
+func groupSnapshots(rows map[string]NewsSnapshot, side string) (map[string]NewsSnapshot, []CanonicalDuplicate) {
+	keys := make([]string, 0, len(rows))
+	for raw := range rows {
+		keys = append(keys, raw)
+	}
+	sort.Strings(keys)
+	groups := make(map[string][]NewsSnapshot, len(rows))
+	for _, raw := range keys {
+		identity := comparisonIdentity(raw)
+		groups[identity] = append(groups[identity], rows[raw])
+	}
+	identities := make([]string, 0, len(groups))
+	for identity := range groups {
+		identities = append(identities, identity)
+	}
+	sort.Strings(identities)
+	out := make(map[string]NewsSnapshot, len(groups))
+	duplicates := []CanonicalDuplicate{}
+	for _, identity := range identities {
+		group := groups[identity]
+		out[identity] = group[0]
+		if len(group) < 2 {
+			continue
+		}
+		urls := make([]string, len(group))
+		for i, row := range group {
+			urls[i] = row.URL
+		}
+		duplicates = append(duplicates, CanonicalDuplicate{Identity: identity, Side: side, URLs: urls})
+	}
+	return out, duplicates
 }
 
 func snapshotDifferences(x, y NewsSnapshot) []string {
@@ -234,13 +290,15 @@ func eligibleKeys(ctx context.Context, tx pgx.Tx, w CompareWindow) (map[string]b
 	return keys, feeds, nil
 }
 
-const eligibleKeysSQL = `SELECT a.url,'mainnews' FROM public.news_articles a WHERE a.market='kr' AND a.feed_source IN ('http_naver_mstock_mainnews','http_naver_stock_aggregate') AND ((a.first_received_at >= $1 AND a.first_received_at < $2) OR (a.revised_at >= $1 AND a.revised_at < $2) OR EXISTS (SELECT 1 FROM public.news_article_related_symbols rs WHERE rs.article_id=a.id AND rs.market='kr' AND rs.created_at >= $1 AND rs.created_at < $2)) UNION SELECT a.url,'item_news' FROM public.news_articles a JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.market='kr' AND r.feed_source='naver_item_news' AND ((a.first_received_at >= $1 AND a.first_received_at < $2) OR (a.revised_at >= $1 AND a.revised_at < $2) OR (r.first_seen_at >= $1 AND r.first_seen_at < $2))`
+const eligibleKeysSQL = `SELECT a.url,'mainnews' FROM public.news_articles a WHERE a.market='kr' AND a.feed_source IN ('http_naver_mstock_mainnews','http_naver_stock_aggregate') AND ((a.first_received_at >= $1 AND a.first_received_at < $2) OR EXISTS (SELECT 1 FROM public.news_article_related_symbols rs WHERE rs.article_id=a.id AND rs.market='kr' AND rs.created_at >= ($1 AT TIME ZONE 'UTC') AND rs.created_at < ($2 AT TIME ZONE 'UTC'))) UNION SELECT a.url,'item_news' FROM public.news_articles a JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.market='kr' AND r.feed_source='naver_item_news' AND r.first_seen_at >= ($1 AT TIME ZONE 'UTC') AND r.first_seen_at < ($2 AT TIME ZONE 'UTC')`
 
 func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]NewsSnapshot, error) {
 	if len(keys) == 0 {
 		return map[string]NewsSnapshot{}, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.url=ANY($1) AND a.market='kr' GROUP BY a.id`, keys)
+	predicate, args := snapshotURLPredicate(keys)
+	query := `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE ` + predicate + ` AND a.market='kr' GROUP BY a.id`
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, errors.New("kr_news: compare read failed")
 	}
@@ -271,7 +329,12 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 		return nil, errors.New("kr_news: compare read failed")
 	}
 	if len(out) > 0 {
-		related, err := tx.Query(ctx, `SELECT a.url,r.symbol,COALESCE(r.display_name,''),r.source,COALESCE(r.matched_term,''),COALESCE(r.relation_type,''),r.score,r.rank,COALESCE(r.raw,'null'::jsonb)::text,COALESCE(r.relation_evidence,'null'::jsonb)::text FROM public.news_article_related_symbols r JOIN public.news_articles a ON a.id=r.article_id WHERE a.url=ANY($1) AND r.market='kr' ORDER BY a.url,r.symbol,r.source`, keys)
+		snapshotURLs := make([]string, 0, len(out))
+		for raw := range out {
+			snapshotURLs = append(snapshotURLs, raw)
+		}
+		sort.Strings(snapshotURLs)
+		related, err := tx.Query(ctx, `SELECT a.url,r.symbol,COALESCE(r.display_name,''),r.source,COALESCE(r.matched_term,''),COALESCE(r.relation_type,''),r.score,r.rank,COALESCE(r.raw,'null'::jsonb)::text,COALESCE(r.relation_evidence,'null'::jsonb)::text FROM public.news_article_related_symbols r JOIN public.news_articles a ON a.id=r.article_id WHERE a.url=ANY($1) AND r.market='kr' ORDER BY a.url,r.symbol,r.source`, snapshotURLs)
 		if err != nil {
 			return nil, errors.New("kr_news: compare related symbols read failed")
 		}
@@ -301,6 +364,32 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 		}
 	}
 	return out, nil
+}
+
+func snapshotURLPredicate(keys []string) (string, []any) {
+	args := []any{keys}
+	predicates := []string{"a.url=ANY($1)"}
+	seenPrefixes := map[string]bool{}
+	for _, key := range keys {
+		canonical, _, canonErr := CanonicalURL(key)
+		if canonErr != nil {
+			continue
+		}
+		for _, prefix := range canonicalLookupPrefixes(canonical) {
+			if seenPrefixes[prefix] {
+				continue
+			}
+			upper, ok := prefixUpperBound(prefix)
+			if !ok {
+				continue
+			}
+			args = append(args, prefix, upper)
+			predicate := strings.TrimPrefix(canonicalRangePredicate(len(args)-1), " OR ")
+			predicates = append(predicates, predicate)
+			seenPrefixes[prefix] = true
+		}
+	}
+	return "(" + strings.Join(predicates, " OR ") + ")", args
 }
 
 func feedsComplete(feeds map[string]bool) bool { return feeds["mainnews"] && feeds["item_news"] }
@@ -336,18 +425,21 @@ func EnsureDistinctDatabases(ctx context.Context, a, b *pgxpool.Pool) error {
 		defer conn.Release()
 		var identity string
 		err = conn.QueryRow(ctx, databaseIdentitySQL).Scan(&identity)
-		return identity, err
+		if err != nil {
+			return "", fmt.Errorf("kr_news: compare database identity failed: %w", err)
+		}
+		return identity, nil
 	}
 	x, err := check(a)
 	if err != nil {
-		return errors.New("kr_news: compare database identity failed")
+		return err
 	}
 	y, err := check(b)
 	if err != nil {
-		return errors.New("kr_news: compare database identity failed")
+		return err
 	}
 	if sameDatabaseIdentity(x, y) {
-		return errors.New("kr_news: reference and candidate must be separate databases")
+		return ErrSameDatabase
 	}
 	return nil
 }
@@ -356,13 +448,13 @@ func EnsureDistinctDatabases(ctx context.Context, a, b *pgxpool.Pool) error {
 func EnsureDistinctConnections(ctx context.Context, a, b *pgx.Conn) error {
 	var x, y string
 	if err := a.QueryRow(ctx, databaseIdentitySQL).Scan(&x); err != nil {
-		return errors.New("kr_news: compare database identity failed")
+		return fmt.Errorf("kr_news: compare database identity failed: %w", err)
 	}
 	if err := b.QueryRow(ctx, databaseIdentitySQL).Scan(&y); err != nil {
-		return errors.New("kr_news: compare database identity failed")
+		return fmt.Errorf("kr_news: compare database identity failed: %w", err)
 	}
 	if sameDatabaseIdentity(x, y) {
-		return errors.New("kr_news: reference and candidate must be separate databases")
+		return ErrSameDatabase
 	}
 	return nil
 }

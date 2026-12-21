@@ -21,8 +21,8 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.USMovers.Enabled || cfg.USMovers.Interval != DefaultUSMoversInterval || cfg.USMovers.CalendarFile != "" {
 		t.Fatalf("US movers defaults %+v", cfg.USMovers)
 	}
-	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval || cfg.NaverDisclosures.Interval != DefaultCryptoInterval {
-		t.Fatalf("Naver source defaults: news=%+v disclosures=%+v", cfg.KRNews, cfg.NaverDisclosures)
+	if cfg.KRNews.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval {
+		t.Fatalf("KR news source defaults: %+v", cfg.KRNews)
 	}
 }
 
@@ -48,9 +48,6 @@ calendar_file = "calendar.json"
 enabled = true
 interval = "3m"
 
-[sources.naver_disclosures]
-enabled = true
-interval = "4m"
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -67,8 +64,8 @@ interval = "4m"
 	if cfg.KRTargetsURL != "https://at.example/trading/api/research-minutes/targets" || cfg.KRTargetsTokenEnv != "RESEARCH_MINUTES_INGEST_TOKEN" || cfg.KRTargetsTokenHeader != "X-Research-Minutes-Ingest-Token" {
 		t.Fatalf("target API config %+v", cfg)
 	}
-	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute || !cfg.NaverDisclosures.Enabled || cfg.NaverDisclosures.Interval != 4*time.Minute {
-		t.Fatalf("Naver sources news=%+v disclosures=%+v", cfg.KRNews, cfg.NaverDisclosures)
+	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute {
+		t.Fatalf("KR news source=%+v", cfg.KRNews)
 	}
 }
 
@@ -93,8 +90,6 @@ enabled = "yes"`,
 enabled = true`,
 		`[sources.kr_news]
 interval = "29s"`,
-		`[sources.naver_disclosures]
-interval = "soon"`,
 		`[sources.us_movers]
 interval = "29s"`,
 	}
