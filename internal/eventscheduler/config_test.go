@@ -4,8 +4,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/mgh3326/fillwire/internal/krtradingflags"
 )
 
 func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
@@ -23,14 +21,8 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.USMovers.Enabled || cfg.USMovers.Interval != DefaultUSMoversInterval || cfg.USMovers.CalendarFile != "" {
 		t.Fatalf("US movers defaults %+v", cfg.USMovers)
 	}
-	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != DefaultKRTradingFlagsKISMasterInterval {
-		t.Fatalf("KR trading flags KIS master defaults %+v", cfg.KRTradingFlagsKISMaster)
-	}
-	if cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != DefaultKRTradingFlagsNaverIntradayInterval || cfg.KRTradingFlagsNaverIntraday.PageSize != DefaultKRTradingFlagsNaverPageSize {
-		t.Fatalf("KR trading flags Naver intraday defaults %+v", cfg.KRTradingFlagsNaverIntraday)
-	}
-	if DefaultKRTradingFlagsNaverPageSize != krtradingflags.DefaultNaverPageSize || MaxKRTradingFlagsNaverPageSize != krtradingflags.MaxNaverPageSize {
-		t.Fatalf("KR trading flags page size constants drift from the source package")
+	if cfg.KRNews.Enabled || cfg.KRNews.Interval != DefaultCryptoInterval {
+		t.Fatalf("KR news source defaults: %+v", cfg.KRNews)
 	}
 }
 
@@ -40,6 +32,7 @@ health_listen = "127.0.0.1:9999"
 writer_dsn_env = "W_DSN"
 writer_role = "writer"
 checkpoint_dsn_env = "C_DSN"
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets"
 
 [sources.crypto_notices]
 enabled = true
@@ -51,14 +44,10 @@ enabled = true
 interval = "2m"
 calendar_file = "calendar.json"
 
-[sources.kr_trading_flags_kis_master]
+[sources.kr_news]
 enabled = true
-interval = "30m"
+interval = "3m"
 
-[sources.kr_trading_flags_naver_intraday]
-enabled = true
-interval = "5m"
-page_size = 250
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -72,11 +61,11 @@ page_size = 250
 	if !cfg.USMovers.Enabled || cfg.USMovers.Interval != 2*time.Minute || cfg.USMovers.CalendarFile != "calendar.json" {
 		t.Fatalf("US movers %+v", cfg.USMovers)
 	}
-	if !cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsKISMaster.Interval != 30*time.Minute {
-		t.Fatalf("KR trading flags KIS master %+v", cfg.KRTradingFlagsKISMaster)
+	if cfg.KRTargetsURL != "https://at.example/trading/api/research-minutes/targets" || cfg.KRTargetsTokenEnv != "RESEARCH_MINUTES_INGEST_TOKEN" || cfg.KRTargetsTokenHeader != "X-Research-Minutes-Ingest-Token" {
+		t.Fatalf("target API config %+v", cfg)
 	}
-	if !cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRTradingFlagsNaverIntraday.Interval != 5*time.Minute || cfg.KRTradingFlagsNaverIntraday.PageSize != 250 {
-		t.Fatalf("KR trading flags Naver intraday %+v", cfg.KRTradingFlagsNaverIntraday)
+	if !cfg.KRNews.Enabled || cfg.KRNews.Interval != 3*time.Minute {
+		t.Fatalf("KR news source=%+v", cfg.KRNews)
 	}
 }
 
@@ -99,22 +88,10 @@ pages = -1`,
 enabled = "yes"`,
 		`[sources.us_movers]
 enabled = true`,
+		`[sources.kr_news]
+interval = "29s"`,
 		`[sources.us_movers]
 interval = "29s"`,
-		`[sources.kr_trading_flags_kis_master]
-interval = "29s"`,
-		`[sources.kr_trading_flags_kis_master]
-interval = "soon"`,
-		`[sources.kr_trading_flags_naver_intraday]
-interval = "29s"`,
-		`[sources.kr_trading_flags_naver_intraday]
-page_size = 0`,
-		`[sources.kr_trading_flags_naver_intraday]
-page_size = -1`,
-		`[sources.kr_trading_flags_naver_intraday]
-page_size = 1001`,
-		`[sources.kr_trading_flags_naver_intraday]
-enabled = "yes"`,
 	}
 	for _, input := range cases {
 		if _, err := ParseConfig([]byte(input)); err == nil {

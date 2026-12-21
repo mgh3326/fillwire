@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/krnews"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -39,6 +40,38 @@ func TestUSMoversWriterExitDistinguishesConfigurationFromOutage(t *testing.T) {
 	}
 }
 
+func TestWriterOpenExitIsSharedBySourcesAndCompareCommands(t *testing.T) {
+	if writerOpenExit(krmovers.ErrDSN) != exitConfiguration || writerOpenExit(krmovers.ErrWrongRole) != exitConfiguration {
+		t.Fatal("invalid writer configuration did not map to exit 78")
+	}
+	if writerOpenExit(errors.New("connection refused")) != exitFailed {
+		t.Fatal("database outage did not map to exit 1")
+	}
+}
+
+func TestCompareIdentityExitSeparatesRefusalFromReadFailure(t *testing.T) {
+	if compareIdentityExit(krnews.ErrSameDatabase) != exitConfiguration {
+		t.Fatal("same-database refusal did not map to exit 78")
+	}
+	if compareIdentityExit(errors.New("identity query failed")) != exitFailed {
+		t.Fatal("identity query failure did not map to exit 1")
+	}
+}
+
+func TestCompareNewsBadDSNAndUnreachableHostExitCodes(t *testing.T) {
+	args := []string{"compare-news", "-from", "2026-12-21T00:00:00Z", "-to", "2026-12-22T00:00:00Z", "-python-dsn-env", "TEST_PY_DSN", "-go-dsn-env", "TEST_GO_DSN", "-role", "read_only", "-timeout", "1s"}
+	var stdout, stderr bytes.Buffer
+	t.Setenv("TEST_PY_DSN", "not a valid dsn")
+	t.Setenv("TEST_GO_DSN", "not used")
+	if code := run(context.Background(), args, &stdout, &stderr); code != exitConfiguration {
+		t.Fatalf("bad DSN code=%d stderr=%s", code, stderr.String())
+	}
+	t.Setenv("TEST_PY_DSN", "postgres://test:test@127.0.0.1:1/test?sslmode=disable&connect_timeout=1")
+	if code := run(context.Background(), args, &stdout, &stderr); code != exitFailed {
+		t.Fatalf("unreachable host code=%d stderr=%s", code, stderr.String())
+	}
+}
+
 func TestInvalidConfigAndUsageExitCodes(t *testing.T) {
 	dir := t.TempDir()
 	badConfig := filepath.Join(dir, "bad.toml")
@@ -57,6 +90,9 @@ func TestInvalidConfigAndUsageExitCodes(t *testing.T) {
 	}
 	if code := run(context.Background(), []string{"compare", "-from", "bad"}, &stdout, &stderr); code != exitUsage {
 		t.Fatalf("compare usage code %d", code)
+	}
+	if code := run(context.Background(), []string{"compare-news", "-from", "2026-12-21T00:00:00+09:00", "-to", "2026-12-22T00:00:00+09:00", "-python-dsn-env", "PY_DSN", "-go-dsn-env", "GO_DSN"}, &stdout, &stderr); code != exitUsage {
+		t.Fatalf("compare-news without read-only role code %d", code)
 	}
 	t.Setenv("TEST_UNSET_PYTHON_DSN", "")
 	t.Setenv("TEST_UNSET_GO_DSN", "")
