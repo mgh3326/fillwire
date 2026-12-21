@@ -49,10 +49,12 @@ func runUniverseReplay(ctx context.Context, args []string, stdout, stderr io.Wri
 		var fromErr, toErr error
 		from, fromErr = time.Parse(time.RFC3339Nano, *fromFlag)
 		to, toErr = time.Parse(time.RFC3339Nano, *toFlag)
-		slot := (symboluniverse.Source{Market: market}).NextPoll(from.Add(-time.Nanosecond))
+		source := symboluniverse.Source{Market: market}
+		slot := source.NextPoll(from.Add(-time.Nanosecond))
 		if fromErr != nil || toErr != nil || to.Sub(from) < 24*time.Hour || !slot.Before(to) ||
+			source.NextPoll(slot).Before(to) ||
 			(market == symboluniverse.Upbit && (observed.Before(slot) || !observed.Before(to))) {
-			fmt.Fprintln(stderr, "대조 창에는 최소 24시간, 예약 시각, Upbit 관측 시각이 포함되어야 합니다.")
+			fmt.Fprintln(stderr, "대조 창에는 최소 24시간, 예약 시각 한 번, Upbit 관측 시각이 포함되어야 합니다.")
 			return exitUsage
 		}
 	} else if *fromFlag != "" || *toFlag != "" {
