@@ -28,6 +28,7 @@ func wire(version int64, change func(*bracketplan.Plan)) bracketplan.Plan {
 }
 
 func TestEvaluate(t *testing.T) {
+	deadline := noon.Add(3 * time.Hour)
 	key := func(version int64) bracketjournal.PlanKey {
 		return bracketjournal.PlanKey{ID: first, Version: version}
 	}
@@ -41,11 +42,13 @@ func TestEvaluate(t *testing.T) {
 	v1, v2 := wire(1, nil), wire(2, nil)
 	changed := wire(1, func(p *bracketplan.Plan) { p.Quantity = "20" })
 	recorded := func(p bracketplan.Plan) bracketjournal.PlanRecord {
-		return bracketjournal.PlanRecord{Key: key(p.Version), SHA256: hash(p)}
+		return bracketjournal.PlanRecord{Key: key(p.Version), SHA256: hash(p), ValidUntil: deadline}
 	}
 	ended, claimed := recorded(v1), recorded(v1)
 	ended.Ended, claimed.Claimed = true, true
-	late := noon.Add(3 * time.Hour)
+	undated := recorded(v1)
+	undated.ValidUntil = time.Time{}
+	late := deadline.Add(MaxClockSkew)
 	for _, test := range []struct {
 		name     string
 		listed   []bracketplan.Plan
@@ -66,7 +69,13 @@ func TestEvaluate(t *testing.T) {
 		{name: "cancelled", recorded: []bracketjournal.PlanRecord{recorded(v1)}, ends: []End{{key(1), bracketjournal.EntryCancelled}}},
 		{name: "expired", listed: []bracketplan.Plan{v1}, recorded: []bracketjournal.PlanRecord{recorded(v1)}, now: late,
 			want: []string{"만료"}, ends: []End{{key(1), bracketjournal.EntryExpired}}},
-		{name: "changed body does not expire the recorded one", listed: []bracketplan.Plan{changed}, recorded: []bracketjournal.PlanRecord{recorded(v1)}, now: late, want: []string{"만료"}},
+		{name: "record without a deadline", listed: []bracketplan.Plan{changed}, recorded: []bracketjournal.PlanRecord{undated}, now: late, want: []string{"만료"}},
+		{name: "missing just before the skew margin", recorded: []bracketjournal.PlanRecord{recorded(v1)}, now: deadline.Add(-MaxClockSkew - time.Second),
+			ends: []End{{key(1), bracketjournal.EntryCancelled}}},
+		{name: "missing while its expiry is uncertain", recorded: []bracketjournal.PlanRecord{recorded(v1)}, now: deadline.Add(-time.Minute)},
+		{name: "listed while its expiry is uncertain", listed: []bracketplan.Plan{v1}, recorded: []bracketjournal.PlanRecord{recorded(v1)},
+			now: deadline.Add(MaxClockSkew - time.Second), want: []string{"만료"}},
+		{name: "missing after its deadline", recorded: []bracketjournal.PlanRecord{recorded(v1)}, now: late, ends: []End{{key(1), bracketjournal.EntryExpired}}},
 		{name: "ended version listed again", listed: []bracketplan.Plan{v1}, recorded: []bracketjournal.PlanRecord{ended}, want: []string{"끝난 것으로"}},
 		{name: "claimed version is not ended", recorded: []bracketjournal.PlanRecord{claimed}},
 		{name: "new version of a claimed plan", listed: []bracketplan.Plan{v2}, recorded: []bracketjournal.PlanRecord{claimed}, want: []string{"클레임이 이미"}},

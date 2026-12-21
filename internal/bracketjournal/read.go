@@ -3,6 +3,7 @@ package bracketjournal
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -30,6 +31,20 @@ type PlanRecord struct {
 	Key            PlanKey
 	SHA256         string
 	Claimed, Ended bool
+	ValidUntil     time.Time // zero when the row has none
+}
+
+// LimitTransaction makes the server end this transaction, and release its
+// locks, when the client is gone: while it waits for a statement, while one
+// runs, and while a result cannot be delivered.
+func LimitTransaction(ctx context.Context, db Execer) error {
+	if _, err := db.Exec(ctx, `
+SELECT set_config('idle_in_transaction_session_timeout', '60s', true),
+       set_config('statement_timeout', '30s', true),
+       set_config('tcp_user_timeout', '30s', true)`); err != nil {
+		return fmt.Errorf("실행 저널 트랜잭션 제한 설정 실패: %w", err)
+	}
+	return nil
 }
 
 // RecordEvent keeps the first observation of a plan's end. A repeat is a no-op.
@@ -46,7 +61,7 @@ ON CONFLICT (plan_id, version) DO NOTHING`, plan.ID, plan.Version, string(kind))
 // Plans reads every recorded plan version.
 func Plans(ctx context.Context, conn Conn) ([]PlanRecord, error) {
 	rows, err := conn.Query(ctx, `
-SELECT p.plan_id::text, p.version, p.sha256,
+SELECT p.plan_id::text, p.version, p.sha256, p.valid_until,
        EXISTS (SELECT 1 FROM fillwire_exec.claims c WHERE c.plan_id = p.plan_id AND c.version = p.version),
        EXISTS (SELECT 1 FROM fillwire_exec.plan_events e WHERE e.plan_id = p.plan_id AND e.version = p.version)
 FROM fillwire_exec.plans_seen p ORDER BY p.plan_id, p.version`)
@@ -56,9 +71,13 @@ FROM fillwire_exec.plans_seen p ORDER BY p.plan_id, p.version`)
 	plans, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (PlanRecord, error) {
 		var r PlanRecord
 		var id string
-		err := row.Scan(&id, &r.Key.Version, &r.SHA256, &r.Claimed, &r.Ended)
+		var until *time.Time
+		err := row.Scan(&id, &r.Key.Version, &r.SHA256, &until, &r.Claimed, &r.Ended)
 		if err == nil {
 			r.Key.ID, err = uuid.Parse(id)
+		}
+		if until != nil {
+			r.ValidUntil = until.UTC()
 		}
 		return r, err
 	})

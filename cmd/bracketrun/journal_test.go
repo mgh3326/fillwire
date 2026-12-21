@@ -58,6 +58,8 @@ func (r *goneRows) CommandTag() pgconn.CommandTag                { return pgconn
 func (r *goneRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
 func (r *goneRows) Scan(dst ...any) error {
 	*dst[0].(*string), *dst[1].(*int64), *dst[2].(*string) = "6f8656e0-9960-4541-a719-d3696f5994bf", 3, strings.Repeat("a", 64)
+	until := fixtureTime().Add(time.Hour)
+	*dst[3].(**time.Time) = &until
 	return nil
 }
 
@@ -69,7 +71,9 @@ func TestDryRunRecordsDecisionsButNoClaim(t *testing.T) {
 	tx := &recordingTx{}
 	decisions, ends, err := evaluateRecorded(t.Context(), tx, func(ctx context.Context) (bracketplan.Response, error) {
 		tx.steps = append(tx.steps, "list")
-		return list(ctx)
+		response, err := list(ctx)
+		response.PageReadAts = []string{response.ReadAt}
+		return response, err
 	}, fixtureTime)
 	if err != nil || len(decisions) != 5 || len(ends) != 1 || !tx.committed {
 		t.Fatalf("%d decisions, ends %+v, committed %v: %v", len(decisions), ends, tx.committed, err)
@@ -87,7 +91,7 @@ func TestDryRunJournalFailures(t *testing.T) {
 	}
 	tx = &recordingTx{commitErr: errors.New("lost connection")}
 	empty := func(context.Context) (bracketplan.Response, error) {
-		return bracketplan.Response{ReadAt: "2026-12-21T01:00:00Z"}, nil
+		return bracketplan.Response{PageReadAts: []string{"2026-12-21T01:00:00Z"}}, nil
 	}
 	if decisions, ends, err := evaluateRecorded(t.Context(), tx, empty, fixtureTime); err == nil || decisions != nil || ends != nil {
 		t.Fatalf("an uncommitted result was returned: %v", err)
@@ -112,7 +116,8 @@ func TestDryRunRecordsNothingWhenClocksDisagree(t *testing.T) {
 	} {
 		tx := &recordingTx{}
 		_, ends, err := evaluateRecorded(t.Context(), tx, func(context.Context) (bracketplan.Response, error) {
-			return bracketplan.Response{ReadAt: fixtureTime().Add(skew).Format(time.RFC3339)}, nil
+			// The first page agrees; the second was served by another clock.
+			return bracketplan.Response{PageReadAts: []string{fixtureTime().Format(time.RFC3339), fixtureTime().Add(skew).Format(time.RFC3339)}}, nil
 		}, fixtureTime)
 		if (err == nil) != want || tx.committed != want || (len(ends) == 1) != want || slices.Contains(tx.steps, "plan_events") != want {
 			t.Errorf("skew %s: committed %v, steps %q, %v", skew, tx.committed, tx.steps, err)

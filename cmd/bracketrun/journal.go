@@ -18,10 +18,6 @@ const (
 	journalTimeout = 30 * time.Second
 	// closeTimeout bounds rollback and close on a connection that may be dead.
 	closeTimeout = 5 * time.Second
-	// maxSourceSkew is how far Factortrail's clock may be from this host's.
-	// Factortrail drops expired plans by its own clock, so beyond this a
-	// missing plan does not prove a cancellation.
-	maxSourceSkew = 2 * time.Minute
 	// evaluationLock is held to the end of the transaction.
 	evaluationLock int64 = 9561
 )
@@ -58,10 +54,16 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 		return nil, nil, err
 	}
 	at := now()
-	readAt, err := time.Parse(time.RFC3339, response.ReadAt)
-	if err != nil || at.Sub(readAt).Abs() > maxSourceSkew {
-		return nil, nil, fmt.Errorf("Factortrail read_at %q과 이 호스트의 시각 %s이 %s 넘게 다릅니다. 저널에 기록하지 않습니다",
-			response.ReadAt, at.UTC().Format(time.RFC3339), maxSourceSkew)
+	// Each page is filtered by the clock that served it.
+	if len(response.PageReadAts) == 0 {
+		return nil, nil, errors.New("Factortrail 응답에 read_at이 없습니다")
+	}
+	for _, raw := range response.PageReadAts {
+		readAt, err := time.Parse(time.RFC3339, raw)
+		if err != nil || at.Sub(readAt).Abs() > bracketexec.MaxClockSkew {
+			return nil, nil, fmt.Errorf("Factortrail read_at %q과 이 호스트의 시각 %s이 %s 넘게 다릅니다. 저널에 기록하지 않습니다",
+				raw, at.UTC().Format(time.RFC3339), bracketexec.MaxClockSkew)
+		}
 	}
 	recorded, err := bracketjournal.Plans(ctx, tx)
 	if err != nil {
@@ -73,7 +75,7 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 		if d.Refusal != nil {
 			continue
 		}
-		if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
+		if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256, d.Plan.ValidUntil); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
 			return nil, nil, err
 		}
 	}
@@ -109,10 +111,8 @@ func journalPlans(ctx context.Context, dsn string, list planList, now func() tim
 	if err != nil {
 		return nil, nil, errors.New("실행 저널 트랜잭션을 시작할 수 없습니다")
 	}
-	// The server ends the transaction, and with it the lock, of a host that
-	// disappeared.
-	if _, err := tx.Exec(ctx, "SET LOCAL idle_in_transaction_session_timeout = '60s'"); err != nil {
-		return nil, nil, errors.New("실행 저널 트랜잭션을 설정할 수 없습니다")
+	if err := bracketjournal.LimitTransaction(ctx, tx); err != nil {
+		return nil, nil, err
 	}
 	return evaluateRecorded(ctx, tx, list, now)
 }

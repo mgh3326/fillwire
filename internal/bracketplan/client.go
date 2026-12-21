@@ -72,6 +72,7 @@ func (c *Client) Approved(ctx context.Context, account string) (Response, error)
 		} else {
 			all.Plans = append(all.Plans, response.Plans...)
 		}
+		all.PageReadAts = append(all.PageReadAts, response.ReadAt)
 		if response.NextCursor == nil {
 			all.NextCursor = nil
 			return all, nil

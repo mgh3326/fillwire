@@ -1,4 +1,8 @@
 -- +goose Up
+-- A plan missing from the approved list was cancelled or had expired. Only its
+-- deadline tells which. Rows written before this column have none.
+ALTER TABLE fillwire_exec.plans_seen ADD COLUMN valid_until timestamptz;
+
 CREATE TABLE fillwire_exec.plan_events (
     plan_id uuid NOT NULL,
     version bigint NOT NULL,
@@ -39,12 +43,13 @@ FROM fillwire_exec.plan_order_report r
 LEFT JOIN fillwire_exec.plan_events e ON e.plan_id = r.plan_id AND e.version = r.version;
 
 -- +goose Down
-LOCK TABLE fillwire_exec.plan_events IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE fillwire_exec.plans_seen, fillwire_exec.plan_events IN ACCESS EXCLUSIVE MODE;
 
 -- +goose StatementBegin
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM fillwire_exec.plan_events) THEN
+    IF EXISTS (SELECT 1 FROM fillwire_exec.plan_events)
+        OR EXISTS (SELECT 1 FROM fillwire_exec.plans_seen WHERE valid_until IS NOT NULL) THEN
         RAISE EXCEPTION 'cannot downgrade populated fillwire_exec plan events'
             USING ERRCODE = '55000';
     END IF;
@@ -56,3 +61,4 @@ $$;
 
 DROP VIEW fillwire_exec.plan_order_report;
 DROP TABLE fillwire_exec.plan_events;
+ALTER TABLE fillwire_exec.plans_seen DROP COLUMN valid_until;

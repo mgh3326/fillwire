@@ -119,7 +119,7 @@ func TestClientFollowsEveryPageOrFails(t *testing.T) {
 				t.Fatal(err)
 			}
 			response, err := client.Approved(t.Context(), MockAccount)
-			if (err == nil) != (tc.plans > 0) || len(response.Plans) != tc.plans {
+			if (err == nil) != (tc.plans > 0) || len(response.Plans) != tc.plans || len(response.PageReadAts) != tc.plans {
 				t.Fatalf("plans=%d err=%v", len(response.Plans), err)
 			}
 		})

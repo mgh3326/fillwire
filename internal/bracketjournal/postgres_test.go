@@ -46,12 +46,27 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 	if err := empty.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	store := NewStore(tx)
-	hash := strings.Repeat("a", 64)
-	if err := store.RecordPlan(ctx, testPlan, hash); err != nil {
+	limited, err := tx.Begin(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("b", 64)); !errors.Is(err, ErrPlanSeen) {
+	if err := LimitTransaction(ctx, limited); err != nil {
+		t.Fatal(err)
+	}
+	var idle, statement string
+	if err := limited.QueryRow(ctx, "SELECT current_setting('idle_in_transaction_session_timeout'), current_setting('statement_timeout')").
+		Scan(&idle, &statement); err != nil || idle != "1min" || statement != "30s" {
+		t.Fatalf("transaction limits %q, %q: %v", idle, statement, err)
+	}
+	if err := limited.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(tx)
+	hash := strings.Repeat("a", 64)
+	if err := store.RecordPlan(ctx, testPlan, hash, testDeadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("b", 64), testDeadline); !errors.Is(err, ErrPlanSeen) {
 		t.Fatalf("plan version must never be overwritten: %v", err)
 	}
 	key := ClaimKey{Plan: testPlan, Leg: Entry, Sequence: 0}
@@ -147,7 +162,7 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			state string
 		}{11: {EntryCancelled, "cancelled"}, 12: {EntrySuperseded, "cancelled"}, 13: {EntryExpired, "expired"}} {
 			plan := PlanKey{ID: testPlan.ID, Version: version}
-			if err := store.RecordPlan(t.Context(), plan, hash); err != nil {
+			if err := store.RecordPlan(t.Context(), plan, hash, testDeadline); err != nil {
 				t.Fatal(err)
 			}
 			assertReport(t, tx, plan, "armed", "0", nil)
@@ -160,11 +175,11 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 			assertReport(t, tx, plan, want.state, "0", nil)
 		}
 		plans, err := Plans(t.Context(), tx)
-		if err != nil || len(plans) != 4 || plans[0] != (PlanRecord{Key: testPlan, SHA256: hash, Claimed: true}) {
+		if err != nil || len(plans) != 4 || plans[0] != (PlanRecord{Key: testPlan, SHA256: hash, ValidUntil: testDeadline, Claimed: true}) {
 			t.Fatalf("recorded plans %+v: %v", plans, err)
 		}
 		for _, record := range plans[1:] {
-			if !record.Ended || record.Claimed || record.SHA256 != hash {
+			if !record.Ended || record.Claimed || record.SHA256 != hash || record.ValidUntil != testDeadline {
 				t.Fatalf("ended plan %+v", record)
 			}
 		}
@@ -173,7 +188,7 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 	t.Run("CancelledEntryCarriesFirstFill", func(t *testing.T) {
 		ctx := t.Context()
 		plan := PlanKey{ID: testPlan.ID, Version: 2}
-		if err := store.RecordPlan(ctx, plan, hash); err != nil {
+		if err := store.RecordPlan(ctx, plan, hash, testDeadline); err != nil {
 			t.Fatal(err)
 		}
 		entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
@@ -200,7 +215,7 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 	t.Run("ConfirmedCancelClosesOnlyItsLinkedOrder", func(t *testing.T) {
 		ctx := t.Context()
 		plan := PlanKey{ID: testPlan.ID, Version: 3}
-		if err := store.RecordPlan(ctx, plan, hash); err != nil {
+		if err := store.RecordPlan(ctx, plan, hash, testDeadline); err != nil {
 			t.Fatal(err)
 		}
 		entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
@@ -322,7 +337,7 @@ func TestConcurrentDuplicateClaimAgainstPostgres(t *testing.T) {
 	}
 	defer tx.Rollback(context.Background())
 	store := NewStore(tx)
-	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("a", 64)); err != nil {
+	if err := store.RecordPlan(ctx, testPlan, strings.Repeat("a", 64), testDeadline); err != nil {
 		t.Fatal(err)
 	}
 	key := ClaimKey{Plan: testPlan, Leg: Entry}

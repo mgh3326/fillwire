@@ -18,6 +18,10 @@ type Decision struct {
 	Refusal error
 }
 
+// MaxClockSkew is how far the clock that filtered the list may be from now.
+// Closer than this to its deadline, a plan's expiry is not certain.
+const MaxClockSkew = 2 * time.Minute
+
 // End is a recorded version that will never enter.
 type End struct {
 	Plan bracketjournal.PlanKey
@@ -25,8 +29,10 @@ type End struct {
 }
 
 // Evaluate judges the complete list of approved plans against the recorded
-// ones. A version missing from the list was cancelled, so a partial list must
-// not be passed with a journal.
+// ones. A partial list must not be passed with a journal: a version missing
+// from the list was cancelled, or had expired by the list's own clock, which
+// the caller has checked to be within MaxClockSkew of now. An end cannot be
+// taken back, so it is left to a later run while the clocks could disagree.
 func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, now time.Time) ([]Decision, []End) {
 	newest := map[uuid.UUID]int64{} // listed or recorded
 	bodies := map[bracketjournal.PlanKey]map[string]bool{}
@@ -52,7 +58,6 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 	}
 
 	judged := map[bracketjournal.PlanKey]bool{}
-	expired := map[bracketjournal.PlanKey]bool{}
 	var decisions []Decision
 	for _, p := range listed {
 		d := Decision{Source: p}
@@ -64,9 +69,6 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 			judged[plan.Key] = true
 			record, seen := known[plan.Key]
 			same := len(bodies[plan.Key]) == 1 && (!seen || sha == record.SHA256)
-			if same && !now.Before(plan.ValidUntil) {
-				expired[plan.Key] = true
-			}
 			switch {
 			case refusal != nil:
 			case !same:
@@ -99,10 +101,11 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		case r.Claimed || r.Ended:
 		case newest[r.Key.ID] > r.Key.Version:
 			ends = append(ends, End{r.Key, bracketjournal.EntrySuperseded})
-		case bodies[r.Key] == nil:
-			ends = append(ends, End{r.Key, bracketjournal.EntryCancelled})
-		case expired[r.Key]:
+		case r.ValidUntil.IsZero():
+		case !now.Before(r.ValidUntil.Add(MaxClockSkew)):
 			ends = append(ends, End{r.Key, bracketjournal.EntryExpired})
+		case bodies[r.Key] == nil && now.Before(r.ValidUntil.Add(-MaxClockSkew)):
+			ends = append(ends, End{r.Key, bracketjournal.EntryCancelled})
 		}
 	}
 	return decisions, ends
