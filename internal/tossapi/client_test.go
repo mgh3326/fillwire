@@ -50,6 +50,25 @@ func TestPricesSendsPinnedRequestAndUnwrapsResult(t *testing.T) {
 	}
 }
 
+func TestStocksUsesTheSamePinnedReadPath(t *testing.T) {
+	t.Parallel()
+	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "fixture-token", nil }), WithHTTPClient(&http.Client{
+		Transport: testutil.RoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			if got, want := request.URL.String(), HostOpenAPI+"/api/v1/stocks?symbols=005930%2CAAPL"; got != want {
+				t.Errorf("URL = %q, want %q", got, want)
+			}
+			return testutil.Response(request, http.StatusOK, `{"result":[{"symbol":"005930"}]}`, nil), nil
+		}),
+	}))
+	payload, err := client.Stocks(context.Background(), []string{"005930", "AAPL"})
+	if err != nil || string(payload) != `[{"symbol":"005930"}]` {
+		t.Fatalf("Stocks() = %s, %v", payload, err)
+	}
+	if _, err := client.Stocks(context.Background(), nil); err == nil {
+		t.Fatal("Stocks accepted an empty symbol list")
+	}
+}
+
 func TestMarketCalendarCarriesPythonReadEndpoint(t *testing.T) {
 	t.Parallel()
 	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "token", nil }), WithHTTPClient(&http.Client{
