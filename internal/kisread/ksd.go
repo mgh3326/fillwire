@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"time"
@@ -34,7 +35,12 @@ const (
 	ksdHTTPTimeout  = 5 * time.Second
 )
 
-var ksdRetryBackoff = []time.Duration{time.Second, 2 * time.Second}
+// ksdRetryBackoff mirrors auto_trader _MARKET_DATA_THROTTLE_BACKOFF_RANGES:
+// two retries with uniform jitter.
+var ksdRetryBackoff = [][2]time.Duration{
+	{200 * time.Millisecond, 400 * time.Millisecond},
+	{400 * time.Millisecond, 800 * time.Millisecond},
+}
 
 type ksdResponse struct {
 	Output json.RawMessage `json:"output1"`
@@ -78,7 +84,9 @@ func (c *Client) KSD(ctx context.Context, kind, from, to string) ([]map[string]a
 		if !ksdRetryable(err) || attempt >= len(ksdRetryBackoff) {
 			return nil, err
 		}
-		if err := c.pause(ctx, ksdRetryBackoff[attempt]); err != nil {
+		window := ksdRetryBackoff[attempt]
+		backoff := window[0] + time.Duration(rand.Int64N(int64(window[1]-window[0])+1))
+		if err := c.pause(ctx, backoff); err != nil {
 			return nil, err
 		}
 	}

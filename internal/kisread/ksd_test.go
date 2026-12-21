@@ -119,8 +119,11 @@ func TestKSDRetriesRateLimitAndTransportFailureWithinBound(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newKSDFakeClock()
 			calls := 0
+			var starts []time.Time
 			client := ksdTestClient(clock, ksdRoundTripper(func(*http.Request) (*http.Response, error) {
 				calls++
+				starts = append(starts, clock.Now())
+				clock.Advance(900 * time.Millisecond)
 				if calls <= tc.failures {
 					if tc.transportError {
 						return nil, errors.New("slow network")
@@ -133,10 +136,7 @@ func TestKSDRetriesRateLimitAndTransportFailureWithinBound(t *testing.T) {
 			if calls != tc.wantCalls || (err != nil) != tc.wantErr {
 				t.Fatalf("calls=%d err=%v", calls, err)
 			}
-			wantWaits := []time.Duration{time.Second, 2 * time.Second}[:tc.wantCalls-1]
-			if !slices.Equal(clock.Waits(), wantWaits) {
-				t.Fatalf("waits=%v want=%v", clock.Waits(), wantWaits)
-			}
+			requireKSDRetryWaits(t, clock, starts)
 		})
 	}
 }
@@ -188,15 +188,32 @@ func TestKSDRetriesSlowResponseBodyWithinDeadline(t *testing.T) {
 	if err == nil || calls != 3 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
-	if !slices.Equal(clock.Waits(), []time.Duration{time.Second, 2 * time.Second}) {
-		t.Fatalf("waits=%v", clock.Waits())
-	}
 }
 
 func TestNewLiveCachedClientSetsKSDHTTPTimeout(t *testing.T) {
 	client := NewLiveCachedClient("key", "secret", &CachedToken{})
 	if client.HTTP == nil || client.HTTP.Timeout != 5*time.Second {
 		t.Fatalf("HTTP timeout=%v", client.HTTP)
+	}
+}
+
+func requireKSDRetryWaits(t *testing.T, clock *ksdFakeClock, starts []time.Time) {
+	t.Helper()
+	waits := clock.Waits()
+	if len(waits) != len(starts)-1 {
+		t.Fatalf("waits=%v starts=%v", waits, starts)
+	}
+	for attempt, backoff := range waits {
+		window := ksdRetryBackoff[attempt]
+		if backoff < window[0] || backoff > window[1] {
+			t.Fatalf("backoff %d=%s outside [%s,%s]", attempt+1, backoff, window[0], window[1])
+		}
+		gap := starts[attempt+1].Sub(starts[attempt])
+		wantMin := 900*time.Millisecond + window[0]
+		wantMax := 900*time.Millisecond + window[1]
+		if gap < wantMin || gap > wantMax {
+			t.Fatalf("retry %d gap=%s outside [%s,%s]", attempt+1, gap, wantMin, wantMax)
+		}
 	}
 }
 
@@ -245,6 +262,12 @@ func (c *ksdFakeClock) Sleep(ctx context.Context, d time.Duration) error {
 	c.now = c.now.Add(d)
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *ksdFakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
 }
 
 func (c *ksdFakeClock) Waits() []time.Duration {
