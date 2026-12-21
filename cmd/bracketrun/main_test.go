@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
 )
 
@@ -131,5 +133,46 @@ func TestSendRequiresExplicitMockGateAndRejectsFixtures(t *testing.T) {
 		if code := run(t.Context(), tc.args, &bytes.Buffer{}, &stderr, fixtureTime); code != tc.code || !strings.Contains(stderr.String(), tc.want) {
 			t.Fatalf("%v exit %d: %s", tc.args, code, &stderr)
 		}
+	}
+}
+
+func TestSendRevalidatesApprovalBeforeClaim(t *testing.T) {
+	now := fixtureTime()
+	raw, err := os.ReadFile("testdata/plans.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := bracketplan.Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fixture.Plans[0]
+	key := bracketjournal.PlanKey{ID: uuid.MustParse(p.ID), Version: p.Version}
+	sha, err := p.SHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := p
+	newer.Version++
+	changed := p
+	changed.AutoStop = new(true)
+	for _, tc := range []struct {
+		name   string
+		plans  []bracketplan.Plan
+		readAt string
+		want   bool
+	}{
+		{"unchanged", []bracketplan.Plan{p}, now.Format(time.RFC3339), true},
+		{"absent", nil, now.Format(time.RFC3339), false},
+		{"superseded", []bracketplan.Plan{p, newer}, now.Format(time.RFC3339), false},
+		{"changed", []bracketplan.Plan{changed}, now.Format(time.RFC3339), false},
+		{"clock disagrees", []bracketplan.Plan{p}, now.Add(-time.Hour).Format(time.RFC3339), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := bracketplan.Response{Plans: tc.plans, PageReadAts: []string{tc.readAt}}
+			if got := stillApproved(response, key, sha, now); got != tc.want {
+				t.Fatalf("stillApproved = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }

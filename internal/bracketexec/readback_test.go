@@ -57,3 +57,24 @@ func TestMockDailyReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestMockDailyReadbackFollowsContinuation(t *testing.T) {
+	calls := 0
+	reader := NewOrderReader(historyPage(func(query map[string]string, next bool, out any) (string, error) {
+		calls++
+		if calls == 1 {
+			if next || query["CTX_AREA_NK100"] != "" {
+				t.Fatalf("first page: %v next=%v", query, next)
+			}
+			return "M", json.Unmarshal([]byte(`{"ctx_area_fk100":"filter","ctx_area_nk100":"cursor","output1":[]}`), out)
+		}
+		if !next || query["CTX_AREA_NK100"] != "cursor" || query["CTX_AREA_FK100"] != "filter" {
+			t.Fatalf("next page: %v next=%v", query, next)
+		}
+		return "D", json.Unmarshal([]byte(`{"output1":[{"odno":"123","ord_dt":"20261221","pdno":"005930","sll_buy_dvsn_cd":"02","ord_qty":"2","ord_unpr":"70000","tot_ccld_qty":"0"}]}`), out)
+	}), "12345678", "01")
+	rows, err := reader(t.Context(), OrderQuery{Day: "20261221", Symbol: "005930", Side: "buy", Number: "123"})
+	if err != nil || calls != 2 || len(rows) != 1 || rows[0].Number != "123" {
+		t.Fatalf("pages=%d orders=%+v error=%v", calls, rows, err)
+	}
+}

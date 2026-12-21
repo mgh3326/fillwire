@@ -24,7 +24,9 @@ import (
 
 type sendJournal struct {
 	*bracketjournal.Journal
-	db *pgx.Conn
+	db   *pgx.Conn
+	list planList
+	now  func() time.Time
 }
 
 func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, target uuid.UUID, sha string, validUntil time.Time, payload json.RawMessage) (bracketjournal.Claim, error) {
@@ -41,6 +43,19 @@ func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, t
 	if !allowed {
 		return claim, bracketjournal.ErrIneligibleClaim
 	}
+	if key.Leg == bracketjournal.Entry {
+		// A pass can spend time on many other plans. Re-read the full approval
+		// list inside the claim transaction before committing an entry.
+		listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		response, err := j.list(listCtx)
+		cancel()
+		if err != nil {
+			return claim, bracketjournal.ErrIneligibleClaim
+		}
+		if !stillApproved(response, key.Plan, sha, j.now()) {
+			return claim, bracketjournal.ErrIneligibleClaim
+		}
+	}
 	store := bracketjournal.NewStore(tx)
 	if key.Leg == bracketjournal.Cancel {
 		claim, err = store.InsertCancelClaim(ctx, key.Plan, key.Sequence, target, payload)
@@ -54,6 +69,19 @@ func (j sendJournal) Reserve(ctx context.Context, key bracketjournal.ClaimKey, t
 		return bracketjournal.Claim{}, errors.New("주문 클레임 커밋을 확인할 수 없습니다")
 	}
 	return claim, nil
+}
+
+func stillApproved(response bracketplan.Response, key bracketjournal.PlanKey, sha string, at time.Time) bool {
+	if validatePageTimes(response, at) != nil {
+		return false
+	}
+	decisions, _ := bracketexec.Evaluate(response.Plans, nil, at)
+	for _, d := range decisions {
+		if d.Refusal == nil && d.Plan.Key == key && d.SHA256 == sha {
+			return true
+		}
+	}
+	return false
 }
 
 func (j sendJournal) Load(ctx context.Context) (bracketjournal.Snapshot, error) {
@@ -147,7 +175,7 @@ func runSend(ctx context.Context, cfg bracketConfig, list planList, now func() t
 	if err := bracketjournal.Lock(setup, db); err != nil {
 		return err
 	}
-	journal := sendJournal{Journal: bracketjournal.NewJournal(db), db: db}
+	journal := sendJournal{Journal: bracketjournal.NewJournal(db), db: db, list: list, now: now}
 	accountHash := sha256.Sum256([]byte("kis_mock:" + account + "-" + product))
 	if err := journal.BindAccount(setup, hex.EncodeToString(accountHash[:])); err != nil {
 		return err
