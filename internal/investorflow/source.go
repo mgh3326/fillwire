@@ -12,7 +12,15 @@ import (
 )
 
 const SnapshotDays = 5
-const RecoveryWindow = 30 * time.Minute
+const RecoveryWindow = 6 * time.Hour
+const SymbolBatchSize = 100
+
+func CheckpointName(write bool) string {
+	if write {
+		return SourceName + "_write"
+	}
+	return SourceName + "_dry_run"
+}
 
 // Store reads the active KR symbol universe and persists the successful rows.
 type Store interface {
@@ -65,10 +73,13 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 		return nil, nil, errors.New("investorflow: universe read failed")
 	}
 	sort.Strings(symbols)
-	rows, warnings := Build(ctx, symbols, s.Fetcher, SnapshotDays, time.Now().UTC(), 4)
+	rows, warnings := BuildBatches(ctx, symbols, s.Fetcher, SnapshotDays, time.Now().UTC(), 4, SymbolBatchSize)
 	missing := missingSymbols(symbols, rows)
 	summary := Summary{Slot: slot.UTC(), Symbols: len(symbols), Rows: len(rows), Missing: missing, Warnings: warnings, Written: false}
-	if s.Write && len(rows) > 0 {
+	if len(rows) == 0 {
+		return nil, summary, errors.New("investorflow: no snapshot rows built")
+	}
+	if s.Write {
 		if err := s.Store.WriteRows(ctx, rows); err != nil {
 			return nil, summary, errors.New("investorflow: snapshot write failed")
 		}

@@ -147,7 +147,10 @@ relation_evidence, created_at`
 `[sources.kr_investor_flow]`는 AT의 `at-batch1-kr-investor-flow`와 같은
 `investor_flow_snapshots` 행을 Naver Finance `/api/stock/{symbol}/trend`에서
 가져옵니다. 평일 18:10 KST에 활성 `kr_symbol_universe` 전체를 대상으로 최근
-5개 거래일을 요청합니다. 실패하거나 유효 행이 없는 종목은 쓰지 않고
+5개 거래일을 요청하고 AT와 같은 100종목 batch 안에서 순위를 계산합니다.
+Naver Finance 공통 gate의 단일 동시 요청·2초 시작 간격을 지킵니다. 따라서
+전체 조회 소요 시간은 활성 종목 수에 따라 길어질 수 있으며 daily recovery
+window는 6시간입니다. 실패하거나 유효 행이 없는 종목은 쓰지 않고
 `last_summary.missing_symbols`에 보고합니다. 성공한 다른 종목 행은 기록할 수
 있습니다.
 
@@ -158,21 +161,33 @@ relation_evidence, created_at`
 `(market, symbol, snapshot_date, source)`이며 source는 `naver_finance`입니다.
 충돌 시 AT와 같이 NULL인 신규 nullable 값은 기존 값을 보존하고 제공된 값과
 `updated_at`을 갱신합니다. `close`는 Naver provider close 그대로 저장합니다.
+dry-run과 write 모드는 별도 daily checkpoint 이름을 써서 dry-run 완료가 같은 날
+write 실행을 건너뛰게 하지 않습니다. 활성 종목이 있어도 행을 하나도 만들지 못한
+poll은 summary와 함께 실패로 기록되어 recovery window 안에서 재시도됩니다.
 
 오프라인 fixture 검사는 `GOMAXPROCS=4 go test -p 2 ./internal/investorflow`로
 실행합니다. `event-scheduler kr-investor-flow-dry-run -config FILE`은 전체 종목의
-행과 누락 종목을 JSON으로 출력하며 저장하지 않습니다. 결과 파일을 AT에 보관된
-행과 비교하려면 다음 명령을 사용합니다.
+행과 누락 종목을 JSON으로 출력하며 저장하지 않습니다. 비교 날짜는 해당 출력의
+`snapshot_date` 범위와 AT 기준 DB의 날짜가 겹치는 한 거래일로 고릅니다. dry-run
+출력을 만들고 바로 보관하면 최근 5개 거래일의 후보 행을 재현할 수 있습니다.
+비교 창은 KST 날짜 경계로 해석하며 UTC 경계를 넣어도 같은 KST 거래일을 선택합니다.
+
+```sh
+event-scheduler kr-investor-flow-dry-run -config FILE > investor-flow.json
+```
+
+AT에 보관된 행과 비교하려면 출력 JSON의 날짜 중 하나를 아래 창에 넣습니다.
 
 ```sh
 event-scheduler compare-investor-flow \
-  -from 2026-11-24T00:00:00+09:00 -to 2026-11-25T00:00:00+09:00 \
+  -from YYYY-MM-DDT00:00:00+09:00 -to NEXT-DAYT00:00:00+09:00 \
   -dry-run-file investor-flow.json -python-dsn-env AT_COMPARE_DSN \
   -role investor_flow_compare_reader
 ```
 
 비교 role에는 `investor_flow_snapshots` SELECT 권한이 필요합니다. 비교는 키와
-수급·시장·순위·연속일 필드의 행 수, 누락, 추가, 값 변경을 출력합니다. 독립된
+수급·시장·순위·연속일 필드의 행 수, 누락, 추가, 값 변경을 출력합니다. 양쪽 중
+하나라도 행이 없으면 `coverage=inconclusive`를 출력하고 성공 종료하지 않습니다. 독립된
 Python 기준 DB와 Go 후보 DB의 같은 창을 사용해 오프라인 비교를 한 뒤에만
 Python DAG 중지를 검토합니다.
 
