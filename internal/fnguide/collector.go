@@ -190,7 +190,15 @@ func CollectPages(ctx context.Context, client Fetcher, symbols []string, pages [
 	consecutiveNetworkFailures := 0
 	workersDone := 0
 	for workersDone < maxInFlight && result.Aborted == "" {
-		completion := <-completions
+		var completion collectCompletion
+		select {
+		case completion = <-completions:
+		case <-ctx.Done():
+			cancel()
+			workers.Wait()
+			close(completions)
+			return result, ctx.Err()
+		}
 		if completion.done {
 			workersDone++
 			continue

@@ -206,3 +206,110 @@ func TestCollectPagesAbortsWhenSinkAborts(t *testing.T) {
 		t.Fatalf("aborted=%q", result.Aborted)
 	}
 }
+
+func TestCollectPagesClassifiesUnexpectedAndPageTimeoutAsClosedFailures(t *testing.T) {
+	fetcher := &fakeFetcher{err: errors.New("boom with a body")}
+	result, err := CollectPages(context.Background(), fetcher, []string{"724900"}, []string{"Consensus"}, testObserved, nil, time.Second, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Failures) != 1 || result.Failures[0].Kind != "unexpected" || strings.Contains(result.Failures[0].Kind, "boom") {
+		t.Fatalf("unexpected failure %#v", result.Failures)
+	}
+
+	hanging := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		select {
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		case <-time.After(time.Second):
+			return response(http.StatusOK, ""), nil
+		}
+	})
+	client := NewClient()
+	client.MinInterval = 0
+	client.Transport = hanging
+	result, err = CollectPages(context.Background(), client, []string{"724900"}, []string{"Consensus"}, testObserved, nil, 20*time.Millisecond, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Failures) != 1 || result.Failures[0].Kind != "timeout" {
+		t.Fatalf("timeout failure %#v", result.Failures)
+	}
+}
+
+func TestTransportAndTimeoutFailuresShareOutageStreak(t *testing.T) {
+	kinds := []string{"transport", "timeout", "transport", "timeout", "timeout"}
+	var index atomic.Int32
+	fetcher := fetcherFunc(func(context.Context, string, string) (FetchResult, error) {
+		kind := kinds[int(index.Add(1))-1]
+		return FetchResult{}, &FetchError{Kind: kind}
+	})
+	symbols := []string{"000001", "000002", "000003", "000004", "000005", "000006"}
+	result, err := CollectPages(context.Background(), fetcher, symbols, []string{"Consensus"}, testObserved, nil, time.Second, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Aborted != "consecutive_network_failures" || len(result.Failures) != MaxConsecutiveNetworkFailures {
+		t.Fatalf("result %#v", result)
+	}
+	for position, failure := range result.Failures {
+		if failure.Kind != kinds[position] {
+			t.Fatalf("failure order %#v", result.Failures)
+		}
+	}
+}
+
+func TestClientPacesRequestStarts(t *testing.T) {
+	client := NewClient()
+	client.MinInterval = time.Second
+	var sleeps []time.Duration
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client.Now = func() time.Time { return now }
+	client.Sleep = func(_ context.Context, delay time.Duration) error {
+		sleeps = append(sleeps, delay)
+		now = now.Add(delay)
+		return nil
+	}
+	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, "<html></html>"), nil
+	})
+	for _, page := range []string{"Consensus", "Invest", "Finance"} {
+		if _, err := client.FetchPage(context.Background(), page, "724900"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sleeps) != 2 || sleeps[0] != time.Second || sleeps[1] != time.Second {
+		t.Fatalf("sleeps %v", sleeps)
+	}
+}
+
+type fetcherFunc func(context.Context, string, string) (FetchResult, error)
+
+func (fn fetcherFunc) FetchPage(ctx context.Context, page, symbol string) (FetchResult, error) {
+	return fn(ctx, page, symbol)
+}
+
+func TestCollectPagesReturnsPromptlyWhenCallerContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	fetcher := fetcherFunc(func(fetchCtx context.Context, _ string, _ string) (FetchResult, error) {
+		close(started)
+		<-fetchCtx.Done()
+		return FetchResult{}, fetchCtx.Err()
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := CollectPages(ctx, fetcher, []string{"724900"}, []string{"Consensus"}, testObserved, nil, time.Second, 1)
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("collection did not stop after caller cancellation")
+	}
+}

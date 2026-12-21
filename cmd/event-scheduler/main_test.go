@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/fnguide"
 	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
@@ -292,5 +293,17 @@ func TestResearchCaptureAtomicWriteAndRejectsCorruptExistingFile(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "capture.json" {
 		t.Fatalf("entries=%v err=%v", entries, err)
+	}
+}
+
+func TestFnGuideConsensusDryRunExitCodesMatchCollectorAttentionContract(t *testing.T) {
+	if fnGuideConsensusDryRunExit(fnguide.Summary{}, nil) != exitOK {
+		t.Fatal("clean dry run was not exit 0")
+	}
+	if fnGuideConsensusDryRunExit(fnguide.Summary{FailureCount: 1}, nil) != exitDifference {
+		t.Fatal("isolated page failure was not exit 3")
+	}
+	if fnGuideConsensusDryRunExit(fnguide.Summary{}, errors.New("write failed")) != exitFailed {
+		t.Fatal("collection failure was not exit 1")
 	}
 }

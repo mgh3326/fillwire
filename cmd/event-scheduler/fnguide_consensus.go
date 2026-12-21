@@ -75,7 +75,16 @@ func runFnGuideConsensusDryRun(ctx context.Context, args []string, stdout, stder
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+	}
+	return fnGuideConsensusDryRunExit(summary, err)
+}
+
+func fnGuideConsensusDryRunExit(summary any, err error) int {
+	if err != nil {
 		return exitFailed
+	}
+	if value, ok := summary.(fnguide.Summary); ok && value.FailureCount > 0 {
+		return exitDifference
 	}
 	return exitOK
 }

@@ -230,3 +230,87 @@ func TestNoMappedSectionIsNoValuesWithClosedReason(t *testing.T) {
 		t.Fatalf("facts=%d unmapped=%v", parsed.ValueCount(), parsed.UnmappedSections)
 	}
 }
+
+func TestClosedNoValueReasons(t *testing.T) {
+	validTitle := `<html><head><title>테스트(724900) | Consensus</title></head><body>`
+	tests := []struct {
+		name   string
+		page   string
+		body   string
+		reason string
+	}{
+		{"no embedded blocks", "Invest", `<html><head><title>테스트(724900) | Invest</title></head><body></body></html>`, "no_embedded_blocks"},
+		{"no consensus rows", "Consensus", validTitle + `<script>w: {"header":[{"ID":"VAL1","NM":"2024/12"}],"data":[{"NAME":"n","VAL1":"1"}]}</script></body></html>`, "no_consensus_rows"},
+		{"no values present", "Invest", `<html><head><title>테스트(724900) | Invest</title></head><body><script>w: {"header":[{"ID":"VAL1","NM":"2024/12"}],"data":[{"NAME":"n","VAL1":null}]}</script></body></html>`, "no_values_present"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			parsed, err := ParsePage(test.body, "724900", test.page, testObserved, testFetched, "https://wcomp.fnguide.com/x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed.Status != "no_values" || text(parsed.Reason) != test.reason {
+				t.Fatalf("status/reason %q %q", parsed.Status, text(parsed.Reason))
+			}
+		})
+	}
+}
+
+func TestConsensusFixtureMetadataParity(t *testing.T) {
+	parsed := parseFixture(t, "005930_consensus.html", "724900", "Consensus")
+	target := valuesFor(parsed, "consensus", "목표주가", "")
+	for key, value := range target {
+		if text(value.Unit) != "(원)" || value.Digit == nil || *value.Digit != 0 || value.ValueReason != nil {
+			t.Fatalf("%s metadata %#v", key, value)
+		}
+	}
+	opinion := valuesFor(parsed, "consensus", "투자의견(점수)", "")
+	if opinion["VAL1"].Digit == nil || *opinion["VAL1"].Digit != 2 || opinion["VAL1"].Unit != nil {
+		t.Fatalf("opinion metadata %#v", opinion["VAL1"])
+	}
+}
+
+func TestFactMappingClosedScopeLabelAndQualifierRules(t *testing.T) {
+	str := func(value string) *string { return &value }
+	cell := func(section, column, label, qualifier string) ValueRow {
+		return ValueRow{Section: section, ItemName: "계정", ItemCode: "A", ItemQualifier: qualifier, ColumnKey: column, ColumnLabel: str(label), ValueText: str("1")}
+	}
+	facts := CellsToFacts([]ValueRow{
+		cell("finIncome", "VAL1", "2025/12", "GRP_CD=1|ETC=직접|SEQ=3"),
+		cell("finIncome", "VAL4", "2026/03 (최근분기)", ""),
+		cell("finIncome", "VAL5", "2025/03 (전년동기)", ""),
+		cell("finIncome", "VAL6", "증가율(%)", ""),
+		cell("invValueIndex", "VAL5", "2026/03 (최근분기)", ""),
+		cell("invDividend", "VAL5", "2025/12", ""),
+		cell("finIncome", "VAL1", "bad", ""),
+	})
+	if len(facts.Statements) != 5 {
+		t.Fatalf("statements %#v", facts.Statements)
+	}
+	first := facts.Statements[0]
+	if first.PeriodScope != "annual" || first.AccountGroup != "1" || first.Qualifier != "ETC=직접" || first.LineSeq == nil || *first.LineSeq != 3 {
+		t.Fatalf("first fact %#v", first)
+	}
+	if facts.Statements[1].PeriodScope != "interim" || facts.Statements[2].PeriodScope != "interim" {
+		t.Fatalf("finance interim scopes %#v", facts.Statements)
+	}
+	if facts.Statements[3].PeriodScope != "interim" || facts.Statements[4].PeriodScope != "annual" {
+		t.Fatalf("invest scopes %#v", facts.Statements)
+	}
+	if facts.DerivedSkipped != 1 || facts.UnplacedSkipped != 1 {
+		t.Fatalf("skips derived=%d unplaced=%d", facts.DerivedSkipped, facts.UnplacedSkipped)
+	}
+}
+
+func TestConsensusLookbackLabelsAreValidated(t *testing.T) {
+	str := func(value string) *string { return &value }
+	facts := CellsToFacts([]ValueRow{
+		{Section: "consensus", ItemName: "EPS", ColumnKey: "VAL1", ColumnLabel: str("당기순이익"), ValueText: str("1")},
+		{Section: "consensus", ItemName: "EPS", ColumnKey: "VAL2", ColumnLabel: str("1개월전"), ValueText: str("1")},
+		{Section: "consensus", ItemName: "EPS", ColumnKey: "VAL3", ColumnLabel: str("wrong"), ValueText: str("1")},
+		{Section: "consensus", ItemName: "EPS", ColumnKey: "VAL6", ColumnLabel: str("1년전"), ValueText: str("1")},
+	})
+	if len(facts.Estimates) != 2 || facts.Estimates[0].Lookback != "current" || facts.Estimates[1].Lookback != "1m_ago" || facts.UnplacedSkipped != 2 {
+		t.Fatalf("facts %#v", facts)
+	}
+}

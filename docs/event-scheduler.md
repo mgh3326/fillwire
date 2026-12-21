@@ -27,6 +27,7 @@ fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·�
 | 첫 소스 | `internal/cryptonotices` | Upbit·Bithumb 공지 정규화·리비전·writer·비교 |
 | KR 거래 상태 플래그 | `internal/krtradingflags` | KIS master·Naver status 파서·writer·비교 (hk 9632) |
 | KRX 공식 일별 통계 | `internal/krxofficialdaily` | KRX Open API 읽기·엄격한 행 검증·기본 dry-run·같은 트랜잭션 기록 |
+| FnGuide 컨센서스 | `internal/fnguide` | CompanyInfo 파서·정확한 십진수 사실·append-only writer·비교 (hk 9671) |
 | 기록자 역할 | `at_marketdata_writer` | 시세 writer 계약(hk 7488)과 같은 전용 로그인. 모든 연결이 `SET ROLE` 후 `current_user`를 확인하고 아니면 기동 거부 |
 | 공급자 예산 | `internal/ratebudget` | 호스트별 `0.5 req/s`, burst 1, `ResearchShare=1`. Upbit `api-manager.upbit.com`, Bithumb `api.bithumb.com`, Bithumb `feed-api.bithumb.com` 각각 별도 공급자 키 |
 
@@ -76,6 +77,10 @@ page_size = 500     # 1..1000, Naver status pageSize
 [sources.kr_investor_flow]
 enabled = false     # 기본 false. 평일 18:10 KST Naver 투자자 추세 수집
 write = false       # 기본 false. true일 때만 investor_flow_snapshots upsert
+
+[sources.fnguide_consensus]
+enabled = false     # 기본 false. 평일 16:40 KST FnGuide CompanyInfo 수집
+write = false       # 기본 false. true일 때만 financial data append-only 기록
 
 [sources.krx_official_daily]
 enabled = false     # 기본 false. true일 때 KRX Open API 조회
@@ -190,6 +195,66 @@ event-scheduler compare-investor-flow \
 하나라도 행이 없으면 `coverage=inconclusive`를 출력하고 성공 종료하지 않습니다. 독립된
 Python 기준 DB와 Go 후보 DB의 같은 창을 사용해 오프라인 비교를 한 뒤에만
 Python DAG 중지를 검토합니다.
+
+### FnGuide 컨센서스·재무제표 snapshot
+
+`[sources.fnguide_consensus]`는 AT의 `at-fnguide-consensus`와 같은 대상을
+평일 16:40 KST에 수집합니다. 유니버스는 활성 `kr_symbol_universe` 가운데
+`exchange IN ('KOSPI','KOSDAQ')`, `security_type='STOCK'`, 6자리 숫자 코드입니다.
+비숫자 코드는 수집하지 않고 `universe_excluded_non_numeric`으로 보고합니다.
+
+공급자 요청은 `https://wcomp.fnguide.com/CompanyInfo/{Consensus|Invest|Finance}?cmp_cd=<6자리>`
+만 허용합니다. 리다이렉트는 따라가지 않고 `redirect_refused`로 기록하며,
+동시 요청은 최대 2, 요청 시작 간격은 약 1초입니다. 재시도는 timeout, transport,
+5xx만 하고 4xx와 3xx는 즉시 실패합니다. 페이지마다 pacing과 재시도를 포함한
+60초 마감을 두고, transport/timeout이 연속 5건이면 남은 수집을 중단합니다.
+실패한 페이지는 저장하지 않으므로 같은 날 다시 실행해 채울 수 있습니다.
+
+파서는 embedded JavaScript chart object와 flat consensus/report object만 읽고
+원본 HTML이나 embedded JSON을 저장하지 않습니다. 숫자는 페이지의 정확한 십진수
+문자열만 값으로 인정하고 빈 칸은 NULL과 `missing`, 형식이 맞지 않는 값은 NULL과
+`unparsable`로 둡니다. 절대 0으로 만들지 않습니다. 페이지 상태와 사유는
+`parsed`, `no_values`와 `all_consensus_values_null`, `no_consensus_rows`,
+`no_mapped_values`, `no_embedded_blocks`, `no_values_present`로 닫혀 있으며,
+다른 종목 페이지와 로그인/누락 페이지는 `code_mismatch`, `login_or_missing`으로
+거부합니다.
+
+`enabled`와 `write`는 모두 기본 `false`입니다. `enabled = true`만 있으면 읽기
+전용 수집과 상태 요약은 하지만 financial data 테이블에 쓰지 않습니다.
+`write = true`일 때만 시작 시 `at_marketdata_writer`의 필요한 열별 INSERT/SELECT와
+ID sequence USAGE를 확인하고, 부족하면 깨끗하게 기동을 거부합니다. 같은 날 같은
+페이지의 `collection_observations` 키가 이미 있으면 그 페이지는 아무 행도 추가하지
+않습니다. 첫 기록은 실제 fetch 시각을 남기고, statement revision은 관측일에
+유효한 값과 달라진 경우에만 넣습니다. accepted page의 모든 statement fact는
+변경 여부와 무관하게 confirmation을 받고 consensus estimate는 관측일별 한 행,
+broker report는 natural hash로 한 번만 기록합니다. dry-run과 write 모드는 별도
+daily checkpoint 이름을 씁니다.
+
+수동 캡처는 쓰기 플래그가 없는 아래 명령만 제공합니다. 출력은 scheduler summary이며
+종료 코드는 정상 0, 일부 페이지 실패 3, 아무 페이지도 읽지 못하거나 수집 중단 1입니다.
+
+```sh
+event-scheduler fnguide-consensus-dry-run -config FILE > fnguide-summary.json
+```
+
+비교는 같은 KST 관측일 창의 독립된 Python 기준 DB와 Go 후보 DB를 읽습니다.
+창 안의 `collection_observations`, `financial_statement_values`,
+`financial_statement_confirmations`, `consensus_estimates`는 `source='fnguide'`로
+한정하고, observation 연결이 없는 `analyst_reports`는 같은 source의 전체 natural-key
+집합을 비교합니다. surrogate id와 `first_received_at`/`created_at` 같은 수신 시계는
+비교 payload에서 제외하므로 독립 실행의 시각 차이가 차이로 보고되지 않습니다.
+
+```sh
+event-scheduler compare-fnguide-consensus \
+  -from YYYY-MM-DDT00:00:00+09:00 -to NEXT-DAYT00:00:00+09:00 \
+  -python-dsn-env AT_COMPARE_DSN -go-dsn-env FILLWIRE_CANDIDATE_DSN \
+  -role fnguide_compare_reader
+```
+
+비교 role에는 위 다섯 테이블의 SELECT 권한이 필요합니다. 양쪽 중 한쪽이라도 창 안
+observation이 없으면 `coverage=inconclusive`이고 parity는 false입니다. 종료 코드는
+parity 0, 차이·inconclusive 3, DB 읽기 실패 1, 사용법 2, 설정·역할·동일 DB 78입니다.
+Python 기준과 Go 후보의 live compare는 아직 검증되지 않았습니다.
 
 ### 상태 엔드포인트
 
