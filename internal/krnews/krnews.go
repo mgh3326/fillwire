@@ -2,6 +2,7 @@
 package krnews
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,13 +80,14 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	report := map[string]any{"aggregate": map[string]any{}, "symbols": []any{}}
 	items, err := s.Client.Aggregate(ctx)
-	successfulFeeds := 0
+	cycleFailed := err != nil
 	aggregateReceived := now().UTC()
 	aggregate := make([]Article, 0, len(items))
 	if err == nil {
 		universe, universeErr := s.Store.Universe(ctx)
 		if universeErr != nil {
 			err = universeErr
+			cycleFailed = true
 		}
 		for _, item := range items {
 			if a, ok := Parse(item, AggregateFeedSource, nil, aggregateReceived); ok && err == nil {
@@ -110,8 +112,8 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	newArticles, newLinks := 0, 0
 	if err == nil {
 		newArticles, newLinks, err = s.Store.Upsert(ctx, aggregate)
-		if err == nil {
-			successfulFeeds++
+		if err != nil {
+			cycleFailed = true
 		}
 	}
 	aggregateReport := map[string]any{"fetched": len(items), "valid": len(aggregate), "new": newArticles, "links": newLinks}
@@ -130,6 +132,7 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	for _, symbol := range symbols {
 		rows, fetchErr := s.Client.SymbolNews(ctx, symbol)
 		if fetchErr != nil {
+			cycleFailed = true
 			results = append(results, map[string]any{"symbol": symbol, "error": "fetch"})
 			continue
 		}
@@ -143,15 +146,15 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 		}
 		added, links, writeErr := s.Store.Upsert(ctx, batch)
 		if writeErr != nil {
+			cycleFailed = true
 			results = append(results, map[string]any{"symbol": symbol, "error": "store"})
 			continue
 		}
-		successfulFeeds++
 		results = append(results, map[string]any{"symbol": symbol, "fetched": len(rows), "valid": len(batch), "new": added, "links": links})
 	}
 	report["symbols"] = results
-	if successfulFeeds == 0 {
-		return nil, report, errors.New("kr_news: all provider and store operations failed")
+	if cycleFailed {
+		return nil, report, errors.New("kr_news: one or more provider and store operations failed")
 	}
 	return json.RawMessage(`{}`), report, nil
 }
@@ -167,8 +170,8 @@ func text(row map[string]any, keys ...string) string {
 
 // Parse maps the recorded provider row to the shared news row contract.
 func Parse(row map[string]any, feed string, symbol *string, received time.Time) (Article, bool) {
-	u := text(row, "url", "articleUrl", "link", "mobileNewsUrl", "urlToArticle")
-	title := text(row, "title", "titleFull", "newsTitle")
+	u := ""
+	title := ""
 	if feed == AggregateFeedSource {
 		title = text(row, "tit")
 		title = html.UnescapeString(title)
@@ -178,6 +181,8 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 		}
 		u = "https://n.news.naver.com/mnews/article/" + officeID + "/" + articleID
 	} else {
+		u = text(row, "mobileNewsUrl", "url")
+		title = text(row, "title", "titleFull")
 		title = html.UnescapeString(title)
 	}
 	if u == "" || title == "" || len([]rune(u)) > 2048 {
@@ -187,39 +192,60 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || !(parsed.Host == "n.news.naver.com" || parsed.Host == "news.naver.com" || parsed.Host == "stock.naver.com" || parsed.Host == "m.stock.naver.com") {
 		return Article{}, false
 	}
-	pubRaw, hasPubRaw := firstString(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate", "dt")
+	var pubRaw string
+	var hasPubRaw bool
+	if feed == AggregateFeedSource {
+		pubRaw, hasPubRaw = firstRawString(row, "dt")
+	} else {
+		pubRaw, hasPubRaw = firstRawString(row, "datetime_raw", "datetime")
+	}
 	a := Article{URL: u, Title: title, FeedSource: feed, Symbol: symbol, ReceivedAt: received.UTC()}
-	if source := text(row, "press", "officeHname", "officeName", "source", "pressName", "publisher", "ohnm"); source != "" {
+	sourceKeys := []string{"officeName", "source"}
+	if feed == AggregateFeedSource {
+		sourceKeys = []string{"ohnm"}
+	}
+	if source := text(row, sourceKeys...); source != "" {
 		a.Source = &source
 	}
-	summaryKeys := []string{"leadtext", "subcontent", "summary", "body", "description"}
-	if feed == ItemFeedSource {
-		summaryKeys = []string{"summary"}
+	if feed == AggregateFeedSource {
+		if summary := text(row, "subcontent"); summary != "" {
+			a.Summary = &summary
+		}
 	}
-	if summary := text(row, summaryKeys...); summary != "" {
-		a.Summary = &summary
-	}
-	if id := text(row, "provider_article_id"); id != "" {
+	if id := text(row, "provider_article_id"); feed == ItemFeedSource && id != "" {
 		a.ProviderArticleID = id
-	} else if officeID, articleID := firstID(row, "officeId", "oid"), firstID(row, "articleId", "aid"); officeID != "" && articleID != "" {
-		a.ProviderArticleID = officeID + ":" + articleID
+	} else if feed == ItemFeedSource {
+		if officeID, articleID := firstID(row, "officeId"), firstID(row, "articleId"); officeID != "" && articleID != "" {
+			a.ProviderArticleID = officeID + ":" + articleID
+		}
+	} else {
+		officeID, articleID := idText(row["oid"]), idText(row["aid"])
+		if officeID != "" && articleID != "" {
+			a.ProviderArticleID = officeID + ":" + articleID
+		}
 	}
 	if hasPubRaw {
 		a.PublishedRaw = &pubRaw
 		at, precision, reason := ParsePublishTime(pubRaw)
 		a.PublishedAt, a.Precision, a.Reason = at, precision, reason
+		if feed == ItemFeedSource && (at == nil || precision == nil) {
+			return Article{}, false
+		}
 	} else {
 		reason := "missing_or_non_string"
 		a.Reason = &reason
+		if feed == ItemFeedSource {
+			return Article{}, false
+		}
 	}
 	return a, true
 }
 
-func firstString(row map[string]any, keys ...string) (string, bool) {
+func firstRawString(row map[string]any, keys ...string) (string, bool) {
 	for _, key := range keys {
 		value, ok := row[key].(string)
-		if ok {
-			return strings.TrimSpace(value), true
+		if ok && value != "" {
+			return value, true
 		}
 	}
 	return "", false
@@ -280,6 +306,10 @@ func CanonicalURL(raw string) (string, []string, error) {
 
 // ParsePublishTime keeps Naver's original value and assigns zone-less times to KST.
 func ParsePublishTime(raw string) (*time.Time, *string, *string) {
+	if raw == "" {
+		reason := "empty"
+		return nil, nil, &reason
+	}
 	text := strings.TrimSpace(raw)
 	var parsed time.Time
 	var precision string
@@ -296,9 +326,6 @@ func ParsePublishTime(raw string) (*time.Time, *string, *string) {
 			p := parsed.UTC()
 			return &p, &precision, nil
 		}
-	}
-	if text == "" {
-		return nil, nil, nil
 	}
 	reason := "unparseable"
 	return nil, nil, &reason
@@ -352,8 +379,14 @@ func (c *HTTPClient) get(ctx context.Context, endpoint string, q url.Values) (an
 	if err != nil || len(data) > 1<<20 {
 		return nil, errors.New("kr_news: response too large")
 	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
 	var payload any
-	if err := json.Unmarshal(data, &payload); err != nil {
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, errors.New("kr_news: invalid JSON")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, errors.New("kr_news: invalid JSON")
 	}
 	return payload, nil

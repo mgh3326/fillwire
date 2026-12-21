@@ -79,6 +79,24 @@ func TestParseKSTAndID(t *testing.T) {
 	}
 }
 
+func TestParsePreservesNumericDisclosureID(t *testing.T) {
+	d, err := Parse("005930", map[string]any{
+		"disclosureId": json.Number("20261113001234"),
+		"title":        "분기 보고서",
+		"datetime":     "2026-12-21T09:00:00",
+	})
+	if err != nil || d.ID != "20261113001234" {
+		t.Fatalf("disclosure=%+v err=%v", d, err)
+	}
+	if _, err := Parse("005930", map[string]any{
+		"disclosureId": float64(20261113001234),
+		"title":        "분기 보고서",
+		"datetime":     "2026-12-21T09:00:00",
+	}); err == nil {
+		t.Fatal("accepted a potentially rounded float ID")
+	}
+}
+
 func TestRecordedDisclosureFixture(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("testdata", "naver_disclosure.json"))
 	if err != nil {
@@ -124,6 +142,24 @@ func TestNaverClientRejectsNonJSONAndPacesRequests(t *testing.T) {
 	}
 	if len(times) != 2 || times[1].Sub(times[0]) < 18*time.Millisecond {
 		t.Fatalf("request spacing=%v", times)
+	}
+}
+
+func TestNaverClientKeepsNumericDisclosureIDDigits(t *testing.T) {
+	client := &HTTPClient{
+		Gate: naverbudget.New(time.Millisecond),
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := `[{"disclosureId":20261113001234,"title":"분기 보고서","datetime":"2026-12-21T09:00:00"}]`
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})},
+	}
+	rows, err := client.Page(context.Background(), "005930", 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	d, err := Parse("005930", rows[0])
+	if err != nil || d.ID != "20261113001234" {
+		t.Fatalf("disclosure=%+v err=%v", d, err)
 	}
 }
 

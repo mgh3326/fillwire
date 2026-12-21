@@ -37,7 +37,6 @@ type NewsSnapshot struct {
 type LinkSnapshot struct {
 	Symbol     string              `json:"symbol"`
 	FeedSource string              `json:"feed_source"`
-	Status     string              `json:"status"`
 	FirstSeen  bool                `json:"first_seen"`
 	Hints      map[string][]string `json:"hints"`
 }
@@ -169,39 +168,16 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 }
 
 func snapshotDifferences(x, y NewsSnapshot) []string {
-	fields := []string{}
-	if x.Title != y.Title {
-		fields = append(fields, "title")
-	}
-	if !reflect.DeepEqual(x.Source, y.Source) {
-		fields = append(fields, "source")
-	}
-	if !reflect.DeepEqual(x.Summary, y.Summary) {
-		fields = append(fields, "summary")
+	relation := relateArticle(articleFromSnapshot(x), articleFromSnapshot(y), relationCompare)
+	fields := append([]string{}, relation.differences...)
+	if !relation.matches {
+		fields = append(fields, "url")
 	}
 	if x.Market != y.Market {
 		fields = append(fields, "market")
 	}
 	if !sameTime(x.ArticlePublishedAt, y.ArticlePublishedAt) {
 		fields = append(fields, "article_published_at")
-	}
-	if !reflect.DeepEqual(x.PublishedAtRaw, y.PublishedAtRaw) {
-		fields = append(fields, "published_at_raw")
-	}
-	if !sameTime(x.PublishedAt, y.PublishedAt) {
-		fields = append(fields, "published_at")
-	}
-	if !reflect.DeepEqual(x.Precision, y.Precision) {
-		fields = append(fields, "published_precision")
-	}
-	if !reflect.DeepEqual(x.Reason, y.Reason) {
-		fields = append(fields, "published_at_reason")
-	}
-	if !reflect.DeepEqual(x.ProviderArticleID, y.ProviderArticleID) {
-		fields = append(fields, "provider_article_id")
-	}
-	if !sameFeedSource(x.FeedSource, y.FeedSource) {
-		fields = append(fields, "feed_source")
 	}
 	if x.Received != y.Received {
 		fields = append(fields, "first_received_at")
@@ -213,6 +189,15 @@ func snapshotDifferences(x, y NewsSnapshot) []string {
 		fields = append(fields, "news_article_related_symbols")
 	}
 	return fields
+}
+
+func articleFromSnapshot(row NewsSnapshot) storedArticle {
+	return storedArticle{
+		URL: row.URL, Title: row.Title, Source: row.Source, Summary: row.Summary,
+		PublishedAtRaw: row.PublishedAtRaw, PublishedAt: row.PublishedAt,
+		PublishedPrecision: row.Precision, PublishedAtReason: row.Reason,
+		ProviderArticleID: row.ProviderArticleID, FeedSource: row.FeedSource,
+	}
 }
 
 func databaseIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
@@ -255,7 +240,7 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 	if len(keys) == 0 {
 		return map[string]NewsSnapshot{}, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.url=ANY($1) AND a.market='kr' GROUP BY a.id`, keys)
+	rows, err := tx.Query(ctx, `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE a.url=ANY($1) AND a.market='kr' GROUP BY a.id`, keys)
 	if err != nil {
 		return nil, errors.New("kr_news: compare read failed")
 	}

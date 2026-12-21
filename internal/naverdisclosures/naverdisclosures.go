@@ -2,17 +2,20 @@
 package naverdisclosures
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/text/unicode/norm"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krcandles"
@@ -50,8 +53,8 @@ type Source struct {
 }
 
 func Parse(symbol string, row map[string]any) (Disclosure, error) {
-	id := fmt.Sprint(row["disclosureId"])
-	if id == "<nil>" || id == "" {
+	id, ok := disclosureID(row["disclosureId"])
+	if !ok {
 		return Disclosure{}, errors.New("naver_disclosures: id missing")
 	}
 	title, ok := row["title"].(string)
@@ -73,6 +76,28 @@ func Parse(symbol string, row map[string]any) (Disclosure, error) {
 		return Disclosure{}, errors.New("naver_disclosures: datetime invalid")
 	}
 	return Disclosure{ID: id, Symbol: symbol, Title: strings.TrimSpace(title), RawTime: raw, ProviderAt: parsed.UTC()}, nil
+}
+
+func disclosureID(value any) (string, bool) {
+	switch v := value.(type) {
+	case string:
+		id := strings.TrimSpace(v)
+		return id, id != ""
+	case json.Number:
+		id := v.String()
+		if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+			return "", false
+		}
+		return id, true
+	case int:
+		return strconv.Itoa(v), true
+	case int64:
+		return strconv.FormatInt(v, 10), true
+	case uint64:
+		return strconv.FormatUint(v, 10), true
+	default:
+		return "", false
+	}
 }
 
 func normTitle(s string) string {
@@ -240,8 +265,14 @@ func (c *HTTPClient) Page(ctx context.Context, symbol string, page int) ([]map[s
 	if readErr != nil || len(body) > 1<<20 {
 		return nil, errors.New("naver_disclosures: response too large")
 	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
 	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, errors.New("naver_disclosures: invalid JSON")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, errors.New("naver_disclosures: invalid JSON")
 	}
 	if rows, ok := payload.([]any); ok {

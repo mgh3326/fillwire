@@ -15,8 +15,8 @@ func TestCompareRequiresNaverMainAndItemEvidence(t *testing.T) {
 }
 
 func TestCompareDetectsReceiptPresenceAndNullableFeedSource(t *testing.T) {
-	ref := NewsSnapshot{URL: "u", FeedSource: strPtr("http_naver_stock_aggregate"), Received: true}
-	candidate := NewsSnapshot{URL: "u", FeedSource: strPtr("http_naver_mstock_mainnews"), Received: false}
+	ref := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", FeedSource: strPtr("http_naver_stock_aggregate"), Received: true}
+	candidate := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", FeedSource: strPtr("http_naver_mstock_mainnews"), Received: false}
 	fields := snapshotDifferences(ref, candidate)
 	if len(fields) != 1 || fields[0] != "first_received_at" {
 		t.Fatalf("fields=%v", fields)
@@ -54,8 +54,8 @@ func TestCompareIdentityQueryDoesNotFormatConnectionPointers(t *testing.T) {
 }
 
 func TestCompareChecksRelatedSymbolEvidence(t *testing.T) {
-	ref := NewsSnapshot{RelatedSymbols: []RelatedSnapshot{{Symbol: "005930", MatchedTerm: "삼성전자"}}}
-	candidate := NewsSnapshot{}
+	ref := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", RelatedSymbols: []RelatedSnapshot{{Symbol: "005930", MatchedTerm: "삼성전자"}}}
+	candidate := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1"}
 	fields := snapshotDifferences(ref, candidate)
 	if len(fields) != 1 || fields[0] != "news_article_related_symbols" {
 		t.Fatalf("fields=%v", fields)
