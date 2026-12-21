@@ -362,11 +362,16 @@ func (r *Runner) quote(ctx context.Context, symbol string) *Quote {
 		r.note("book/"+symbol, "호가 조회 실패: "+err.Error())
 		return nil
 	}
-	r.note("book/"+symbol, "")
 	if !ok || book.Symbol != symbol {
+		r.note("book/"+symbol, "호가 없음: 이 종목의 진입 조건과 손절을 판정할 수 없습니다")
 		return nil
 	}
 	q := &Quote{At: book.At()}
+	if r.cfg.Now().Sub(q.At) > QuoteMaxAge {
+		r.note("book/"+symbol, "마지막 호가가 5초를 넘음: 이 종목의 진입 조건과 손절을 판정할 수 없습니다")
+	} else {
+		r.note("book/"+symbol, "")
+	}
 	if book.Bids[0].Qty > 0 {
 		q.Bid = book.Bids[0].Price
 	}

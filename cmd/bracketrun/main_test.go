@@ -126,7 +126,7 @@ func TestSendRefusesBeforeAnyConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	common := fmt.Sprintf("account = \"kis_mock\"\nfactortrail_url = %q\ntoken_env = \"BRACKET_TEST_TOKEN\"\n", server.URL)
-	full := common + fmt.Sprintf("calendar_file = %q\nhts_id = \"fixture\"\njournal_dsn_env = \"BRACKET_TEST_DSN\"\n", calendar)
+	full := common + fmt.Sprintf("calendar_file = %q\nhts_id = \"fixture\"\njournal_dsn_env = \"BRACKET_TEST_DSN\"\nbook_session = \"live\"\n", calendar)
 	for _, tc := range []struct {
 		name, fields, message string
 		args                  []string
@@ -136,6 +136,7 @@ func TestSendRefusesBeforeAnyConnection(t *testing.T) {
 		{"with dry run", full, "함께 쓸 수 없습니다", []string{"-dry-run"}, 2},
 		{"with a local plan file", full, "함께 쓸 수 없습니다", []string{"-plans", "testdata/plans.json"}, 2},
 		{"incomplete settings", common + "enabled = true\n", "calendar_file", nil, 1},
+		{"no book session", strings.Replace(full, `"live"`, `""`, 1) + "enabled = true\n", "book_session", nil, 1},
 		{"no mock credentials", full + "enabled = true\n", "configuration_missing", nil, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

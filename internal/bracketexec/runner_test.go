@@ -621,6 +621,21 @@ func hold(t *testing.T, autoStop bool) *harness {
 	return h
 }
 
+func TestHeldPositionWithoutACurrentBookIsLogged(t *testing.T) {
+	const warning = "마지막 호가가 5초를 넘음"
+	h := hold(t, true)
+	h.setBook(70900, 71000)
+	h.log.Reset()
+	h.passes(1)
+	if strings.Contains(h.log.String(), warning) {
+		t.Fatalf("a fresh book was reported: %s", &h.log)
+	}
+	h.passes(8)
+	if got := strings.Count(h.log.String(), warning); got != 1 {
+		t.Fatalf("%d reports of a stopped feed: %s", got, &h.log)
+	}
+}
+
 // A crossing that recovers between two evaluations is a documented v1 limit.
 func TestStopIsJudgedOnTheBookAtEvaluation(t *testing.T) {
 	h := hold(t, true)

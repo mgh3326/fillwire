@@ -22,6 +22,9 @@ type bracketConfig struct {
 	CalendarFile  string `toml:"calendar_file"`
 	HTSID         string `toml:"hts_id"`
 	JournalDSNEnv string `toml:"journal_dsn_env"`
+	// BookSession is the kis_book_tape session, "live" or "mock", whose KRX
+	// books -send judges on.
+	BookSession string `toml:"book_session"`
 }
 
 func loadConfig(path string) (bracketConfig, error) {

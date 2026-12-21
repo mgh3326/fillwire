@@ -54,6 +54,7 @@ auto_stop = false
 calendar_file = "/etc/fillwire/calendar.json"
 hts_id = "모의투자 HTS ID"
 journal_dsn_env = "BRACKET_JOURNAL_DSN"
+book_session = "live"
 ```
 
 ```sh
@@ -66,11 +67,27 @@ go run ./cmd/bracketrun -send -config /path/to/fillwire.toml
 | `calendar_file` | KRX 휴장일 JSON 파일. 정규장 판정에 사용 |
 | `hts_id` | KIS 모의 체결 통보를 구독할 HTS ID |
 | `journal_dsn_env` | 실행 저널 Postgres DSN이 들어 있는 환경 변수 이름 |
+| `book_session` | 호가를 읽을 `kis_book_tape`의 KIS 접속 종류. `live` 또는 `mock` |
+
+호가 원천은 하나만 사용합니다. `book_session`과 같은 접속 종류의 `fillwire serve`에
+`[kis_book_tape] enabled = true`, `redis_mirror = true`를 설정하고, 계획의 모든
+종목을 KRX 호가 대상에 넣어야 합니다. 같은 Redis에 같은 접속 종류로 쓰는 테이프
+프로세스는 하나만 실행합니다. 둘이면 행의 순서를 보장할 수 없습니다. `mock`을 쓰려면
+`bracketrun`과 앱 키가 달라야 합니다. KIS는 앱 키당 웹소켓 세션 하나만 허용합니다.
+
+호가가 없거나 5초를 넘으면 `ask_at_or_below` 진입과 손절이 동작하지 않으며, 로그에
+`호가 없음` 또는 `마지막 호가가 5초를 넘음`이 남습니다. 다음 경우가 해당합니다.
+
+- 테이프가 멈췄거나 종목이 호가 대상에서 빠진 경우
+- 매수나 매도 중 한쪽이라도 가격 있는 단계가 5개 미만인 경우. 상·하한가 근처에서는
+  매수호가가 남아 있어도 테이프가 발행하지 않습니다.
+
+테이프 큐가 가득 차 버려진 호가는 알 수 없습니다. 이때는 5초가 지날 때까지 이전
+호가로 판정합니다.
 
 KIS 모의 접속 정보는 `KIS_MOCK_APP_KEY`, `KIS_MOCK_APP_SECRET`,
 `KIS_MOCK_ACCOUNT_NO`, `REDIS_URL` 환경 변수에서 읽습니다. 접근 토큰은 다른
 모의 주문 경로가 Redis에 저장한 값을 읽기만 하며 새로 발급하지 않습니다.
-호가는 `bookfeed`가 Redis에 기록한 KRX 호가를 사용합니다.
 
 `enabled = false`이면 `-send`를 지정해도 주문을 보내지 않고 dry run 경로로
 돌아갑니다. 이때는 Factortrail도 조회하지 않으므로 종료 코드 1로 끝납니다.
@@ -106,15 +123,9 @@ KIS는 앱 키당 웹소켓 세션 하나만 허용합니다.
   저널에 `stop_latched`를 기록하고 진입·목표 주문을 취소합니다. 조회로 취소를
   확인한 뒤 남은 수량을 `min(매수호가, 손절가)`에 매도합니다. 이후 매수호가가
   주문 가격보다 내려가면 취소를 확인하고 다시 보내며, 최대 3회입니다.
-  같은 종목 스트림에 `[books]`와 `kis_book_tape`가 함께 쓰면 나중에 기록된 호가가
-  아니라 거래소 시각이 가장 늦은 KRX 호가를 씁니다. 거래소 시각이 같은 초이면
-  REST보다 웹소켓 호가를 우선하고, 같은 원천끼리는 수신 시각으로 정합니다.
-  거래소 시각이 수신 시각보다, 또는 수신 시각이 현재 시각보다 2초 넘게 앞선 호가는
-  쓰지 않습니다. 전일 REST 호가가 당일 시각으로 해석되는 경우를 막기 위해서입니다.
-  호스트 시계가 2초 넘게 늦으면 모든 호가가 걸러져 손절도 동작하지 않으므로 시각
-  동기화를 유지해야 합니다. 이때 로그에 `호가 조회 실패`가 남습니다.
-  v1에서 허용한 한계로, 같은 초 안에서 REST 호가가 실제로 더 새롭거나 두 웹소켓
-  생산자의 호스트 시계가 다르면 그 초의 옛 호가를 고를 수 있습니다.
+  호가는 `book_session`으로 정한 `kis_book_tape`의 KRX 행만 읽고, 그중 마지막
+  행을 씁니다. `[books]`와 REST 호가, NXT 호가는 쓰지 않습니다. 마지막 행이 5초를
+  넘었거나 해석되지 않으면 이전 행으로 대신하지 않습니다.
   v1의 한계로, 평가와 평가 사이에 손절가에 닿았다가 회복한 매수호가는 감지하지
   못합니다. 브로커 응답을 기다리는 동안에는 평가 간격이 길어집니다.
 - **`auto_stop = false`**: 손절 조건에 닿으면 `stop_triggered_manual`을 한 번

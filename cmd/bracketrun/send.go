@@ -55,6 +55,9 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 	if cfg.CalendarFile == "" || strings.TrimSpace(cfg.HTSID) == "" || cfg.JournalDSNEnv == "" {
 		return errors.New("-send에는 [bracket] calendar_file, hts_id, journal_dsn_env가 필요합니다")
 	}
+	if cfg.BookSession != "live" && cfg.BookSession != "mock" {
+		return errors.New("-send에는 [bracket] book_session = \"live\" 또는 \"mock\"이 필요합니다")
+	}
 	raw, err := os.ReadFile(cfg.CalendarFile)
 	if err != nil {
 		return errors.New("KRX 휴장일 파일을 읽을 수 없습니다")
@@ -111,7 +114,7 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 		},
 		Journal: journal,
 		Book: func(ctx context.Context, symbol string) (bookfeed.Snapshot, bool, error) {
-			return bookfeed.Newest(ctx, cache, symbol, time.Now(), bracketexec.QuoteMaxAge)
+			return bookfeed.LastTape(ctx, cache, symbol, cfg.BookSession)
 		},
 		Broker: kismockedge.KISMockBroker{
 			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
