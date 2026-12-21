@@ -113,33 +113,50 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 	}
 
 	t.Run("DryRunObservationsPreserveExecutionState", func(t *testing.T) {
-		previews := []Preview{
-			{PlanID: testPlan.ID, Version: testPlan.Version, At: now, Kind: "wait", Reason: "quote_stale"},
-			{PlanID: testPlan.ID, Version: testPlan.Version, At: now.Add(time.Second),
-				Kind: "would_stop", Reason: "stop_ready", QuoteAt: &now, Bid: 68900, Ask: 69000, Quantity: 2, Price: 68900},
-		}
-		if err := store.RecordPreviews(t.Context(), previews); err != nil {
+		ctx := t.Context()
+		sp, err := tx.Begin(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
-		var count int
-		if err := tx.QueryRow(t.Context(), `
-SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND version = $2`,
-			testPlan.ID, testPlan.Version).Scan(&count); err != nil || count != 2 {
-			t.Fatalf("preview count %d: %v", count, err)
+		defer sp.Rollback(ctx)
+		writer := NewStore(sp)
+		armed := PlanKey{ID: testPlan.ID, Version: 41}
+		if err := writer.RecordPlan(ctx, armed, hash, testDeadline); err != nil {
+			t.Fatal(err)
 		}
-		assertReport(t, tx, testPlan, "exits_armed", "2", &price)
-		orders, err := OrdersForPreview(t.Context(), tx, testPlan)
-		if err != nil || len(orders) != 2 || orders[0].Leg != Entry || orders[0].Status != Filled || orders[0].Filled != qty {
-			t.Fatalf("recorded orders %+v: %v", orders, err)
+		skipped := Preview{PlanID: testPlan.ID, Version: testPlan.Version, At: now, Kind: "wait", Reason: "claimed_version_not_judged"}
+		entry := Preview{PlanID: armed.ID, Version: armed.Version, At: now, Kind: "would_enter", Reason: "entry_ready",
+			QuoteAt: &now, Bid: 70900, Ask: 71000, Quantity: 1, Price: 71000, TargetPrice: 75000, StopPrice: 69000}
+		if err := writer.RecordPreviews(ctx, []Preview{skipped, entry}); err != nil {
+			t.Fatal(err)
 		}
-		expectPostgresError(t, tx, "23514", func(sp pgx.Tx) error {
-			invalid := previews[0]
-			invalid.Reason = "unknown_reason"
-			return NewStore(sp).RecordPreviews(t.Context(), []Preview{invalid})
+		skipped.At = now.Add(time.Second)
+		entry.At = skipped.At
+		if err := writer.RecordPreviews(ctx, []Preview{skipped, entry}); err != nil {
+			t.Fatal(err)
+		}
+		var claimedCount, entryCount int
+		if err := sp.QueryRow(ctx, `
+SELECT count(*) FILTER (WHERE reason = 'claimed_version_not_judged'),
+       count(*) FILTER (WHERE kind = 'would_enter' AND target_price = 75000 AND stop_price = 69000)
+FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1`, armed.ID).Scan(&claimedCount, &entryCount); err != nil ||
+			claimedCount != 1 || entryCount != 2 {
+			t.Fatalf("claimed observations %d, entry observations %d: %v", claimedCount, entryCount, err)
+		}
+		assertReport(t, sp, testPlan, "exits_armed", "2", &price)
+		assertReport(t, sp, armed, "armed", "0", nil)
+		expectPostgresError(t, sp, "23514", func(rejected pgx.Tx) error {
+			bad := entry
+			bad.Reason = "unknown_reason"
+			return NewStore(rejected).RecordPreviews(ctx, []Preview{bad})
+		})
+		expectPostgresError(t, sp, "55000", func(rejected pgx.Tx) error {
+			_, err := rejected.Exec(ctx, down)
+			return err
 		})
 	})
 
-	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions", "plan_snapshots"} {
+	for _, table := range []string{"plans_seen", "claims", "outcomes", "plan_events", "dry_run_decisions"} {
 		relation := "fillwire_exec." + table
 		column := "plan_id"
 		if table == "claims" || table == "outcomes" {
@@ -165,13 +182,13 @@ SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND vers
 		}
 	}
 
-	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass, 'fillwire_exec.plan_snapshots'::regclass)")
+	rows, err := tx.Query(ctx, "SELECT tgenabled::text FROM pg_trigger WHERE tgname LIKE '%_append_only' AND tgrelid IN ('fillwire_exec.plans_seen'::regclass, 'fillwire_exec.claims'::regclass, 'fillwire_exec.outcomes'::regclass, 'fillwire_exec.plan_events'::regclass, 'fillwire_exec.dry_run_decisions'::regclass)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A", "A"}) {
-		t.Fatalf("expected six ALWAYS triggers: %v, %v", modes, err)
+	if err != nil || !slices.Equal(modes, []string{"A", "A", "A", "A", "A"}) {
+		t.Fatalf("expected five ALWAYS triggers: %v, %v", modes, err)
 	}
 
 	expectPostgresError(t, tx, "55000", func(sp pgx.Tx) error {
@@ -265,30 +282,6 @@ SELECT count(*) FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1 AND vers
 			t.Fatal(err)
 		}
 		assertReport(t, tx, plan, "cancelled", "2", &price)
-		evidence, err := OrdersForPreview(ctx, tx, plan)
-		if err != nil || len(evidence) != 2 {
-			t.Fatalf("cancel evidence rows: %+v, %v", evidence, err)
-		}
-		for _, row := range evidence {
-			if row.Leg == Cancel && (row.Status != Cancelled || row.CancelOf == nil || *row.CancelOf != entry.ID ||
-				row.Filled != qty || row.FillAt == nil || row.FillObservationID == nil) {
-				t.Fatalf("cancel evidence: %+v", row)
-			}
-		}
-		if err := store.RecordPlanSnapshot(ctx, plan, []byte(`{"symbol":"005930"}`)); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.RecordPlanSnapshot(ctx, plan, []byte(`{"symbol":"000660"}`)); err != nil {
-			t.Fatal(err)
-		}
-		plans, err := Plans(ctx, tx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		index := slices.IndexFunc(plans, func(r PlanRecord) bool { return r.Key == plan })
-		if index < 0 || !strings.Contains(plans[index].Snapshot, "005930") {
-			t.Fatalf("original snapshot not retained: %+v", plans)
-		}
 
 		target, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Target}, payload)
 		if err != nil {

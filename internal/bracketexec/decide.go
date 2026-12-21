@@ -131,7 +131,7 @@ func (in Input) quoteProblem() Reason {
 
 type Reason string
 
-const RecordedPlanUnavailable Reason = "recorded_plan_unavailable"
+const ClaimedVersionNotJudged Reason = "claimed_version_not_judged"
 
 const (
 	EntryReady          Reason = "entry_ready"

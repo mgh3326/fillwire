@@ -72,30 +72,11 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 	}
 	decisions, ends := bracketexec.Evaluate(response.Plans, recorded, at)
 	store := bracketjournal.NewStore(tx)
-	for i := range decisions {
-		d := &decisions[i]
-		if d.Claimed && d.Plan.Symbol != "" {
-			evidence, err := bracketjournal.OrdersForPreview(ctx, tx, d.Plan.Key)
-			if err != nil {
-				return nil, nil, err
-			}
-			d.Orders, err = previewOrders(evidence, d.Plan)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if d.Refusal == nil {
-			if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256, d.Plan.ValidUntil); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
-				return nil, nil, err
-			}
-		} else if !d.BackfillSnapshot {
+	for _, d := range decisions {
+		if d.Refusal != nil || d.Claimed {
 			continue
 		}
-		body, err := d.Source.CanonicalJSON()
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := store.RecordPlanSnapshot(ctx, d.Plan.Key, body); err != nil {
+		if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256, d.Plan.ValidUntil); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
 			return nil, nil, err
 		}
 	}

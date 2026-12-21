@@ -77,8 +77,8 @@ func TestEvaluate(t *testing.T) {
 			now: deadline.Add(MaxClockSkew - time.Second), want: []string{"만료"}},
 		{name: "missing after its deadline", recorded: []bracketjournal.PlanRecord{recorded(v1)}, now: late, ends: []End{{key(1), bracketjournal.EntryExpired}}},
 		{name: "ended version listed again", listed: []bracketplan.Plan{v1}, recorded: []bracketjournal.PlanRecord{ended}, want: []string{"끝난 것으로"}},
-		{name: "claimed version is not ended", recorded: []bracketjournal.PlanRecord{claimed}, want: []string{"클레임이 이미"}},
-		{name: "new version of a claimed plan", listed: []bracketplan.Plan{v2}, recorded: []bracketjournal.PlanRecord{claimed}, want: []string{"클레임이 이미", "클레임이 이미"}},
+		{name: "claimed version is not ended", recorded: []bracketjournal.PlanRecord{claimed}},
+		{name: "new version of a claimed plan", listed: []bracketplan.Plan{v2}, recorded: []bracketjournal.PlanRecord{claimed}, want: []string{"클레임이 이미"}},
 		{name: "refused plan", listed: []bracketplan.Plan{wire(1, func(p *bracketplan.Plan) { p.StopPrice = "72000" })}, want: []string{"손절가"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -108,65 +108,5 @@ func TestParsePlanRounding(t *testing.T) {
 	}
 	if _, err := ParsePlan(wire(1, func(p *bracketplan.Plan) { p.Quantity = "0.5" })); err == nil {
 		t.Fatal("a fraction of a share was accepted")
-	}
-}
-
-func TestClaimedExitSurvivesExpiryAndSupersession(t *testing.T) {
-	p := wire(1, nil)
-	plan, err := ParsePlan(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sha, err := p.SHA256()
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := p.CanonicalJSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	record := bracketjournal.PlanRecord{Key: plan.Key, SHA256: sha, Claimed: true, Snapshot: string(body)}
-	for _, tc := range []struct {
-		name string
-		list []bracketplan.Plan
-		at   time.Time
-	}{
-		{"expired", []bracketplan.Plan{p}, plan.ValidUntil},
-		{"superseded", []bracketplan.Plan{p, wire(2, nil)}, noon},
-		{"missing", nil, noon},
-		{"body changed", []bracketplan.Plan{wire(1, func(p *bracketplan.Plan) { p.StopPrice = "66000" })}, noon},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			decisions, ends := Evaluate(tc.list, []bracketjournal.PlanRecord{record}, tc.at)
-			if len(decisions) == 0 || !decisions[0].Claimed || !decisions[0].EntryBlock || decisions[0].Plan != plan || decisions[0].Refusal == nil || len(ends) != 0 {
-				t.Fatalf("claimed exit candidate lost: %+v, terminal events %+v", decisions, ends)
-			}
-		})
-	}
-}
-
-func TestDuplicateClaimedPlanBlocksWorkingEntry(t *testing.T) {
-	p := wire(1, nil)
-	plan, err := ParsePlan(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sha, err := p.SHA256()
-	if err != nil {
-		t.Fatal(err)
-	}
-	record := bracketjournal.PlanRecord{Key: plan.Key, SHA256: sha, Claimed: true}
-	for _, tc := range []struct {
-		list    []bracketplan.Plan
-		blocked bool
-	}{
-		{[]bracketplan.Plan{p}, false},
-		{[]bracketplan.Plan{p, p}, true},
-	} {
-		decisions, ends := Evaluate(tc.list, []bracketjournal.PlanRecord{record}, noon)
-		if len(decisions) != len(tc.list) || !decisions[0].Claimed || decisions[0].EntryBlock != tc.blocked || len(ends) != 0 {
-			t.Fatalf("with %d listed rows, wanted working entry blocked=%t, got %+v, ends %+v",
-				len(tc.list), tc.blocked, decisions, ends)
-		}
 	}
 }

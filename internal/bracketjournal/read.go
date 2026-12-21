@@ -32,7 +32,6 @@ type PlanRecord struct {
 	SHA256         string
 	Claimed, Ended bool
 	ValidUntil     time.Time // zero when the row has none
-	Snapshot       string    // immutable plan JSON, when available
 }
 
 // LimitTransaction makes the server end this transaction, and release its
@@ -63,19 +62,9 @@ ON CONFLICT (plan_id, version) DO NOTHING`, plan.ID, plan.Version, string(kind))
 func Plans(ctx context.Context, conn Conn) ([]PlanRecord, error) {
 	rows, err := conn.Query(ctx, `
 SELECT p.plan_id::text, p.version, p.sha256, p.valid_until,
-       COALESCE(c.present, false),
-       EXISTS (SELECT 1 FROM fillwire_exec.plan_events e WHERE e.plan_id = p.plan_id AND e.version = p.version),
-       COALESCE(s.plan::text, CASE WHEN c.present THEN (
-           SELECT entry.payload->>'plan' FROM fillwire_exec.claims entry
-           WHERE entry.plan_id = p.plan_id AND entry.version = p.version AND entry.leg = 'entry' AND entry.seq = 0
-       ) END, '')
-FROM fillwire_exec.plans_seen p
-LEFT JOIN LATERAL (
-    SELECT true AS present FROM fillwire_exec.claims
-    WHERE plan_id = p.plan_id AND version = p.version LIMIT 1
-) c ON true
-LEFT JOIN fillwire_exec.plan_snapshots s ON c.present AND s.plan_id = p.plan_id AND s.version = p.version
-ORDER BY p.plan_id, p.version`)
+       EXISTS (SELECT 1 FROM fillwire_exec.claims c WHERE c.plan_id = p.plan_id AND c.version = p.version),
+       EXISTS (SELECT 1 FROM fillwire_exec.plan_events e WHERE e.plan_id = p.plan_id AND e.version = p.version)
+FROM fillwire_exec.plans_seen p ORDER BY p.plan_id, p.version`)
 	if err != nil {
 		return nil, fmt.Errorf("실행 저널 조회 실패: %w", err)
 	}
@@ -83,7 +72,7 @@ ORDER BY p.plan_id, p.version`)
 		var r PlanRecord
 		var id string
 		var until *time.Time
-		err := row.Scan(&id, &r.Key.Version, &r.SHA256, &until, &r.Claimed, &r.Ended, &r.Snapshot)
+		err := row.Scan(&id, &r.Key.Version, &r.SHA256, &until, &r.Claimed, &r.Ended)
 		if err == nil {
 			r.Key.ID, err = uuid.Parse(id)
 		}
@@ -96,16 +85,4 @@ ORDER BY p.plan_id, p.version`)
 		return nil, fmt.Errorf("실행 저널 조회 실패: %w", err)
 	}
 	return plans, nil
-}
-
-// RecordPlanSnapshot keeps the first validated body for an exact plan version.
-func (s *Store) RecordPlanSnapshot(ctx context.Context, key PlanKey, body []byte) error {
-	_, err := s.db.Exec(ctx, `
-INSERT INTO fillwire_exec.plan_snapshots (plan_id, version, plan)
-VALUES ($1, $2, $3::jsonb)
-ON CONFLICT (plan_id, version) DO NOTHING`, key.ID, key.Version, body)
-	if err != nil {
-		return fmt.Errorf("계획 원본 기록 실패: %w", err)
-	}
-	return nil
 }

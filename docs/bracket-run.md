@@ -1,9 +1,9 @@
 # 브래킷 계획 dry run
 
 `bracketrun`은 Factortrail의 승인된 `bracket-plan/v1` 계획을 읽고
-KIS 모의(VTS) REST 호가로 KRX 정규장 모의 판정을 합니다. 계획마다
-`would_enter`, `would_place_target`, `would_stop`, `wait` 중 하나와 사유를
-출력합니다. 주문 전송·조회, 체결 확인 및 손절 주문 배치는 hk 9621 범위입니다.
+KIS 모의(VTS) REST 호가로 KRX 정규장 진입을 모의 판정합니다. 현재 승인
+목록에서 주문 클레임이 없는 계획을 `would_enter` 또는 `wait`로 판정합니다.
+주문 전송·조회, 체결 확인 및 보호 주문의 판정과 배치는 hk 9621 범위입니다.
 
 ## 설정과 실행
 
@@ -63,12 +63,12 @@ Factortrail 조회에서 `-config`를 생략하면 `fillwire.toml`을 사용합�
 GET 이후 로컬 시각으로 만료와 신선도를 다시 계산합니다.
 로컬 시각보다 앞선 호가는 거부하며, 고정 시계 오차 한도인 2초가 지나기
 전에 계획이 만료되면 `entry_expiry_skew`로 기다립니다.
-저널에 남은 주문 증거와 해당 버전의 원본 계획으로 확인된 보유분의
-목표가와 손절을 판정합니다. 계획이 승인 목록에서 빠지거나 만료·대체되어도
-해당 버전의 청산 판정을 계속합니다. 원본이 없는 기존 클레임은
-`wait reason=recorded_plan_unavailable`로 출력합니다. 취소 확정과 함께
-들어온 누적 체결량은 취소 대상 주문에 귀속합니다. `would_stop`은 손절 조건 충족 또는 가상
-손절 주문을 뜻하며, 청산 수량과 지정가가 정해졌을 때만 출력에 붙입니다.
+검증된 계획에서는 목표가를 KRX 호가 단위로 올림하고, 정수 매수호가가
+손절 조건을 충족하는 상한으로 손절가를 내림합니다. 이 두 값을
+`target_price`, `stop_price`에 표시합니다. 값은 승인된 계획에서 계산합니다.
+
+승인 목록에 이미 클레임이 있는 버전은 `wait reason=claimed_version_not_judged`를
+출력합니다. 그 버전은 호가나 주문 상세·체결을 조회하지 않습니다.
 
 출력은 입력 순서로 계획마다 한 줄입니다. 모의 판정에는 계획 SHA-256과
 닫힌 `reason` 코드가 붙으며, 호가 시각과 가격을 확보했으면 함께 출력합니다.
@@ -87,6 +87,8 @@ Factortrail에서 읽은 판정을 저널에 기록합니다. 생략하면 기�
 
 - 진입 대기가 가능한 계획 버전은 `plans_seen`에 ID, 버전, 해시, 만료 시각을 한 번 기록합니다.
   이후 같은 버전의 내용이 기록된 해시와 다르면 거부합니다.
+- 목록에서 클레임이 확인된 버전은 `dry_run_decisions`에
+  `claimed_version_not_judged`를 버전당 한 번 기록합니다. 클레임은 존재 여부만 확인합니다.
 - 진입 없이 끝난 버전은 `plan_events`에 이유를 기록하고 `ended`로 출력합니다.
   끝난 버전은 다시 목록에 나와도 진입 판정 대상에서 제외됩니다.
   - 새 버전이 나오면 바로 `entry_superseded`입니다.
@@ -173,8 +175,7 @@ Goose 마이그레이션은 `internal/bracketjournal/migrations`에 있습니다
 | --- | --- |
 | `plans_seen` | 진입 대기가 가능한 계획의 ID, 버전, 해시, 만료 시각, 최초 기록 시각 |
 | `plan_events` | 진입 없이 끝난 계획 버전의 ID, 버전, 이유(`entry_cancelled`, `entry_superseded`, `entry_expired`), 기록 시각 |
-| `plan_snapshots` | 계획 버전별 최초 검증된 원본. 기존 클레임의 `payload.plan`과 목록에서 해시가 일치하는 원본도 읽을 수 있습니다. |
-| `dry_run_decisions` | 회차별 모의 판정, 닫힌 사유, 판정 시각, 확인한 호가 및 가상 주문 수량·가격 |
+| `dry_run_decisions` | 회차별 진입 모의 판정, 닫힌 사유, 판정 시각, 확인한 호가, 가상 진입 수량·가격과 계획의 목표·손절가 |
 | `claims` | 클레임 UUID, 계획 키, 단계, 순번, 결정적 주문 ID, 요청 JSON, 클레임 시각, 취소 대상 클레임 UUID |
 | `outcomes` | 클레임별 관찰 ID, 결과, 브로커 주문 ID, 누적 체결 수량과 평균가, 증거 JSON, 관찰 시각 |
 

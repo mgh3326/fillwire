@@ -110,11 +110,17 @@ func printDecisions(stdout io.Writer, decisions []bracketexec.Decision, ends []b
 		}
 		p := previews[0]
 		previews = previews[1:]
+		if d.Claimed {
+			fmt.Fprintf(stdout, "wait plan_id=%q version=%d reason=%s: 전송하지 않음\n",
+				p.PlanID, p.Version, p.Reason)
+			continue
+		}
 		fmt.Fprintf(stdout, "%s plan_id=%q version=%d 계좌=%q 종목=%q sha256=%s reason=%s",
 			p.Kind, d.Source.ID, d.Source.Version, d.Source.Account, d.Plan.Symbol, d.SHA256, p.Reason)
 		if p.QuoteAt != nil {
 			fmt.Fprintf(stdout, " quote_at=%s bid=%d ask=%d", p.QuoteAt.Format(time.RFC3339Nano), p.Bid, p.Ask)
 		}
+		fmt.Fprintf(stdout, " target_price=%d stop_price=%d", p.TargetPrice, p.StopPrice)
 		if p.Quantity != 0 {
 			fmt.Fprintf(stdout, " quantity=%d price=%d", p.Quantity, p.Price)
 		}
