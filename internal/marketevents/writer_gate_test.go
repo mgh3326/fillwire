@@ -247,6 +247,43 @@ FROM public.market_events WHERE source='dart'`).Scan(&receipt, &basis, &category
 	if err := admin.QueryRow(ctx, `SELECT status FROM public.market_events WHERE source='finnhub'`).Scan(&status); err != nil || status != "released" {
 		t.Fatalf("incorrect Finnhub replay: %q %v", status, err)
 	}
+
+	exec(`GRANT UPDATE (currency,fetched_at) ON public.market_events TO at_marketdata_writer;
+GRANT DELETE ON public.market_event_values TO at_marketdata_writer;`)
+	if err := store.CheckKSDWriter(ctx); !errors.Is(err, errKSDWriterNotReady) {
+		t.Fatalf("KSD accepted by guard without kis_ksd: %v", err)
+	}
+	setGuard(strings.Replace(dailyGuard(), "'finnhub'", "'finnhub','kis_ksd'", 1))
+	if err := store.CheckKSDWriter(ctx); err != nil {
+		t.Fatal(err)
+	}
+	row := map[string]any{"record_date": "20261124", "sht_cd": "005930", "per_sto_divi_amt": "361.2500"}
+	initial, err := normalizeKSD(ksdSpecs[0], row, received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Partition{KSDEvents: []KSDEvent{initial}}
+	if err := store.Save(ctx, KISKSD, p, false); err != nil {
+		t.Fatal(err)
+	}
+	delete(row, "per_sto_divi_amt")
+	replayed, err := normalizeKSD(ksdSpecs[0], row, received.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.KSDEvents[0] = replayed
+	if err := store.Save(ctx, KISKSD, p, false); err != nil {
+		t.Fatal(err)
+	}
+	var firstSeen, fetched time.Time
+	var values int
+	err = admin.QueryRow(ctx, `SELECT first_received_at, fetched_at,
+(SELECT count(*) FROM public.market_event_values v WHERE v.event_id=e.id)
+FROM public.market_events e WHERE source='kis_ksd' AND source_event_id=$1`, initial.SourceEventID).Scan(&firstSeen, &fetched, &values)
+	if err != nil || values != 0 || !firstSeen.Equal(received) || !fetched.Equal(replayed.FirstReceivedAt) {
+		t.Fatalf("KSD replay first=%v fetched=%v values=%d err=%v", firstSeen, fetched, values, err)
+	}
+
 }
 
 func ptrDay(date string) *string { return &date }

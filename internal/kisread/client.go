@@ -1,4 +1,4 @@
-// Package kisread exposes only the quote and mock order-history GET transactions.
+// Package kisread exposes allowlisted KIS GET transactions.
 package kisread
 
 import (
@@ -16,9 +16,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 )
 
-// Client allows exactly two GET paths. go-kis's pinned Read allowlist lacks
-// asking-price quotes and the current mock order-history transaction ID. This
-// adapter reuses cached tokens and has no token issuance or mutation path.
+// Client reuses cached tokens for allowlisted GET transactions.
 type Client struct {
 	mu                sync.Mutex
 	next              time.Time
@@ -49,6 +47,10 @@ func (c *Client) readPage(ctx context.Context, path, tr string, query map[string
 	if !quotation && !ccnl && !history {
 		return "", errors.New("kisread: read endpoint refused")
 	}
+	return c.doRead(ctx, path, tr, query, next, out)
+}
+
+func (c *Client) doRead(ctx context.Context, path, tr string, query map[string]string, next bool, out any) (string, error) {
 	// Reserve at most one request per second from this mock read client,
 	// leaving room for the separate producer's 2s quotation poll.
 	c.mu.Lock()
