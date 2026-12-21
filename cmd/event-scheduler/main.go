@@ -25,6 +25,7 @@ import (
 
 const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
+       event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
 `
 
 const (
@@ -44,6 +45,9 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "compare" {
 		return runCompare(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "compare-news" {
+		return runCompareNews(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprint(stdout, usage)
@@ -124,6 +128,75 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return exitOK
 	}
+}
+
+func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("event-scheduler compare-news", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	fromRaw := flags.String("from", "", "window start (RFC3339, inclusive)")
+	toRaw := flags.String("to", "", "window end (RFC3339, exclusive)")
+	pythonEnv := flags.String("python-dsn-env", "", "Python reference PostgreSQL DSN variable")
+	goEnv := flags.String("go-dsn-env", "", "Go candidate PostgreSQL DSN variable")
+	role := flags.String("role", cryptonotices.DefaultRole, "database group role every connection runs as (SET ROLE)")
+	timeout := flags.Duration("timeout", 2*time.Minute, "compare read timeout")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if flags.NArg() != 0 || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *timeout <= 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	from, err := time.Parse(time.RFC3339Nano, *fromRaw)
+	if err != nil {
+		return exitUsage
+	}
+	to, err := time.Parse(time.RFC3339Nano, *toRaw)
+	if err != nil || !to.After(from) {
+		return exitUsage
+	}
+	pythonDSN := os.Getenv(*pythonEnv)
+	if strings.TrimSpace(pythonDSN) == "" {
+		fmt.Fprintf(stderr, "event-scheduler compare-news: %s is unset\n", *pythonEnv)
+		return exitConfiguration
+	}
+	goDSN := os.Getenv(*goEnv)
+	if strings.TrimSpace(goDSN) == "" {
+		fmt.Fprintf(stderr, "event-scheduler compare-news: %s is unset\n", *goEnv)
+		return exitConfiguration
+	}
+	readCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	reference, err := krnews.OpenPG(readCtx, pythonDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare-news: reference database connection failed")
+		return exitFailed
+	}
+	defer reference.Close()
+	candidate, err := krnews.OpenPG(readCtx, goDSN, *role)
+	if err != nil {
+		fmt.Fprintln(stderr, "event-scheduler compare-news: candidate database connection failed")
+		return exitFailed
+	}
+	defer candidate.Close()
+	report, err := krnews.CompareDBs(readCtx, reference.Pool(), candidate.Pool(), krnews.CompareWindow{From: from.UTC(), To: to.UTC()})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitFailed
+	}
+	encoded, err := krnews.EncodeCompareReport(report)
+	if err != nil {
+		return exitFailed
+	}
+	if _, err := stdout.Write(append(encoded, '\n')); err != nil {
+		return exitFailed
+	}
+	if report.Parity {
+		return exitOK
+	}
+	return exitDifference
 }
 
 // wiredScheduler keeps the scheduler and the crypto source together.

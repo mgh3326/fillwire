@@ -44,6 +44,9 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 }
 func (s *PGStore) Close() { s.pool.Close() }
 
+// Pool exposes the read/write pool for the offline comparison command.
+func (s *PGStore) Pool() *pgxpool.Pool { return s.pool }
+
 func (s *PGStore) Upsert(ctx context.Context, articles []Article) (int, int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

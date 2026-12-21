@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -48,6 +50,21 @@ func TestParseRejectsUntrustedURLAndRetainsProviderFields(t *testing.T) {
 	}
 	if _, ok := Parse(map[string]any{"url": "https://example.com/a", "title": "x"}, ItemFeedSource, nil, received); ok {
 		t.Fatal("accepted external URL")
+	}
+}
+
+func TestRecordedNaverItemNewsFixture(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "naver_item_news.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(data, &row); err != nil {
+		t.Fatal(err)
+	}
+	a, ok := Parse(row, ItemFeedSource, ptr("005930"), time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC))
+	if !ok || a.ProviderArticleID != "001:0001234" || a.PublishedAt == nil || a.PublishedAt.Format(time.RFC3339) != "2026-12-21T00:41:00Z" {
+		t.Fatalf("%+v", a)
 	}
 }
 func TestSourceKeepsAggregateAndContinuesAfterOneSymbolFailure(t *testing.T) {

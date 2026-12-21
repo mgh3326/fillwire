@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -166,11 +169,37 @@ func (d Disclosure) EventDate() string {
 	return d.ProviderAt.In(time.FixedZone("Asia/Seoul", 9*60*60)).Format("2006-01-02")
 }
 
-type HTTPClient struct{ HTTP *http.Client }
+type HTTPClient struct {
+	HTTP *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (c *HTTPClient) pace(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.last.IsZero() {
+		wait := time.Until(c.last.Add(500 * time.Millisecond))
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	c.last = time.Now()
+	return nil
+}
 
 func (c *HTTPClient) Page(ctx context.Context, symbol string, page int) ([]map[string]any, error) {
 	if len(symbol) != 6 || page < 1 || page > 5 {
 		return nil, errors.New("naver_disclosures: request refused")
+	}
+	if err := c.pace(ctx); err != nil {
+		return nil, errors.New("naver_disclosures: rate wait canceled")
 	}
 	u := url.URL{Scheme: "https", Host: Host, Path: "/api/stock/" + symbol + "/disclosure"}
 	q := u.Query()
@@ -195,8 +224,16 @@ func (c *HTTPClient) Page(ctx context.Context, symbol string, page int) ([]map[s
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("naver_disclosures: HTTP %d", resp.StatusCode)
 	}
+	mediaType, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaErr != nil || mediaType != "application/json" {
+		return nil, errors.New("naver_disclosures: non-JSON response")
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if readErr != nil || len(body) > 1<<20 {
+		return nil, errors.New("naver_disclosures: response too large")
+	}
 	var payload any
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, errors.New("naver_disclosures: invalid JSON")
 	}
 	if rows, ok := payload.([]any); ok {

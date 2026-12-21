@@ -3,6 +3,8 @@ package naverdisclosures
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -42,6 +44,24 @@ func TestParseKSTAndID(t *testing.T) {
 		t.Fatal(err)
 	}
 	if d.ProviderAt.Format(time.RFC3339) != "2026-12-21T00:00:00Z" || d.EventDate() != "2026-12-21" || d.ID != "n1" {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestRecordedDisclosureFixture(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "naver_disclosure.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(data, &row); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Parse("005930", row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ID != "naver-20261221-1" || d.EventDate() != "2026-12-21" {
 		t.Fatalf("%+v", d)
 	}
 }

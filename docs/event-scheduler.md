@@ -43,11 +43,20 @@ health_listen = "127.0.0.1:8793"
 writer_dsn_env = "AT_MARKETDATA_WRITER_DSN"          # at_marketdata_writer DSN 환경변수 이름
 writer_role = "at_marketdata_writer"
 checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"  # fillwire_scheduler 스키마 DSN 환경변수 이름
+kr_targets_url = "https://auto-trader.example/trading/api/research-minutes/targets"
 
 [sources.crypto_notices]
 enabled = false     # 기본 false. true일 때만 수집
 interval = "5m"     # 최소 30s. 목표 2m는 정책·부하 확인 뒤 조정
 pages = 5           # 1..20 (auto_trader 기본 5) Upbit 조회 페이지 상한
+
+[sources.kr_news]
+enabled = false
+interval = "5m"
+
+[sources.naver_disclosures]
+enabled = false
+interval = "5m"
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`는 설정 거부(종료 코드 78)입니다.
@@ -254,6 +263,16 @@ event-scheduler compare \
   실행마다 다르므로 값 차이로 세지 않고 존재 여부(NULL 여부)만 봅니다.
 * 종료 코드: 0 parity(coverage 포함), 3 차이 또는 `inconclusive` 보고, 1 DB 읽기 실패,
   2 사용법, 78 설정/DSN/역할 거부.
+
+네이버 공시는 같은 비교기를 `-sources naver_disclosure -category disclosure -market kr`로
+비교합니다. 뉴스는 `event-scheduler compare-news -from <RFC3339> -to <RFC3339>
+-python-dsn-env <NAME> -go-dsn-env <NAME>`을 사용합니다. 두 DB의 `news_articles`와
+`symbol_news_relevance`를 각각 read-only repeatable-read snapshot으로 읽습니다. 창 안에
+최초 수신 또는 내용 수정된 URL 키의 합집합을 만든 뒤 두 DB의 현재 행과 symbol link를
+비교합니다. 수신 시각 값은 DB마다 달라지므로 first-receipt 존재 여부만 비교합니다.
+coverage가 양쪽 모두 비어 있으면 `inconclusive: true`, `parity: false`이고, 같은 DB를
+양쪽에 지정하면 명시적으로 거부합니다. 전체 KST 날짜는 `[D 00:00:00+09:00,
+D+1 00:00:00+09:00)`으로 지정합니다.
 
 ## 실행·전환 런북
 
