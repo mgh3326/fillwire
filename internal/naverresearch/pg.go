@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -65,6 +67,44 @@ func (s *PGStore) KnownIDs(ctx context.Context, category string) (map[string]str
 		out[id] = struct{}{}
 	}
 	return out, rows.Err()
+}
+
+// ReferenceCapture reads AT's first-receipt rows in [from,to) for offline
+// parity comparison. It performs SELECTs only.
+func (s *PGStore) ReferenceCapture(ctx context.Context, from, to time.Time) (Capture, error) {
+	rows, err := s.pool.Query(ctx, `SELECT created_at,dedup_key,report_type,source,source_report_id,title,category,analyst,published_at_text,summary_text,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice FROM public.research_reports WHERE source=$1 AND created_at >= $2 AND created_at < $3 ORDER BY created_at,dedup_key`, Source, from, to)
+	if err != nil {
+		return Capture{}, err
+	}
+	defer rows.Close()
+	capture := Capture{Rows: []CapturedRow{}}
+	for rows.Next() {
+		var observed time.Time
+		var row Report
+		var analyst, published, detailTitle, subtitle, pdfURL, pdfName, publisher pgtype.Text
+		var candidates []byte
+		if err := rows.Scan(&observed, &row.DedupKey, &row.ReportType, &row.Source, &row.SourceReportID, &row.Title, &row.Category, &analyst, &published, &row.SummaryText, &detailTitle, &subtitle, &row.DetailExcerpt, &pdfURL, &pdfName, &candidates, &row.RawTextPolicy, &publisher, &row.AttributionCopyrightNotice); err != nil {
+			return Capture{}, err
+		}
+		row.Analyst = textPointer(analyst)
+		row.PublishedAtText = textPointer(published)
+		row.DetailTitle = textPointer(detailTitle)
+		row.DetailSubtitle = textPointer(subtitle)
+		row.PDFURL = textPointer(pdfURL)
+		row.PDFFilename = textPointer(pdfName)
+		row.AttributionPublisher = textPointer(publisher)
+		row.SymbolCandidates = append([]byte(nil), candidates...)
+		capture.Rows = append(capture.Rows, CapturedRow{ReceivedAt: observed, Report: row})
+	}
+	return capture, rows.Err()
+}
+
+func textPointer(value pgtype.Text) *string {
+	if !value.Valid {
+		return nil
+	}
+	v := value.String
+	return &v
 }
 func (s *PGStore) Ingest(ctx context.Context, run IngestionRun, reports []Report) (int, error) {
 	tx, err := s.pool.Begin(ctx)

@@ -3,16 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
+	"github.com/mgh3326/fillwire/internal/naverresearch"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -83,6 +86,32 @@ func TestCompareIdentityExitSeparatesRefusalFromReadFailure(t *testing.T) {
 	}
 	if compareIdentityExit(errors.New("identity query failed")) != exitFailed {
 		t.Fatal("identity query failure did not map to exit 1")
+	}
+}
+
+func TestCompareResearchCommandReportsFixtureParity(t *testing.T) {
+	at := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
+	report := naverresearch.Report{DedupKey: "naver_research:market:7", SourceReportID: "7", Source: "naver_research", Category: "market", Title: "fixture"}
+	capture := naverresearch.Capture{Rows: []naverresearch.CapturedRow{{ReceivedAt: at, Report: report}}}
+	data, err := json.Marshal(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refPath := filepath.Join(t.TempDir(), "at.json")
+	candidatePath := filepath.Join(t.TempDir(), "fillwire.json")
+	if err := os.WriteFile(refPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candidatePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-from", at.Add(-time.Hour).Format(time.RFC3339), "-to", at.Add(time.Hour).Format(time.RFC3339), "-reference-file", refPath, "-candidate-file", candidatePath}
+	var stdout, stderr bytes.Buffer
+	if code := runCompareResearch(context.Background(), args, &stdout, &stderr); code != exitOK {
+		t.Fatalf("code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"parity":true`) || !strings.Contains(stdout.String(), `"reference_rows":1`) {
+		t.Fatalf("output=%s", stdout.String())
 	}
 }
 

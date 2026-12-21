@@ -168,7 +168,13 @@ func (c *HTTPClient) Detail(ctx context.Context, category, id string) (Detail, e
 		}
 	}
 	var out Detail
-	if err := json.Unmarshal(mustJSON(content), &out); err != nil || !nidPattern.MatchString(out.NID) {
+	nidRaw := content["nid"]
+	delete(content, "nid")
+	if err := json.Unmarshal(mustJSON(content), &out); err != nil {
+		return Detail{}, errors.New("invalid_detail_response")
+	}
+	out.NID, err = parseNID(nidRaw)
+	if err != nil {
 		return Detail{}, errors.New("invalid_detail_response")
 	}
 	if out.NID != id {
@@ -182,16 +188,17 @@ func parseItem(raw json.RawMessage) (Item, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return Item{}, errors.New("invalid_list_item")
 	}
+	nidRaw := fields["nid"]
+	delete(fields, "nid")
 	var item Item
-	if err := json.Unmarshal(raw, &item); err != nil {
+	if err := json.Unmarshal(mustJSON(fields), &item); err != nil {
 		return Item{}, errors.New("invalid_list_item")
 	}
-	if item.NID == "" {
+	nid, err := parseNID(nidRaw)
+	if err != nil {
 		return Item{}, errors.New("invalid_nid")
 	}
-	if !nidPattern.MatchString(item.NID) {
-		return Item{}, errors.New("invalid_nid")
-	}
+	item.NID = nid
 	for _, k := range []string{"title", "content", "brokerName", "brokerCode", "writeDate", "itemCode", "itemName", "goalPrice", "opinionText", "opinionType"} {
 		v, ok := fields[k]
 		if ok && string(v) != "null" {
@@ -202,6 +209,18 @@ func parseItem(raw json.RawMessage) (Item, error) {
 		}
 	}
 	return item, nil
+}
+
+func parseNID(raw json.RawMessage) (string, error) {
+	var value string
+	if json.Unmarshal(raw, &value) == nil && nidPattern.MatchString(value) {
+		return value, nil
+	}
+	var number json.Number
+	if json.Unmarshal(raw, &number) == nil && nidPattern.MatchString(number.String()) {
+		return number.String(), nil
+	}
+	return "", errors.New("invalid_nid")
 }
 
 func jsonInt(raw json.RawMessage) (int, error) {

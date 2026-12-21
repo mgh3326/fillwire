@@ -35,6 +35,8 @@ const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
        event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
        event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]
+       event-scheduler naver-research-preview -out FILE [-config FILE]  # 읽기 전용 미리보기 캡처
+       event-scheduler compare-research -from RFC3339 -to RFC3339 {-reference-file FILE | -at-dsn-env NAME} -candidate-file FILE
        event-scheduler compare-flags -from RFC3339 -to RFC3339 -python-dsn-env NAME (-go-dsn-env NAME | -dry-run-file FILE) [-role ROLE] [-sources S1,S2] [-timeout 2m]
 `
 
@@ -67,6 +69,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "compare-flags" {
 		return runCompareFlags(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "naver-research-preview" {
+		return runNaverResearchPreview(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "compare-research" {
+		return runCompareResearch(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprint(stdout, usage)

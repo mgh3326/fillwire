@@ -46,6 +46,13 @@ type categoryResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// PreviewResult is a DB-write-free capture produced from the public API and
+// the existing NID boundary in the reference store.
+type PreviewResult struct {
+	Rows       []Report         `json:"rows"`
+	Categories []categoryResult `json:"categories"`
+}
+
 func (s *SourceCollector) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
 	if s.Client == nil || s.Store == nil {
 		return nil, nil, errors.New("naver_research: dependency unavailable")
@@ -61,18 +68,12 @@ func (s *SourceCollector) Poll(ctx context.Context, _ json.RawMessage) (json.Raw
 	if size < 1 || size > 100 {
 		return nil, nil, errors.New("naver_research: invalid page size")
 	}
-	rows := make([]Report, 0)
-	results := make([]categoryResult, 0, len(Categories))
-	anyErr := false
-	for _, category := range Categories {
-		r, err := s.collectCategory(ctx, category, size)
-		if err != nil {
-			r.Error = errorCode(err)
-			anyErr = true
-		}
-		rows = append(rows, r.rows...)
-		results = append(results, r.categoryResult)
+	preview, anyErr := s.Preview(ctx)
+	if preview == nil {
+		return nil, nil, errors.New("naver_research: preview failed")
 	}
+	rows := preview.Rows
+	results := preview.Categories
 	run := IngestionRun{RunUUID: randomUUID(), PayloadVersion: "research-reports.v1", Source: Source, StartedAt: now().UTC(), ReportCount: len(rows), CopyrightNotice: "Naver research metadata only; no full text or PDF body"}
 	counts := map[string]int{}
 	truncated := map[string]bool{}
@@ -96,6 +97,36 @@ func (s *SourceCollector) Poll(ctx context.Context, _ json.RawMessage) (json.Raw
 		return json.RawMessage(`{}`), map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, errors.New("naver_research: one or more categories failed")
 	}
 	return json.RawMessage(`{}`), map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, nil
+}
+
+// Preview fetches and normalizes rows but never calls Store.Ingest.
+func (s *SourceCollector) Preview(ctx context.Context) (*PreviewResult, bool) {
+	if s.Client == nil || s.Store == nil {
+		return nil, true
+	}
+	size := s.PageSize
+	if size == 0 {
+		size = PageSize
+	}
+	if size < 1 || size > 100 {
+		return nil, true
+	}
+	rows := make([]Report, 0)
+	results := make([]categoryResult, 0, len(Categories))
+	anyErr := false
+	for _, category := range Categories {
+		r, err := s.collectCategory(ctx, category, size)
+		if err != nil {
+			r.Error = errorCode(err)
+			anyErr = true
+		} else if r.Truncated {
+			r.Error = "page_cap"
+			anyErr = true
+		}
+		rows = append(rows, r.rows...)
+		results = append(results, r.categoryResult)
+	}
+	return &PreviewResult{Rows: rows, Categories: results}, anyErr
 }
 
 type categoryCollection struct {

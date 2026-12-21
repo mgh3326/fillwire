@@ -21,37 +21,37 @@ func response(req *http.Request, body string) *http.Response {
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}
 }
 
-func TestRecordedCategoryFixturesMapContractRows(t *testing.T) {
+func TestCategoryFixturesMapContractRows(t *testing.T) {
 	for _, category := range Categories {
 		t.Run(category, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("testdata", "2026-11-27", category+".json"))
+			fixtureDir := filepath.Join("testdata", "2026-11-27")
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/api/stockSecurity/researches/v2/"+category {
+					data, err := os.ReadFile(filepath.Join(fixtureDir, category+".json"))
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(data))), Request: req}, nil
+				}
+				if category == "market" {
+					data, err := os.ReadFile(filepath.Join(fixtureDir, "detail.json"))
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(data))), Request: req}, nil
+				}
+				id := strings.TrimPrefix(req.URL.Path, "/api/stockSecurity/researches/v2/"+category+"/")
+				return response(req, `{"nid":"`+id+`"}`), nil
+			})
+			client := &HTTPClient{HTTP: &http.Client{Transport: transport}, Now: func() time.Time { return time.Unix(2, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+			page, err := client.List(context.Background(), category, 20, 0)
+			if err != nil || len(page.Items) != 1 {
+				t.Fatalf("page=%+v err=%v", page, err)
+			}
+			item := page.Items[0]
+			d, err := client.Detail(context.Background(), category, item.NID)
 			if err != nil {
 				t.Fatal(err)
-			}
-			var page Page
-			var raw struct {
-				Items []Item `json:"items"`
-			}
-			if err := json.Unmarshal(data, &raw); err != nil {
-				t.Fatal(err)
-			}
-			if len(raw.Items) != 1 {
-				t.Fatalf("items=%d", len(raw.Items))
-			}
-			item := raw.Items[0]
-			d := Detail{NID: item.NID}
-			if category == "market" {
-				detail, err := os.ReadFile(filepath.Join("testdata", "2026-11-27", "detail.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var wrapped struct {
-					ResearchContent Detail `json:"researchContent"`
-				}
-				if err := json.Unmarshal(detail, &wrapped); err != nil {
-					t.Fatal(err)
-				}
-				d = wrapped.ResearchContent
 			}
 			report, err := MapReport(category, item, d)
 			if err != nil {
@@ -71,7 +71,6 @@ func TestRecordedCategoryFixturesMapContractRows(t *testing.T) {
 					t.Fatal("missing goal price reason")
 				}
 			}
-			_ = page
 		})
 	}
 }
@@ -120,6 +119,15 @@ func TestHTTPClientRejectsNIDMismatch(t *testing.T) {
 	})}, Now: func() time.Time { return time.Unix(1, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }}
 	if _, err := c.Detail(context.Background(), "company", "43"); err == nil || err.Error() != "detail_nid_mismatch" {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestNIDAcceptsProviderIntegerAndStringForms(t *testing.T) {
+	for _, payload := range []string{`{"nid":"42"}`, `{"nid":42}`} {
+		item, err := parseItem(json.RawMessage(payload))
+		if err != nil || item.NID != "42" {
+			t.Fatalf("payload=%s item=%+v err=%v", payload, item, err)
+		}
 	}
 }
 
@@ -200,6 +208,45 @@ func TestSourceKeepsCategoriesIndependentOnFailure(t *testing.T) {
 	}
 }
 
+func TestPreviewDoesNotIngestRows(t *testing.T) {
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Items: []Item{{NID: "8", Title: "preview", WriteDate: "2026-11-27"}}}}}, details: map[string]Detail{"8": {NID: "8"}}}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	preview, partial := (&SourceCollector{Client: client, Store: store}).Preview(context.Background())
+	if partial || preview == nil || len(preview.Rows) != 1 {
+		t.Fatalf("preview=%+v partial=%v", preview, partial)
+	}
+	if len(store.runs) != 0 || len(store.reports) != 0 {
+		t.Fatalf("preview wrote rows: runs=%d reports=%d", len(store.runs), len(store.reports))
+	}
+}
+
+func TestSourceReportsPageCapContinuityWarning(t *testing.T) {
+	pages := map[int]Page{}
+	details := map[string]Detail{}
+	for i := 0; i < MaxPages; i++ {
+		id := string(rune('1' + i))
+		pages[i] = Page{Index: i, HasNext: true, Items: []Item{{NID: id, Title: "page", WriteDate: "2026-11-27"}}}
+		details[id] = Detail{NID: id}
+	}
+	client := &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	source := &SourceCollector{Client: client, Store: store, PageSize: 1}
+	preview, partial := source.Preview(context.Background())
+	if !partial || preview == nil {
+		t.Fatalf("preview=%+v partial=%v", preview, partial)
+	}
+	var market categoryResult
+	for _, result := range preview.Categories {
+		if result.Category == "market" {
+			market = result
+			break
+		}
+	}
+	if !market.Truncated || market.Error != "page_cap" || market.Pages != MaxPages || market.Reports != MaxPages {
+		t.Fatalf("market=%+v", market)
+	}
+}
+
 func TestMapRejectsInvalidDateAndMismatch(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -217,5 +264,36 @@ func TestMapRejectsInvalidDateAndMismatch(t *testing.T) {
 func TestSourceCategoryOrderIsStable(t *testing.T) {
 	if !reflect.DeepEqual(Categories, []string{"market", "company", "industry", "invest", "economy"}) {
 		t.Fatalf("categories=%v", Categories)
+	}
+}
+
+func TestFixtureCaptureParityOverWindow(t *testing.T) {
+	item := Item{NID: "50001", Title: "시장 전략", Content: "시장 요약", WriteDate: "2026-11-27", ItemCode: "005930", GoalPrice: "78000.50"}
+	report, err := MapReport("market", item, Detail{NID: "50001", GoalPrice: "78000.50"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
+	capture := Capture{Rows: []CapturedRow{{ReceivedAt: observed, Report: report}}}
+	result, err := CompareCaptures(capture, capture, observed.Add(-time.Hour), observed.Add(time.Hour))
+	if err != nil || !result.Parity || result.ReferenceRows != 1 || result.CandidateRows != 1 {
+		t.Fatalf("report=%+v err=%v", result, err)
+	}
+}
+
+func TestSourceNextPollMatchesDailyKSTWindow(t *testing.T) {
+	source := &SourceCollector{}
+	cases := []struct{ after, want string }{
+		{"2026-11-27T06:59:59+09:00", "2026-11-27T07:00:00+09:00"},
+		{"2026-11-27T07:00:00+09:00", "2026-11-27T07:30:00+09:00"},
+		{"2026-11-27T19:30:00+09:00", "2026-11-27T20:00:00+09:00"},
+		{"2026-11-27T20:00:00+09:00", "2026-11-28T07:00:00+09:00"},
+	}
+	for _, tc := range cases {
+		after, _ := time.Parse(time.RFC3339, tc.after)
+		want, _ := time.Parse(time.RFC3339, tc.want)
+		if got := source.NextPoll(after); !got.Equal(want) {
+			t.Errorf("after=%s got=%s want=%s", tc.after, got.Format(time.RFC3339), tc.want)
+		}
 	}
 }
