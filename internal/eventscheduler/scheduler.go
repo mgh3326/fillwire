@@ -60,6 +60,8 @@ type Store interface {
 	Load(ctx context.Context, source string) (Checkpoint, error)
 	SaveSuccess(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time) error
 	SaveFailure(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) error
+	// SaveDaily reports whether the attempt fields were written. An older
+	// success can still advance LastSuccessAt when written is false.
 	SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (written bool, err error)
 }
 
@@ -201,7 +203,8 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 	s.runCycle(ctx, spec, nil)
 }
 
-func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) {
+func (s *Scheduler) runCycle(serviceCtx context.Context, spec Spec, daily *dailyState) {
+	ctx := serviceCtx
 	attemptAt := s.clock().UTC()
 	if daily != nil {
 		slotCtx, cancel := s.slotContext(ctx, spec, daily.Slot)
@@ -262,11 +265,12 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 		previous = json.RawMessage(`{}`)
 	}
 	next, summary, pollErr := spec.Source.Poll(ctx, previous)
-	if pollErr != nil && ctx.Err() != nil {
+	if pollErr != nil && serviceCtx.Err() != nil {
 		return
 	}
+	slotExpired := errors.Is(ctx.Err(), context.DeadlineExceeded)
 	var retry interface{ RetryCheckpoint() }
-	if daily != nil && spec.OrderedDailyCheckpoint && errors.As(pollErr, &retry) {
+	if daily != nil && spec.OrderedDailyCheckpoint && !slotExpired && errors.As(pollErr, &retry) {
 		daily.Attempts--
 		daily.checkpointRetryAt = s.clock().Add(checkpointRetryDelay)
 		code := errorCode(pollErr)
@@ -303,11 +307,16 @@ func (s *Scheduler) runCycle(ctx context.Context, spec Spec, daily *dailyState) 
 		var saveErr error
 		if daily != nil && spec.OrderedDailyCheckpoint {
 			var written bool
-			writeCtx, cancel := spec.checkpointContext(ctx)
+			checkpointCtx := ctx
+			if slotExpired {
+				// The poll deadline has expired, but the failure still needs a checkpoint.
+				checkpointCtx = serviceCtx
+			}
+			writeCtx, cancel := spec.checkpointContext(checkpointCtx)
 			written, saveErr = s.store.SaveDaily(writeCtx, spec.Name, cursor, attemptAt, code)
 			cancel()
 			if saveErr == nil && !written {
-				s.restoreSupersedingDaily(ctx, spec, daily)
+				s.restoreSupersedingDaily(checkpointCtx, spec, daily)
 				return
 			}
 		} else {

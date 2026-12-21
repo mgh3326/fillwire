@@ -610,18 +610,36 @@ func TestKRFlagsKISFailureRetriesInsideWindowThenSkips(t *testing.T) {
 	}
 }
 
-func (m *memStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (bool, error) {
+func (m *memStore) SaveDaily(_ context.Context, source string, cursor json.RawMessage, attemptAt time.Time, code string) (bool, error) {
 	m.mu.Lock()
-	previous := m.cps[source].LastAttemptAt
-	m.mu.Unlock()
-	if previous != nil && previous.After(attemptAt) {
+	defer m.mu.Unlock()
+	cp := m.cps[source]
+	superseded := cp.LastAttemptAt != nil && cp.LastAttemptAt.After(attemptAt)
+	advancesSuccess := code == "" && (cp.LastSuccessAt == nil || cp.LastSuccessAt.Before(attemptAt))
+	if superseded && !advancesSuccess {
 		return false, nil
 	}
-	var err error
-	if code == "" {
-		err = m.SaveSuccess(ctx, source, cursor, attemptAt)
-	} else {
-		err = m.SaveFailure(ctx, source, cursor, attemptAt, code)
+	if m.saveErr != nil {
+		return false, m.saveErr
 	}
-	return err == nil, err
+	if advancesSuccess {
+		cp.LastSuccessAt = new(attemptAt)
+	}
+	if !superseded {
+		if code == "" {
+			m.successes++
+			cp.ConsecutiveFailures = 0
+		} else {
+			m.failures++
+			if cp.LastAttemptAt == nil || !cp.LastAttemptAt.Equal(attemptAt) || cp.LastError == "" {
+				cp.ConsecutiveFailures++
+			}
+		}
+		cp.Source = source
+		cp.Cursor = append(json.RawMessage(nil), cursor...)
+		cp.LastAttemptAt = new(attemptAt)
+		cp.LastError = code
+	}
+	m.cps[source] = cp
+	return !superseded, nil
 }

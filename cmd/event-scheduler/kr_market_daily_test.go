@@ -134,12 +134,15 @@ func (s krDailyCheckpointStore) SaveFailure(_ context.Context, name string, curs
 	return nil
 }
 
-// SaveDaily mirrors eventscheduler.PGStore.SaveDaily: an attempt older than the
-// stored one is rejected, a success records both timestamps and clears the
-// failure count, and a failure keeps the stored success and counts once per attempt.
+// SaveDaily mirrors the ordered attempt fields and independent success time
+// of eventscheduler.PGStore.SaveDaily.
 func (s krDailyCheckpointStore) SaveDaily(_ context.Context, name string, cursor json.RawMessage, at time.Time, code string) (bool, error) {
 	stored, exists := s[name]
-	if exists && stored.LastAttemptAt != nil && stored.LastAttemptAt.After(at) {
+	if stored.LastAttemptAt != nil && stored.LastAttemptAt.After(at) {
+		if code == "" && (stored.LastSuccessAt == nil || stored.LastSuccessAt.Before(at)) {
+			stored.LastSuccessAt = &at
+			s[name] = stored
+		}
 		return false, nil
 	}
 	next := eventscheduler.Checkpoint{Source: name, Cursor: cursor, LastAttemptAt: &at, LastSuccessAt: stored.LastSuccessAt, LastError: code}
@@ -186,6 +189,13 @@ func TestKRDailyCheckpointStoreSaveDailyMatchesPG(t *testing.T) {
 	if cp := store["daily"]; cp.LastSuccessAt == nil || !cp.LastSuccessAt.Equal(at(0)) ||
 		!cp.LastAttemptAt.Equal(at(10)) || cp.ConsecutiveFailures != 2 || cp.LastError != "provider" {
 		t.Fatalf("failure must keep LastSuccessAt and count: %+v", cp)
+	}
+	if save(7, "") || save(6, "") {
+		t.Fatal("late success replaced the latest attempt")
+	}
+	if cp := store["daily"]; !cp.LastSuccessAt.Equal(at(7)) || !cp.LastAttemptAt.Equal(at(10)) ||
+		cp.LastError != "provider" || cp.ConsecutiveFailures != 2 || string(cp.Cursor) != `{"n":10}` {
+		t.Fatalf("late success must advance only LastSuccessAt: %+v", cp)
 	}
 	if !save(10, "provider") || store["daily"].ConsecutiveFailures != 2 {
 		t.Fatalf("a repeated write of one failed attempt counted twice: %+v", store["daily"])
