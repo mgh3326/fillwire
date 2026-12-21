@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
 )
 
@@ -111,5 +113,88 @@ func TestRequiresDryRunBeforeReadingPlans(t *testing.T) {
 	code := run(t.Context(), []string{"-plans", "missing.json"}, &bytes.Buffer{}, &stderr, fixtureTime)
 	if code != 2 || !strings.Contains(stderr.String(), "-dry-run") {
 		t.Fatalf("exit %d: %s", code, &stderr)
+	}
+}
+
+func TestSendRequiresExplicitMockGateAndRejectsFixtures(t *testing.T) {
+	t.Setenv("BRACKET_TEST_TOKEN", "stub-token")
+	config := writeConfig(t, "account = \"kis_mock\"\nenabled = true\nfactortrail_url = \"https://factortrail.example\"\ntoken_env = \"BRACKET_TEST_TOKEN\"\n")
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"-send", "-config", config}, 1, "send_enabled"},
+		{[]string{"-send", "-plans", "missing.json"}, 2, "-plans"},
+		{[]string{"-send", "-dry-run"}, 2, "중 하나"},
+		{[]string{"-send", "-loop"}, 2, "-loop"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(t.Context(), tc.args, &bytes.Buffer{}, &stderr, fixtureTime); code != tc.code || !strings.Contains(stderr.String(), tc.want) {
+			t.Fatalf("%v exit %d: %s", tc.args, code, &stderr)
+		}
+	}
+}
+
+func TestSendRevalidatesApprovalBeforeClaim(t *testing.T) {
+	now := fixtureTime()
+	raw, err := os.ReadFile("testdata/plans.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := bracketplan.Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fixture.Plans[0]
+	key := bracketjournal.PlanKey{ID: uuid.MustParse(p.ID), Version: p.Version}
+	sha, err := p.SHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := p
+	newer.Version++
+	changed := p
+	changed.AutoStop = new(true)
+	for _, tc := range []struct {
+		name   string
+		plans  []bracketplan.Plan
+		readAt string
+		want   bool
+	}{
+		{"unchanged", []bracketplan.Plan{p}, now.Format(time.RFC3339), true},
+		{"absent", nil, now.Format(time.RFC3339), false},
+		{"superseded", []bracketplan.Plan{p, newer}, now.Format(time.RFC3339), false},
+		{"changed", []bracketplan.Plan{changed}, now.Format(time.RFC3339), false},
+		{"clock disagrees", []bracketplan.Plan{p}, now.Add(-time.Hour).Format(time.RFC3339), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := bracketplan.Response{Plans: tc.plans, PageReadAts: []string{tc.readAt}}
+			if got := stillApproved(response, key, sha, now); got != tc.want {
+				t.Fatalf("stillApproved = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileModeUsesMockGateWithoutPlanCredentials(t *testing.T) {
+	cfg := writeConfig(t, "account = \"kis_mock\"\nenabled = true\n")
+	claim := "6f8656e0-9960-4541-a719-d3696f5994bf"
+	for _, tc := range []struct {
+		options []string
+		code    int
+		want    string
+	}{
+		{[]string{"-reconcile", claim, "-order-number", "123"}, 1, "send_enabled"},
+		{[]string{"-reconcile", claim, "-order-number", "abc"}, 2, "숫자 -order-number"},
+		{[]string{"-reconcile", claim, "-order-number", "123", "-send"}, 2, "-reconcile CLAIM"},
+		{[]string{"-order-number", "123"}, 2, "-reconcile CLAIM"},
+		{[]string{"-reconcile", "", "-send"}, 2, "-reconcile CLAIM"},
+	} {
+		var stderr bytes.Buffer
+		args := append([]string{"-config", cfg}, tc.options...)
+		if got := run(t.Context(), args, &bytes.Buffer{}, &stderr, fixtureTime); got != tc.code || !strings.Contains(stderr.String(), tc.want) {
+			t.Fatalf("args %v: exit %d, want %d: %s", tc.options, got, tc.code, &stderr)
+		}
 	}
 }

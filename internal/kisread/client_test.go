@@ -70,3 +70,27 @@ func TestMockPacingReservesAtTransportAfterCachedTokenLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMockHistoryContinuationUsesPinnedGET(t *testing.T) {
+	const path = "/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
+	const tr = "VTTC0081R"
+	calls := 0
+	c := Client{Mock: true, AppKey: "fixture", AppSecret: "fixture", Token: func() string { return "fixture" }}
+	c.HTTP = &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method != http.MethodGet || r.URL.Path != path || r.Header.Get("tr_id") != tr ||
+			r.Header.Get("tr_cont") != "N" || r.URL.Query().Get("CTX_AREA_NK100") != "cursor" {
+			t.Fatalf("wrong continuation request: %v", r.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Tr_cont": {"D"}},
+			Body: io.NopCloser(strings.NewReader(`{"rt_cd":"0","output1":[]}`))}, nil
+	})}
+	cont, err := c.ReadPage(t.Context(), path, tr, map[string]string{"CTX_AREA_NK100": "cursor"}, true, &struct{}{})
+	if err != nil || cont != "D" {
+		t.Fatalf("continuation = %q, %v", cont, err)
+	}
+	c.Mock = false
+	if _, err := c.ReadPage(t.Context(), path, tr, nil, false, &struct{}{}); err == nil || calls != 1 {
+		t.Fatalf("non-mock inquiry reached transport: calls %d, %v", calls, err)
+	}
+}

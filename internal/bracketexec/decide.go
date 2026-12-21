@@ -18,11 +18,15 @@ const (
 
 // Order is one journal claim with the state its observations prove.
 type Order struct {
-	Claim     uuid.UUID
-	Leg       bracketjournal.Leg
-	Seq       int64
-	Price     int64
-	ClaimedAt time.Time
+	Claim           uuid.UUID
+	Leg             bracketjournal.Leg
+	Seq             int64
+	Price           int64
+	Symbol, Side    string
+	Qty             int64
+	BrokerID, OrgNo string
+	UpdatedAt       time.Time
+	ClaimedAt       time.Time
 	// Status is the latest outcome. Empty means the claim has no outcome: the
 	// process may have stopped between the claim and the answer.
 	Status   bracketjournal.OutcomeKind
@@ -33,6 +37,8 @@ type Order struct {
 }
 
 func (o Order) unresolved() bool { return o.Status == "" || o.Status == bracketjournal.Uncertain }
+func (o Order) terminal() bool   { return !o.unresolved() && !o.working() }
+
 func (o Order) working() bool {
 	return o.Status == bracketjournal.Accepted || o.Status == bracketjournal.Partial
 }
@@ -43,6 +49,7 @@ func day(at time.Time) string { return at.In(kst.Zone).Format("20060102") }
 // Episode is one plan version with its journal.
 type Episode struct {
 	Plan   Plan
+	SHA256 string
 	Orders []Order // claim order
 	// Latched: an automatic stop started. ManualStop: a stop condition was
 	// recorded while automatic stops were off.
@@ -209,9 +216,6 @@ func Decide(e Episode, in Input) TickDecision {
 	// The stop watch runs even while an order is unresolved: recording the
 	// trigger sends nothing, and the bid may be gone when the order resolves.
 	problem := in.quoteProblem()
-	if problem == QuoteAhead {
-		return d.hold(QuoteAhead)
-	}
 	fresh := problem == "" && in.Session.Contains(in.Now)
 	if e.Position() > 0 && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
 		if in.AutoStop && !e.Latched {
@@ -228,6 +232,18 @@ func Decide(e Episode, in Input) TickDecision {
 	}
 	if !in.Session.Contains(in.Now) {
 		return d.hold(SessionClosed)
+	}
+	if problem == QuoteAhead {
+		// Cancel a stale entry using its journaled order number, even when
+		// the quote cannot be used to decide an entry or exit.
+		switch {
+		case entry.working() && in.EntryBlock:
+			return d.cancel(e, in, entry, EntryBlocked)
+		case entry.working() && !in.Now.Before(e.Plan.ValidUntil):
+			return d.cancel(e, in, entry, EntryExpired)
+		default:
+			return d.hold(QuoteAhead)
+		}
 	}
 	if e.Latched && in.AutoStop {
 		return d.stop(e, in, entry, problem)

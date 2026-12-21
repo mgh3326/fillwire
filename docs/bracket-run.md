@@ -1,20 +1,21 @@
-# 브래킷 계획 dry run
+# 브래킷 계획 실행
 
 `bracketrun`은 Factortrail의 승인된 `bracket-plan/v1` 계획을 읽고
 KIS 모의(VTS) REST 호가로 KRX 정규장 진입을 모의 판정합니다. 현재 승인
 목록에서 주문 클레임이 없는 계획을 `would_enter` 또는 `wait`로 판정합니다.
-주문 전송·조회, 체결 확인 및 보호 주문의 판정과 배치는 hk 9621 범위입니다.
+승인 목록의 계획을 실제로 모의 계좌에 전송하려면 `-send` 모드를 사용합니다.
 
 ## 설정과 실행
 
 다른 fillwire 설정과 같은 TOML에 `[bracket]`을 둘 수 있습니다.
 `account`는 정확히 `kis_mock`이어야 합니다. `enabled`의 기본값은 `false`이며
-`true`일 때만 Factortrail을 조회합니다. 항상 `-dry-run`을 명시해야 합니다.
+`true`일 때만 Factortrail을 조회합니다. `-dry-run` 또는 `-send`를 명시합니다.
 
 ```toml
 [bracket]
 account = "kis_mock"
 enabled = false
+send_enabled = false
 factortrail_url = "https://factortrail.example"
 token_file = "/run/secrets/bracket-plans-token"
 # calendar_file = "/etc/fillwire/market-tap-calendar.json"
@@ -114,6 +115,75 @@ v1의 운영 조건은 다음과 같습니다.
 - 원격 DB의 DSN에는 `sslmode=verify-full`을 지정해야 합니다. 생략하면 서버 인증서를
   확인하지 않으며 평문 연결로 바뀔 수도 있습니다. 코드는 이를 강제하지 않습니다.
 
+## KIS 모의 주문 전송
+
+`bracketrun -send -config /path/to/fillwire.toml`은 `kis_mock`, KRX 지정가
+주문만 지원합니다. `enabled = true`와 `send_enabled = true`, `calendar_file`,
+`journal_dsn_env`가 필요합니다. 마이그레이션을 먼저 적용하고 직접 Postgres
+연결을 사용합니다. KIS 모의 키·계좌·Redis 설정은 기존 KIS 모의 주문
+클라이언트와 같습니다. `-send`는 계속 실행되며 `-plans`, `-loop`,
+`-dry-run`과 함께 사용할 수 없습니다.
+
+- 진입에는 dry run과 같은 호가·정규장·만료 조건을 적용합니다. 진입과 청산
+  모두 고정 주문 한도 내에서 처리하므로 전체 수량의 목표 주문이 한도를
+  넘는 계획은 진입을 보류합니다.
+- 실행기 한 개만 저널을 소유할 수 있습니다. 저널의 모의 계좌 연결은 첫 주문
+  클레임과 같은 트랜잭션에서 커밋됩니다. `9561` 트랜잭션 잠금으로 진입 종료 기록과 클레임을
+  직렬화하고, 클레임 커밋이 확인된 뒤에만 POST를 한 번 호출합니다.
+  커밋 중 호가·정규장·만료 조건을 벗어나면 전송 없이 클레임을 종료합니다.
+- KIS 일별 주문 조회 `VTTC0081R`에서 주문번호, 주문일, 종목, 방향, 수량,
+  가격이 일치하는 건만 체결 증거로 사용합니다. 지점번호가 양쪽에 있으면
+  일치해야 합니다. 취소 접수만으로는 취소가 확정되지 않습니다.
+  조회 행이 비어 있거나 일치하지 않으면 상태를 확정하지 않습니다.
+  취소를 기다리는 동안에도 주문당 조회 간격은 최소 10초입니다.
+  재시작 시 이전 실행에서 확인한 주문번호의 첫 조회는 10초 뒤에 합니다.
+  KIS가 취소를 명시적으로 호출 제한으로 거절하면, 같은 주문의 미결 상태를
+  새 조회에서 다시 확인한 뒤에만 제한된 횟수만큼 재시도합니다.
+- 타임아웃, 전송 결과 기록 전 중단 등으로 결과가 불명확하면 재전송하지 않습니다.
+  KIS 주문번호가 없는 클레임은 저널에 미확정으로 남깁니다. 운영자가 아래 절차로 KIS 주문번호를
+  연결할 때까지 해당 계획에서 추가 주문을 보내지 않습니다.
+  승인 목록에서 빠진 계획은 새 진입을 막고 대기 중인 진입 주문의 취소를 시도합니다.
+- 목표 주문은 진입 주문이 종료된 것으로 조회되고 체결 수량이 확인된 뒤
+  해당 수량만 매도합니다. 승인 계획의 `auto_stop`이 `true`이면 손절 조건
+  도달 시 `stop_latched`를 추가합니다. 생략하거나 `false`이면
+  `stop_manual`을 기록하고 손절 매도는 전송하지 않습니다.
+  자동 손절은 미결 진입·목표 주문의 종료를 조회로 확인한 뒤 남은 수량을
+  매도합니다. 손절 한도가는 매수호가와 계획 손절가 중 낮은 값을 KRX
+  호가 단위에 맞춰 내립니다. 재시작 시 진입 클레임의 승인 계획과 저널의
+  손절 이벤트를 사용합니다.
+- 호가와 주문 조회는 같은 KIS 모의 REST 클라이언트와 앱 키 전용 액세스
+  토큰 캐시를 사용합니다. 웹소켓 승인 키와 테이프는 사용하지 않습니다.
+
+### 미확정 주문 복구
+
+1. 저널을 쓰는 `-send` 프로세스를 정상 종료합니다. 모의 계좌 주문 내역에서
+   클레임에 해당하는 주문번호를 확인합니다.
+2. 동일한 모의 계좌와 실행 저널 설정으로
+   `bracketrun -reconcile CLAIM_UUID -order-number NUMBER -config /path/to/fillwire.toml`을
+   실행합니다. `enabled`와 `send_enabled` 설정을 확인하고 전송 모드와 같은
+   저널 잠금을 사용합니다. 이 명령은 주문 조회와 저널 추가 기록만 수행합니다.
+   같은 번호를 다른 클레임이 사용 중이거나, 주문일·종목·방향·수량·가격·전송
+   가능 시각이 맞지 않거나, 서로 다른 조회 행이 있으면 연결을 거부합니다.
+3. `-send`를 다시 시작합니다. 조회로 확인한 상태와 체결 수량에서 자동 관리를
+   이어갑니다. KIS에서 정확한 주문을 확인할 수 없으면 미확정 상태로 유지합니다.
+
+실행기 세션은 Postgres TCP keepalive와 전송 응답 시간 제한을 세션 수준에서
+설정합니다. 네트워크 단절을 감지하면 Postgres가 세션과 잠금을 해제합니다.
+DB 운영자는 잠긴 실행기의 PID를 아래 조회로 식별할 수 있습니다. 수동으로
+세션을 종료하기 전에 기존 송신 프로세스가 완전히 중지되었음을 확인합니다.
+실행기가 살아 있거나 전송 중일 수 있으면 세션을 해제하지 않습니다.
+[PostgreSQL TCP 설정](https://www.postgresql.org/docs/current/runtime-config-connection.html#RUNTIME-CONFIG-CONNECTION-TCP)
+
+```sql
+SELECT a.pid, a.client_addr, a.state, a.backend_start
+FROM pg_locks AS l
+JOIN pg_stat_activity AS a USING (pid)
+WHERE l.locktype = 'advisory' AND l.granted
+  AND l.classid = 9561 AND l.objid = 1 AND l.objsubid = 2
+  AND a.datname = current_database()
+  AND a.application_name = 'fillwire-bracketrun-sender';
+```
+
 ## Factortrail 계약
 
 계획 조회는 `GET /api/bracket-plans?state=approved&account=kis_mock`를 사용합니다.
@@ -129,7 +199,8 @@ v1의 운영 조건은 다음과 같습니다.
 승인 해시는 계획의 최상위 `approval` 키를 제거한 후 RFC 8785에 따라 만든
 UTF-8 JSON 바이트의 SHA-256입니다. 계획 필드명은 그대로 사용합니다.
 시각과 소수 문자열은 원래 표기를 유지하므로 `"1.00"`은 `"1"`과 다른 승인
-해시를 만듭니다. `version`은 1부터 2⁵³−1까지의 JSON 정수입니다.
+해시를 만듭니다. `auto_stop`을 전달하면 그 불리언 값도 해시에 포함합니다.
+필드가 없으면 기존 계획과 같은 해시를 사용합니다. `version`은 1부터 2⁵³−1까지의 JSON 정수입니다.
 실계좌 계획을 읽으면 승인 리비전과 해시를 검사해 불일치 사유를 출력합니다.
 승인이 일치하더라도 v1에서는 실계좌를 거부합니다. `kis_mock`은
 `state = "approved"`인 계획의 `approval: null`을 허용합니다.

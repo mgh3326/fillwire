@@ -22,6 +22,7 @@ type Plan struct {
 	Stop       int64 // highest whole-won bid that triggers the stop
 	Target     int64 // rounded up to a tick
 	Trigger    string
+	AutoStop   bool
 	ValidUntil time.Time
 }
 
@@ -37,7 +38,7 @@ func ParsePlan(p bracketplan.Plan) (Plan, error) {
 		return Plan{}, errors.New("만료 시각이 올바르지 않습니다")
 	}
 	out := Plan{Key: bracketjournal.PlanKey{ID: id, Version: p.Version}, Symbol: p.Symbol,
-		Trigger: p.Entry.Trigger, ValidUntil: until}
+		Trigger: p.Entry.Trigger, AutoStop: p.AutoStop != nil && *p.AutoStop, ValidUntil: until}
 	for _, field := range []struct {
 		raw string
 		up  bool
