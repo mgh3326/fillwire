@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
@@ -164,6 +165,25 @@ func TestCompareResearchCommandReportsFixtureParity(t *testing.T) {
 	}
 }
 
+func TestInvestorFlowCompareIgnoresRunReceiptAndDatabaseNumericScale(t *testing.T) {
+	a := investorFlowCompareRow(1.2735049, "2026-12-21T08:00:00Z")
+	b := investorFlowCompareRow(1.2735, "2026-12-21T09:00:00Z")
+	if !sameInvestorFlowPayload(a, b) {
+		t.Fatal("same payload differed on receipt time or numeric scale")
+	}
+	changed := investorFlowCompareRow(1.2735, "2026-12-21T09:00:00Z")
+	net := int64(2)
+	changed.ForeignNet = &net
+	if sameInvestorFlowPayload(a, changed) {
+		t.Fatal("different payload compared equal")
+	}
+}
+
+func investorFlowCompareRow(rate float64, collectedAt string) investorflow.Row {
+	parsed, _ := time.Parse(time.RFC3339, collectedAt)
+	net := int64(1)
+	return investorflow.Row{Market: "kr", Symbol: "005930", SnapshotDate: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), ForeignNet: &net, ChangeRate: &rate, Source: "naver_finance", CollectedAt: parsed}
+}
 func TestCompareNewsBadDSNAndUnreachableHostExitCodes(t *testing.T) {
 	args := []string{"compare-news", "-from", "2026-12-21T00:00:00Z", "-to", "2026-12-22T00:00:00Z", "-python-dsn-env", "TEST_PY_DSN", "-go-dsn-env", "TEST_GO_DSN", "-role", "read_only", "-timeout", "1s"}
 	var stdout, stderr bytes.Buffer
