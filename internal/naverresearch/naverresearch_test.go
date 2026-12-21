@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -128,10 +129,10 @@ func TestHTTPClientUsesOffsetIndexAndAcceptsFlatDetail(t *testing.T) {
 
 func TestHTTPListSkipsMalformedItemsAndAcceptsMissingOptionalCounts(t *testing.T) {
 	client := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return response(r, `{"hasNext":false,"index":0,"items":[{"nid":"1","title":42},{"nid":"2","title":"usable"}]}`), nil
+		return response(r, `{"hasNext":false,"index":0,"items":[{"nid":"not-a-nid","title":"poison"},{"nid":"2","title":42,"itemCode":"0009K0","goalPrice":0}]}`), nil
 	})}, Gate: naverbudget.New(time.Nanosecond)}
 	page, err := client.List(context.Background(), "market", 20, 0)
-	if err != nil || page.Count != 2 || len(page.Items) != 1 || page.Items[0].NID != "2" || len(page.Errors) != 1 || page.Errors[0] != "invalid_list_item" {
+	if err != nil || page.Count != 2 || len(page.Items) != 1 || page.Items[0].NID != "2" || page.Items[0].Title != "42" || page.Items[0].ItemCode != "0009K0" || page.Items[0].GoalPrice != "0" || len(page.Errors) != 1 || page.Errors[0].Code != "invalid_nid" || page.Errors[0].Position != 1 {
 		t.Fatalf("page=%+v err=%v", page, err)
 	}
 }
@@ -165,10 +166,12 @@ func TestNIDAcceptsProviderIntegerAndStringForms(t *testing.T) {
 }
 
 type fakeClient struct {
-	pages   map[string]map[int]Page
-	details map[string]Detail
-	fail    string
-	calls   []string
+	pages          map[string]map[int]Page
+	details        map[string]Detail
+	fail           string
+	detailFails    map[string]int
+	detailMismatch map[string]bool
+	calls          []string
 }
 
 func (f *fakeClient) List(_ context.Context, cat string, size, index int) (Page, error) {
@@ -179,6 +182,13 @@ func (f *fakeClient) List(_ context.Context, cat string, size, index int) (Page,
 	return f.pages[cat][index], nil
 }
 func (f *fakeClient) Detail(_ context.Context, cat, id string) (Detail, error) {
+	if f.detailFails[id] > 0 {
+		f.detailFails[id]--
+		return Detail{}, errors.New("http_503")
+	}
+	if f.detailMismatch[id] {
+		return Detail{NID: "wrong"}, nil
+	}
 	return f.details[id], nil
 }
 
@@ -198,6 +208,12 @@ func (f *fakeStore) KnownIDs(_ context.Context, cat string) (map[string]struct{}
 func (f *fakeStore) Ingest(_ context.Context, run IngestionRun, reports []Report) (int, error) {
 	f.runs = append(f.runs, run)
 	f.reports = append(f.reports, reports)
+	for _, report := range reports {
+		if f.known[report.Category] == nil {
+			f.known[report.Category] = map[string]struct{}{}
+		}
+		f.known[report.Category][report.SourceReportID] = struct{}{}
+	}
 	return len(reports), nil
 }
 
@@ -265,7 +281,7 @@ func TestSourceReportsPageCapContinuityWarning(t *testing.T) {
 	store := &fakeStore{known: map[string]map[string]struct{}{}}
 	source := &SourceCollector{Client: client, Store: store, PageSize: 1}
 	preview, partial := source.Preview(context.Background())
-	if !partial || preview == nil {
+	if partial || preview == nil {
 		t.Fatalf("preview=%+v partial=%v", preview, partial)
 	}
 	var market categoryResult
@@ -275,7 +291,7 @@ func TestSourceReportsPageCapContinuityWarning(t *testing.T) {
 			break
 		}
 	}
-	if !market.Truncated || market.Error != "page_cap" || market.Pages != MaxPages || market.Reports != MaxPages {
+	if !market.Truncated || market.Error != "" || market.Pages != MaxPages || market.Reports != MaxPages {
 		t.Fatalf("market=%+v", market)
 	}
 }
@@ -285,7 +301,7 @@ func TestMapRejectsInvalidDateAndMismatch(t *testing.T) {
 		name   string
 		item   Item
 		detail Detail
-	}{{"date", Item{NID: "1", WriteDate: "2026-02-30"}, Detail{NID: "1"}}, {"nid", Item{NID: "1"}, Detail{NID: "2"}}} {
+	}{{"nid", Item{NID: "1"}, Detail{NID: "2"}}} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, err := MapReport("company", test.item, test.detail); err == nil {
 				t.Fatal("invalid input accepted")
@@ -306,14 +322,14 @@ func TestFixtureCaptureParityOverWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	observed := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
-	from, to := observed.Add(-time.Hour), observed.Add(time.Hour)
+	observed := time.Date(2026, 11, 27, 7, 15, 0, 0, time.FixedZone("KST", 9*60*60))
+	from, to := time.Date(2026, 11, 27, 7, 0, 0, 0, observed.Location()), time.Date(2026, 11, 27, 8, 0, 0, 0, observed.Location())
 	baseline := from
 	categories := map[string]bool{}
 	for _, category := range Categories {
 		categories[category] = true
 	}
-	capture := Capture{Rows: []CapturedRow{{ReceivedAt: observed, Report: report}}, BaselineBefore: &baseline, Observations: []Observation{{At: from, Categories: categories}, {At: from.Add(30 * time.Minute), Categories: categories}, {At: from.Add(time.Hour), Categories: categories}, {At: from.Add(90 * time.Minute), Categories: categories}}}
+	capture := Capture{Rows: []CapturedRow{{ReceivedAt: observed, Report: report}}, BaselineBefore: &baseline, Observations: []Observation{{At: from, Categories: categories}, {At: from.Add(30 * time.Minute), Categories: categories}}}
 	result, err := CompareCaptures(capture, capture, from, to)
 	if err != nil || !result.Parity || result.ReferenceRows != 1 || result.CandidateRows != 1 {
 		t.Fatalf("report=%+v err=%v", result, err)
@@ -329,38 +345,80 @@ func TestCompareRejectsZeroReceiptAndNormalizesJSONNull(t *testing.T) {
 	}
 }
 
-func TestCappedCategoryIsNotWrittenUntilBoundaryIsReached(t *testing.T) {
+func TestBacklogDrainsAcrossPollSlotsWithoutCursor(t *testing.T) {
 	pages := map[int]Page{}
 	details := map[string]Detail{}
-	for i := 0; i < 6; i++ {
-		id := string(rune('1' + i))
-		pages[i] = Page{Index: i, Items: []Item{{NID: id, Title: id}}, HasNext: i < 5}
-		details[id] = Detail{NID: id}
+	all := make([]Item, 0, 251)
+	for i := 250; i >= 0; i-- {
+		id := strconv.Itoa(i)
+		all = append(all, Item{NID: id, Title: id})
+		if i > 0 {
+			details[id] = Detail{NID: id}
+		}
+	}
+	for start := 0; start < len(all); start += 100 {
+		end := min(start+100, len(all))
+		slice := append([]Item(nil), all[start:end]...)
+		pages[start] = Page{Index: start, Count: len(slice), Items: slice, HasNext: end < len(all)}
 	}
 	client := &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}
+	store := &fakeStore{known: map[string]map[string]struct{}{"market": {"0": {}}}}
+	source := &SourceCollector{Client: client, Store: store, PageSize: 100}
+	for poll := 0; poll < 3; poll++ {
+		_, _, err := source.Poll(context.Background(), json.RawMessage(`{}`))
+		if poll < 2 && err == nil {
+			t.Fatalf("poll %d hid remaining backlog", poll)
+		}
+		if poll == 2 && err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored := 0
+	for _, batch := range store.reports {
+		stored += len(batch)
+	}
+	if stored != 250 {
+		t.Fatalf("stored=%d batches=%d", stored, len(store.reports))
+	}
+}
+
+func TestEmptyStoreWritesNewestFivePages(t *testing.T) {
+	pages := map[int]Page{}
+	details := map[string]Detail{}
+	for start := 0; start < 125; start += 20 {
+		end := min(start+20, 125)
+		items := make([]Item, 0, end-start)
+		for i := end; i > start; i-- {
+			id := strconv.Itoa(i)
+			items = append(items, Item{NID: id})
+			details[id] = Detail{NID: id}
+		}
+		pages[start] = Page{Index: start, Count: len(items), Items: items, HasNext: end < 125}
+	}
 	store := &fakeStore{known: map[string]map[string]struct{}{}}
-	source := &SourceCollector{Client: client, Store: store, PageSize: 1}
-	cursor, _, err := source.Poll(context.Background(), json.RawMessage(`{}`))
-	if err == nil {
-		t.Fatal("page cap not reported")
+	_, _, err := (&SourceCollector{Client: &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}, Store: store}).Poll(context.Background(), nil)
+	if err != nil || len(store.reports) != 1 || len(store.reports[0]) != 100 {
+		t.Fatalf("rows=%d err=%v", len(store.reports[0]), err)
 	}
-	if len(store.reports) != 1 || len(store.reports[0]) != 0 {
-		t.Fatalf("partial capped rows were written: %+v", store.reports)
+}
+
+func TestPageScanCeilingDoesNotWriteUnboundedUnseenRows(t *testing.T) {
+	pages := map[int]Page{}
+	details := map[string]Detail{}
+	for i := 0; i < MaxListPages; i++ {
+		id := strconv.Itoa(i + 1000)
+		pages[i] = Page{Index: i, Count: 1, Items: []Item{{NID: id}}, HasNext: true}
+		details[id] = Detail{NID: id}
 	}
-	if string(cursor) != `{"market":10}` {
-		t.Fatalf("cursor=%s", cursor)
-	}
-	_, _, err = source.Poll(context.Background(), cursor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(store.reports) != 2 || len(store.reports[1]) != 6 {
-		t.Fatalf("complete rows=%+v", store.reports)
+	store := &fakeStore{known: map[string]map[string]struct{}{"market": {"anchor": {}}}}
+	_, _, err := (&SourceCollector{Client: &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}, Store: store, PageSize: 1}).Poll(context.Background(), nil)
+	if err == nil || len(store.reports) != 1 || len(store.reports[0]) != 0 {
+		t.Fatalf("rows=%v err=%v", store.reports, err)
 	}
 }
 
 func TestSourceIngestsUsableRowsAroundMalformedItem(t *testing.T) {
-	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Count: 3, Errors: []string{"invalid_title"}, Items: []Item{{NID: "bad", ItemCode: "invalid"}, {NID: "good", Title: "good"}}}}}, details: map[string]Detail{"bad": {NID: "bad"}, "good": {NID: "good"}}}
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Count: 2, Errors: []ItemError{{Code: "invalid_nid", Position: 1}}, Items: []Item{{NID: "good", Title: "good"}}}}}, details: map[string]Detail{"good": {NID: "good"}}}
 	store := &fakeStore{known: map[string]map[string]struct{}{}}
 	_, summary, err := (&SourceCollector{Client: client, Store: store, PageSize: 3}).Poll(context.Background(), json.RawMessage(`{}`))
 	if err == nil {
@@ -376,34 +434,36 @@ func TestSourceIngestsUsableRowsAroundMalformedItem(t *testing.T) {
 
 func TestInvalidGoalPriceIsPreservedAsReason(t *testing.T) {
 	row, err := MapReport("company", Item{NID: "1", ItemCode: "005930", GoalPrice: "N/A"}, Detail{NID: "1"})
-	if err != nil || !strings.Contains(string(row.SymbolCandidates), `"goal_price_reason":"invalid_format"`) {
+	if err != nil || !strings.Contains(string(row.SymbolCandidates), `"goal_price_reason":"unparsed"`) || !strings.Contains(ptrValue(row.DetailSubtitle), "goal_price_raw=N/A") {
 		t.Fatalf("row=%+v err=%v", row, err)
 	}
 }
 
-func TestPreviewCursorExpandsCappedCategoryOnNextCapture(t *testing.T) {
-	pages := map[int]Page{}
-	details := map[string]Detail{}
-	for i := 0; i < 6; i++ {
-		id := string(rune('1' + i))
-		pages[i] = Page{Index: i, Items: []Item{{NID: id}}, HasNext: i < 5}
-		details[id] = Detail{NID: id}
+func TestPreviewUsesPriorCaptureRowsAsKnownBoundary(t *testing.T) {
+	pages := map[string]map[int]Page{"market": {0: {Index: 0, Count: 3, Items: []Item{{NID: "3"}, {NID: "2"}, {NID: "1"}}}}}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	baseline := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	prior := MapFixture(t, "2")
+	source := &SourceCollector{Client: &fakeClient{pages: pages, details: map[string]Detail{"3": {NID: "3"}}}, Store: store, BaselineBefore: &baseline, KnownIDsOverride: map[string]map[string]struct{}{"market": {prior.SourceReportID: {}}}}
+	preview, partial := source.Preview(context.Background())
+	if partial || preview == nil || len(preview.Rows) != 1 || preview.Rows[0].SourceReportID != "3" {
+		t.Fatalf("preview=%+v partial=%v", preview, partial)
 	}
-	source := &SourceCollector{Client: &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}, Store: &fakeStore{known: map[string]map[string]struct{}{}}, PageSize: 1}
-	first, partial, cursor := source.PreviewWithCursor(context.Background(), nil)
-	if first == nil || !partial || string(cursor) != `{"market":10}` {
-		t.Fatalf("preview=%+v partial=%v cursor=%s", first, partial, cursor)
+}
+
+func MapFixture(t *testing.T, nid string) Report {
+	t.Helper()
+	row, err := MapReport("market", Item{NID: nid}, Detail{NID: nid})
+	if err != nil {
+		t.Fatal(err)
 	}
-	second, partial, cursor := source.PreviewWithCursor(context.Background(), cursor)
-	if second == nil || partial || len(second.Rows) != 6 || string(cursor) != "{}" {
-		t.Fatalf("preview=%+v partial=%v cursor=%s", second, partial, cursor)
-	}
+	return row
 }
 
 func TestShortPageAdvancesByReturnedItemCount(t *testing.T) {
 	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Items: []Item{{NID: "a"}}, HasNext: true}, 1: {Index: 1, Items: []Item{{NID: "b"}}}}}, details: map[string]Detail{"a": {NID: "a"}, "b": {NID: "b"}}}
 	store := &fakeStore{known: map[string]map[string]struct{}{}}
-	_, err := (&SourceCollector{Client: client, Store: store, PageSize: 2}).collectCategory(context.Background(), "market", 2, 5)
+	_, err := (&SourceCollector{Client: client, Store: store, PageSize: 2}).collectCategory(context.Background(), "market", 2)
 	if err != nil || len(client.calls) != 2 || !strings.Contains(client.calls[1], string(rune(1))) {
 		t.Fatalf("calls=%q err=%v", client.calls, err)
 	}
@@ -459,7 +519,7 @@ func TestSourceUsesBaselineFilteredKnownIDs(t *testing.T) {
 	store := &baselineStore{fakeStore: fakeStore{known: map[string]map[string]struct{}{}}, want: baseline}
 	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Items: []Item{{NID: "new", Title: "new"}, {NID: "in_window", Title: "candidate"}}}}}, details: map[string]Detail{"new": {NID: "new"}, "in_window": {NID: "in_window"}}}
 	source := &SourceCollector{Client: client, Store: store, PageSize: 2, BaselineBefore: &baseline}
-	result, err := source.collectCategory(context.Background(), "market", 2, MaxPages)
+	result, err := source.collectCategory(context.Background(), "market", 2)
 	if err != nil || !store.called || !store.got.Equal(baseline) || len(result.rows) != 2 {
 		t.Fatalf("result=%+v called=%v got=%v err=%v", result, store.called, store.got, err)
 	}
@@ -480,11 +540,11 @@ func (s *baselineStore) KnownIDsBefore(_ context.Context, _ string, before time.
 
 func TestRequiredPrivilegePreflightNamesWriteAndCaptureColumns(t *testing.T) {
 	privileges := RequiredColumnPrivileges()
-	if len(privileges["research_reports"]) != 3 || len(privileges["research_report_ingestion_runs"]) != 3 {
+	if len(privileges["research_reports"]) != 2 || len(privileges["research_report_ingestion_runs"]) != 3 {
 		t.Fatalf("privileges=%+v", privileges)
 	}
 	joined := strings.Join(privileges["research_reports"], ";")
-	for _, column := range []string{"published_date", "first_received_at", "symbol_candidates", "updated_at"} {
+	for _, column := range []string{"published_date", "first_received_at", "symbol_candidates"} {
 		if !strings.Contains(joined, column) {
 			t.Errorf("required privilege missing %s", column)
 		}
@@ -526,5 +586,77 @@ func TestSourceNextPollMatchesDailyKSTWindow(t *testing.T) {
 		if got := source.NextPoll(after); !got.Equal(want) {
 			t.Errorf("after=%s got=%s want=%s", tc.after, got.Format(time.RFC3339), tc.want)
 		}
+	}
+}
+
+func TestTransientDetailFailureDoesNotStoreNewerRows(t *testing.T) {
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Count: 3, Items: []Item{{NID: "new", Title: "new"}, {NID: "middle", Title: "middle"}, {NID: "old", Title: "old"}}}}}, details: map[string]Detail{"new": {NID: "new"}, "middle": {NID: "middle"}, "old": {NID: "old"}}, detailFails: map[string]int{"middle": 1}}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	source := &SourceCollector{Client: client, Store: store}
+	_, _, err := source.Poll(context.Background(), nil)
+	if err == nil || len(store.reports) != 1 || len(store.reports[0]) != 1 || store.reports[0][0].SourceReportID != "old" {
+		t.Fatalf("rows=%v err=%v", store.reports, err)
+	}
+	_, _, err = source.Poll(context.Background(), nil)
+	if err != nil || len(store.reports) != 2 || len(store.reports[1]) != 2 {
+		t.Fatalf("retry rows=%v err=%v", store.reports, err)
+	}
+}
+
+func TestNIDMismatchIsRecordedAndNewestBadItemRetries(t *testing.T) {
+	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Count: 3, Items: []Item{{NID: "new", Title: "new"}, {NID: "bad", Title: "bad"}, {NID: "old", Title: "old"}}}}}, details: map[string]Detail{"new": {NID: "new"}, "old": {NID: "old"}}, detailMismatch: map[string]bool{"new": true}}
+	store := &fakeStore{known: map[string]map[string]struct{}{}}
+	source := &SourceCollector{Client: client, Store: store}
+	_, _, err := source.Poll(context.Background(), nil)
+	if err == nil || len(store.reports) != 1 || len(store.reports[0]) != 1 || store.reports[0][0].SourceReportID != "old" {
+		t.Fatalf("rows=%v err=%v", store.reports, err)
+	}
+	if !strings.Contains(string(store.runs[0].Errors), "market:new") {
+		t.Fatalf("errors=%s", store.runs[0].Errors)
+	}
+}
+
+func TestOptionalMalformedFieldsAndNULArePreservedSafely(t *testing.T) {
+	client := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(r, `{"hasNext":false,"index":0,"items":[{"nid":"9","title":"a\u0000b","writeDate":"0000-01-01","itemCode":"bad","goalPrice":"12x"}]}`), nil
+	})}, Gate: naverbudget.New(time.Nanosecond)}
+	page, err := client.List(context.Background(), "company", 20, 0)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("page=%+v err=%v", page, err)
+	}
+	row, err := MapReport("company", page.Items[0], Detail{NID: "9", AttachURL: "javascript:bad"})
+	if err != nil || row.Title != "ab" || row.PublishedDate != nil || len(row.SymbolCandidates) != 0 || row.PDFURL != nil || !strings.Contains(ptrValue(row.DetailSubtitle), "goal_price_reason=unparsed") || !strings.Contains(ptrValue(row.DetailSubtitle), "attach_url=javascript:bad") {
+		t.Fatalf("row=%+v err=%v", row, err)
+	}
+}
+
+func TestHTMLStripKeepsLiteralLessThanAndSeparatesEntities(t *testing.T) {
+	for input, want := range map[string]string{"개선 -&gt; 주가": "개선 -> 주가", "PER < 10배, 매수": "PER < 10배, 매수"} {
+		row, err := MapReport("market", Item{NID: "1", Content: input}, Detail{NID: "1"})
+		if err != nil || row.SummaryText != want {
+			t.Errorf("input %q summary=%q err=%v", input, row.SummaryText, err)
+		}
+	}
+}
+
+func TestCompareRequiresOnlyScheduledSlots(t *testing.T) {
+	loc := time.FixedZone("KST", 9*60*60)
+	from := time.Date(2026, 12, 21, 6, 30, 0, 0, loc)
+	to := time.Date(2026, 12, 21, 8, 0, 0, 0, loc)
+	baseline := from
+	categories := map[string]bool{}
+	for _, c := range Categories {
+		categories[c] = true
+	}
+	capture := Capture{BaselineBefore: &baseline, Observations: []Observation{{At: time.Date(2026, 12, 21, 7, 0, 0, 0, loc), Categories: categories}, {At: time.Date(2026, 12, 21, 7, 30, 0, 0, loc), Categories: categories}}}
+	result, err := CompareCaptures(capture, capture, from, to)
+	if err != nil || result.Inconclusive || !result.Parity {
+		t.Fatalf("report=%+v err=%v", result, err)
+	}
+	noSlotFrom := time.Date(2026, 12, 21, 20, 30, 0, 0, loc)
+	noSlotCapture := Capture{BaselineBefore: &noSlotFrom, Observations: capture.Observations}
+	noSlots, err := CompareCaptures(noSlotCapture, noSlotCapture, noSlotFrom, time.Date(2026, 12, 21, 21, 30, 0, 0, loc))
+	if err != nil || !noSlots.Inconclusive || !reflect.DeepEqual(noSlots.Uncovered, []string{"no_scheduled_slots"}) {
+		t.Fatalf("report=%+v err=%v", noSlots, err)
 	}
 }

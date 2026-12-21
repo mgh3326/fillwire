@@ -6,6 +6,8 @@ import (
 	"errors"
 	"sort"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // CapturedRow is one normalized report and its first-receipt observation time.
@@ -15,11 +17,10 @@ type CapturedRow struct {
 }
 
 type Capture struct {
-	Rows           []CapturedRow   `json:"rows"`
-	Observations   []Observation   `json:"observations,omitempty"`
-	BaselineBefore *time.Time      `json:"baseline_before,omitempty"`
-	LegacyReceipt  bool            `json:"legacy_receipt,omitempty"`
-	Cursor         json.RawMessage `json:"cursor,omitempty"`
+	Rows           []CapturedRow `json:"rows"`
+	Observations   []Observation `json:"observations,omitempty"`
+	BaselineBefore *time.Time    `json:"baseline_before,omitempty"`
+	LegacyReceipt  bool          `json:"legacy_receipt,omitempty"`
 }
 
 type Observation struct {
@@ -54,10 +55,15 @@ func CompareCaptures(reference, candidate Capture, from, to time.Time) (CompareR
 	if reference.LegacyReceipt {
 		return CompareReport{From: from, To: to, Inconclusive: true, Uncovered: []string{"legacy_first_received_at"}}, nil
 	}
-	if from.Sub(from.Truncate(30*time.Minute)) != 0 || to.Sub(from) < 30*time.Minute {
+	if from.Second() != 0 || from.Nanosecond() != 0 || from.Minute()%30 != 0 || to.Second() != 0 || to.Nanosecond() != 0 || to.Minute()%30 != 0 || to.Sub(from) < 30*time.Minute {
 		return CompareReport{From: from, To: to, Inconclusive: true, Uncovered: []string{"window_slots"}}, nil
 	}
-	uncovered := append(missingCoverage(reference.Observations, from, to), missingCoverage(candidate.Observations, from, to)...)
+	refCoverage := missingCoverage(reference.Observations, from, to)
+	candidateCoverage := missingCoverage(candidate.Observations, from, to)
+	if len(refCoverage) == 1 && refCoverage[0] == "no_scheduled_slots" && len(candidateCoverage) == 1 && candidateCoverage[0] == "no_scheduled_slots" {
+		return CompareReport{From: from, To: to, Inconclusive: true, Uncovered: []string{"no_scheduled_slots"}}, nil
+	}
+	uncovered := append(refCoverage, candidateCoverage...)
 	if len(uncovered) > 0 {
 		sort.Strings(uncovered)
 		return CompareReport{From: from, To: to, Inconclusive: true, Uncovered: uncovered}, nil
@@ -93,7 +99,13 @@ func CompareCaptures(reference, candidate Capture, from, to time.Time) (CompareR
 }
 func missingCoverage(observations []Observation, from, to time.Time) []string {
 	var missing []string
+	scheduled := 0
 	for slot := from; slot.Before(to); slot = slot.Add(30 * time.Minute) {
+		local := slot.In(kst.Zone)
+		if local.Hour() < 7 || local.Hour() > 20 || (local.Hour() == 20 && local.Minute() > 0) {
+			continue
+		}
+		scheduled++
 		for _, category := range Categories {
 			ok := false
 			for _, o := range observations {
@@ -106,6 +118,9 @@ func missingCoverage(observations []Observation, from, to time.Time) []string {
 				missing = append(missing, slot.Format(time.RFC3339)+":"+category)
 			}
 		}
+	}
+	if scheduled == 0 {
+		return []string{"no_scheduled_slots"}
 	}
 	return missing
 }

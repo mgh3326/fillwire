@@ -181,3 +181,30 @@ func TestInvalidConfigAndUsageExitCodes(t *testing.T) {
 		t.Fatalf("missing dsn code %d stderr %s", code, stderr.String())
 	}
 }
+
+func TestResearchCaptureAtomicWriteAndRejectsCorruptExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "capture.json")
+	old := []byte("{corrupt")
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readResearchCaptureIfExists(path); err == nil {
+		t.Fatal("corrupt capture accepted")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("corrupt capture changed: %q err=%v", got, err)
+	}
+	if err := atomicWriteResearchCapture(path, []byte("{\"rows\":[]}\n")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != "{\"rows\":[]}\n" {
+		t.Fatalf("capture=%q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "capture.json" {
+		t.Fatalf("entries=%v err=%v", entries, err)
+	}
+}

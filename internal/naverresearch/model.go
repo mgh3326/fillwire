@@ -8,16 +8,18 @@ import (
 )
 
 const (
-	SourceName = "naver_research"
-	Source     = "naver_research"
-	PageSize   = 20
-	MaxPages   = 5
+	SourceName   = "naver_research"
+	Source       = "naver_research"
+	PageSize     = 20
+	MaxPages     = 5
+	MaxListPages = 100
 )
 
 var Categories = []string{"market", "company", "industry", "invest", "economy"}
 
 // Item is the list representation returned by researches/v2.
 type Item struct {
+	Position    int    `json:"-"`
 	NID         string `json:"nid"`
 	Title       string `json:"title"`
 	Content     string `json:"content"`
@@ -75,10 +77,16 @@ type IngestionRun struct {
 
 type Page struct {
 	Items   []Item
-	Errors  []string
+	Errors  []ItemError
 	Count   int
 	HasNext bool
 	Index   int
+}
+
+type ItemError struct {
+	NID      string `json:"nid,omitempty"`
+	Code     string `json:"code"`
+	Position int    `json:"position"`
 }
 
 type Client interface {

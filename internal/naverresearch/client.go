@@ -24,6 +24,18 @@ const (
 
 var nidPattern = regexp.MustCompile(`^[0-9]+$`)
 
+type BadItemError struct {
+	NID    string
+	Reason string
+}
+
+func (e *BadItemError) Error() string { return e.Reason }
+func (e *BadItemError) Code() string  { return e.Reason }
+
+type statusError struct{ status int }
+
+func (e statusError) Error() string { return fmt.Sprintf("http_%d", e.status) }
+
 type HTTPDoer interface {
 	Do(*http.Request) (*http.Response, error)
 }
@@ -82,7 +94,7 @@ func (c *HTTPClient) get(ctx context.Context, path string, q url.Values) ([]byte
 		return nil, errors.New("redirect_refused")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("http_%d", resp.StatusCode)
+		return nil, statusError{status: resp.StatusCode}
 	}
 	if ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])); ct != "application/json" {
 		return nil, errors.New("invalid_content_type")
@@ -130,13 +142,14 @@ func (c *HTTPClient) List(ctx context.Context, category string, size, index int)
 		}
 	}
 	items := make([]Item, 0, len(raw.Items))
-	itemErrors := make([]string, 0)
-	for _, row := range raw.Items {
+	itemErrors := make([]ItemError, 0)
+	for i, row := range raw.Items {
 		item, err := parseItem(row)
 		if err != nil {
-			itemErrors = append(itemErrors, err.Error())
+			itemErrors = append(itemErrors, ItemError{NID: rawNID(row), Code: err.Error(), Position: i + 1})
 			continue
 		}
+		item.Position = i + 1
 		items = append(items, item)
 	}
 	return Page{Items: items, Errors: itemErrors, Count: len(raw.Items), HasNext: *raw.HasNext, Index: got}, nil
@@ -148,30 +161,36 @@ func (c *HTTPClient) Detail(ctx context.Context, category, id string) (Detail, e
 	}
 	body, err := c.get(ctx, category+"/"+id, nil)
 	if err != nil {
+		var status statusError
+		if errors.As(err, &status) && (status.status == http.StatusNotFound || status.status == http.StatusGone) {
+			return Detail{}, &BadItemError{NID: id, Reason: status.Error()}
+		}
 		return Detail{}, err
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return Detail{}, errors.New("invalid_detail_response")
+		return Detail{}, &BadItemError{NID: id, Reason: "invalid_detail_response"}
 	}
 	content := raw
 	if wrapped, ok := raw["researchContent"]; ok && string(wrapped) != "null" {
 		if err := json.Unmarshal(wrapped, &content); err != nil {
-			return Detail{}, errors.New("invalid_detail_response")
+			return Detail{}, &BadItemError{NID: id, Reason: "invalid_detail_response"}
 		}
 	}
 	var out Detail
 	nidRaw := content["nid"]
-	delete(content, "nid")
-	if err := json.Unmarshal(mustJSON(content), &out); err != nil {
-		return Detail{}, errors.New("invalid_detail_response")
+	for key, dst := range map[string]*string{"attachUrl": &out.AttachURL, "attachName": &out.AttachName, "goalPrice": &out.GoalPrice, "opinionText": &out.OpinionText, "opinionType": &out.OpinionType} {
+		value, err := providerText(content[key])
+		if err == nil {
+			*dst = value
+		}
 	}
 	out.NID, err = parseNID(nidRaw)
 	if err != nil {
-		return Detail{}, errors.New("invalid_detail_response")
+		return Detail{}, &BadItemError{NID: id, Reason: "invalid_detail_response"}
 	}
 	if out.NID != id {
-		return Detail{}, errors.New("detail_nid_mismatch")
+		return Detail{}, &BadItemError{NID: id, Reason: "detail_nid_mismatch"}
 	}
 	return out, nil
 }
@@ -182,26 +201,50 @@ func parseItem(raw json.RawMessage) (Item, error) {
 		return Item{}, errors.New("invalid_list_item")
 	}
 	nidRaw := fields["nid"]
-	delete(fields, "nid")
 	var item Item
-	if err := json.Unmarshal(mustJSON(fields), &item); err != nil {
-		return Item{}, errors.New("invalid_list_item")
+	for key, dst := range map[string]*string{"title": &item.Title, "content": &item.Content, "brokerName": &item.BrokerName, "brokerCode": &item.BrokerCode, "writeDate": &item.WriteDate, "itemCode": &item.ItemCode, "itemName": &item.ItemName, "goalPrice": &item.GoalPrice, "opinionText": &item.OpinionText, "opinionType": &item.OpinionType} {
+		value, err := providerText(fields[key])
+		if err == nil {
+			*dst = value
+		}
 	}
 	nid, err := parseNID(nidRaw)
 	if err != nil {
 		return Item{}, errors.New("invalid_nid")
 	}
 	item.NID = nid
-	for _, k := range []string{"title", "content", "brokerName", "brokerCode", "writeDate", "itemCode", "itemName", "goalPrice", "opinionText", "opinionType"} {
-		v, ok := fields[k]
-		if ok && string(v) != "null" {
-			var s string
-			if err := json.Unmarshal(v, &s); err != nil {
-				return Item{}, fmt.Errorf("invalid_%s", k)
-			}
-		}
-	}
 	return item, nil
+}
+
+func providerText(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return "", err
+	}
+	switch v := value.(type) {
+	case string:
+		return v, nil
+	case json.Number:
+		return v.String(), nil
+	case bool:
+		return strconv.FormatBool(v), nil
+	default:
+		return "", errors.New("invalid_text")
+	}
+}
+
+func rawNID(raw json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return ""
+	}
+	id, _ := parseNID(fields["nid"])
+	return id
 }
 
 func parseNID(raw json.RawMessage) (string, error) {

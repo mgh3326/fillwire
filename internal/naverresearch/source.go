@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
@@ -15,11 +14,12 @@ import (
 )
 
 type SourceCollector struct {
-	Client         Client
-	Store          Store
-	Now            func() time.Time
-	PageSize       int
-	BaselineBefore *time.Time
+	Client           Client
+	Store            Store
+	Now              func() time.Time
+	PageSize         int
+	BaselineBefore   *time.Time
+	KnownIDsOverride map[string]map[string]struct{}
 }
 
 func (*SourceCollector) RecoveryWindow() time.Duration { return 30 * time.Minute }
@@ -42,14 +42,14 @@ func (*SourceCollector) NextPoll(after time.Time) time.Time {
 }
 
 type categoryResult struct {
-	Category      string   `json:"category"`
-	Fetched       int      `json:"fetched"`
-	Reports       int      `json:"reports"`
-	Pages         int      `json:"pages"`
-	Truncated     bool     `json:"truncated"`
-	Skipped       int      `json:"skipped"`
-	SkippedErrors []string `json:"skipped_errors,omitempty"`
-	Error         string   `json:"error,omitempty"`
+	Category  string            `json:"category"`
+	Fetched   int               `json:"fetched"`
+	Reports   int               `json:"reports"`
+	Pages     int               `json:"pages"`
+	Truncated bool              `json:"truncated"`
+	Skipped   int               `json:"skipped"`
+	Errors    map[string]string `json:"errors,omitempty"`
+	Error     string            `json:"error,omitempty"`
 }
 
 // PreviewResult is a DB-write-free capture produced from the public API and
@@ -74,22 +74,12 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 	if size < 1 || size > 100 {
 		return nil, nil, errors.New("naver_research: invalid page size")
 	}
-	pageCaps := map[string]int{}
-	_ = json.Unmarshal(cursor, &pageCaps)
-	preview, anyErr := s.previewWithCaps(ctx, pageCaps)
+	preview, anyErr := s.Preview(ctx)
 	if preview == nil {
 		return nil, nil, errors.New("naver_research: preview failed")
 	}
 	rows := preview.Rows
 	results := preview.Categories
-	kept := rows[:0]
-	for _, row := range rows {
-		if capHit(preview.Categories, row.Category) {
-			continue
-		}
-		kept = append(kept, row)
-	}
-	rows = kept
 	run := IngestionRun{RunUUID: randomUUID(), PayloadVersion: "research-reports.v1", Source: Source, StartedAt: now().UTC(), ReportCount: len(rows), CopyrightNotice: "Naver research metadata only; no full text or PDF body"}
 	counts := map[string]int{}
 	truncated := map[string]bool{}
@@ -99,14 +89,9 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 		truncated[r.Category] = r.Truncated
 		if r.Error != "" {
 			errs[r.Category] = r.Error
-			if len(r.SkippedErrors) > 0 {
-				errs[r.Category] += ":" + strings.Join(r.SkippedErrors, ",")
-			}
 		}
-		if r.Truncated {
-			pageCaps[r.Category] = min(max(pageCaps[r.Category], MaxPages)*2, 500)
-		} else {
-			delete(pageCaps, r.Category)
+		for id, code := range r.Errors {
+			errs[id] = code
 		}
 	}
 	run.Flags, _ = json.Marshal(map[string]any{"category_counts": counts, "category_truncated": truncated})
@@ -117,46 +102,18 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 	if err != nil {
 		return nil, results, fmt.Errorf("naver_research: store failed")
 	}
-	nextCursor, _ := json.Marshal(pageCaps)
 	if anyErr {
-		return nextCursor, map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, errors.New("naver_research: one or more categories failed")
+		return json.RawMessage(`{}`), map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, errors.New("naver_research: one or more categories failed")
 	}
-	return nextCursor, map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, nil
-}
-
-func capHit(results []categoryResult, category string) bool {
-	for _, r := range results {
-		if r.Category == category {
-			return r.Truncated
-		}
-	}
-	return false
+	return json.RawMessage(`{}`), map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, nil
 }
 
 // Preview fetches and normalizes rows but never calls Store.Ingest.
 func (s *SourceCollector) Preview(ctx context.Context) (*PreviewResult, bool) {
-	return s.previewWithCaps(ctx, nil)
+	return s.previewWithCaps(ctx)
 }
 
-func (s *SourceCollector) PreviewWithCursor(ctx context.Context, cursor json.RawMessage) (*PreviewResult, bool, json.RawMessage) {
-	pageCaps := map[string]int{}
-	_ = json.Unmarshal(cursor, &pageCaps)
-	preview, partial := s.previewWithCaps(ctx, pageCaps)
-	if preview == nil {
-		return nil, true, cursor
-	}
-	for _, result := range preview.Categories {
-		if result.Truncated {
-			pageCaps[result.Category] = min(max(pageCaps[result.Category], MaxPages)*2, 500)
-		} else if result.Error == "" {
-			delete(pageCaps, result.Category)
-		}
-	}
-	next, _ := json.Marshal(pageCaps)
-	return preview, partial, next
-}
-
-func (s *SourceCollector) previewWithCaps(ctx context.Context, pageCaps map[string]int) (*PreviewResult, bool) {
+func (s *SourceCollector) previewWithCaps(ctx context.Context) (*PreviewResult, bool) {
 	if s.Client == nil || s.Store == nil {
 		return nil, true
 	}
@@ -171,19 +128,18 @@ func (s *SourceCollector) previewWithCaps(ctx context.Context, pageCaps map[stri
 	results := make([]categoryResult, 0, len(Categories))
 	anyErr := false
 	for _, category := range Categories {
-		maxPages := pageCaps[category]
-		if maxPages < MaxPages {
-			maxPages = MaxPages
-		}
-		r, err := s.collectCategory(ctx, category, size, maxPages)
+		r, err := s.collectCategory(ctx, category, size)
 		if err != nil {
 			r.Error = errorCode(err)
 			anyErr = true
-		} else if r.Truncated {
-			r.Error = "page_cap"
+		} else if r.Error != "" {
 			anyErr = true
 		} else if r.Skipped > 0 {
-			r.Error = "skipped_items"
+			if len(r.rows) == 0 {
+				r.Error = "all_items_failed"
+			} else {
+				r.Error = "skipped_items"
+			}
 			anyErr = true
 		}
 		rows = append(rows, r.rows...)
@@ -197,8 +153,9 @@ type categoryCollection struct {
 	rows []Report
 }
 
-func (s *SourceCollector) collectCategory(ctx context.Context, category string, size, maxPages int) (categoryCollection, error) {
+func (s *SourceCollector) collectCategory(ctx context.Context, category string, size int) (categoryCollection, error) {
 	out := categoryCollection{categoryResult: categoryResult{Category: category}}
+	out.Errors = map[string]string{}
 	var known map[string]struct{}
 	var err error
 	if s.BaselineBefore != nil {
@@ -215,16 +172,29 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 	if err != nil {
 		return out, errors.New("known_ids_failed")
 	}
+	if known == nil {
+		known = map[string]struct{}{}
+	}
+	for id := range s.KnownIDsOverride[category] {
+		known[id] = struct{}{}
+	}
+	knownAtStart := len(known) > 0
 	seen := map[string]struct{}{}
+	unseen := make([]Item, 0)
 	index := 0
-	for pageNo := 0; pageNo < maxPages; pageNo++ {
+	pageLimit := MaxPages
+	if knownAtStart {
+		pageLimit = MaxListPages
+	}
+	reachedBoundary, reachedEnd := false, false
+	for pageNo := 0; pageNo < pageLimit; pageNo++ {
 		page, err := s.Client.List(ctx, category, size, index)
 		if err != nil {
-			return categoryCollection{categoryResult: out.categoryResult}, err
+			return out, err
 		}
 		out.Pages++
 		if page.Index != index {
-			return categoryCollection{categoryResult: out.categoryResult}, errors.New("list_index_mismatch")
+			return out, errors.New("list_index_mismatch")
 		}
 		pageCount := page.Count
 		if pageCount == 0 {
@@ -232,47 +202,114 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 		}
 		if pageCount == 0 {
 			if page.HasNext {
-				return categoryCollection{categoryResult: out.categoryResult}, errors.New("empty_page_with_has_next")
+				return out, errors.New("empty_page_with_has_next")
 			}
-			return out, nil
+			reachedEnd = true
+			break
 		}
 		out.Fetched += pageCount
-		out.SkippedErrors = append(out.SkippedErrors, page.Errors...)
-		out.Skipped += len(page.Errors)
-		stop := false
+		itemsByPosition := map[int]Item{}
+		itemErrorsByPosition := map[int]ItemError{}
+		for _, itemErr := range page.Errors {
+			if itemErr.Position > 0 {
+				itemErrorsByPosition[itemErr.Position] = itemErr
+			}
+		}
+		position := 1
 		for _, item := range page.Items {
+			if item.Position > 0 {
+				itemsByPosition[item.Position] = item
+				continue
+			}
+			for itemErrorsByPosition[position].Code != "" || itemsByPosition[position].NID != "" {
+				position++
+			}
+			itemsByPosition[position] = item
+			position++
+		}
+		for position := 1; position <= pageCount; position++ {
+			if itemErr, ok := itemErrorsByPosition[position]; ok {
+				key := category + ":" + itemErr.NID
+				if itemErr.NID == "" {
+					key = fmt.Sprintf("%s:position:%d", category, itemErr.Position)
+				}
+				out.Errors[key] = itemErr.Code
+				out.Skipped++
+				if itemErr.NID != "" {
+					if _, knownItem := known[itemErr.NID]; knownItem {
+						reachedBoundary = true
+						break
+					}
+				}
+				continue
+			}
+			item, ok := itemsByPosition[position]
+			if !ok {
+				continue
+			}
 			if _, ok := known[item.NID]; ok {
-				stop = true
+				reachedBoundary = true
 				break
 			}
 			if _, ok := seen[item.NID]; ok {
 				continue
 			}
-			detail, e := s.Client.Detail(ctx, category, item.NID)
-			if e != nil {
-				out.Skipped++
-				out.SkippedErrors = append(out.SkippedErrors, errorCode(e))
-				continue
-			}
-			report, e := MapReport(category, item, detail)
-			if e != nil {
-				out.Skipped++
-				out.SkippedErrors = append(out.SkippedErrors, errorCode(e))
-				continue
-			}
 			seen[item.NID] = struct{}{}
-			out.rows = append(out.rows, report)
+			unseen = append(unseen, item)
 		}
-		if stop || !page.HasNext {
-			out.Reports = len(out.rows)
-			return out, nil
+		if reachedBoundary {
+			break
 		}
-		if pageNo == maxPages-1 {
+		if !page.HasNext {
+			reachedEnd = true
+			break
+		}
+		if pageNo == pageLimit-1 {
+			if knownAtStart {
+				return out, errors.New("page_cap")
+			}
 			out.Truncated = true
-			out.Reports = len(out.rows)
-			return out, nil
+			break
 		}
 		index += pageCount
+	}
+	if knownAtStart && !reachedBoundary && !reachedEnd {
+		return out, errors.New("page_cap")
+	}
+	selected := unseen
+	if len(selected) > 100 {
+		selected = selected[len(selected)-100:]
+		out.Truncated = true
+		out.Error = "backlog"
+	}
+	for i := len(selected) - 1; i >= 0; i-- {
+		item := selected[i]
+		detail, err := s.Client.Detail(ctx, category, item.NID)
+		if err != nil {
+			var bad *BadItemError
+			if errors.As(err, &bad) {
+				out.Errors[category+":"+item.NID] = bad.Code()
+				out.Skipped++
+				continue
+			}
+			out.Reports = len(out.rows)
+			return out, err
+		}
+		report, err := MapReport(category, item, detail)
+		if err != nil {
+			out.Errors[category+":"+item.NID] = errorCode(err)
+			out.Skipped++
+			continue
+		}
+		out.rows = append(out.rows, report)
+	}
+	out.Reports = len(out.rows)
+	if out.Skipped > 0 && out.Error == "" {
+		if len(out.rows) == 0 {
+			out.Error = "all_items_failed"
+		} else {
+			out.Error = "skipped_items"
+		}
 	}
 	return out, nil
 }

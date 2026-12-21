@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
@@ -54,20 +55,31 @@ func runNaverResearchPreview(ctx context.Context, args []string, stdout, stderr 
 	defer store.Close()
 	now := time.Now().UTC()
 	source := &naverresearch.SourceCollector{Client: naverresearch.NewHTTPClient(), Store: store, Now: func() time.Time { return now }, BaselineBefore: &baseline}
-	prior, priorErr := readResearchCapture(*out)
+	prior, priorErr := readResearchCaptureIfExists(*out)
 	if priorErr != nil {
-		prior = naverresearch.Capture{}
+		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 기존 캡처 파일을 읽을 수 없습니다")
+		return exitConfiguration
 	}
-	cursor := prior.Cursor
-	if prior.BaselineBefore == nil || !prior.BaselineBefore.Equal(baseline) {
-		cursor = nil
+	if prior.Rows != nil && (prior.BaselineBefore == nil || !prior.BaselineBefore.Equal(baseline)) {
+		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 기존 캡처 기준 시각이 일치하지 않습니다")
+		return exitConfiguration
 	}
-	preview, partial, nextCursor := source.PreviewWithCursor(ctx, cursor)
+	if prior.Rows != nil {
+		source.KnownIDsOverride = map[string]map[string]struct{}{}
+		for _, row := range prior.Rows {
+			category := row.Report.Category
+			if source.KnownIDsOverride[category] == nil {
+				source.KnownIDsOverride[category] = map[string]struct{}{}
+			}
+			source.KnownIDsOverride[category][row.Report.SourceReportID] = struct{}{}
+		}
+	}
+	preview, partial := source.Preview(ctx)
 	if preview == nil {
 		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 미리보기에 실패했습니다")
 		return exitFailed
 	}
-	capture := naverresearch.Capture{Rows: make([]naverresearch.CapturedRow, 0, len(preview.Rows)), BaselineBefore: &baseline, Cursor: nextCursor}
+	capture := naverresearch.Capture{Rows: make([]naverresearch.CapturedRow, 0, len(preview.Rows)), BaselineBefore: &baseline}
 	for _, row := range preview.Rows {
 		capture.Rows = append(capture.Rows, naverresearch.CapturedRow{ReceivedAt: now, Report: row})
 	}
@@ -76,7 +88,7 @@ func runNaverResearchPreview(ctx context.Context, args []string, stdout, stderr 
 		statuses[category.Category] = category.Error == "" && !category.Truncated
 	}
 	capture.Observations = []naverresearch.Observation{{At: now, Categories: statuses}}
-	if prior.BaselineBefore != nil && prior.BaselineBefore.Equal(baseline) {
+	if prior.Rows != nil {
 		byKey := map[string]naverresearch.CapturedRow{}
 		for _, row := range append(prior.Rows, capture.Rows...) {
 			existing, ok := byKey[row.Report.DedupKey]
@@ -95,7 +107,7 @@ func runNaverResearchPreview(ctx context.Context, args []string, stdout, stderr 
 		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 캡처 인코딩에 실패했습니다")
 		return exitFailed
 	}
-	if err := os.WriteFile(*out, append(data, '\n'), 0o600); err != nil {
+	if err := atomicWriteResearchCapture(*out, append(data, '\n')); err != nil {
 		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 캡처 파일 저장에 실패했습니다")
 		return exitFailed
 	}
@@ -188,6 +200,43 @@ func runCompareResearch(ctx context.Context, args []string, stdout, stderr io.Wr
 		return exitDifference
 	}
 	return exitOK
+}
+
+func readResearchCaptureIfExists(path string) (naverresearch.Capture, error) {
+	_, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return naverresearch.Capture{}, nil
+	}
+	if err != nil {
+		return naverresearch.Capture{}, err
+	}
+	return readResearchCapture(path)
+}
+
+func atomicWriteResearchCapture(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, ".naver-research-capture-*")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if err := temp.Chmod(0o600); err != nil {
+		temp.Close()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempName, path)
 }
 
 func readResearchCapture(path string) (naverresearch.Capture, error) {

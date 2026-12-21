@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/netpolicy"
 )
 
 var ErrDSN = errors.New("writer_dsn")
@@ -21,8 +22,8 @@ var ErrMissingPrivilege = errors.New("writer_privilege")
 const researchReportInsertSQL = `INSERT INTO public.research_reports (dedup_key,report_type,source,source_report_id,title,category,analyst,published_at_text,published_date,published_at,first_received_at,summary_text,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice,attribution_full_text_exported,attribution_pdf_body_exported,ingestion_run_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,false,false,$21) ON CONFLICT (dedup_key) DO NOTHING`
 
 var requiredColumnPrivileges = map[string][]string{
-	"research_reports":               {"INSERT:dedup_key,report_type,source,source_report_id,title,category,analyst,published_at_text,published_date,published_at,first_received_at,revised_at,summary_text,detail_url,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,pdf_sha256,pdf_size_bytes,pdf_page_count,pdf_text_length,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice,attribution_full_text_exported,attribution_pdf_body_exported,ingestion_run_id", "UPDATE:dedup_key,report_type,source,source_report_id,title,category,analyst,published_at_text,published_date,published_at,revised_at,summary_text,detail_url,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,pdf_sha256,pdf_size_bytes,pdf_page_count,pdf_text_length,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice,attribution_full_text_exported,attribution_pdf_body_exported,ingestion_run_id,updated_at", "SELECT:id,dedup_key,report_type,source,source_report_id,title,category,analyst,published_at_text,published_date,published_at,first_received_at,revised_at,summary_text,detail_url,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,pdf_sha256,pdf_size_bytes,pdf_page_count,pdf_text_length,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice,attribution_full_text_exported,attribution_pdf_body_exported,ingestion_run_id,created_at,updated_at"},
-	"research_report_ingestion_runs": {"INSERT:run_uuid,payload_version,source,started_at,finished_at,exported_at,report_count,errors,flags,copyright_notice", "UPDATE:finished_at,inserted_count,skipped_count,errors", "SELECT:id,run_uuid,payload_version,source,started_at,finished_at,exported_at,report_count,inserted_count,skipped_count,errors,flags,copyright_notice,received_at"},
+	"research_reports":               {"INSERT:dedup_key,report_type,source,source_report_id,title,category,analyst,published_at_text,published_date,published_at,first_received_at,summary_text,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice,attribution_full_text_exported,attribution_pdf_body_exported,ingestion_run_id", "SELECT:source,category,source_report_id,first_received_at,created_at,dedup_key,report_type,title,analyst,published_at_text,published_date,summary_text,detail_title,detail_subtitle,detail_excerpt,pdf_url,pdf_filename,symbol_candidates,raw_text_policy,attribution_publisher,attribution_copyright_notice"},
+	"research_report_ingestion_runs": {"INSERT:run_uuid,payload_version,source,started_at,report_count,errors,flags,copyright_notice", "UPDATE:finished_at,inserted_count,skipped_count", "SELECT:id,source,started_at,flags,errors"},
 }
 
 func RequiredColumnPrivileges() map[string][]string {
@@ -45,6 +46,9 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, ErrDSN
+	}
+	if err := validateTLSConfig(cfg.ConnConfig); err != nil {
+		return nil, err
 	}
 	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
 		if _, err := c.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
@@ -75,6 +79,22 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 		return nil, err
 	}
 	return &PGStore{pool: pool, role: role}, nil
+}
+
+func validateTLSConfig(conn *pgx.ConnConfig) error {
+	attempts := append([]*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}, conn.Fallbacks...)
+	for _, attempt := range attempts {
+		if attempt == nil {
+			continue
+		}
+		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
+			continue
+		}
+		if attempt.TLSConfig == nil {
+			return ErrDSN
+		}
+	}
+	return nil
 }
 
 func classifyRoleSetupError(err error) error {
@@ -212,21 +232,37 @@ func (s *PGStore) ReferenceCapture(ctx context.Context, from, to time.Time) (Cap
 		if err := runs.Scan(&at, &flagsRaw, &errorsRaw); err != nil {
 			return Capture{}, err
 		}
-		var flags struct {
-			CategoryCounts    map[string]int  `json:"category_counts"`
-			CategoryTruncated map[string]bool `json:"category_truncated"`
-		}
-		var failures map[string]string
-		_ = json.Unmarshal(flagsRaw, &flags)
-		_ = json.Unmarshal(errorsRaw, &failures)
-		observed := map[string]bool{}
-		for _, category := range Categories {
-			_, present := flags.CategoryCounts[category]
-			observed[category] = present && !flags.CategoryTruncated[category] && failures[category] == ""
-		}
+		observed := runCategoryCoverage(flagsRaw, errorsRaw)
 		capture.Observations = append(capture.Observations, Observation{At: at, Categories: observed})
 	}
 	return capture, runs.Err()
+}
+
+func runCategoryCoverage(flagsRaw, errorsRaw []byte) map[string]bool {
+	var flags struct {
+		CategoryCounts map[string]int `json:"category_counts"`
+	}
+	flagsValid := json.Unmarshal(flagsRaw, &flags) == nil && flags.CategoryCounts != nil
+	var failures map[string]string
+	errorsValid := len(errorsRaw) == 0 || string(errorsRaw) == "null"
+	if len(errorsRaw) > 0 && string(errorsRaw) != "null" {
+		if err := json.Unmarshal(errorsRaw, &failures); err == nil && failures != nil {
+			errorsValid = true
+		}
+	}
+	covered := map[string]bool{}
+	for _, category := range Categories {
+		_, present := flags.CategoryCounts[category]
+		failed := false
+		for key := range failures {
+			if key == category || strings.HasPrefix(key, category+":") {
+				failed = true
+				break
+			}
+		}
+		covered[category] = flagsValid && errorsValid && present && !failed
+	}
+	return covered
 }
 
 func textPointer(value pgtype.Text) *string {
