@@ -199,3 +199,11 @@ func TestFailedSuccessfulCheckpointDoesNotCompleteSlot(t *testing.T) {
 		t.Fatalf("polls=%d, completed=%v before the checkpoint was saved", source.polls, state.Completed)
 	}
 }
+
+func TestNextDailySlotPreservesSourceCursorAndResetsCompletion(t *testing.T) {
+	previous := dailyState{Slot: time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC), Attempts: 2, Completed: true, SourceCursor: json.RawMessage(`{"categories":{"market":{"offset":2000,"mode":"seek"}}}`)}
+	next := nextDailyState(previous, previous.Slot.Add(24*time.Hour))
+	if next.Slot.Equal(previous.Slot) || next.Attempts != 0 || next.Completed || string(next.SourceCursor) != string(previous.SourceCursor) {
+		t.Fatalf("next slot state=%+v", next)
+	}
+}

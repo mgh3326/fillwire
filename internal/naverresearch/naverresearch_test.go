@@ -660,3 +660,52 @@ func TestCompareRequiresOnlyScheduledSlots(t *testing.T) {
 		t.Fatalf("report=%+v err=%v", noSlots, err)
 	}
 }
+
+func TestBacklogBeyondScanCeilingResumesAcrossPolls(t *testing.T) {
+	pages := map[int]Page{}
+	details := map[string]Detail{}
+	items := make([]Item, 0, 2601)
+	for id := 2600; id >= 0; id-- {
+		nid := strconv.Itoa(id)
+		items = append(items, Item{NID: nid, Title: nid})
+		if id > 0 {
+			details[nid] = Detail{NID: nid}
+		}
+	}
+	for start := 0; start < len(items); start += PageSize {
+		end := min(start+PageSize, len(items))
+		pageItems := append([]Item(nil), items[start:end]...)
+		pages[start] = Page{Index: start, Count: len(pageItems), Items: pageItems, HasNext: end < len(items)}
+	}
+	client := &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}
+	store := &fakeStore{known: map[string]map[string]struct{}{"market": {"0": {}}}}
+	source := &SourceCollector{Client: client, Store: store}
+	cursor := json.RawMessage(`{}`)
+	first, _, err := source.Poll(context.Background(), cursor)
+	if err == nil || len(store.reports) != 1 || len(store.reports[0]) != 0 {
+		t.Fatalf("initial scan rows=%v cursor=%s err=%v", store.reports, first, err)
+	}
+	var scanned struct {
+		Categories map[string]struct {
+			Offset int    `json:"offset"`
+			Mode   string `json:"mode"`
+		} `json:"categories"`
+	}
+	if json.Unmarshal(first, &scanned) != nil || scanned.Categories["market"].Offset != PageSize*MaxListPages || scanned.Categories["market"].Mode != "seek" {
+		t.Fatalf("scan cursor=%s parsed=%+v", first, scanned)
+	}
+	cursor = first
+	stored := 0
+	for polls := 0; polls < 80; polls++ {
+		next, _, pollErr := source.Poll(context.Background(), cursor)
+		stored += len(store.reports[len(store.reports)-1])
+		cursor = next
+		if len(next) == 0 || string(next) == `{}` {
+			if pollErr != nil || stored != 2600 {
+				t.Fatalf("stored=%d cursor=%s err=%v", stored, next, pollErr)
+			}
+			return
+		}
+	}
+	t.Fatalf("cursor did not drain: stored=%d cursor=%s", stored, cursor)
+}

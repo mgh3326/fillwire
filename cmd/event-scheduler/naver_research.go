@@ -74,12 +74,16 @@ func runNaverResearchPreview(ctx context.Context, args []string, stdout, stderr 
 			source.KnownIDsOverride[category][row.Report.SourceReportID] = struct{}{}
 		}
 	}
-	preview, partial := source.Preview(ctx)
+	previewCursor := json.RawMessage(`{}`)
+	if prior.Rows != nil {
+		previewCursor = prior.Cursor
+	}
+	preview, partial, nextCursor := source.PreviewWithCursor(ctx, previewCursor)
 	if preview == nil {
 		fmt.Fprintln(stderr, "event-scheduler naver-research-preview: 미리보기에 실패했습니다")
 		return exitFailed
 	}
-	capture := naverresearch.Capture{Rows: make([]naverresearch.CapturedRow, 0, len(preview.Rows)), BaselineBefore: &baseline}
+	capture := naverresearch.Capture{Rows: make([]naverresearch.CapturedRow, 0, len(preview.Rows)), BaselineBefore: &baseline, Cursor: nextCursor}
 	for _, row := range preview.Rows {
 		capture.Rows = append(capture.Rows, naverresearch.CapturedRow{ReceivedAt: now, Report: row})
 	}

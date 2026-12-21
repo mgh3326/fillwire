@@ -17,10 +17,11 @@ type CapturedRow struct {
 }
 
 type Capture struct {
-	Rows           []CapturedRow `json:"rows"`
-	Observations   []Observation `json:"observations,omitempty"`
-	BaselineBefore *time.Time    `json:"baseline_before,omitempty"`
-	LegacyReceipt  bool          `json:"legacy_receipt,omitempty"`
+	Rows           []CapturedRow   `json:"rows"`
+	Observations   []Observation   `json:"observations,omitempty"`
+	BaselineBefore *time.Time      `json:"baseline_before,omitempty"`
+	LegacyReceipt  bool            `json:"legacy_receipt,omitempty"`
+	Cursor         json.RawMessage `json:"cursor,omitempty"`
 }
 
 type Observation struct {

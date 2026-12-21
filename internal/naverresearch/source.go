@@ -59,6 +59,31 @@ type PreviewResult struct {
 	Categories []categoryResult `json:"categories"`
 }
 
+type categoryCursor struct {
+	Offset int    `json:"offset"`
+	Mode   string `json:"mode"`
+	Span   int    `json:"span,omitempty"`
+}
+
+type sourceCursor struct {
+	Categories map[string]categoryCursor `json:"categories,omitempty"`
+}
+
+func validSourceCursor(cursor sourceCursor) bool {
+	for category, state := range cursor.Categories {
+		if !validCategory(category) || state.Offset < 0 || state.Span < 0 {
+			return false
+		}
+		if state.Mode != "seek" && state.Mode != "drain" {
+			return false
+		}
+		if state.Mode == "drain" && state.Span == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (json.RawMessage, any, error) {
 	if s.Client == nil || s.Store == nil {
 		return nil, nil, errors.New("naver_research: dependency unavailable")
@@ -74,7 +99,16 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 	if size < 1 || size > 100 {
 		return nil, nil, errors.New("naver_research: invalid page size")
 	}
-	preview, anyErr := s.Preview(ctx)
+	var previous sourceCursor
+	if len(cursor) > 0 && string(cursor) != "null" {
+		if err := json.Unmarshal(cursor, &previous); err != nil {
+			return nil, nil, errors.New("naver_research: invalid cursor")
+		}
+		if !validSourceCursor(previous) {
+			return nil, nil, errors.New("naver_research: invalid cursor")
+		}
+	}
+	preview, anyErr, nextStates := s.previewWithCursor(ctx, previous.Categories)
 	if preview == nil {
 		return nil, nil, errors.New("naver_research: preview failed")
 	}
@@ -102,33 +136,61 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 	if err != nil {
 		return nil, results, fmt.Errorf("naver_research: store failed")
 	}
-	if anyErr {
-		return json.RawMessage(`{}`), map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, errors.New("naver_research: one or more categories failed")
+	nextCursor := json.RawMessage(`{}`)
+	if len(nextStates) > 0 {
+		encoded, _ := json.Marshal(sourceCursor{Categories: nextStates})
+		nextCursor = encoded
 	}
-	return json.RawMessage(`{}`), map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, nil
+	if anyErr {
+		return nextCursor, map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, errors.New("naver_research: one or more categories failed")
+	}
+	return nextCursor, map[string]any{"categories": results, "fetched": len(rows), "inserted": inserted}, nil
 }
 
 // Preview fetches and normalizes rows but never calls Store.Ingest.
 func (s *SourceCollector) Preview(ctx context.Context) (*PreviewResult, bool) {
-	return s.previewWithCaps(ctx)
+	preview, partial, _ := s.previewWithCursor(ctx, nil)
+	return preview, partial
 }
 
-func (s *SourceCollector) previewWithCaps(ctx context.Context) (*PreviewResult, bool) {
+func (s *SourceCollector) PreviewWithCursor(ctx context.Context, cursor json.RawMessage) (*PreviewResult, bool, json.RawMessage) {
+	var previous sourceCursor
+	if len(cursor) > 0 && string(cursor) != "null" {
+		if json.Unmarshal(cursor, &previous) != nil {
+			return nil, true, cursor
+		}
+		if !validSourceCursor(previous) {
+			return nil, true, cursor
+		}
+	}
+	preview, partial, states := s.previewWithCursor(ctx, previous.Categories)
+	encoded := json.RawMessage(`{}`)
+	if len(states) > 0 {
+		encoded, _ = json.Marshal(sourceCursor{Categories: states})
+	}
+	return preview, partial, encoded
+}
+
+func (s *SourceCollector) previewWithCursor(ctx context.Context, states map[string]categoryCursor) (*PreviewResult, bool, map[string]categoryCursor) {
 	if s.Client == nil || s.Store == nil {
-		return nil, true
+		return nil, true, states
 	}
 	size := s.PageSize
 	if size == 0 {
 		size = PageSize
 	}
 	if size < 1 || size > 100 {
-		return nil, true
+		return nil, true, states
 	}
 	rows := make([]Report, 0)
 	results := make([]categoryResult, 0, len(Categories))
+	nextStates := map[string]categoryCursor{}
 	anyErr := false
 	for _, category := range Categories {
-		r, err := s.collectCategory(ctx, category, size)
+		r, nextState, err := s.collectCategoryWithCursor(ctx, category, size, states[category])
+		if nextState.Mode != "" {
+			nextStates[category] = nextState
+		}
 		if err != nil {
 			r.Error = errorCode(err)
 			anyErr = true
@@ -145,7 +207,7 @@ func (s *SourceCollector) previewWithCaps(ctx context.Context) (*PreviewResult, 
 		rows = append(rows, r.rows...)
 		results = append(results, r.categoryResult)
 	}
-	return &PreviewResult{Rows: rows, Categories: results}, anyErr
+	return &PreviewResult{Rows: rows, Categories: results}, anyErr, nextStates
 }
 
 type categoryCollection struct {
@@ -154,6 +216,11 @@ type categoryCollection struct {
 }
 
 func (s *SourceCollector) collectCategory(ctx context.Context, category string, size int) (categoryCollection, error) {
+	out, _, err := s.collectCategoryWithCursor(ctx, category, size, categoryCursor{})
+	return out, err
+}
+
+func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, category string, size int, state categoryCursor) (categoryCollection, categoryCursor, error) {
 	out := categoryCollection{categoryResult: categoryResult{Category: category}}
 	out.Errors = map[string]string{}
 	var known map[string]struct{}
@@ -170,7 +237,7 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 		known, err = s.Store.KnownIDs(ctx, category)
 	}
 	if err != nil {
-		return out, errors.New("known_ids_failed")
+		return out, state, errors.New("known_ids_failed")
 	}
 	if known == nil {
 		known = map[string]struct{}{}
@@ -181,20 +248,24 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 	knownAtStart := len(known) > 0
 	seen := map[string]struct{}{}
 	unseen := make([]Item, 0)
-	index := 0
+	index := state.Offset
 	pageLimit := MaxPages
+	mode := state.Mode
 	if knownAtStart {
 		pageLimit = MaxListPages
+		if mode == "" {
+			mode = "seek"
+		}
 	}
 	reachedBoundary, reachedEnd := false, false
 	for pageNo := 0; pageNo < pageLimit; pageNo++ {
 		page, err := s.Client.List(ctx, category, size, index)
 		if err != nil {
-			return out, err
+			return out, state, err
 		}
 		out.Pages++
 		if page.Index != index {
-			return out, errors.New("list_index_mismatch")
+			return out, state, errors.New("list_index_mismatch")
 		}
 		pageCount := page.Count
 		if pageCount == 0 {
@@ -202,7 +273,7 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 		}
 		if pageCount == 0 {
 			if page.HasNext {
-				return out, errors.New("empty_page_with_has_next")
+				return out, state, errors.New("empty_page_with_has_next")
 			}
 			reachedEnd = true
 			break
@@ -266,7 +337,10 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 		}
 		if pageNo == pageLimit-1 {
 			if knownAtStart {
-				return out, errors.New("page_cap")
+				if mode == "drain" {
+					return out, state, errors.New("page_cap")
+				}
+				return out, categoryCursor{Offset: index + pageCount, Mode: "seek", Span: size * (MaxListPages - 1)}, errors.New("page_cap")
 			}
 			out.Truncated = true
 			break
@@ -274,13 +348,30 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 		index += pageCount
 	}
 	if knownAtStart && !reachedBoundary && !reachedEnd {
-		return out, errors.New("page_cap")
+		return out, state, errors.New("page_cap")
 	}
 	selected := unseen
 	if len(selected) > 100 {
 		selected = selected[len(selected)-100:]
 		out.Truncated = true
 		out.Error = "backlog"
+	}
+	nextState := categoryCursor{}
+	if knownAtStart {
+		if len(selected) > 0 && len(unseen) > 100 {
+			nextState = categoryCursor{Offset: state.Offset, Mode: "drain", Span: state.Span}
+			if mode == "seek" {
+				nextState.Span = size * (MaxListPages - 1)
+			}
+		} else if mode == "drain" && state.Offset > 0 {
+			span := state.Span
+			if span <= 0 {
+				span = size * (MaxListPages - 1)
+			}
+			nextState = categoryCursor{Offset: max(0, state.Offset-span), Mode: "drain", Span: span}
+		} else if mode == "seek" && len(unseen) > 100 {
+			nextState = categoryCursor{Offset: state.Offset, Mode: "drain", Span: size * (MaxListPages - 1)}
+		}
 	}
 	for i := len(selected) - 1; i >= 0; i-- {
 		item := selected[i]
@@ -293,7 +384,7 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 				continue
 			}
 			out.Reports = len(out.rows)
-			return out, err
+			return out, state, err
 		}
 		report, err := MapReport(category, item, detail)
 		if err != nil {
@@ -311,7 +402,7 @@ func (s *SourceCollector) collectCategory(ctx context.Context, category string, 
 			out.Error = "skipped_items"
 		}
 	}
-	return out, nil
+	return out, nextState, nil
 }
 
 func errorCode(err error) string {
