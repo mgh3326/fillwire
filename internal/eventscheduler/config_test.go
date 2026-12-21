@@ -40,6 +40,26 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	}
 }
 
+func TestKRInvestorFlowIsDefaultOffAndWriteRequiresEnable(t *testing.T) {
+	cfg, err := ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.KRInvestorFlow.Enabled || cfg.KRInvestorFlow.Write {
+		t.Fatalf("investor flow defaults: %+v", cfg.KRInvestorFlow)
+	}
+	if _, err := ParseConfig([]byte("[sources.kr_investor_flow]\nwrite=true\n")); err == nil {
+		t.Fatal("accepted writes with the source disabled")
+	}
+	cfg, err = ParseConfig([]byte("[sources.kr_investor_flow]\nenabled=true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.KRInvestorFlow.Enabled || cfg.KRInvestorFlow.Write {
+		t.Fatalf("source/write defaults: %+v", cfg.KRInvestorFlow)
+	}
+}
+
 func TestParseConfigReadsSourceSettings(t *testing.T) {
 	cfg, err := ParseConfig([]byte(`
 health_listen = "127.0.0.1:9999"
