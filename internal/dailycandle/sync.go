@@ -452,6 +452,7 @@ type usOutcome struct {
 	target   Target
 	bars     []Bar
 	fallback bool
+	skipped  bool
 	err      error
 }
 
@@ -492,6 +493,15 @@ func (r *Runner) runUS(ctx context.Context, targets []Target) error {
 			return err
 		}
 		for _, outcome := range outcomes {
+			if outcome.skipped {
+				r.mu.Lock()
+				r.summary.Skipped++
+				if outcome.fallback {
+					r.summary.FallbackCount++
+				}
+				r.mu.Unlock()
+				continue
+			}
 			if outcome.err != nil && len(outcome.bars) == 0 {
 				r.fail(outcome.target, outcome.err)
 				continue
@@ -557,7 +567,7 @@ func (r *Runner) fetchUS(ctx context.Context, target Target, lanes []*Lane, yaho
 		return usOutcome{target: target, bars: bars, fallback: true}
 	}
 	if lastErr == nil {
-		lastErr = ErrNoData
+		return usOutcome{target: target, fallback: true, skipped: true}
 	}
 	return usOutcome{target: target, fallback: true, err: lastErr}
 }

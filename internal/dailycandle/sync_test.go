@@ -312,10 +312,10 @@ func TestUSRunUsesOneSourcePerSymbol(t *testing.T) {
 	}
 }
 
-func TestUSNoDataIsAFailure(t *testing.T) {
+func TestUSNoDataFromAllSourcesIsSkipped(t *testing.T) {
 	runner, _ := NewRunner(Config{Market: MarketUS, Mode: ModeDry, KIS: &fakeKIS{}, Yahoo: &fakeDaily{}})
 	summary, err := runner.Run(context.Background(), []Target{us("AAPL")})
-	if err != nil || summary.Status != "failed" || summary.FailedSymbols[0].ErrorClass != "no_data" {
+	if err != nil || summary.Status != "ok" || summary.Skipped != 1 || summary.FailedCount != 0 || summary.FallbackCount != 1 {
 		t.Fatalf("summary %+v err %v", summary, err)
 	}
 }
