@@ -173,12 +173,15 @@ func TestKRMarketDailyRecoversBreadthAfterGrant(t *testing.T) {
 	slot := time.Date(2026, 11, 25, 18, 30, 0, 0, kst.Zone)
 
 	for _, tc := range []struct {
-		name  string
-		delay time.Duration
-		want  int
+		name   string
+		delay  time.Duration
+		want   int
+		legacy bool
 	}{
-		{"open_slot", 5 * time.Minute, 1},
-		{"closed_slot", 15 * time.Minute, 0},
+		{name: "open_slot", delay: 5 * time.Minute, want: 1},
+		{name: "closed_slot", delay: 15 * time.Minute},
+		{name: "legacy_open_slot", delay: 5 * time.Minute, want: 1, legacy: true},
+		{name: "legacy_closed_slot", delay: 15 * time.Minute, legacy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -219,6 +222,7 @@ func TestKRMarketDailyRecoversBreadthAfterGrant(t *testing.T) {
 					return "", eventscheduler.Checkpoint{}
 				}
 
+				const legacyName = "kr_market_daily_daily"
 				noGrantName, checkpoint := restart(slot, false)
 				if len(writer.saved) != 1 || len(provider.breadthRequests) != 0 ||
 					len(writer.saved[0].Investors) != 2 || len(writer.saved[0].Deposits) != 1 ||
@@ -229,6 +233,13 @@ func TestKRMarketDailyRecoversBreadthAfterGrant(t *testing.T) {
 				if len(writer.saved) != 1 {
 					t.Fatalf("restart without grant wrote the same slot again: %+v", writer.saved)
 				}
+				if tc.legacy {
+					// Before the split, a run without breadth recorded this
+					// same completion under the shared name.
+					checkpoint.Source = legacyName
+					store[legacyName] = checkpoint
+					delete(store, noGrantName)
+				}
 
 				recoveredAt := slot.Add(tc.delay)
 				grantName, checkpoint := restart(recoveredAt, true)
@@ -236,7 +247,7 @@ func TestKRMarketDailyRecoversBreadthAfterGrant(t *testing.T) {
 					t.Fatalf("restart at %s: saves=%d breadth requests=%v, want %d saves and %d breadth requests",
 						recoveredAt, len(writer.saved), provider.breadthRequests, 1+tc.want, 2*tc.want)
 				}
-				if noGrantName == grantName || grantName != "kr_market_daily_daily" {
+				if noGrantName == grantName || grantName == legacyName {
 					t.Fatalf("unexpected checkpoint names: without grant=%q with grant=%q", noGrantName, grantName)
 				}
 				if tc.want == 0 {

@@ -99,6 +99,9 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 		} else if skipBreadth {
 			// Investor and deposit writes alone must not complete the full daily slot.
 			name += "_without_breadth"
+		} else if mode == krmarketdaily.Daily {
+			// The legacy key also held completions from runs without breadth.
+			name += "_with_breadth"
 		}
 		specs = append(specs, eventscheduler.Spec{
 			Name: name, Interval: 24 * time.Hour,
