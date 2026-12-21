@@ -73,6 +73,10 @@ enabled = false     # 기본 false. 평일 09:00–15:59 KST 10분 간격 보조
 interval = "10m"
 page_size = 500     # 1..1000, Naver status pageSize
 
+[sources.kr_investor_flow]
+enabled = false     # 기본 false. 평일 18:10 KST Naver 투자자 추세 수집
+write = false       # 기본 false. true일 때만 investor_flow_snapshots upsert
+
 [sources.krx_official_daily]
 enabled = false     # 기본 false. true일 때 KRX Open API 조회
 write = false       # 기본 false. true여야 AT 테이블에 insert-only 기록
@@ -137,6 +141,40 @@ relation_evidence, created_at`
 예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
 두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
 종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
+
+### 한국 투자자 수급 snapshot
+
+`[sources.kr_investor_flow]`는 AT의 `at-batch1-kr-investor-flow`와 같은
+`investor_flow_snapshots` 행을 Naver Finance `/api/stock/{symbol}/trend`에서
+가져옵니다. 평일 18:10 KST에 활성 `kr_symbol_universe` 전체를 대상으로 최근
+5개 거래일을 요청합니다. 실패하거나 유효 행이 없는 종목은 쓰지 않고
+`last_summary.missing_symbols`에 보고합니다. 성공한 다른 종목 행은 기록할 수
+있습니다.
+
+`enabled`와 `write`는 모두 기본 `false`입니다. 설정에 `enabled = true`만 있으면
+수집과 상태 요약은 실행되지만 AT snapshot 테이블에는 쓰지 않습니다. 쓰기는
+`write = true`도 명시했을 때만 시작합니다. 쓰기는 AT의 `at_marketdata_writer`로
+연결해 `investor_flow_snapshots`의 hk 9645 허용 열만 사용합니다. 충돌 키는
+`(market, symbol, snapshot_date, source)`이며 source는 `naver_finance`입니다.
+충돌 시 AT와 같이 NULL인 신규 nullable 값은 기존 값을 보존하고 제공된 값과
+`updated_at`을 갱신합니다. `close`는 Naver provider close 그대로 저장합니다.
+
+오프라인 fixture 검사는 `GOMAXPROCS=4 go test -p 2 ./internal/investorflow`로
+실행합니다. `event-scheduler kr-investor-flow-dry-run -config FILE`은 전체 종목의
+행과 누락 종목을 JSON으로 출력하며 저장하지 않습니다. 결과 파일을 AT에 보관된
+행과 비교하려면 다음 명령을 사용합니다.
+
+```sh
+event-scheduler compare-investor-flow \
+  -from 2026-11-24T00:00:00+09:00 -to 2026-11-25T00:00:00+09:00 \
+  -dry-run-file investor-flow.json -python-dsn-env AT_COMPARE_DSN \
+  -role investor_flow_compare_reader
+```
+
+비교 role에는 `investor_flow_snapshots` SELECT 권한이 필요합니다. 비교는 키와
+수급·시장·순위·연속일 필드의 행 수, 누락, 추가, 값 변경을 출력합니다. 독립된
+Python 기준 DB와 Go 후보 DB의 같은 창을 사용해 오프라인 비교를 한 뒤에만
+Python DAG 중지를 검토합니다.
 
 ### 상태 엔드포인트
 

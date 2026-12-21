@@ -38,6 +38,8 @@ const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
        event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]
        event-scheduler compare-flags -from RFC3339 -to RFC3339 -python-dsn-env NAME (-go-dsn-env NAME | -dry-run-file FILE) [-role ROLE] [-sources S1,S2] [-timeout 2m]
+       event-scheduler kr-investor-flow-dry-run [-config FILE]
+       event-scheduler compare-investor-flow -from RFC3339 -to RFC3339 -dry-run-file FILE -python-dsn-env NAME -role READ_ONLY_ROLE
 `
 
 const (
@@ -61,6 +63,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return runMarketEvents(ctx, args[1:], stdout, stderr)
 		case "compare-market-events":
 			return runCompareMarketEvents(ctx, args[1:], stdout, stderr)
+		case "kr-investor-flow-dry-run":
+			return runInvestorFlowDryRun(ctx, args[1:], stdout, stderr)
+		case "compare-investor-flow":
+			return runCompareInvestorFlow(ctx, args[1:], stdout, stderr)
 		}
 	}
 	if len(args) > 0 && args[0] == "universe-replay" {

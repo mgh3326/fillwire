@@ -85,4 +85,3 @@ func (s *PGStore) WriteRows(ctx context.Context, rows []Row) error {
 	}
 	return nil
 }
-

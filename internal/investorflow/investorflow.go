@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,16 +84,22 @@ type providerRow struct {
 }
 
 func parseSigned(text string) (*int64, bool) {
-	text = strings.ReplaceAll(strings.TrimSpace(text), ",", "")
+	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, true
 	}
-	n, err := strconv.ParseInt(text, 10, 64)
+	if !signedIntegerPattern.MatchString(text) {
+		return nil, false
+	}
+	n, err := strconv.ParseInt(strings.ReplaceAll(text, ",", ""), 10, 64)
 	if err != nil {
 		return nil, false
 	}
 	return &n, true
 }
+
+var signedIntegerPattern = regexp.MustCompile(`^[+-]?(\d+|\d{1,3}(,\d{3})+)$`)
+
 func parseDecimal(text string) (*float64, bool) {
 	text = strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(text), ",", ""), "%")
 	if text == "" {
@@ -138,7 +145,12 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 			skipped["invalid numeric field"]++
 			continue
 		}
-		closeValue, _ := parseDecimal(provider.Close)
+		closeInt, _ := parseSigned(provider.Close)
+		var closeValue *float64
+		if closeInt != nil {
+			value := float64(*closeInt)
+			closeValue = &value
+		}
 		volume, _ := parseSigned(provider.Volume)
 		holding, _ := parseDecimal(provider.HoldingRate)
 		// AT derives change_rate from today's provider close and the next
@@ -147,9 +159,10 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 		if closeValue != nil && index+1 < len(raw) {
 			var previousRow providerRow
 			_ = json.Unmarshal(raw[index+1], &previousRow)
-			previous, valid := parseDecimal(previousRow.Close)
-			if valid && previous != nil && *previous != 0 {
-				pct := (*closeValue - *previous) / *previous * 100
+			previousInt, valid := parseSigned(previousRow.Close)
+			if valid && previousInt != nil && *previousInt != 0 {
+				previous := float64(*previousInt)
+				pct := (*closeValue - previous) / previous * 100
 				change = &pct
 			}
 		}
