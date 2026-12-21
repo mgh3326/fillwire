@@ -24,22 +24,24 @@ type Filing struct {
 }
 
 type Partition struct {
-	Date     string     `json:"partition_date"`
-	Status   string     `json:"status"`
-	Error    string     `json:"last_error,omitempty"`
-	Started  bool       `json:"-"`
-	Earnings []Earnings `json:"earnings,omitempty"`
-	Filings  []Filing   `json:"filings,omitempty"`
+	KSDEvents []KSDEvent `json:"ksd_events,omitempty"`
+	Date      string     `json:"partition_date"`
+	Status    string     `json:"status"`
+	Error     string     `json:"last_error,omitempty"`
+	Started   bool       `json:"-"`
+	Earnings  []Earnings `json:"earnings,omitempty"`
+	Filings   []Filing   `json:"filings,omitempty"`
 }
 
-func (p Partition) EventCount() int { return len(p.Earnings) + len(p.Filings) }
+func (p Partition) EventCount() int { return len(p.Earnings) + len(p.Filings) + len(p.KSDEvents) }
 
 type Capture struct {
-	Source     string      `json:"source"`
-	Slot       time.Time   `json:"slot"`
-	From       string      `json:"from"`
-	To         string      `json:"to"`
-	Partitions []Partition `json:"partitions"`
+	KSDResults []KSDKindResult `json:"ksd_results,omitempty"`
+	Source     string          `json:"source"`
+	Slot       time.Time       `json:"slot"`
+	From       string          `json:"from"`
+	To         string          `json:"to"`
+	Partitions []Partition     `json:"partitions"`
 }
 
 type Store interface {
@@ -55,6 +57,7 @@ type DartProvider interface {
 }
 
 type Source struct {
+	KSD       KSDFetch
 	Name      string
 	Dart      DartProvider
 	Earnings  func(context.Context, string, string) ([]Earnings, error)
@@ -82,10 +85,14 @@ func (s *Source) NextPoll(after time.Time) time.Time {
 		}
 		return slotOn(after.In(kst.Zone).AddDate(0, 0, 1), 7, 0)
 	}
-	if slot := slotOn(after, 15, 41); slot.After(after) {
+	hour, minute := 15, 41
+	if s.Name == KISKSD {
+		hour, minute = 6, 15
+	}
+	if slot := slotOn(after, hour, minute); slot.After(after) {
 		return slot
 	}
-	return slotOn(after.In(kst.Zone).AddDate(0, 0, 1), 15, 41)
+	return slotOn(after.In(kst.Zone).AddDate(0, 0, 1), hour, minute)
 }
 
 func (s *Source) RecoveryWindow() time.Duration { return 15 * time.Minute }
@@ -97,12 +104,13 @@ func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, 
 	}
 	capture, err := s.Collect(ctx, slot, false)
 	summary := struct {
-		From      string `json:"from"`
-		To        string `json:"to"`
-		Succeeded int    `json:"succeeded"`
-		Pending   int    `json:"pending"`
-		Failed    int    `json:"failed"`
-	}{From: capture.From, To: capture.To}
+		KSDResults []KSDKindResult `json:"ksd_results,omitempty"`
+		From       string          `json:"from"`
+		To         string          `json:"to"`
+		Succeeded  int             `json:"succeeded"`
+		Pending    int             `json:"pending"`
+		Failed     int             `json:"failed"`
+	}{From: capture.From, To: capture.To, KSDResults: capture.KSDResults}
 	for _, p := range capture.Partitions {
 		switch p.Status {
 		case "succeeded":
@@ -125,12 +133,17 @@ func (s *Source) Collect(ctx context.Context, slot time.Time, force bool) (Captu
 		if slot.Hour() == 7 {
 			from = today.AddDate(0, 0, -1)
 		}
+	case KISKSD:
+		from = today.AddDate(0, 0, -7)
 	case FinnhubEarnings:
 		from, to = today.AddDate(0, 0, -7), today.AddDate(0, 0, 60)
 	default:
 		return Capture{}, errors.New("unknown market events source")
 	}
 	capture := Capture{Source: s.Name, Slot: slot, From: from.Format(dateLayout), To: to.Format(dateLayout), Partitions: []Partition{}}
+	if s.Name == KISKSD {
+		return s.collectKSD(ctx, capture, from, to)
+	}
 	if s.Name == FinnhubEarnings {
 		return s.collectEarnings(ctx, capture, from, to, force)
 	}

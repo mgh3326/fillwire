@@ -58,6 +58,9 @@ func (s PGStore) Compare(ctx context.Context, c Capture) (CompareReport, error) 
 }
 
 func candidateSnapshot(c Capture) (snapshot, error) {
+	if c.Source == KISKSD {
+		return ksdSnapshot(c)
+	}
 	source := Source{Name: c.Source}
 	if (c.Source != DART && c.Source != FinnhubEarnings) || !source.NextPoll(c.Slot.Add(-time.Nanosecond)).Equal(c.Slot) {
 		return nil, errors.New("invalid capture source or slot")
@@ -78,7 +81,7 @@ func candidateSnapshot(c Capture) (snapshot, error) {
 		if _, err := time.Parse(dateLayout, p.Date); err != nil || p.Date < c.From || p.Date > c.To || result[partitionsTable][p.Date] != nil {
 			return nil, errors.New("invalid capture partition")
 		}
-		if p.Status == "failed" || (c.Source == DART && len(p.Earnings) > 0) || (c.Source == FinnhubEarnings && (len(p.Filings) > 0 || p.Status != "succeeded")) {
+		if len(p.KSDEvents) > 0 || p.Status == "failed" || (c.Source == DART && len(p.Earnings) > 0) || (c.Source == FinnhubEarnings && (len(p.Filings) > 0 || p.Status != "succeeded")) {
 			return nil, errors.New("capture contains failed or mismatched partition")
 		}
 		count := p.EventCount()
@@ -164,6 +167,9 @@ func decimalRat(raw string) (*big.Rat, bool) {
 
 func referenceSnapshot(ctx context.Context, tx pgx.Tx, c Capture) (snapshot, error) {
 	result := newSnapshot()
+	if c.Source == KISKSD {
+		return referenceEvents(ctx, tx, c, result, KISKSD)
+	}
 	provider, category, market := sourceKey(c.Source)
 	rows, err := tx.Query(ctx, `SELECT partition_date::text,status,event_count,last_error
 FROM public.market_event_ingestion_partitions WHERE source=$1 AND category=$2 AND market=$3
@@ -185,17 +191,30 @@ AND partition_date BETWEEN $4::text::date AND $5::text::date`, provider, categor
 	if rows.Err() != nil {
 		return nil, rows.Err()
 	}
-	rows, err = tx.Query(ctx, `SELECT e.id,e.source_event_id,e.symbol,e.event_date::text,e.fiscal_year,e.fiscal_quarter,
+	return referenceEvents(ctx, tx, c, result, provider)
+}
+
+func referenceEvents(ctx context.Context, tx pgx.Tx, c Capture, result snapshot, provider string) (snapshot, error) {
+	var ksdIDs []string
+	if c.Source == KISKSD {
+		for _, event := range c.Partitions[0].KSDEvents {
+			ksdIDs = append(ksdIDs, event.SourceEventID)
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id,e.source_event_id,e.symbol,e.event_date::text,e.fiscal_year,e.fiscal_quarter,
 jsonb_build_object('category',e.category,'market',e.market,'country',e.country,'symbol',e.symbol,
 'company_name',e.company_name,'title',e.title,'event_date',e.event_date,'source_timezone',e.source_timezone,
 'time_hint',e.time_hint,'status',e.status,'source_url',e.source_url,'fiscal_year',e.fiscal_year,'fiscal_quarter',e.fiscal_quarter,
 'raw_payload_json',e.raw_payload_json,'published_date',e.published_date,'published_precision',e.published_precision,
 'group_key',e.group_key,'first_received',e.first_received_at IS NOT NULL)
+|| CASE WHEN e.source='kis_ksd' THEN jsonb_build_object('currency',e.currency) ELSE '{}'::jsonb END
 FROM public.market_events e WHERE e.source=$1 AND
 (($1='finnhub' AND e.category='earnings' AND e.market='us' AND e.source_event_id IS NULL
   AND e.event_date BETWEEN $2::text::date AND $3::text::date) OR
- ($1='dart' AND e.market='kr' AND left(e.source_event_id,8) BETWEEN replace($2,'-','') AND replace($3,'-','')))`,
-		provider, c.From, c.To)
+ ($1='dart' AND e.market='kr' AND left(e.source_event_id,8) BETWEEN replace($2,'-','') AND replace($3,'-','')) OR
+ ($1='kis_ksd' AND e.market='kr' AND e.category IN ('dividend','corporate_event')
+  AND (e.source_event_id=ANY($4::text[]) OR e.event_date BETWEEN $2::text::date AND $3::text::date)))`,
+		provider, c.From, c.To, ksdIDs)
 	if err != nil {
 		return nil, err
 	}
