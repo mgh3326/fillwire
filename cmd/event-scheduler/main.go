@@ -19,6 +19,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/fnguide"
 	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/krnews"
@@ -52,6 +53,8 @@ const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare-flags -from RFC3339 -to RFC3339 -python-dsn-env NAME (-go-dsn-env NAME | -dry-run-file FILE) [-role ROLE] [-sources S1,S2] [-timeout 2m]
        event-scheduler kr-investor-flow-dry-run [-config FILE]
        event-scheduler compare-investor-flow -from RFC3339 -to RFC3339 -dry-run-file FILE -python-dsn-env NAME -role READ_ONLY_ROLE
+       event-scheduler fnguide-consensus-dry-run [-config FILE]
+       event-scheduler compare-fnguide-consensus -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE
 `
 
 const (
@@ -85,6 +88,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return runInvestorFlowDryRun(ctx, args[1:], stdout, stderr)
 		case "compare-investor-flow":
 			return runCompareInvestorFlow(ctx, args[1:], stdout, stderr)
+		case "fnguide-consensus-dry-run":
+			return runFnGuideConsensusDryRun(ctx, args[1:], stdout, stderr)
+		case "compare-fnguide-consensus":
+			return runCompareFnGuideConsensus(ctx, args[1:], stdout, stderr)
 		}
 	}
 	if len(args) > 0 && args[0] == "universe-replay" {
@@ -153,6 +160,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("krx_official_daily")
 	scheduler.SetDisabled(investorflow.CheckpointName(false))
 	scheduler.SetDisabled(investorflow.CheckpointName(true))
+	scheduler.SetDisabled(fnguide.CheckpointName(false))
+	scheduler.SetDisabled(fnguide.CheckpointName(true))
 	scheduler.SetDisabled(tosssymbolmaster.CheckpointName(false))
 	scheduler.SetDisabled(tosssymbolmaster.CheckpointName(true))
 	configuredUniverses(cfg, scheduler.Scheduler)
@@ -189,6 +198,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.KRInvestorFlow.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: investorflow.CheckpointName(cfg.KRInvestorFlow.Write), Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
+	}
+	if cfg.FnGuideConsensus.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: fnguide.CheckpointName(cfg.FnGuideConsensus.Write), Interval: 24 * time.Hour, Source: scheduler.FnGuideConsensus})
 	}
 	if cfg.TossSymbolMaster.Enabled && !scheduler.TossSymbolMasterDisabled {
 		specs = append(specs, eventscheduler.Spec{Name: tosssymbolmaster.CheckpointName(cfg.TossSymbolMaster.Write), Interval: time.Minute, Source: scheduler.TossSymbolMaster})
@@ -232,6 +244,7 @@ type wiredScheduler struct {
 	KRTradingFlagsNaverIntraday eventscheduler.Source
 	KRXOfficialDaily            eventscheduler.Source
 	KRInvestorFlow              eventscheduler.Source
+	FnGuideConsensus            eventscheduler.Source
 	TossSymbolMaster            eventscheduler.Source
 	TossSymbolMasterDisabled    bool
 	UniverseSpecs               []eventscheduler.Spec
@@ -242,7 +255,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.KRInvestorFlow.Enabled && !cfg.TossSymbolMaster.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KISKSD.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.KRInvestorFlow.Enabled && !cfg.FnGuideConsensus.Enabled && !cfg.TossSymbolMaster.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KISKSD.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -257,7 +270,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource, tossSymbolMasterSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource, fnGuideSource, tossSymbolMasterSource eventscheduler.Source
 	var tossSymbolMasterDisabled bool
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
@@ -453,6 +466,42 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		investorFlowSource = &investorflow.Source{Store: investorflow.NewPGStore(pool), Fetcher: client, Write: cfg.KRInvestorFlow.Write}
 		cleanupFns = append(cleanupFns, pool.Close)
 	}
+	if cfg.FnGuideConsensus.Enabled {
+		writerDSN := os.Getenv(cfg.WriterDSNEnv)
+		if strings.TrimSpace(writerDSN) == "" {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the FnGuide source\n", cfg.WriterDSNEnv)
+			return nil, nil, exitConfiguration
+		}
+		store, err := fnguide.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if err != nil {
+			for _, fn := range cleanupFns {
+				fn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: FnGuide store unavailable")
+			if errors.Is(err, fnguide.ErrDSN) || errors.Is(err, fnguide.ErrWrongRole) || errors.Is(err, fnguide.ErrMissingPrivilege) {
+				return nil, nil, exitConfiguration
+			}
+			return nil, nil, exitFailed
+		}
+		if cfg.FnGuideConsensus.Write {
+			if err := store.CheckWriter(ctx); err != nil {
+				store.Close()
+				for _, fn := range cleanupFns {
+					fn()
+				}
+				fmt.Fprintln(stderr, "event-scheduler: FnGuide writer privileges unavailable")
+				if errors.Is(err, fnguide.ErrMissingPrivilege) {
+					return nil, nil, exitConfiguration
+				}
+				return nil, nil, exitFailed
+			}
+		}
+		fnGuideSource = &fnguide.Source{Store: store, Fetcher: fnguide.NewClient(), Writer: store, Write: cfg.FnGuideConsensus.Write}
+		cleanupFns = append(cleanupFns, store.Close)
+	}
 	if cfg.TossSymbolMaster.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
 		if strings.TrimSpace(writerDSN) == "" {
@@ -523,7 +572,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, TossSymbolMaster: tossSymbolMasterSource, TossSymbolMasterDisabled: tossSymbolMasterDisabled, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, FnGuideConsensus: fnGuideSource, TossSymbolMaster: tossSymbolMasterSource, TossSymbolMasterDisabled: tossSymbolMasterDisabled, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
