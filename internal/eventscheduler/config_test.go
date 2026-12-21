@@ -18,6 +18,9 @@ func TestParseConfigDefaultsEverySourceOff(t *testing.T) {
 	if cfg.CryptoNotices.Enabled || cfg.CryptoNotices.Interval != DefaultCryptoInterval || cfg.CryptoNotices.Pages != DefaultCryptoPages {
 		t.Fatalf("source defaults %+v", cfg.CryptoNotices)
 	}
+	if cfg.USMovers.Enabled || cfg.USMovers.Interval != DefaultUSMoversInterval || cfg.USMovers.CalendarFile != "" {
+		t.Fatalf("US movers defaults %+v", cfg.USMovers)
+	}
 }
 
 func TestParseConfigReadsSourceSettings(t *testing.T) {
@@ -31,6 +34,11 @@ checkpoint_dsn_env = "C_DSN"
 enabled = true
 interval = "2m"
 pages = 3
+
+[sources.us_movers]
+enabled = true
+interval = "2m"
+calendar_file = "calendar.json"
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +48,9 @@ pages = 3
 	}
 	if !cfg.CryptoNotices.Enabled || cfg.CryptoNotices.Interval != 2*time.Minute || cfg.CryptoNotices.Pages != 3 {
 		t.Fatalf("source %+v", cfg.CryptoNotices)
+	}
+	if !cfg.USMovers.Enabled || cfg.USMovers.Interval != 2*time.Minute || cfg.USMovers.CalendarFile != "calendar.json" {
+		t.Fatalf("US movers %+v", cfg.USMovers)
 	}
 }
 
@@ -60,6 +71,10 @@ pages = 0`,
 pages = -1`,
 		`[sources.crypto_notices]
 enabled = "yes"`,
+		`[sources.us_movers]
+enabled = true`,
+		`[sources.us_movers]
+interval = "29s"`,
 	}
 	for _, input := range cases {
 		if _, err := ParseConfig([]byte(input)); err == nil {

@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mgh3326/fillwire/internal/krmovers"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -21,6 +24,18 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	code := run(ctx, []string{"-config", path}, &stdout, &stderr)
 	if code != exitOK {
 		t.Fatalf("code %d stderr %s", code, stderr.String())
+	}
+}
+
+func TestUSMoversWriterExitDistinguishesConfigurationFromOutage(t *testing.T) {
+	if got := usMoversWriterExit(krmovers.ErrDSN); got != exitConfiguration {
+		t.Fatalf("DSN refusal exit=%d", got)
+	}
+	if got := usMoversWriterExit(krmovers.ErrWrongRole); got != exitConfiguration {
+		t.Fatalf("role refusal exit=%d", got)
+	}
+	if got := usMoversWriterExit(errors.New("temporary database outage")); got != exitFailed {
+		t.Fatalf("transient error exit=%d", got)
 	}
 }
 
