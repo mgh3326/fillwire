@@ -87,3 +87,49 @@ func runFixture(t *testing.T, directory, rest string) report {
 	}
 	return result
 }
+
+func TestCompareFindsTimestampInLaterPartition(t *testing.T) {
+	dir := t.TempDir()
+	day := filepath.Join(dir, "toss-order", "2026-12-22")
+	if err := os.MkdirAll(day, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("testdata/ws/toss-order/2026-12-21/3.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(day, "3.jsonl"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := runFixture(t, dir, "testdata/rest.jsonl")
+	if got.WSFiles != 1 || got.Summary.Matched != 2 || got.Summary.RESTOnly != 1 {
+		t.Fatalf("later partition lost in-window WS observations: %+v", got.Summary)
+	}
+}
+
+func TestCompareRejectsMissingWSCoverage(t *testing.T) {
+	for _, tc := range []struct{ account, directory string }{
+		{"99", "testdata/ws"},
+		{"3", t.TempDir()},
+	} {
+		directory := tc.directory
+		if tc.account == "3" {
+			day := filepath.Join(directory, "toss-order", "2026-12-21")
+			if err := os.MkdirAll(day, 0700); err != nil {
+				t.Fatal(err)
+			}
+			raw := []byte(`{"kind":"resync_needed","received_at":"2026-12-21T00:01:00Z","topic":"personal:order:3"}` + "\n")
+			if err := os.WriteFile(filepath.Join(day, "3.jsonl"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out, stderr bytes.Buffer
+		code := Run([]string{
+			"--directory", directory, "--account-seq", tc.account, "--rest", "testdata/rest.jsonl",
+			"--from", "2026-12-21T00:00:00Z", "--to", "2026-12-21T00:01:00Z",
+		}, &out, &stderr)
+		if code != 1 || out.Len() != 0 || !bytes.Contains(stderr.Bytes(), []byte("WS 관측 기록이 없습니다")) {
+			t.Errorf("account %s: exit=%d stdout=%s stderr=%s", tc.account, code, &out, &stderr)
+		}
+	}
+}

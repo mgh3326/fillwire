@@ -129,7 +129,9 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 	count := 0
 	for _, day := range days {
 		date, err := time.Parse(time.DateOnly, day.Name())
-		if !day.IsDir() || err != nil || !date.Before(to) || !date.AddDate(0, 0, 1).After(from) {
+		// DailyWriter can store a backward timestamp in a later open
+		// partition, so an upper cutoff on the directory date is unsafe.
+		if !day.IsDir() || err != nil || !date.AddDate(0, 0, 1).After(from) {
 			continue
 		}
 		for _, suffix := range []string{".jsonl", ".jsonl.gz"} {
@@ -141,10 +143,18 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 			if err != nil {
 				return count, err
 			}
+			inWindow := false
 			err = scanJSONL(path, file, func(line []byte) error {
 				var record tossws.Record
 				if err := json.Unmarshal(line, &record); err != nil {
 					return errors.New("잘못된 WS JSONL")
+				}
+				if record.ReceivedAt.Before(from) || !record.ReceivedAt.Before(to) {
+					return nil
+				}
+				if record.Kind == "resync_needed" {
+					inWindow = true
+					return nil
 				}
 				if record.Kind != "order" {
 					return nil
@@ -153,6 +163,7 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 				if !ok || order.AccountSeq != account {
 					return errors.New("잘못된 WS 주문 레코드 또는 계좌 불일치")
 				}
+				inWindow = true
 				if !order.IsFill() {
 					return nil
 				}
@@ -162,7 +173,9 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 			if err != nil {
 				return count, err
 			}
-			count++
+			if inWindow {
+				count++
+			}
 		}
 	}
 	return count, nil
@@ -265,6 +278,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	wsFiles, err := readWS(*directory, *account, from, to, ws)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if wsFiles == 0 {
+		fmt.Fprintf(stderr, "계좌 %s의 지정 범위에 WS 관측 기록이 없습니다\n", *account)
 		return 1
 	}
 	notice, err := readREST(*restFile, from, to, rest)

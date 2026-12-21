@@ -15,7 +15,7 @@ directory = "var/toss-ws"
 
 ## 주문 이벤트로 보유 갱신
 
-AT의 `POST /trading/api/holdings/refresh`가 배포되고 `HOLDINGS_REFRESH_ENABLED`가 켜진 뒤에 각 스트림의 기존 설정 표에 `refresh_holdings = true`를 추가합니다. 이 옵션은 기본적으로 꺼져 있습니다. 전송기는 `[ingest]`의 URL에서 동일한 origin을 사용하고 `token_env`와 `token_header`를 재사용합니다. 별도 인증 정보가 필요하지 않습니다.
+AT의 `POST /trading/api/holdings/refresh`가 배포되고 `HOLDINGS_REFRESH_ENABLED`가 켜진 뒤에 각 스트림의 기존 설정 표에 `refresh_holdings = true`를 추가합니다. 이 옵션은 기본적으로 꺼져 있습니다. 전송기는 `[ingest]`의 URL에서 동일한 origin을 사용하고 `token_env`와 `token_header`를 재사용합니다. 이 설정을 사용하는 스트림은 `[ingest].url`과 `[ingest].token_env`가 필요합니다. `token_env`는 AT의 execution-ledger ingest 토큰을 주입한 환경 변수 이름입니다. `token_header`를 생략하면 `X-Execution-Ledger-Ingest-Token`을 사용합니다. Binance의 `BINANCE_FILLS_AT_ORIGIN`과 `BINANCE_FILLS_INGEST_TOKEN`은 기존 Binance 체결 전송용입니다. `fillwire serve`는 설정 오류를 `/healthz`의 `order_refresh` 실패로 표시하며 스트림 기록을 계속합니다.
 
 | 설정 표 | 갱신 이벤트 | 키 |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ AT의 `POST /trading/api/holdings/refresh`가 배포되고 `HOLDINGS_REFRESH_ENA
 
 Toss는 숫자로 시작하는 6자리 영숫자 KRX 코드를 `kr`로 분류하고 그 외 티커를 `us`로 분류합니다. 종결 상태에는 `FILLED`, `CANCELED`, `REJECTED`, `EXPIRED`, `EXPIRED_IN_MATCH`가 포함됩니다. KIS 체결은 AT가 ingest에서 갱신을 표시합니다.
 
-신호는 `reason = "order_event"`와 `event_ref = "<주문 ID>:<이벤트>"`를 담습니다. 프로세스는 계좌 모드와 시장으로 구성된 키마다 2초에 한 번만 주문 신호를 보냅니다. 전송 제한 시간은 1.5초입니다. 실패는 기록하며, HTTP 404 메시지는 프로세스당 시간당 한 번으로 제한합니다.
+신호는 `reason = "order_event"`와 `event_ref = "<주문 ID>:<이벤트>"`를 담습니다. 프로세스는 계좌 모드와 시장으로 구성된 키마다 2초에 한 번만 주문 신호를 보냅니다. 첫 신호를 보낸 뒤 2초 안에 추가 이벤트를 받으면, 창이 끝날 때 최신 이벤트를 담아 한 번 더 보냅니다. 전송 제한 시간은 1.5초입니다. 실패는 기록하며, HTTP 404 메시지는 프로세스당 시간당 한 번으로 제한합니다.
 
 ## 주기 검증
 
@@ -41,7 +41,7 @@ calendar_file = "var/exchange-calendar.json"
 
 ## REST 폴러와 비교
 
-같은 계좌의 WS 기록과 REST 폴러 관측을 준비합니다. 명령은 `<directory>/toss-order/<UTC 날짜>/<account_seq>.jsonl[.gz]`를 찾아 읽습니다. 시간 범위는 시작 시각을 포함하고 종료 시각을 제외합니다.
+같은 계좌의 WS 기록과 REST 폴러 관측을 준비합니다. 명령은 `<directory>/toss-order/<UTC 날짜>/<account_seq>.jsonl[.gz]`를 찾아 읽습니다. 각 레코드의 `received_at`으로 시작 시각을 포함하고 종료 시각을 제외합니다. 해당 계좌와 범위에서 WS 기록을 찾지 못하면 오류로 종료합니다.
 
 ```sh
 fillwire toss-ws-compare \

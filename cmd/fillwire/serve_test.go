@@ -570,3 +570,42 @@ func TestKISAuxiliarySharedGenerationExitRetriesWithoutAlert(t *testing.T) {
 		}
 	}
 }
+
+func TestServeReportsInvalidOrderRefreshSeparately(t *testing.T) {
+	cfg := []byte("[binance_fills]\nenabled = true\nrefresh_holdings = true\ndirectory = 'fixture'\n")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	slots, _, err := serveModules(cfg, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := newSupervisor(slots, logger)
+	var refreshSlot *moduleSlot
+	for _, slot := range slots {
+		switch slot.name {
+		case "binance_fills":
+			// Model an already connected recorder without opening a broker socket.
+			connected := func() bool { return true }
+			slot.Module.(*streamModule).health.Store(&connected)
+		case "order_refresh":
+			refreshSlot = slot
+		}
+	}
+	if refreshSlot == nil {
+		t.Fatal("explicit order refresh has no independent health status")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	sup.watch(ctx, refreshSlot)
+	w := httptest.NewRecorder()
+	sup.health(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var result struct {
+		Modules map[string]moduleStatus `json:"modules"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusServiceUnavailable || result.Modules["order_refresh"].State != "failed" ||
+		result.Modules["binance_fills"].State != "running" {
+		t.Fatalf("refresh configuration failure was hidden or stopped recorder health: HTTP %d %s", w.Code, w.Body)
+	}
+}

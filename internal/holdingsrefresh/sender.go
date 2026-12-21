@@ -13,18 +13,19 @@ import (
 )
 
 const Timeout = 1500 * time.Millisecond
+const orderWindowLength = 2 * time.Second
 
 type Sender struct {
 	client *sink.Client
 	logger *slog.Logger
 
 	mu           sync.Mutex
-	lastOrder    map[holdingsKey]time.Time
+	orders       map[holdingsKey]*orderWindow
 	lastDisabled time.Time
 }
 
 func New(client *sink.Client, logger *slog.Logger) *Sender {
-	return &Sender{client: client, logger: logger, lastOrder: make(map[holdingsKey]time.Time)}
+	return &Sender{client: client, logger: logger, orders: make(map[holdingsKey]*orderWindow)}
 }
 
 type holdingsKey struct {
@@ -32,22 +33,58 @@ type holdingsKey struct {
 	market      string
 }
 
-// Order marks a key once per two seconds. The request runs independently of
-// the reader. A skipped event is covered by the key-wide refresh signal.
+type orderWindow struct {
+	last    time.Time
+	pending *pendingOrder
+}
+
+type pendingOrder struct {
+	ctx    context.Context
+	signal sink.HoldingsRefresh
+}
+
+// Order sends the first signal immediately and keeps the latest additional
+// event for one trailing signal. Network I/O runs independently of the reader.
 func (h *Sender) Order(ctx context.Context, accountMode, market, id, event string) {
-	key := holdingsKey{accountMode, market}
-	h.mu.Lock()
-	now := time.Now()
-	if now.Sub(h.lastOrder[key]) < 2*time.Second {
-		h.mu.Unlock()
+	if ctx.Err() != nil {
 		return
 	}
-	h.lastOrder[key] = now
-	h.mu.Unlock()
-	h.Send(ctx, sink.HoldingsRefresh{
-		AccountMode: key.accountMode, Market: key.market, Reason: "order_event",
+	key := holdingsKey{accountMode, market}
+	signal := sink.HoldingsRefresh{
+		AccountMode: accountMode, Market: market, Reason: "order_event",
 		EventRef: id + ":" + event,
-	})
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	window := h.orders[key]
+	if window == nil {
+		window = &orderWindow{}
+		h.orders[key] = window
+	}
+	if window.pending != nil {
+		*window.pending = pendingOrder{ctx, signal}
+		return
+	}
+	now := time.Now()
+	if delay := orderWindowLength - now.Sub(window.last); delay > 0 {
+		window.pending = &pendingOrder{ctx, signal}
+		time.AfterFunc(delay, func() { h.flushOrder(window) })
+		return
+	}
+	window.last = now
+	h.Send(ctx, signal)
+}
+
+func (h *Sender) flushOrder(window *orderWindow) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	pending := window.pending
+	window.pending = nil
+	if pending.ctx.Err() == nil {
+		window.last = time.Now()
+		h.Send(pending.ctx, pending.signal)
+	}
 }
 
 func (h *Sender) Send(ctx context.Context, signal sink.HoldingsRefresh) {

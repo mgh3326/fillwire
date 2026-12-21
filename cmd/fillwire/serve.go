@@ -291,6 +291,27 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 		slots = append(slots, slot)
 		hasKISAuxiliary = hasKISAuxiliary || (slot.Module != nil && (name == "kis_quotes" || name == "kis_futures" || name == "kis_book_tape"))
 	}
+	// Validate opt-in signal configuration separately from the recorders so
+	// a connected stream cannot hide a failed refresh setup.
+	for _, section := range []string{"toss_ws", "upbit_fills", "binance_fills"} {
+		table, _ := doc[section].(map[string]any)
+		on, _ := table["enabled"].(bool)
+		signals, _ := table["refresh_holdings"].(bool)
+		if on && signals {
+			slots = append(slots, &moduleSlot{name: "order_refresh", Module: &serviceModule{
+				name: "order_refresh",
+				start: func(ctx context.Context, ready func()) error {
+					if _, err := refresh(); err != nil {
+						return errors.Join(errModuleStopped, err)
+					}
+					ready()
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}})
+			break
+		}
+	}
 	if needsKIS || hasKISAuxiliary {
 		interval, configErr := serveAlertInterval(contents)
 		alerter := alert.FromEnv(logger, interval)
