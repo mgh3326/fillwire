@@ -290,7 +290,7 @@ func (s *Source) collect(ctx context.Context, slot, target, slotEnd time.Time) (
 		resultErr, fetchErr = s.collectConfirm(ctx, target, explicit, &out)
 	case Intraday:
 		fetchCtx := ctx
-		if s.Write {
+		if s.Write || !slotEnd.IsZero() {
 			var cancel context.CancelFunc
 			deadline := time.Now().Add(100 * time.Second)
 			if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {

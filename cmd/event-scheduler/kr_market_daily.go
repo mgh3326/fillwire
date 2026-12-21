@@ -37,7 +37,26 @@ func loadKRMarketCalendar(cfg eventscheduler.KRMarketDailyConfig) (krmarketdaily
 	return krmarketdaily.Calendar{Calendar: calendar, From: from, To: to}, nil
 }
 
-func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.RuntimeConfig) ([]eventscheduler.Spec, func(), error) {
+type krMarketDailyWriter interface {
+	krmarketdaily.Writer
+	CheckWriter(context.Context) error
+	HasBreadthSlotGrant(context.Context) (bool, error)
+}
+
+func openKRMarketDailyWriter(ctx context.Context, cfg eventscheduler.RuntimeConfig) (krMarketDailyWriter, func(), error) {
+	if cfg.WriterRole != krmovers.DefaultRole {
+		return nil, nil, errors.New("KR market daily requires at_marketdata_writer")
+	}
+	pool, err := krmovers.OpenPG(ctx, os.Getenv(cfg.WriterDSNEnv), cfg.WriterRole)
+	if err != nil {
+		return nil, nil, err
+	}
+	return krmarketdaily.PGStore{Pool: pool}, pool.Close, nil
+}
+
+func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.RuntimeConfig, stderr io.Writer,
+	openWriter func(context.Context, eventscheduler.RuntimeConfig) (krMarketDailyWriter, func(), error),
+) ([]eventscheduler.Spec, func(), error) {
 	cfg := runtime.KRMarketDaily
 	closeStore := func() {}
 	if !cfg.Enabled {
@@ -47,25 +66,32 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 	if err != nil {
 		return nil, nil, err
 	}
-	var writer krmarketdaily.Writer
+	var writer krMarketDailyWriter
+	dailyAllowed := true
 	if cfg.Write {
-		if runtime.WriterRole != krmovers.DefaultRole {
-			return nil, nil, errors.New("KR market daily requires at_marketdata_writer")
-		}
-		pool, err := krmovers.OpenPG(ctx, os.Getenv(runtime.WriterDSNEnv), runtime.WriterRole)
+		writer, closeStore, err = openWriter(ctx, runtime)
 		if err != nil {
 			return nil, nil, err
 		}
-		store := krmarketdaily.PGStore{Pool: pool}
-		if err := store.CheckWriter(ctx); err != nil {
-			pool.Close()
+		if err := writer.CheckWriter(ctx); err != nil {
+			closeStore()
 			return nil, nil, err
 		}
-		writer, closeStore = store, pool.Close
+		dailyAllowed, err = writer.HasBreadthSlotGrant(ctx)
+		if err != nil {
+			closeStore()
+			return nil, nil, errors.New("KR market daily: breadth slot grant check failed")
+		}
+		if !dailyAllowed {
+			fmt.Fprintln(stderr, "KR market daily: daily write source disabled until AT grants breadth slot SELECT (hk 9652)")
+		}
 	}
 	client := krmarketdaily.NewClient()
 	var specs []eventscheduler.Spec
 	for _, mode := range []string{krmarketdaily.Daily, krmarketdaily.Confirm, krmarketdaily.Intraday} {
+		if mode == krmarketdaily.Daily && !dailyAllowed {
+			continue
+		}
 		name := "kr_market_daily_" + mode
 		if !cfg.Write {
 			name += "_dry_run"

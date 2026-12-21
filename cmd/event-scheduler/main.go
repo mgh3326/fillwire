@@ -384,7 +384,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		return nil, nil, exitConfiguration
 	}
 	cleanupFns = append(cleanupFns, closeMarketEvents)
-	krMarketSpecs, closeKRMarket, err := buildKRMarketDailySpecs(ctx, cfg)
+	krMarketSpecs, closeKRMarket, err := buildKRMarketDailySpecs(ctx, cfg, stderr, openKRMarketDailyWriter)
 	if err != nil {
 		cleanup()
 		fmt.Fprintln(stderr, err)

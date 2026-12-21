@@ -29,10 +29,10 @@ const (
 
 type PGStore struct{ Pool *pgxpool.Pool }
 
-// CheckWriter checks the exact column privileges used by Save before polling.
+// CheckWriter checks the column privileges supplied by the baseline AT grants.
 func (s PGStore) CheckWriter(ctx context.Context) error {
 	for _, table := range []struct{ name, insert, read string }{
-		{breadthTable, breadthColumns, "market, trade_date, observed_at, source"},
+		{breadthTable, breadthColumns, ""},
 		{baseTable, investorColumns, "market, trade_date, investor_code, net_amount, buy_amount, sell_amount, buy_quantity, sell_quantity"},
 		{depositTable, depositColumns, ""},
 		{revisionTable, revisionColumns, "market, trade_date, investor_code, revision_seq, basis, net_amount, buy_amount, sell_amount, buy_quantity, sell_quantity"},
@@ -42,17 +42,28 @@ func (s PGStore) CheckWriter(ctx context.Context) error {
 			if privilege.columns == "" {
 				continue
 			}
-			var permitted bool
-			err := s.Pool.QueryRow(ctx, `
-				SELECT bool_and(has_column_privilege(to_regclass($1), col, $2))
-				FROM unnest(string_to_array($3, ', ')) AS cols(col)
-			`, "public."+table.name, privilege.kind, privilege.columns).Scan(&permitted)
+			permitted, err := s.hasColumns(ctx, table.name, privilege.kind, privilege.columns)
 			if err != nil || !permitted {
 				return fmt.Errorf("KR market daily: missing table or %s grant for public.%s", privilege.kind, table.name)
 			}
 		}
 	}
 	return nil
+}
+
+// HasBreadthSlotGrant reports the extra AT privilege required by daily writes.
+// Confirmation and intraday writes only require CheckWriter's grants.
+func (s PGStore) HasBreadthSlotGrant(ctx context.Context) (bool, error) {
+	return s.hasColumns(ctx, breadthTable, "SELECT", "market, trade_date, observed_at, source")
+}
+
+func (s PGStore) hasColumns(ctx context.Context, table, privilege, columns string) (bool, error) {
+	var permitted bool
+	err := s.Pool.QueryRow(ctx, `
+		SELECT COALESCE(bool_and(has_column_privilege(to_regclass($1), col, $2)), false)
+		FROM unnest(string_to_array($3, ', ')) AS cols(col)
+	`, "public."+table, privilege, columns).Scan(&permitted)
+	return permitted, err
 }
 
 func (s PGStore) Save(ctx context.Context, capture Capture) error {

@@ -339,8 +339,8 @@ func TestScheduledCaptureRejectsLateReceipt(t *testing.T) {
 			source := Source{Mode: Intraday, Enabled: true, Calendar: calendar, Clock: func() time.Time { return now },
 				Provider: intradayOnly{intradayProviderFunc: func(ctx context.Context, venue, market string) ([]Snapshot, error) {
 					deadline, ok := ctx.Deadline()
-					if !ok || !deadline.Equal(end) {
-						t.Errorf("deadline=%v, want %v", deadline, end)
+					if !ok || !deadline.Before(end) {
+						t.Errorf("provider deadline=%v, want before %v", deadline, end)
 					}
 					if late {
 						now = end
@@ -356,5 +356,43 @@ func TestScheduledCaptureRejectsLateReceipt(t *testing.T) {
 				t.Fatalf("valid capture rejected: %+v %v", capture, err)
 			}
 		})
+	}
+}
+
+func TestScheduledIntradayDryRunUsesWriteProviderBudget(t *testing.T) {
+	calendar := testCalendar(t)
+	day := dayOf(time.Now().Add(48 * time.Hour))
+	for !calendar.KRTradingDay(day) {
+		day = day.AddDate(0, 0, 1)
+	}
+	calendar.From, calendar.To = day, day
+	slot := day.Add(20 * time.Hour)
+	now := slot.Add(108 * time.Second)
+	parentDeadline := time.Now().Add(12 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), parentDeadline)
+	defer cancel()
+	var deadlines []time.Time
+	provider := intradayOnly{intradayProviderFunc: func(ctx context.Context, venue, market string) ([]Snapshot, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("provider has no cutoff")
+		}
+		deadlines = append(deadlines, deadline)
+		return nil, nil
+	}}
+	for _, write := range []bool{false, true} {
+		writer := &captureWriter{}
+		source := Source{Mode: Intraday, Enabled: true, Write: write, Writer: writer,
+			Calendar: calendar, Provider: provider, Clock: func() time.Time { return now }}
+		if _, err := source.CollectSlot(ctx, slot); err != nil {
+			t.Fatal(err)
+		}
+		if write && len(writer.saved) != 1 {
+			t.Fatal("scheduled write did not reach writer")
+		}
+	}
+	if len(deadlines) != 8 || !deadlines[0].Before(parentDeadline) ||
+		!deadlines[4].Before(parentDeadline) || deadlines[0].Sub(deadlines[4]).Abs() > time.Second {
+		t.Fatalf("dry-run cutoff %v and write cutoff %v must both reserve time before %v", deadlines[0], deadlines[4], parentDeadline)
 	}
 }
