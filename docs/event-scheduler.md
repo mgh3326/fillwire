@@ -148,15 +148,23 @@ auto_trader `scripts/collect_crypto_notices.py`와
 * 체크포인트 커서는 업체별 `newest_source_event_id`·`newest_event_at`·`last_success_at`·`last_error`를
   기록합니다. 정지 표지는 AT와 같이 DB의 저장 ID 집합이라 재시작해도 안전합니다.
 
-### 쓰기 권한 — ESC로 요청한 AT 마이그레이션
+### 쓰기 권한 — AT hk 9607
 
-현재 auto_trader `at_marketdata_writer` 권한은 hk 7715가
-`public.market_events`의 `SELECT, INSERT`와 `market_events_id_seq` `USAGE`만 줍니다.
-암호화폐 공지의 리비전 규칙에는 다음이 더 필요하며, AT가 스키마/역할 소유자라서
-이 PR에서 만들지 않고 **ESC `fw9599-event-scheduler-decision-1`로 목록을 보냈습니다**:
+auto_trader `at_marketdata_writer` 권한은 hk 7715가
+`public.market_events`의 `SELECT, INSERT`와 `market_events_id_seq` `USAGE`만 주었고,
+암호화폐 공지의 리비전 규칙에 필요한 나머지를 **ESC `fw9599-event-scheduler-decision-1`로
+요청**했습니다. 설계 세션 답 A로 AT migration **hk 9607**이 접수·머지·pi에 적용됐습니다:
 
-1. `public.market_events`의 `UPDATE` (테이블 전체 또는 위 갱신 열들에 대한 열 단위 UPDATE)
-2. `public.market_event_revisions`의 `SELECT, INSERT`와 `public.market_event_revisions_id_seq`의 `USAGE`
+1. `public.market_events`의 열 단위 `UPDATE`: `title`, `event_date`, `symbol`,
+   `release_time_utc`, `release_time_local`, `source_timezone`, `time_hint`, `status`,
+   `source_url`, `raw_payload_json`, `fetched_at`, `provider_created_at`,
+   `provider_created_raw`, `provider_updated_at`, `provider_updated_raw`, `updated_at`
+2. `public.market_event_revisions`의 `SELECT, INSERT`와
+   `public.market_event_revisions_id_seq`의 `USAGE`
+
+`first_received_at`은 INSERT에만 쓰고 UPDATE SET에 넣지 않습니다. 쓰기 모드 기본값은
+hk 9607 적용 뒤에도 **꺼짐**이며, 권한이 없는 환경에서는 계속 `store` 오류로
+fail-closed됩니다(CI 통합 테스트가 hk 7715 권한만 있는 경우를 검증합니다).
 
 `public.upbit_symbol_universe`의 `SELECT`는 hk 7488에서 이미 있습니다.
 `public.market_event_revisions`는 모든 역할에서 UPDATE/DELETE/TRUNCATE를 거부하는
@@ -165,7 +173,7 @@ append-only 트리거가 있으므로 writer에도 INSERT/SELECT만 주어야 �
 notices는 `PARTITIONED_SOURCES`/`EXPECTED_SOURCES`에 없고 `collect_crypto_notices`도
 파티션 행을 만들지 않습니다. "파티션도 AT와 같이"라는 문구는 이 사실의 확인으로
 처리했고, 파티션을 새로 쓰면 AT freshness/coverage 의미가 바뀌므로 하지 않습니다.
-권한이 배포되기 전 `write`는 `store` 오류로 fail-closed되고 아무 행도 남기지 않습니다
+권한이 없는 환경의 `write`는 `store` 오류로 fail-closed되고 아무 행도 남기지 않습니다
 (CI 통합 테스트가 이 경로를 검증합니다).
 
 ## 오프라인 비교: `event-scheduler compare`
@@ -197,8 +205,8 @@ event-scheduler compare \
 
 1. **마이그레이션.** `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을
    fillwire 소유 스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
-2. **권한.** auto_trader ESC 목록의 migration이 배포된 뒤 `AT_MARKETDATA_WRITER_DSN`으로
-   writer를 켭니다. 권한이 없으면 `store` 오류로 멈춥니다.
+2. **권한.** AT hk 9607이 적용된 환경에서 `AT_MARKETDATA_WRITER_DSN`으로 writer를 켭니다.
+   기본값은 꺼짐이며 권한이 없으면 `store` 오류로 멈춥니다.
 3. **첫 실행은 끈 채.** 기본 설정(`enabled = false`)으로 기동해 `/healthz`가 200이고
    `crypto_notices`가 `disabled`인지 확인합니다.
 4. **켜기.** `[sources.crypto_notices] enabled = true`, `interval`(기본 `5m`, 목표 `2m`는 부하 확인 뒤),

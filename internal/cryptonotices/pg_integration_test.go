@@ -25,7 +25,7 @@ func pgScratchDSN(t *testing.T, dsn, database string) string {
 	return u.String()
 }
 
-func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn, grantsOnlyInsert bool) (string, func()) {
+func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn, grantsOnlyInsert bool) (string, string, func()) {
 	t.Helper()
 	database := fmt.Sprintf("crypto_notices_ci_%d", time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+database); err != nil {
@@ -57,7 +57,7 @@ func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn,
 	}
 	if !grantsOnlyInsert {
 		statements = append(statements,
-			`GRANT UPDATE ON public.market_events TO at_marketdata_writer`,
+			`GRANT UPDATE (title, event_date, symbol, release_time_utc, release_time_local, source_timezone, time_hint, status, source_url, raw_payload_json, fetched_at, provider_created_at, provider_created_raw, provider_updated_at, provider_updated_raw, updated_at) ON public.market_events TO at_marketdata_writer`,
 			`GRANT SELECT, INSERT ON public.market_event_revisions TO at_marketdata_writer`,
 			`GRANT USAGE ON SEQUENCE public.market_event_revisions_id_seq TO at_marketdata_writer`,
 		)
@@ -68,7 +68,7 @@ func setupMarketEventScratch(t *testing.T, ctx context.Context, admin *pgx.Conn,
 			t.Fatalf("%s: %v", statement, err)
 		}
 	}
-	return dsn, cleanup
+	return dsn, database, cleanup
 }
 
 func TestPostgresCryptoNoticesAgainstAutoTraderTables(t *testing.T) {
@@ -83,15 +83,16 @@ func TestPostgresCryptoNoticesAgainstAutoTraderTables(t *testing.T) {
 		t.Fatal("could not connect to CI Postgres")
 	}
 	defer admin.Close(ctx)
-	scratchDSN, cleanup := setupMarketEventScratch(t, ctx, admin, false)
+	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, false)
 	defer cleanup()
 	adminScratch, err := pgx.Connect(ctx, scratchDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer adminScratch.Close(ctx)
+	writerScratchDSN := pgScratchDSN(t, writerDSN, database)
 
-	store, err := OpenPG(ctx, writerDSN, DefaultRole)
+	store, err := OpenPG(ctx, writerScratchDSN, DefaultRole)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,14 +257,15 @@ func TestPostgresCryptoNoticesMissingWriterGrantsFailClosed(t *testing.T) {
 		t.Fatal("could not connect to CI Postgres")
 	}
 	defer admin.Close(ctx)
-	scratchDSN, cleanup := setupMarketEventScratch(t, ctx, admin, true)
+	scratchDSN, database, cleanup := setupMarketEventScratch(t, ctx, admin, true)
 	defer cleanup()
 	adminScratch, err := pgx.Connect(ctx, scratchDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer adminScratch.Close(ctx)
-	store, err := OpenPG(ctx, writerDSN, DefaultRole)
+	writerScratchDSN := pgScratchDSN(t, writerDSN, database)
+	store, err := OpenPG(ctx, writerScratchDSN, DefaultRole)
 	if err != nil {
 		t.Fatal(err)
 	}
