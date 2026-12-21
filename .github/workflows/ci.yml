@@ -142,7 +142,7 @@ jobs:
       - name: Verify bracket journal migration and append-only guards
         env:
           FILLWIRE_BRACKET_CI_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
-        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/bracketjournal -run '^TestJournalMigrationAgainstPostgres$'
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/bracketjournal -run '^Test(JournalMigration|ConcurrentDuplicateClaim)AgainstPostgres$'
       - run: python3 scripts/test-compare-upbit-minute.py
 
   secrets:

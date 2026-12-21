@@ -23,7 +23,7 @@ func TestInsertClaimDuplicateReturnsNoClaim(t *testing.T) {
 	key := ClaimKey{Plan: testPlan, Leg: Entry, Sequence: 0}
 	attempts := 0
 	store := NewStore(execFunc(func(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
-		if !strings.Contains(query, "ON CONFLICT ON CONSTRAINT claims_plan_version_leg_seq_key DO NOTHING") ||
+		if !strings.Contains(query, "ON CONFLICT DO NOTHING") ||
 			args[1] != testPlan.ID || args[2] != testPlan.Version || args[3] != string(Entry) ||
 			args[4] != key.Sequence || args[5] != key.ClientOrderID() {
 			t.Fatal("claim insert did not use the deterministic key and uniqueness constraint")

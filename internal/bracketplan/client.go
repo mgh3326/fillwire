@@ -38,11 +38,17 @@ func NewClient(baseURL, token string) (*Client, error) {
 		return nil, errors.New("Factortrail 토큰이 비어 있거나 올바르지 않습니다")
 	}
 	u.Path = "/api/bracket-plans"
+	var transport http.RoundTripper
+	if u.Scheme == "http" {
+		// Loopback plaintext is safe only when the request stays off proxies.
+		transport = &http.Transport{}
+	}
 	return &Client{
 		endpoint: *u,
 		token:    token,
 		http: http.Client{
-			Timeout: requestTimeout,
+			Timeout:   requestTimeout,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

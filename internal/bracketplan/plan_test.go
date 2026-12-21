@@ -53,6 +53,7 @@ func TestRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	mock := response.Plans[0]
+	mock.Entry.Price, mock.StopPrice, mock.TargetPrice = "71000", "69000", "75000"
 	now := time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC)
 	if err := mock.Refusal(now); err != nil {
 		t.Fatalf("mock plan without approval was refused: %v", err)
@@ -82,8 +83,42 @@ func TestRefusal(t *testing.T) {
 	if err := live.Refusal(now); err == nil || !strings.Contains(err.Error(), "kis_mock") {
 		t.Fatalf("live account with genuine approval: %v", err)
 	}
-	live.Entry.Price = "9007199254740992.015"
+	live.Entry.Price = "71100"
 	if err := live.Refusal(now); err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("live plan changed after approval: %v", err)
+	}
+}
+
+func TestMockArmingRequiresSupportedKISStaticOrder(t *testing.T) {
+	response, err := Decode([]byte(envelope(planJSON)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := response.Plans[0]
+	base.Entry.Price, base.StopPrice, base.TargetPrice = "71000.00", "69000", "75000"
+	now := time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC)
+	if err := base.Refusal(now); err != nil {
+		t.Fatalf("whole decimal strings on valid ticks: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Plan)
+	}{
+		{"crypto", func(p *Plan) { p.Market, p.Venue, p.Symbol = "crypto", "UPBIT", "KRW-BTC" }},
+		{"US", func(p *Plan) { p.Market, p.Venue, p.Symbol = "us", "NASD", "AAPL" }},
+		{"unsupported route", func(p *Plan) { p.Venue = "NXT" }},
+		{"non-numeric symbol", func(p *Plan) { p.Symbol = "00ABC0" }},
+		{"off tick", func(p *Plan) { p.Entry.Price = "71001" }},
+		{"fractional won", func(p *Plan) { p.Entry.Price = "71000.01" }},
+		{"quantity cap", func(p *Plan) { p.Quantity = "101" }},
+		{"notional cap", func(p *Plan) { p.Entry.Price, p.TargetPrice, p.Quantity = "120000", "130000", "100" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := base
+			tc.change(&plan)
+			if err := plan.Refusal(now); err == nil {
+				t.Fatal("unsupported KIS mock order armed")
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,5 +53,42 @@ func TestClientDoesNotFollowRedirectOrEchoResponse(t *testing.T) {
 	}
 	if got := brokerCalls.Load(); got != 0 {
 		t.Fatalf("broker received %d requests", got)
+	}
+}
+
+func TestLoopbackHTTPNeverUsesDefaultProxy(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		http.Error(w, "fixture proxy", http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	proxied := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	http.DefaultTransport = proxied
+	t.Cleanup(func() {
+		http.DefaultTransport = previous
+		proxied.CloseIdleConnections()
+	})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(TokenHeader) != "fixture-token" {
+			t.Error("missing token header")
+		}
+		fmt.Fprint(w, envelope(""))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "fixture-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Approved(t.Context(), MockAccount)
+	if err != nil || proxyHits.Load() != 0 {
+		t.Fatalf("direct request error=%v; proxy requests=%d", err, proxyHits.Load())
 	}
 }

@@ -18,9 +18,18 @@ CREATE TABLE fillwire_exec.claims (
     client_order_id text NOT NULL UNIQUE CHECK (client_order_id ~ '^[0-9a-f]{64}$'),
     payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
     claimed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    cancel_target_claim_id uuid,
+    CHECK ((leg = 'cancel') = (cancel_target_claim_id IS NOT NULL)),
+    CHECK (cancel_target_claim_id <> claim_id),
+    UNIQUE (claim_id, plan_id, version),
+    FOREIGN KEY (cancel_target_claim_id, plan_id, version)
+        REFERENCES fillwire_exec.claims (claim_id, plan_id, version),
     CONSTRAINT claims_plan_version_leg_seq_key UNIQUE (plan_id, version, leg, seq),
     FOREIGN KEY (plan_id, version) REFERENCES fillwire_exec.plans_seen (plan_id, version)
 );
+
+CREATE INDEX claims_cancel_target_idx ON fillwire_exec.claims (cancel_target_claim_id)
+    WHERE cancel_target_claim_id IS NOT NULL;
 
 CREATE TABLE fillwire_exec.outcomes (
     observation_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -33,8 +42,9 @@ CREATE TABLE fillwire_exec.outcomes (
     evidence jsonb NOT NULL CHECK (jsonb_typeof(evidence) = 'object'),
     observed_at timestamptz NOT NULL,
     CHECK ((filled_qty IS NULL) = (avg_price IS NULL)),
-    CHECK (outcome NOT IN ('filled', 'partial') OR
-        (broker_order_id IS NOT NULL AND filled_qty IS NOT NULL AND filled_qty > 0 AND evidence <> '{}'::jsonb))
+    CHECK (outcome NOT IN ('filled', 'partial') OR (filled_qty IS NOT NULL AND filled_qty > 0)),
+    CHECK (filled_qty IS NULL OR filled_qty = 0 OR
+        (broker_order_id IS NOT NULL AND evidence <> '{}'::jsonb))
 );
 
 CREATE INDEX outcomes_claim_observation_idx
@@ -64,8 +74,20 @@ ALTER TABLE fillwire_exec.claims ENABLE ALWAYS TRIGGER claims_append_only;
 ALTER TABLE fillwire_exec.outcomes ENABLE ALWAYS TRIGGER outcomes_append_only;
 
 CREATE VIEW fillwire_exec.plan_execution_report AS
-WITH claim_reports AS (
-    SELECT c.*, last.outcome, last.observed_at, last.evidence->>'reason' AS reason,
+WITH cancel_confirmations AS NOT MATERIALIZED (
+    SELECT c.cancel_target_claim_id AS target_claim_id, o.*
+    FROM fillwire_exec.claims c
+    JOIN fillwire_exec.outcomes o USING (claim_id)
+    WHERE c.leg = 'cancel' AND o.outcome = 'cancelled'
+), claim_reports AS (
+    SELECT c.*,
+           CASE
+               WHEN last.outcome IS DISTINCT FROM 'filled' AND EXISTS (
+                   SELECT 1 FROM cancel_confirmations x WHERE x.target_claim_id = c.claim_id
+               ) THEN 'cancelled'
+               ELSE last.outcome
+           END AS outcome,
+           last.observed_at, last.evidence->>'reason' AS reason,
            broker.broker_order_id, fill.filled_qty, fill.avg_price
     FROM fillwire_exec.claims c
     LEFT JOIN LATERAL (
@@ -81,10 +103,16 @@ WITH claim_reports AS (
         ORDER BY o.observed_at DESC, o.observation_id DESC LIMIT 1
     ) broker ON true
     LEFT JOIN LATERAL (
-        SELECT o.filled_qty, o.avg_price
-        FROM fillwire_exec.outcomes o
-        WHERE o.claim_id = c.claim_id AND o.outcome IN ('partial', 'filled')
-        ORDER BY o.observed_at DESC, o.observation_id DESC LIMIT 1
+        SELECT snapshot.filled_qty, snapshot.avg_price
+        FROM (
+            SELECT o.filled_qty, o.avg_price, o.observed_at, o.observation_id
+            FROM fillwire_exec.outcomes o WHERE o.claim_id = c.claim_id
+            UNION ALL
+            SELECT x.filled_qty, x.avg_price, x.observed_at, x.observation_id
+            FROM cancel_confirmations x WHERE x.target_claim_id = c.claim_id
+        ) snapshot
+        WHERE snapshot.filled_qty IS NOT NULL AND snapshot.avg_price IS NOT NULL
+        ORDER BY snapshot.observed_at DESC, snapshot.observation_id DESC LIMIT 1
     ) fill ON true
 ), plan_reports AS (
     SELECT plan_id, version,
@@ -122,6 +150,22 @@ FROM fillwire_exec.plans_seen p
 LEFT JOIN plan_reports r USING (plan_id, version);
 
 -- +goose Down
+LOCK TABLE fillwire_exec.plans_seen, fillwire_exec.claims, fillwire_exec.outcomes
+    IN ACCESS EXCLUSIVE MODE;
+
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM fillwire_exec.plans_seen)
+        OR EXISTS (SELECT 1 FROM fillwire_exec.claims)
+        OR EXISTS (SELECT 1 FROM fillwire_exec.outcomes) THEN
+        RAISE EXCEPTION 'cannot downgrade a populated fillwire_exec journal'
+            USING ERRCODE = '55000';
+    END IF;
+END;
+$$;
+-- +goose StatementEnd
+
 DROP VIEW fillwire_exec.plan_execution_report;
 DROP TABLE fillwire_exec.outcomes;
 DROP TABLE fillwire_exec.claims;

@@ -7,12 +7,15 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"math/big"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	executioncontracts "github.com/mgh3326/fillwire/execution_contracts"
+	"github.com/mgh3326/fillwire/internal/kismockedge"
 )
 
 const (
@@ -113,12 +116,7 @@ func (p Plan) SHA256() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-var (
-	decimal      = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
-	krSymbol     = regexp.MustCompile(`^[A-Z0-9]{6}$`)
-	usSymbol     = regexp.MustCompile(`^[A-Z0-9]+(\.[A-Z0-9]+)*$`)
-	cryptoSymbol = regexp.MustCompile(`^[A-Z0-9]+-[A-Z0-9]+$`)
-)
+var decimal = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
 func positiveDecimal(value string) (*big.Rat, bool) {
 	if !decimal.MatchString(value) {
@@ -183,12 +181,12 @@ func (p Plan) Refusal(now time.Time) error {
 	if p.State != "approved" {
 		return errors.New("계획이 approved 상태가 아닙니다")
 	}
-	if !p.validInstrument() || p.Side != "buy" || p.Entry.Type != "limit" ||
+	if p.Market != "kr" || p.Venue != "KRX" || p.Side != "buy" || p.Entry.Type != "limit" ||
 		(p.Entry.Trigger != "ask_at_or_below" && p.Entry.Trigger != "none") {
 		return errors.New("종목 또는 진입 조건이 올바르지 않습니다")
 	}
 	qty, ok := positiveDecimal(p.Quantity)
-	if !ok || (p.Market != "crypto" && !qty.IsInt()) {
+	if !ok || !qty.IsInt() {
 		return errors.New("주문 수량이 올바르지 않습니다")
 	}
 	entry, entryOK := positiveDecimal(p.Entry.Price)
@@ -197,21 +195,27 @@ func (p Plan) Refusal(now time.Time) error {
 	if !entryOK || !stopOK || !targetOK || target.Cmp(entry) <= 0 || entry.Cmp(stop) <= 0 {
 		return errors.New("가격은 목표가 > 진입가 > 손절가 > 0이어야 합니다")
 	}
+	if !entry.IsInt() {
+		return errors.New("KIS 모의 진입가는 원 단위 정수여야 합니다")
+	}
+	// Only the validation command uses integer text. The plan retains its wire
+	// strings, including trailing zeros, for the approval hash.
+	command := executioncontracts.ExecutionCommandV1{
+		SchemaVersion: executioncontracts.ExecutionCommandV1SchemaVersion,
+		CommandID:     p.ID,
+		AccountScope:  executioncontracts.AccountScopeKISMock,
+		Side:          p.Side,
+		StockCode:     p.Symbol,
+		Quantity:      qty.Num().String(),
+		Price:         entry.Num().String(),
+		OrderType:     p.Entry.Type,
+		IssuedAt:      p.CreatedAt,
+	}
+	if code := kismockedge.ValidateCommand(command); code != "" {
+		return fmt.Errorf("KIS 모의 진입 주문 형식 또는 호가 단위 오류 (%s)", code)
+	}
+	if code := kismockedge.ValidateOrderCaps(command); code != "" {
+		return fmt.Errorf("KIS 모의 진입 주문 수량 또는 금액 한도 오류 (%s)", code)
+	}
 	return nil
-}
-
-func (p Plan) validInstrument() bool {
-	if p.Venue == "" || strings.TrimSpace(p.Venue) != p.Venue {
-		return false
-	}
-	switch p.Market {
-	case "kr":
-		return krSymbol.MatchString(p.Symbol)
-	case "us":
-		return usSymbol.MatchString(p.Symbol)
-	case "crypto":
-		return cryptoSymbol.MatchString(p.Symbol)
-	default:
-		return false
-	}
 }
