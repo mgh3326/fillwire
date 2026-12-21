@@ -210,3 +210,39 @@ func TestLegacyClaimWithoutVerifiedPlanWaitsWithoutReadingQuote(t *testing.T) {
 		t.Fatalf("expected explicit wait for unverifiable plan: %+v, %v", got, err)
 	}
 }
+
+func TestCancelFillComparesNumericZero(t *testing.T) {
+	p, calendar := previewFixture(t, `{}`)
+	plan, err := bracketexec.ParsePlan(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID := plan.Key.ID
+	prior, recent := fixtureTime().Add(-2*time.Second), fixtureTime().Add(-time.Second)
+	for _, tc := range []struct {
+		name, direct, cancel string
+		directAt, cancelAt   time.Time
+	}{
+		{"scaled zero cancel keeps prior fill", "1", "0.00", prior, recent},
+		{"scaled zero direct fill allows positive cancel evidence", "0.00", "1", recent, prior},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orders, err := previewOrders([]bracketjournal.OrderEvidence{
+				{Claim: entryID, Leg: bracketjournal.Entry, Status: bracketjournal.Accepted, Filled: tc.direct, FillAt: &tc.directAt},
+				{Claim: uuid.New(), Leg: bracketjournal.Cancel, CancelOf: &entryID,
+					Status: bracketjournal.Cancelled, Filled: tc.cancel, FillAt: &tc.cancelAt},
+			}, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := []bracketexec.Decision{{Plan: plan, Claimed: true, Orders: orders}}
+			read := func(_ context.Context, _ string, now func() time.Time) (kisread.Orderbook, error) {
+				return kisread.Orderbook{Bid: 69000, Ask: 69100, At: now()}, nil
+			}
+			got, err := previewPlans(t.Context(), rows, read, calendar, fixtureTime)
+			if err != nil || len(got) != 1 || got[0].Kind != "would_stop" || got[0].Quantity != 1 {
+				t.Fatalf("cancel evidence should leave one share to protect: %+v, %v", got, err)
+			}
+		})
+	}
+}

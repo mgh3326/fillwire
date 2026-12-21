@@ -84,11 +84,12 @@ func evaluateRecorded(ctx context.Context, tx journalTx, list planList, now func
 				return nil, nil, err
 			}
 		}
-		if d.Refusal != nil {
+		if d.Refusal == nil {
+			if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256, d.Plan.ValidUntil); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
+				return nil, nil, err
+			}
+		} else if !d.BackfillSnapshot {
 			continue
-		}
-		if err := store.RecordPlan(ctx, d.Plan.Key, d.SHA256, d.Plan.ValidUntil); err != nil && !errors.Is(err, bracketjournal.ErrPlanSeen) {
-			return nil, nil, err
 		}
 		body, err := d.Source.CanonicalJSON()
 		if err != nil {

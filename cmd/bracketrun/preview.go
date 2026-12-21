@@ -102,7 +102,11 @@ func previewRecord(key bracketjournal.PlanKey, in bracketexec.Input, result brac
 // previewOrders projects confirmed cancels onto the order they close. A cancel
 // quantity is a cumulative observation of its target, never a second fill.
 func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Plan) ([]bracketexec.Order, error) {
-	confirmed := make(map[uuid.UUID]bracketjournal.OrderEvidence)
+	type confirmation struct {
+		evidence bracketjournal.OrderEvidence
+		filled   int64
+	}
+	confirmed := make(map[uuid.UUID]confirmation)
 	for _, row := range evidence {
 		if row.Leg != bracketjournal.Cancel || row.Status != bracketjournal.Cancelled {
 			continue
@@ -110,30 +114,31 @@ func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Pla
 		if row.CancelOf == nil {
 			return nil, errors.New("취소 기록에 대상 주문이 없습니다")
 		}
+		filled, err := previewFillQuantity(row.Filled, plan.Quantity)
+		if err != nil {
+			return nil, err
+		}
 		current, seen := confirmed[*row.CancelOf]
-		if !seen || laterCancelFill(row, current) {
-			confirmed[*row.CancelOf] = row
+		if !seen || (filled > 0 && (current.filled == 0 || laterCancelFill(row, current.evidence))) {
+			confirmed[*row.CancelOf] = confirmation{evidence: row, filled: filled}
 		}
 	}
 	var orders []bracketexec.Order
 	var bought, sold int64
 	var entries int
 	for _, row := range evidence {
-		if cancel, ok := confirmed[row.Claim]; ok && row.Leg != bracketjournal.Cancel {
-			if row.Status != bracketjournal.Filled {
-				row.Status = bracketjournal.Cancelled
-				if cancel.Filled != "0" && (row.Filled == "0" || laterCancelFill(cancel, row)) {
-					row.Filled = cancel.Filled
-				}
+		filled, err := previewFillQuantity(row.Filled, plan.Quantity)
+		if err != nil {
+			return nil, err
+		}
+		if cancel, ok := confirmed[row.Claim]; ok && row.Leg != bracketjournal.Cancel && row.Status != bracketjournal.Filled {
+			row.Status = bracketjournal.Cancelled
+			if cancel.filled > 0 && (filled == 0 || laterCancelFill(cancel.evidence, row)) {
+				filled = cancel.filled
 			}
 		}
-		filled, ok := new(big.Rat).SetString(row.Filled)
-		if !ok || !filled.IsInt() || !filled.Num().IsInt64() || filled.Sign() < 0 ||
-			filled.Num().Int64() > plan.Quantity {
-			return nil, errors.New("모의 판정용 체결 수량이 올바르지 않습니다")
-		}
 		o := bracketexec.Order{Claim: row.Claim, Leg: row.Leg, Seq: row.Seq, Status: row.Status,
-			ClaimedAt: row.ClaimedAt, Filled: filled.Num().Int64(), Unsent: row.Unsent}
+			ClaimedAt: row.ClaimedAt, Filled: filled, Unsent: row.Unsent}
 		switch row.Leg {
 		case bracketjournal.Entry:
 			entries++
@@ -162,6 +167,14 @@ func previewOrders(evidence []bracketjournal.OrderEvidence, plan bracketexec.Pla
 		return nil, errors.New("모의 판정용 진입 클레임 또는 누적 체결 수량이 올바르지 않습니다")
 	}
 	return orders, nil
+}
+
+func previewFillQuantity(raw string, limit int64) (int64, error) {
+	filled, ok := new(big.Rat).SetString(raw)
+	if !ok || !filled.IsInt() || !filled.Num().IsInt64() || filled.Sign() < 0 || filled.Num().Int64() > limit {
+		return 0, errors.New("모의 판정용 체결 수량이 올바르지 않습니다")
+	}
+	return filled.Num().Int64(), nil
 }
 
 func laterCancelFill(candidate, current bracketjournal.OrderEvidence) bool {

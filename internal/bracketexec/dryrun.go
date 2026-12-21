@@ -14,13 +14,14 @@ import (
 // plan may wait for its entry. Plan and SHA256 also describe a claimed
 // version eligible for an exit preview; its entry refusal still applies.
 type Decision struct {
-	Source     bracketplan.Plan
-	Plan       Plan
-	SHA256     string
-	Refusal    error
-	Claimed    bool // this recorded version may need an exit preview
-	EntryBlock bool
-	Orders     []Order
+	Source           bracketplan.Plan
+	Plan             Plan
+	SHA256           string
+	Refusal          error
+	Claimed          bool // this recorded version may need an exit preview
+	EntryBlock       bool
+	BackfillSnapshot bool // claimed version reconstructed from a verified listed body
+	Orders           []Order
 }
 
 // MaxClockSkew is how far the clock that filtered the list may be from now.
@@ -41,6 +42,7 @@ type End struct {
 func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, now time.Time) ([]Decision, []End) {
 	newest := map[uuid.UUID]int64{} // listed or recorded
 	bodies := map[bracketjournal.PlanKey]map[string]bool{}
+	listedCount := map[bracketjournal.PlanKey]int{}
 	for _, p := range listed {
 		id, err := uuid.Parse(p.ID)
 		if err != nil {
@@ -48,6 +50,7 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		}
 		newest[id] = max(newest[id], p.Version)
 		key := bracketjournal.PlanKey{ID: id, Version: p.Version}
+		listedCount[key]++
 		if bodies[key] == nil {
 			bodies[key] = map[string]bool{}
 		}
@@ -62,7 +65,6 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		claimed[r.Key.ID] = claimed[r.Key.ID] || r.Claimed
 	}
 
-	judged := map[bracketjournal.PlanKey]bool{}
 	firstIndex := map[bracketjournal.PlanKey]int{}
 	var decisions []Decision
 	for _, p := range listed {
@@ -71,8 +73,7 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 		sha, hashErr := p.SHA256()
 		refusal := p.Refusal(now)
 		if parseErr == nil && hashErr == nil {
-			repeated := judged[plan.Key]
-			judged[plan.Key] = true
+			_, repeated := firstIndex[plan.Key]
 			if !repeated {
 				firstIndex[plan.Key] = len(decisions)
 			}
@@ -127,9 +128,10 @@ func Evaluate(listed []bracketplan.Plan, recorded []bracketjournal.PlanRecord, n
 			if plan, ok := exactRecordedPlan(current.Source, record); ok {
 				if exit.Plan.Symbol == "" {
 					exit.Plan, exit.Source = plan, current.Source
+					exit.BackfillSnapshot = true
 				}
 				exit.EntryBlock = record.Ended || newest[record.Key.ID] > record.Key.Version ||
-					len(bodies[record.Key]) != 1 || current.Source.Refusal(now) != nil
+					listedCount[record.Key] != 1 || current.Source.Refusal(now) != nil
 			}
 			exit.Refusal = current.Refusal
 			decisions[index] = exit

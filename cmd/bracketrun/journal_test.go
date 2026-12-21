@@ -25,9 +25,13 @@ type recordingTx struct {
 	// rollbackOK: the last rollback had a live context with a short deadline.
 	rollbackOK bool
 	rows       func(string) pgx.Rows
+	onExec     func(string, []any)
 }
 
 func (tx *recordingTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if tx.onExec != nil {
+		tx.onExec(sql, args)
+	}
 	for _, part := range []string{"pg_advisory_xact_lock", "plans_seen", "plan_snapshots", "plan_events", "claims", "outcomes"} {
 		if strings.Contains(sql, part) {
 			tx.steps = append(tx.steps, part)
@@ -152,19 +156,8 @@ func TestRecordedPlanRemovedFromApprovedListStillPreviewsExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := uuid.MustParse(p.ID)
-	tx := &recordingTx{rows: func(sql string) pgx.Rows {
-		if strings.Contains(sql, "FROM fillwire_exec.plans_seen p") {
-			return &previewRows{decode: func(dst []any) {
-				*dst[0].(*string), *dst[1].(*int64), *dst[2].(*string) = p.ID, p.Version, sha
-				*dst[4].(*bool), *dst[6].(*string) = true, string(body)
-			}}
-		}
-		return &previewRows{decode: func(dst []any) {
-			*dst[0].(*uuid.UUID), *dst[1].(*bracketjournal.Leg) = id, bracketjournal.Entry
-			*dst[5].(*bracketjournal.OutcomeKind), *dst[7].(*string) = bracketjournal.Filled, "1"
-		}}
-	}}
+	snapshot := string(body)
+	tx := claimedPreviewTx(p, sha, &snapshot)
 	removed := func(context.Context) (bracketplan.Response, error) {
 		return bracketplan.Response{PageReadAts: []string{fixtureTime().Format(time.RFC3339)}}, nil
 	}
@@ -185,5 +178,56 @@ func TestRecordedPlanRemovedFromApprovedListStillPreviewsExit(t *testing.T) {
 	}
 	if want := []string{"pg_advisory_xact_lock", "read", "read"}; !slices.Equal(tx.steps, want) {
 		t.Fatalf("journal steps %q, want %q", tx.steps, want)
+	}
+}
+
+func claimedPreviewTx(p bracketplan.Plan, sha string, snapshot *string) *recordingTx {
+	id := uuid.MustParse(p.ID)
+	return &recordingTx{rows: func(sql string) pgx.Rows {
+		if strings.Contains(sql, "FROM fillwire_exec.plans_seen p") {
+			return &previewRows{decode: func(dst []any) {
+				*dst[0].(*string), *dst[1].(*int64), *dst[2].(*string) = p.ID, p.Version, sha
+				*dst[4].(*bool), *dst[6].(*string) = true, *snapshot
+			}}
+		}
+		return &previewRows{decode: func(dst []any) {
+			*dst[0].(*uuid.UUID), *dst[1].(*bracketjournal.Leg) = id, bracketjournal.Entry
+			*dst[5].(*bracketjournal.OutcomeKind), *dst[7].(*string) = bracketjournal.Filled, "1"
+		}}
+	}}
+}
+
+func TestClaimedListedPlanBackfillsSnapshotBeforeRemoval(t *testing.T) {
+	p, _ := previewFixture(t, `{}`)
+	sha, err := p.SHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := p.CanonicalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot string
+	tx := claimedPreviewTx(p, sha, &snapshot)
+	tx.onExec = func(sql string, args []any) {
+		if strings.Contains(sql, "INSERT INTO fillwire_exec.plan_snapshots") {
+			snapshot = string(args[2].([]byte))
+		}
+	}
+	list := []bracketplan.Plan{p}
+	read := func(context.Context) (bracketplan.Response, error) {
+		return bracketplan.Response{Plans: list, PageReadAts: []string{fixtureTime().Format(time.RFC3339)}}, nil
+	}
+
+	if _, _, err := evaluateRecorded(t.Context(), tx, read, fixtureTime); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot != string(body) || slices.Contains(tx.steps, "plans_seen") {
+		t.Fatalf("claimed plan did not archive only its verified body: snapshot %q, journal steps %v", snapshot, tx.steps)
+	}
+	list = nil
+	decisions, _, err := evaluateRecorded(t.Context(), tx, read, fixtureTime)
+	if err != nil || len(decisions) != 1 || !decisions[0].EntryBlock || decisions[0].Plan.Symbol != p.Symbol || len(decisions[0].Orders) != 1 {
+		t.Fatalf("removed claimed plan lost its exit preview: %+v, %v", decisions, err)
 	}
 }
