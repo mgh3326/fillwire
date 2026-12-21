@@ -19,6 +19,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 	"github.com/mgh3326/fillwire/internal/naverresearch"
+	"github.com/mgh3326/fillwire/internal/tosssymbolmaster"
 )
 
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
@@ -35,6 +36,32 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 		t.Fatalf("code %d stderr %s", code, stderr.String())
 	}
 }
+
+func TestTossWriterConnectionFailureRequestsRestartButGrantRefusalIsSourceLocal(t *testing.T) {
+	if got := tossWriterOpenExit(errors.New("grant refusal")); got != exitOK {
+		t.Fatalf("grant refusal exit=%d, want source-local disable", got)
+	}
+	if got := tossWriterOpenExit(errors.Join(errors.New("pool ping"), tosssymbolmaster.ErrWriterConnection)); got != exitFailed {
+		t.Fatalf("connection outage exit=%d, want restartable failure", got)
+	}
+}
+
+func TestTossTokenSourceForwardsRejectedToken(t *testing.T) {
+	fake := &fakeRejectedToken{}
+	source := tossTokenSource{token: fake}
+	if got, err := source.AccessToken(context.Background()); err != nil || got != "cached-token" {
+		t.Fatalf("AccessToken() = %q, %v", got, err)
+	}
+	source.TokenRejected("cached-token")
+	if fake.rejected != "cached-token" {
+		t.Fatalf("rejected token=%q", fake.rejected)
+	}
+}
+
+type fakeRejectedToken struct{ rejected string }
+
+func (f *fakeRejectedToken) Token(context.Context) (string, error) { return "cached-token", nil }
+func (f *fakeRejectedToken) TokenRejected(token string)            { f.rejected = token }
 
 func TestNaverResearchAndIntradayClientsShareHostGate(t *testing.T) {
 	research := naverresearch.NewHTTPClient()

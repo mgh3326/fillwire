@@ -66,10 +66,11 @@ type Valuation struct {
 }
 
 type Source struct {
-	API   API
-	Store Store
-	Write bool
-	Now   func() time.Time
+	API       API
+	Store     Store
+	Write     bool
+	Now       func() time.Time
+	retryDate string
 }
 
 type checkpoint struct {
@@ -93,7 +94,7 @@ type Skip struct {
 
 func (s Skip) SkipReason() string { return s.Reason }
 
-func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMessage, any, error) {
+func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (cursor json.RawMessage, result any, pollErr error) {
 	now := time.Now()
 	if s.Now != nil {
 		now = s.Now()
@@ -105,19 +106,28 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	if cp.LastRunDate == today {
 		return previous, Skip{"already collected today"}, nil
 	}
-	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday || local.Hour() != 7 || local.Minute() != 20 {
+	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday || (local.Hour() != 7 || (local.Minute() != 20 && !(s.retryDate == today && local.Minute() > 20 && local.Hour() < 8))) {
 		return previous, Skip{"outside weekday 07:20 KST collection time"}, nil
 	}
+	defer func() {
+		if pollErr != nil {
+			s.retryDate = today
+		} else {
+			s.retryDate = ""
+		}
+	}()
 	if s.API == nil || s.Store == nil {
 		return nil, nil, errors.New("toss symbol master dependencies unavailable")
 	}
 	date := now.UTC().Truncate(24 * time.Hour)
 	masterAt := now.UTC()
 	summary := Summary{}
+	var marketErrors []error
 	for _, market := range []string{"kr", "us"} {
 		part, err := s.collectMarket(ctx, market, date, masterAt)
 		if err != nil {
-			return nil, summary, err
+			marketErrors = append(marketErrors, err)
+			continue
 		}
 		summary.Markets++
 		summary.Symbols += part.Symbols
@@ -127,6 +137,9 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 		summary.ValuationWritten += part.ValuationWritten
 		summary.ValuationSkipped += part.ValuationSkipped
 		summary.Pruned += part.Pruned
+	}
+	if len(marketErrors) > 0 {
+		return nil, summary, errors.Join(marketErrors...)
 	}
 	encoded, _ := json.Marshal(checkpoint{LastRunDate: today})
 	return encoded, summary, nil
@@ -138,6 +151,9 @@ func (s *Source) IntervalAfterPoll() time.Duration {
 		now = s.Now()
 	}
 	local := now.In(time.FixedZone("KST", 9*60*60))
+	if s.retryDate == local.Format(time.DateOnly) && local.Hour() == 7 && local.Minute() < 59 {
+		return time.Minute
+	}
 	next := time.Date(local.Year(), local.Month(), local.Day(), 7, 20, 0, 0, local.Location())
 	if !next.After(local) {
 		next = next.AddDate(0, 0, 1)
@@ -252,7 +268,7 @@ func validateStock(stock Stock) error {
 		return errors.New("Toss stock row has invalid sharesOutstanding")
 	}
 	if stock.LeverageFactor != nil {
-		if _, err := multiplyDecimal(*stock.LeverageFactor, "1"); err != nil {
+		if !validSignedDecimal(*stock.LeverageFactor) {
 			return errors.New("Toss stock row has invalid leverageFactor")
 		}
 	}
@@ -267,6 +283,28 @@ func validateStock(stock Stock) error {
 		}
 	}
 	return nil
+}
+
+func validSignedDecimal(text string) bool {
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+") {
+		text = text[1:]
+	}
+	if text == "" {
+		return false
+	}
+	parts := strings.Split(text, ".")
+	if len(parts) > 2 || parts[0] == "" {
+		return false
+	}
+	for _, part := range parts {
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func parseResult[T any](raw []byte) ([]T, error) {

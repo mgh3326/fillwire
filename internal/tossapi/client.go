@@ -182,31 +182,65 @@ func (client *Client) get(ctx context.Context, path string, query url.Values) (j
 }
 
 func (client *Client) getWithLimit(ctx context.Context, path string, query url.Values, bodyLimit int64) (json.RawMessage, error) {
+	var rejected bool
+	for rateRetry := 0; ; rateRetry++ {
+		payload, err, token := client.getOnce(ctx, path, query, bodyLimit)
+		var response *ResponseError
+		if errors.As(err, &response) && response.StatusCode == http.StatusUnauthorized && !rejected {
+			if observer, ok := client.tokens.(interface{ TokenRejected(string) }); ok {
+				observer.TokenRejected(token)
+				rejected = true
+				continue
+			}
+		}
+		var limited *RateLimitError
+		if errors.As(err, &limited) && rateRetry < 2 {
+			wait := limited.RetryAfter
+			if wait > 60*time.Second {
+				return nil, err
+			}
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			}
+			continue
+		}
+		return payload, err
+	}
+}
+
+func (client *Client) getOnce(ctx context.Context, path string, query url.Values, bodyLimit int64) (json.RawMessage, error, string) {
 	if client == nil {
-		return nil, errors.New("toss: TokenProvider is required")
+		return nil, errors.New("toss: TokenProvider is required"), ""
 	}
 	if client.setupErr != nil {
-		return nil, client.setupErr
+		return nil, client.setupErr, ""
 	}
 	if client.tokens == nil {
-		return nil, errors.New("toss: TokenProvider is required")
+		return nil, errors.New("toss: TokenProvider is required"), ""
 	}
 	if err := client.limiter.Wait(ctx); err != nil {
-		return nil, fmt.Errorf("toss: limiter: %w", err)
+		return nil, fmt.Errorf("toss: limiter: %w", err), ""
 	}
 	token, err := client.tokens.AccessToken(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("toss: access token: %w", err)
+		return nil, fmt.Errorf("toss: access token: %w", err), ""
 	}
 	if strings.TrimSpace(token) == "" || strings.ContainsAny(token, "\r\n") {
-		return nil, errors.New("toss: TokenProvider returned an invalid token")
+		return nil, errors.New("toss: TokenProvider returned an invalid token"), ""
 	}
 	request, err := newRequest(ctx, http.MethodGet, path, query, nil)
 	if err != nil {
-		return nil, err
+		return nil, err, ""
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	return doJSONWithLimit(client.httpClient, request, bodyLimit)
+	payload, err := doJSONWithLimit(client.httpClient, request, bodyLimit)
+	return payload, err, token
 }
 
 func newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {

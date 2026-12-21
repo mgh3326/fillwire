@@ -2,44 +2,24 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
-	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
-	"github.com/mgh3326/fillwire/internal/tossapi"
+	"github.com/mgh3326/fillwire/internal/tossflows"
 )
 
-type tossTokenSource struct{ token *quote.FetchedToken }
-
-func (s tossTokenSource) AccessToken(ctx context.Context) (string, error) { return s.token.Token(ctx) }
-
-type tossAPIAdapter struct{ stocks, prices *tossapi.Client }
-
-func (a *tossAPIAdapter) Stocks(ctx context.Context, symbols []string) (json.RawMessage, error) {
-	return tossRetry(ctx, func() (json.RawMessage, error) { return a.stocks.Stocks(ctx, symbols) })
-}
-func (a *tossAPIAdapter) Prices(ctx context.Context, symbols []string) (json.RawMessage, error) {
-	return tossRetry(ctx, func() (json.RawMessage, error) { return a.prices.Prices(ctx, symbols) })
-}
-
-func tossRetry(ctx context.Context, call func() (json.RawMessage, error)) (json.RawMessage, error) {
-	backoff := [...]time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
-	for attempt := 0; ; attempt++ {
-		payload, err := call()
-		if err == nil || !errors.Is(err, tossapi.ErrTransportFailure) || attempt == len(backoff) {
-			return payload, err
-		}
-		timer := time.NewTimer(backoff[attempt])
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		}
+type tossTokenSource struct {
+	token interface {
+		Token(context.Context) (string, error)
+		TokenRejected(string)
 	}
 }
+
+func (s tossTokenSource) AccessToken(ctx context.Context) (string, error) { return s.token.Token(ctx) }
+func (s tossTokenSource) TokenRejected(token string)                      { s.token.TokenRejected(token) }
+
+type tossAPIAdapter = tossflows.SymbolMasterClient
 
 type tossGroupBudget struct {
 	limiter *ratebudget.Limiter

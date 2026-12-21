@@ -32,7 +32,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/tokenfetch"
-	"github.com/mgh3326/fillwire/internal/tossapi"
+	"github.com/mgh3326/fillwire/internal/tossflows"
 	"github.com/mgh3326/fillwire/internal/tosssymbolmaster"
 	"github.com/mgh3326/fillwire/internal/usmovers"
 )
@@ -153,6 +153,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("krx_official_daily")
 	scheduler.SetDisabled(investorflow.CheckpointName(false))
 	scheduler.SetDisabled(investorflow.CheckpointName(true))
+	scheduler.SetDisabled(tosssymbolmaster.SourceName)
 	configuredUniverses(cfg, scheduler.Scheduler)
 	scheduler.SetDisabled("dart_daily")
 	scheduler.SetDisabled("finnhub_earnings")
@@ -188,7 +189,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if cfg.KRInvestorFlow.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: investorflow.CheckpointName(cfg.KRInvestorFlow.Write), Interval: 24 * time.Hour, Source: scheduler.KRInvestorFlow})
 	}
-	if cfg.TossSymbolMaster.Enabled {
+	if cfg.TossSymbolMaster.Enabled && !scheduler.TossSymbolMasterDisabled {
 		specs = append(specs, eventscheduler.Spec{Name: tosssymbolmaster.SourceName, Interval: time.Minute, Source: scheduler.TossSymbolMaster})
 	}
 	specs = append(specs, scheduler.UniverseSpecs...)
@@ -231,6 +232,7 @@ type wiredScheduler struct {
 	KRXOfficialDaily            eventscheduler.Source
 	KRInvestorFlow              eventscheduler.Source
 	TossSymbolMaster            eventscheduler.Source
+	TossSymbolMasterDisabled    bool
 	UniverseSpecs               []eventscheduler.Spec
 	MarketEventSpecs            []eventscheduler.Spec
 }
@@ -255,6 +257,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
 	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource, tossSymbolMasterSource eventscheduler.Source
+	var tossSymbolMasterDisabled bool
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -452,51 +455,53 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	if cfg.TossSymbolMaster.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
 		if strings.TrimSpace(writerDSN) == "" {
-			for _, fn := range cleanupFns {
-				fn()
+			fmt.Fprintf(stderr, "event-scheduler: Toss symbol master disabled: %s is unavailable\n", cfg.WriterDSNEnv)
+			tossSymbolMasterDisabled = true
+		} else {
+			store, err := tosssymbolmaster.OpenPG(ctx, writerDSN, cfg.WriterRole, cfg.TossSymbolMaster.Write)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				if code := tossWriterOpenExit(err); code != exitOK {
+					for _, fn := range cleanupFns {
+						fn()
+					}
+					return nil, nil, code
+				}
+				fmt.Fprintln(stderr, "event-scheduler: Toss symbol master disabled; writer role or grants need configuration")
+				tossSymbolMasterDisabled = true
+			} else {
+				cleanupFns = append(cleanupFns, store.Close)
+				credential := os.Getenv(cfg.TossSymbolMaster.GatewaydTokenEnv)
+				fetcher, err := tokenfetch.NewClient(cfg.TossSymbolMaster.GatewaydURL, credential)
+				if err != nil {
+					for _, fn := range cleanupFns {
+						fn()
+					}
+					fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
+					return nil, nil, exitConfiguration
+				}
+				token, err := quote.NewFetchedToken(fetcher, nil)
+				if err != nil {
+					for _, fn := range cleanupFns {
+						fn()
+					}
+					fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
+					return nil, nil, exitConfiguration
+				}
+				budget, err := tossSymbolMasterBudget()
+				if err != nil {
+					for _, fn := range cleanupFns {
+						fn()
+					}
+					fmt.Fprintln(stderr, "event-scheduler: Toss rate budget configuration failed")
+					return nil, nil, exitConfiguration
+				}
+				api := tossflows.NewSymbolMasterClient(tossTokenSource{token},
+					tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "STOCK|/api/v1/stocks"}},
+					tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "MARKET_DATA|/api/v1/prices"}})
+				tossSymbolMasterSource = &tosssymbolmaster.Source{API: api, Store: store, Write: cfg.TossSymbolMaster.Write}
 			}
-			fmt.Fprintf(stderr, "event-scheduler: %s is required for the Toss symbol master source\n", cfg.WriterDSNEnv)
-			return nil, nil, exitConfiguration
 		}
-		store, err := tosssymbolmaster.OpenPG(ctx, writerDSN, cfg.WriterRole, cfg.TossSymbolMaster.Write)
-		if err != nil {
-			for _, fn := range cleanupFns {
-				fn()
-			}
-			fmt.Fprintln(stderr, err)
-			return nil, nil, exitConfiguration
-		}
-		cleanupFns = append(cleanupFns, store.Close)
-		credential := os.Getenv(cfg.TossSymbolMaster.GatewaydTokenEnv)
-		fetcher, err := tokenfetch.NewClient(cfg.TossSymbolMaster.GatewaydURL, credential)
-		if err != nil {
-			for _, fn := range cleanupFns {
-				fn()
-			}
-			fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
-			return nil, nil, exitConfiguration
-		}
-		token, err := quote.NewFetchedToken(fetcher, nil)
-		if err != nil {
-			for _, fn := range cleanupFns {
-				fn()
-			}
-			fmt.Fprintln(stderr, "event-scheduler: Toss gatewayd token path unavailable")
-			return nil, nil, exitConfiguration
-		}
-		budget, err := tossSymbolMasterBudget()
-		if err != nil {
-			for _, fn := range cleanupFns {
-				fn()
-			}
-			fmt.Fprintln(stderr, "event-scheduler: Toss rate budget configuration failed")
-			return nil, nil, exitConfiguration
-		}
-		api := &tossAPIAdapter{
-			stocks: tossapi.NewClient(tossTokenSource{token}, tossapi.WithLimiter(tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "STOCK|/api/v1/stocks"}})),
-			prices: tossapi.NewClient(tossTokenSource{token}, tossapi.WithLimiter(tossGroupBudget{budget, ratebudget.Key{Provider: "toss", AccountRef: "live-readonly", Endpoint: "MARKET_DATA|/api/v1/prices"}})),
-		}
-		tossSymbolMasterSource = &tosssymbolmaster.Source{API: api, Store: store, Write: cfg.TossSymbolMaster.Write}
 	}
 	cleanup = func() {
 		for _, fn := range cleanupFns {
@@ -526,7 +531,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, TossSymbolMaster: tossSymbolMasterSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, TossSymbolMaster: tossSymbolMasterSource, TossSymbolMasterDisabled: tossSymbolMasterDisabled, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
@@ -548,6 +553,13 @@ func writerOpenExit(err error) int {
 		return exitConfiguration
 	}
 	return exitFailed
+}
+
+func tossWriterOpenExit(err error) int {
+	if errors.Is(err, tosssymbolmaster.ErrWriterConnection) {
+		return exitFailed
+	}
+	return exitOK
 }
 
 func runCompareNews(ctx context.Context, args []string, stdout, stderr io.Writer) int {

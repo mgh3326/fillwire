@@ -3,6 +3,7 @@ package tosssymbolmaster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"testing"
@@ -134,3 +135,63 @@ func TestMultiplyDecimalIsExact(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateStockAcceptsNegativeLeverageFactor(t *testing.T) {
+	negative := "-1.0"
+	stock := Stock{Symbol: "SQQQ", Name: "Inverse", EnglishName: "Inverse ETF", Market: "NASDAQ", Currency: "USD", SecurityType: "ETF", IsCommonShare: ptrBool(false), Status: "ACTIVE", SharesOutstanding: ptrString("100"), LeverageFactor: &negative, ISIN: "US0000000000"}
+	if err := validateStock(stock); err != nil {
+		t.Fatalf("inverse ETF leverage rejected: %v", err)
+	}
+	if _, err := multiplyDecimal(*stock.SharesOutstanding, "1.25"); err != nil {
+		t.Fatalf("market cap inputs no longer validate: %v", err)
+	}
+}
+
+func TestPollRetriesSameDayAndAttemptsBothMarkets(t *testing.T) {
+	api := &marketFailureAPI{stockPayload: json.RawMessage(`[]`), pricePayload: json.RawMessage(`[]`), failFirst: true}
+	store := &fakeStore{symbols: map[string][]string{"kr": {"005930"}, "us": {"AAPL"}}}
+	clock := time.Date(2026, 12, 22, 7, 20, 0, 0, time.FixedZone("KST", 9*3600))
+	source := &Source{API: api, Store: store, Write: true, Now: func() time.Time { return clock }}
+	if _, _, err := source.Poll(context.Background(), nil); err == nil {
+		t.Fatal("first market failure was hidden")
+	}
+	if api.calls != 2 {
+		t.Fatalf("stock reads=%d, want failed KR plus US read", api.calls)
+	}
+	clock = clock.Add(time.Minute)
+	if got := source.IntervalAfterPoll(); got != time.Minute {
+		t.Fatalf("same-day retry interval=%s, want 1m", got)
+	}
+	cursor, _, err := source.Poll(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("same-day retry failed: %v", err)
+	}
+	var saved checkpoint
+	if err := json.Unmarshal(cursor, &saved); err != nil || saved.LastRunDate != "2026-12-22" {
+		t.Fatalf("retry cursor=%s err=%v", cursor, err)
+	}
+	clock = time.Date(2026, 12, 22, 8, 0, 0, 0, time.FixedZone("KST", 9*3600))
+	if got := source.IntervalAfterPoll(); got < 23*time.Hour {
+		t.Fatalf("retry continued past 08:00 cutoff: %s", got)
+	}
+}
+
+type marketFailureAPI struct {
+	stockPayload, pricePayload json.RawMessage
+	calls                      int
+	failFirst                  bool
+}
+
+func (f *marketFailureAPI) Stocks(context.Context, []string) (json.RawMessage, error) {
+	f.calls++
+	if f.failFirst && f.calls == 1 {
+		return nil, errors.New("fixture KR failure")
+	}
+	return f.stockPayload, nil
+}
+func (f *marketFailureAPI) Prices(context.Context, []string) (json.RawMessage, error) {
+	return f.pricePayload, nil
+}
+
+func ptrBool(v bool) *bool       { return &v }
+func ptrString(v string) *string { return &v }

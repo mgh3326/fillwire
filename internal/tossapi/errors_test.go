@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/tossapi/testutil"
 )
@@ -27,12 +28,13 @@ func TestParseResponseNonJSONRateLimit(t *testing.T) {
 	t.Parallel()
 	request, _ := http.NewRequest(http.MethodGet, HostOpenAPI, nil)
 	response := testutil.Response(request, http.StatusTooManyRequests, "<html>slow down</html>", map[string]string{"CF-Ray": "ray-1"})
+	response.Header.Set("Retry-After", "2")
 	_, err := ParseResponse(response)
 	var rateLimit *RateLimitError
 	if !errors.As(err, &rateLimit) {
 		t.Fatalf("error = %v, want RateLimitError", err)
 	}
-	if rateLimit.Envelope.Code != "non-json-response" || rateLimit.Envelope.RequestID != "ray-1" || !strings.Contains(rateLimit.Envelope.Message, "slow down") {
+	if rateLimit.Envelope.Code != "non-json-response" || rateLimit.Envelope.RequestID != "ray-1" || !strings.Contains(rateLimit.Envelope.Message, "slow down") || rateLimit.RetryAfter != 2*time.Second {
 		t.Errorf("envelope = %+v", rateLimit.Envelope)
 	}
 }

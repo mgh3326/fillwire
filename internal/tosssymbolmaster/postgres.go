@@ -14,33 +14,56 @@ import (
 
 var writerRole = "at_marketdata_writer"
 
+var (
+	ErrWriterConfig     = errors.New("toss symbol master writer configuration refused")
+	ErrWriterRole       = errors.New("toss symbol master writer role refused")
+	ErrWriterConnection = errors.New("toss symbol master writer connection unavailable")
+	ErrWriterGrant      = errors.New("toss symbol master writer grants refused")
+)
+
 type PGStore struct{ Pool *pgxpool.Pool }
+
+type writerCheck struct {
+	table, selectCols, updateCols, insertCols string
+	tableDelete                               bool
+}
+
+func writerChecks() []writerCheck {
+	return []writerCheck{
+		{"public.kr_symbol_universe", "symbol,is_active", "security_type,is_common_share,listing_status,list_date,delist_date,shares_outstanding,leverage_factor,krx_trading_suspended,nxt_trading_suspended,isin,toss_master_updated_at,updated_at", "", false},
+		{"public.us_symbol_universe", "symbol,is_active,is_common_stock", "security_type,is_common_share,listing_status,list_date,delist_date,shares_outstanding,leverage_factor,isin,toss_master_updated_at,updated_at,is_common_stock", "", false},
+		{"public.market_valuation_snapshots", "id,market,symbol,snapshot_date,source,market_cap,raw_payload", "market_cap,raw_payload,computed_at,updated_at", "market,symbol,snapshot_date,source,market_cap,raw_payload", true},
+	}
+}
 
 func OpenPG(ctx context.Context, dsn, role string, write bool) (*PGStore, error) {
 	if strings.TrimSpace(dsn) == "" || strings.TrimSpace(role) == "" {
-		return nil, errors.New("toss symbol master writer configuration unavailable")
+		return nil, ErrWriterConfig
 	}
 	cfg, err := krmovers.ParseDSN(dsn)
 	if err != nil {
-		return nil, errors.New("toss symbol master writer DSN invalid")
+		return nil, fmt.Errorf("%w: DSN invalid", ErrWriterConfig)
 	}
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		if _, err := conn.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-			return errors.New("writer role refused")
+			return ErrWriterRole
 		}
 		var current string
 		if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil || current != role {
-			return errors.New("writer role refused")
+			return ErrWriterRole
 		}
 		return nil
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, errors.New("toss symbol master writer unavailable")
+		return nil, fmt.Errorf("%w: pool setup", ErrWriterConnection)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, errors.New("toss symbol master writer unavailable")
+		if errors.Is(err, ErrWriterRole) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: ping", ErrWriterConnection)
 	}
 	store := &PGStore{Pool: pool}
 	var checkErr error
@@ -60,17 +83,21 @@ func (p *PGStore) Close() { p.Pool.Close() }
 
 func (p *PGStore) CheckReader(ctx context.Context) error {
 	var roleOK bool
-	if err := p.Pool.QueryRow(ctx, `SELECT current_user='at_marketdata_writer' AND has_schema_privilege('public','USAGE')`).Scan(&roleOK); err != nil || !roleOK {
-		return errors.New("toss symbol master writer role or schema access refused")
+	if err := p.Pool.QueryRow(ctx, `SELECT current_user='at_marketdata_writer' AND has_schema_privilege('public','USAGE')`).Scan(&roleOK); err != nil {
+		return fmt.Errorf("%w: role check: %v", ErrWriterConnection, err)
+	} else if !roleOK {
+		return fmt.Errorf("%w: role or schema access refused", ErrWriterRole)
 	}
 	for _, c := range []struct{ table, columns string }{
 		{"public.kr_symbol_universe", "symbol,is_active"},
 		{"public.us_symbol_universe", "symbol,is_active"},
-		{"public.market_valuation_snapshots", "market,symbol,snapshot_date,source"},
+		{"public.market_valuation_snapshots", "market,symbol,snapshot_date,source,market_cap,raw_payload"},
 	} {
 		var allowed bool
-		if err := p.Pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM unnest(string_to_array($2,',')) c WHERE NOT has_column_privilege($1,c,'SELECT'))`, c.table, c.columns).Scan(&allowed); err != nil || !allowed {
-			return fmt.Errorf("toss symbol master reader grants refused for %s", c.table)
+		if err := p.Pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM unnest(string_to_array($2,',')) c WHERE NOT has_column_privilege($1,c,'SELECT'))`, c.table, c.columns).Scan(&allowed); err != nil {
+			return fmt.Errorf("%w: grant check for %s: %v", ErrWriterConnection, c.table, err)
+		} else if !allowed {
+			return fmt.Errorf("%w: reader grants for %s", ErrWriterGrant, c.table)
 		}
 	}
 	return nil
@@ -82,28 +109,24 @@ func (p *PGStore) CheckWriter(ctx context.Context) error {
 	if err := p.CheckReader(ctx); err != nil {
 		return err
 	}
-	checks := []struct {
-		table, selectCols, updateCols, insertCols string
-		tableDelete                               bool
-	}{
-		{"public.kr_symbol_universe", "symbol,is_active", "security_type,is_common_share,listing_status,list_date,delist_date,shares_outstanding,leverage_factor,krx_trading_suspended,nxt_trading_suspended,isin,toss_master_updated_at,updated_at", "", false},
-		{"public.us_symbol_universe", "symbol,is_active,is_common_stock", "security_type,is_common_share,listing_status,list_date,delist_date,shares_outstanding,leverage_factor,isin,toss_master_updated_at,updated_at,is_common_stock", "", false},
-		{"public.market_valuation_snapshots", "id,market,symbol,snapshot_date,source", "market_cap,raw_payload,computed_at,updated_at", "market,symbol,snapshot_date,source,market_cap,raw_payload", true},
-	}
-	for _, c := range checks {
+	for _, c := range writerChecks() {
 		var ok bool
 		err := p.Pool.QueryRow(ctx, `SELECT
 NOT EXISTS (SELECT 1 FROM unnest(string_to_array($2,',')) c WHERE NOT has_column_privilege($1,c,'SELECT'))
 AND NOT EXISTS (SELECT 1 FROM unnest(string_to_array(NULLIF($3,''),',')) c WHERE NOT has_column_privilege($1,c,'UPDATE'))
 AND NOT EXISTS (SELECT 1 FROM unnest(string_to_array(NULLIF($4,''),',')) c WHERE NOT (has_table_privilege($1,'INSERT') OR has_column_privilege($1,c,'INSERT')))
 AND (NOT $5 OR has_table_privilege($1,'DELETE'))`, c.table, c.selectCols, c.updateCols, c.insertCols, c.tableDelete).Scan(&ok)
-		if err != nil || !ok {
-			return fmt.Errorf("toss symbol master writer grants refused for %s", c.table)
+		if err != nil {
+			return fmt.Errorf("%w: grant check for %s: %v", ErrWriterConnection, c.table, err)
+		} else if !ok {
+			return fmt.Errorf("%w: writer grants for %s", ErrWriterGrant, c.table)
 		}
 	}
 	var sequenceOK bool
-	if err := p.Pool.QueryRow(ctx, `SELECT coalesce(has_sequence_privilege(pg_get_serial_sequence('public.market_valuation_snapshots','id'),'USAGE'),false)`).Scan(&sequenceOK); err != nil || !sequenceOK {
-		return errors.New("toss symbol master writer sequence grant refused for market_valuation_snapshots")
+	if err := p.Pool.QueryRow(ctx, `SELECT coalesce(has_sequence_privilege(pg_get_serial_sequence('public.market_valuation_snapshots','id'),'USAGE'),false)`).Scan(&sequenceOK); err != nil {
+		return fmt.Errorf("%w: sequence grant check: %v", ErrWriterConnection, err)
+	} else if !sequenceOK {
+		return fmt.Errorf("%w: sequence grant refused", ErrWriterGrant)
 	}
 	return nil
 }

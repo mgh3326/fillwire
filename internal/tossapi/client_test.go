@@ -26,6 +26,61 @@ func (function tokenProviderFunc) AccessToken(ctx context.Context) (string, erro
 	return function(ctx)
 }
 
+type rejectingTokenProvider struct {
+	rejected string
+	calls    int
+}
+
+func (p *rejectingTokenProvider) AccessToken(context.Context) (string, error) {
+	p.calls++
+	if p.rejected != "" {
+		return "replacement-token", nil
+	}
+	return "stale-token", nil
+}
+func (p *rejectingTokenProvider) TokenRejected(token string) { p.rejected = token }
+
+func TestStocksRefreshesTokenOnceAfter401(t *testing.T) {
+	tokens := &rejectingTokenProvider{}
+	requests := 0
+	client := NewClient(tokens, WithHTTPClient(&http.Client{Transport: testutil.RoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if requests == 1 {
+			if got := request.Header.Get("Authorization"); got != "Bearer stale-token" {
+				t.Fatalf("first token=%q", got)
+			}
+			return testutil.Response(request, http.StatusUnauthorized, `{"error":{"code":"expired-token"}}`, nil), nil
+		}
+		if got := request.Header.Get("Authorization"); got != "Bearer replacement-token" {
+			t.Fatalf("retry token=%q", got)
+		}
+		return testutil.Response(request, http.StatusOK, `{"result":[]}`, nil), nil
+	})}))
+	if _, err := client.Stocks(context.Background(), []string{"SQQQ"}); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2 || tokens.calls != 2 || tokens.rejected != "stale-token" {
+		t.Fatalf("requests=%d token calls=%d rejected=%q", requests, tokens.calls, tokens.rejected)
+	}
+}
+
+func TestPricesRetries429WithinRetryAfter(t *testing.T) {
+	requests := 0
+	client := NewClient(tokenProviderFunc(func(context.Context) (string, error) { return "token", nil }), WithHTTPClient(&http.Client{Transport: testutil.RoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if requests == 1 {
+			return testutil.Response(request, http.StatusTooManyRequests, `{"error":{"code":"rate-limited"}}`, map[string]string{"Retry-After": "0"}), nil
+		}
+		return testutil.Response(request, http.StatusOK, `{"result":[]}`, nil), nil
+	})}))
+	if _, err := client.Prices(context.Background(), []string{"AAPL"}); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2 {
+		t.Fatalf("requests=%d, want bounded 429 retry", requests)
+	}
+}
+
 func TestPricesSendsPinnedRequestAndUnwrapsResult(t *testing.T) {
 	t.Parallel()
 	const fixtureToken = "fixture-access-value"
