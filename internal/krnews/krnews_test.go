@@ -46,7 +46,7 @@ func TestParsePublishTimeKeepsKSTPrecision(t *testing.T) {
 }
 func TestParseRejectsUntrustedURLAndRetainsProviderFields(t *testing.T) {
 	received := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
-	row := map[string]any{"url": "https://n.news.naver.com/mnews/article/001/0001234?sid=1", "title": "기사", "datetime": "202612210941", "press": "언론"}
+	row := map[string]any{"url": "https://n.news.naver.com/mnews/article/001/0001234?sid=1", "title": "기사", "datetime": "202612210941", "press": "언론", "officeId": "001", "articleId": "0001234"}
 	a, ok := Parse(row, ItemFeedSource, ptr("005930"), received)
 	if !ok || a.ProviderArticleID != "001/0001234" || a.PublishedAt == nil || a.PublishedRaw == nil || *a.PublishedRaw != "202612210941" {
 		t.Fatalf("article=%+v ok=%v", a, ok)
