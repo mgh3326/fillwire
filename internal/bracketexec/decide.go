@@ -116,13 +116,12 @@ type Order struct {
 	ClaimedAt time.Time
 	// Status is the latest outcome. Empty means the claim has no outcome: the
 	// process may have stopped between the claim and the answer.
-	Status   bracketjournal.OutcomeKind
-	BrokerID string
-	OrgNo    string
-	Filled   int64
-	CancelOf uuid.UUID
-	// UpdatedAt is the last observation; FilledAt the first proven fill.
-	UpdatedAt, FilledAt time.Time
+	Status    bracketjournal.OutcomeKind
+	BrokerID  string
+	OrgNo     string
+	Filled    int64
+	CancelOf  uuid.UUID
+	UpdatedAt time.Time // last observation
 	// Unsent marks a claim that became ineligible before its only POST.
 	Unsent bool
 }
@@ -185,9 +184,6 @@ type Input struct {
 	Now     time.Time
 	Session Session
 	Quote   *Quote
-	// Crossing is the earliest book since the first fill whose bid reached
-	// the stop, even when a later book has recovered.
-	Crossing *Quote
 	// AutoStop is the default-off switch for sending stop orders.
 	AutoStop bool
 	// EntryBlock, when set, is why this plan must not hold a working entry:
@@ -249,16 +245,12 @@ func Decide(e Episode, in Input) Decision {
 	// The stop watch runs even while an order is unresolved: recording the
 	// trigger sends nothing, and the bid may be gone when the order resolves.
 	fresh := in.quoteFresh()
-	crossing := in.Crossing
-	if crossing == nil && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
-		crossing = in.Quote
-	}
-	if e.Position() > 0 && crossing != nil {
+	if e.Position() > 0 && fresh && in.Quote.Bid > 0 && in.Quote.Bid <= e.Plan.Stop {
 		if in.AutoStop && !e.Latched {
-			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopLatched, Quote: *crossing})
+			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopLatched, Quote: *in.Quote})
 			e.Latched = true
 		} else if !in.AutoStop && !e.ManualStop {
-			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopManual, Quote: *crossing})
+			d.Actions = append(d.Actions, Action{Kind: RecordEvent, Event: bracketjournal.StopManual, Quote: *in.Quote})
 		}
 	}
 	for _, o := range e.Orders {

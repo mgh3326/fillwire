@@ -37,9 +37,6 @@ const (
 	// A dropped socket is replaced at once; any other failure waits longer.
 	feedRelink = time.Second
 	feedRetry  = 30 * time.Second
-	// journalLock is the Postgres advisory lock that keeps one sender per
-	// journal. It lasts as long as the connection that writes the claims.
-	journalLock = 9561
 )
 
 // resolution names the KIS order of one unanswered claim.
@@ -116,12 +113,6 @@ func send(ctx context.Context, cfg bracketConfig, resolve *resolution, logger *s
 		Book: func(ctx context.Context, symbol string) (bookfeed.Snapshot, bool, error) {
 			return bookfeed.Latest(ctx, cache, symbol)
 		},
-		Books: func(ctx context.Context, symbol, id string, limit int64) ([]bookfeed.Snapshot, string, bool, error) {
-			return bookfeed.After(ctx, cache, symbol, id, limit)
-		},
-		BookStart: func(ctx context.Context, symbol string, since time.Time) (string, error) {
-			return bookfeed.Before(ctx, cache, symbol, since, bracketexec.QuoteMaxAge)
-		},
 		Broker: kismockedge.KISMockBroker{
 			LoadConfig: func() (kismockread.Config, string) { return mock, "" },
 			Tokens:     kismockedge.RedisCachedTokenLoader{},
@@ -195,10 +186,9 @@ func openJournal(ctx context.Context, dsn string) (*pgx.Conn, error) {
 	if err != nil {
 		return nil, errors.New("실행 저널 DB에 연결할 수 없습니다")
 	}
-	var locked bool
-	if err := db.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", int64(journalLock)).Scan(&locked); err != nil || !locked {
+	if err := bracketjournal.Lock(ctx, db); err != nil {
 		db.Close(ctx)
-		return nil, errors.New("다른 bracketrun이 이 실행 저널을 사용 중이거나 잠금을 확인할 수 없습니다")
+		return nil, err
 	}
 	return db, nil
 }

@@ -95,9 +95,6 @@ func (o *Order) apply(outcomes []bracketjournal.Outcome) error {
 			if !ok || filled > o.Qty {
 				return fmt.Errorf("체결 수량 %q이 올바르지 않습니다", *outcome.FilledQty)
 			}
-			if filled > 0 && o.FilledAt.IsZero() {
-				o.FilledAt = outcome.ObservedAt
-			}
 			o.Filled = max(o.Filled, filled)
 		}
 		var detail evidence

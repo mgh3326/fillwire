@@ -64,9 +64,15 @@ type EventRecord struct {
 	Kind EventKind
 }
 
+// PlanRecord is a recorded version and the hash of its content.
+type PlanRecord struct {
+	Key    PlanKey
+	SHA256 string
+}
+
 // Snapshot is the journal as committed at one read.
 type Snapshot struct {
-	Plans  []PlanKey
+	Plans  []PlanRecord
 	Claims []ClaimRecord
 	Events []EventRecord
 }
@@ -128,7 +134,7 @@ FROM fillwire_exec.outcomes ORDER BY observed_at, observation_id`)
 	if err != nil {
 		return fail(err)
 	}
-	rows, err = j.conn.Query(ctx, `SELECT plan_id::text, version, '' FROM fillwire_exec.plans_seen`)
+	rows, err = j.conn.Query(ctx, `SELECT plan_id::text, version, sha256 FROM fillwire_exec.plans_seen`)
 	if err != nil {
 		return fail(err)
 	}
@@ -138,7 +144,7 @@ FROM fillwire_exec.outcomes ORDER BY observed_at, observation_id`)
 	}
 	out := Snapshot{Claims: claims, Events: events}
 	for _, plan := range seen {
-		out.Plans = append(out.Plans, plan.Plan)
+		out.Plans = append(out.Plans, PlanRecord{Key: plan.Plan, SHA256: string(plan.Kind)})
 	}
 	return out, nil
 }

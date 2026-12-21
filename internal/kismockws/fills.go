@@ -17,7 +17,6 @@ type Fill struct {
 	OrderNo, Symbol string
 	Side            string // buy, sell, or empty when KIS sent an unknown code
 	Qty, Price      string
-	ReceivedAt      time.Time
 }
 
 // FillsConfig describes a VTS session that subscribes only the account's
@@ -174,6 +173,5 @@ func decodeFill(event ws.Event) (Fill, bool) {
 		return Fill{}, false
 	}
 	e := event.Execution
-	return Fill{OrderNo: e.OrderNo, Symbol: e.Symbol, Side: string(e.Side), Qty: e.Qty, Price: e.Price,
-		ReceivedAt: event.ReceivedAt}, true
+	return Fill{OrderNo: e.OrderNo, Symbol: e.Symbol, Side: string(e.Side), Qty: e.Qty, Price: e.Price}, true
 }

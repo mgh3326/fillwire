@@ -118,6 +118,7 @@ FROM fillwire_exec.plan_execution_report WHERE plan_id = $1 AND version = $2`, t
 	}
 	snapshot, err := journal.Load(ctx)
 	if err != nil || len(snapshot.Claims) != 3 || len(snapshot.Events) != 1 ||
+		len(snapshot.Plans) != 1 || snapshot.Plans[0] != (PlanRecord{Key: testPlan, SHA256: hash}) ||
 		snapshot.Events[0] != (EventRecord{Plan: testPlan, Kind: StopLatched}) {
 		t.Fatalf("loaded journal %+v: %v", snapshot, err)
 	}
@@ -363,6 +364,12 @@ func TestConcurrentDuplicateClaimAgainstPostgres(t *testing.T) {
 		t.Fatal("could not open second CI Postgres connection")
 	}
 	defer second.Close(context.Background())
+	if err := Lock(ctx, first); err != nil {
+		t.Fatalf("direct connection: %v", err)
+	}
+	if err := Lock(ctx, second); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second sender: %v", err)
+	}
 	tx, err := first.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
