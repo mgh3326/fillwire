@@ -58,6 +58,9 @@ func TestInvalidConfigAndUsageExitCodes(t *testing.T) {
 	if code := run(context.Background(), []string{"compare", "-from", "bad"}, &stdout, &stderr); code != exitUsage {
 		t.Fatalf("compare usage code %d", code)
 	}
+	if code := run(context.Background(), []string{"compare-news", "-from", "2026-12-21T00:00:00+09:00", "-to", "2026-12-22T00:00:00+09:00", "-python-dsn-env", "PY_DSN", "-go-dsn-env", "GO_DSN"}, &stdout, &stderr); code != exitUsage {
+		t.Fatalf("compare-news without read-only role code %d", code)
+	}
 	t.Setenv("TEST_UNSET_PYTHON_DSN", "")
 	t.Setenv("TEST_UNSET_GO_DSN", "")
 	if code := run(context.Background(), []string{"compare", "-from", "2026-12-21T00:00:00Z", "-to", "2026-12-22T00:00:00Z",

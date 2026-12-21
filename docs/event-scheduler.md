@@ -44,6 +44,9 @@ health_listen = "127.0.0.1:8793"
 writer_dsn_env = "AT_MARKETDATA_WRITER_DSN"          # at_marketdata_writer DSN 환경변수 이름
 writer_role = "at_marketdata_writer"
 checkpoint_dsn_env = "FILLWIRE_EVENT_SCHEDULER_DSN"  # fillwire_scheduler 스키마 DSN 환경변수 이름
+kr_targets_url = "https://at.example/trading/api/research-minutes/targets?market=kr"
+kr_targets_token_env = "RESEARCH_MINUTES_INGEST_TOKEN"
+kr_targets_token_header = "X-Research-Minutes-Ingest-Token"
 
 [sources.crypto_notices]
 enabled = false     # 기본 false. true일 때만 수집
@@ -54,6 +57,14 @@ pages = 5           # 1..20 (auto_trader 기본 5) Upbit 조회 페이지 상한
 enabled = false     # 기본 false. true일 때만 Alpaca·Benzinga 순위를 수집
 interval = "2m"     # 정규장 주기; pre/post는 5m, XNYS 조기 폐장 반영
 calendar_file = "market-calendar.json" # marketminute calendar JSON
+
+[sources.kr_news]
+enabled = false
+interval = "5m"
+
+[sources.naver_disclosures]
+enabled = false
+interval = "5m"
 ```
 
 알 수 없는 키, 잘못된 타입, 30초 미만 주기, 1..20 밖 `pages`는 설정 거부(종료 코드 78)입니다.
@@ -89,6 +100,38 @@ Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에
 실제 세션 비교 결과를 만들지 않았습니다. 비교 전환은 독립된 DB 스냅샷을
 사용해야 합니다. 동일 테이블을 한 번만 읽으면 작성 주체를 구분할 수 없어
 그 결과는 전환 증거가 아닙니다. 본 PR은 Dagu 등록을 변경하지 않습니다.
+
+### 한국 네이버 뉴스·공시
+
+`[sources.kr_news]`와 `[sources.naver_disclosures]`는 각각 기본 꺼짐이고
+기본 주기는 `5m`입니다. 켜면 `GET /trading/api/research-minutes/targets?market=kr`에서
+대상 종목을 읽습니다. `RESEARCH_MINUTES_INGEST_TOKEN`을
+`X-Research-Minutes-Ingest-Token` 헤더로 전달합니다. API가 holdings, watch,
+당일 최초 수집 종목의 우선순위와 상한 30을 계산합니다.
+
+`kr_news`는 Naver `mainnews` feed 및 대상 종목별 item news를 저장합니다. 집계 기사는
+활성 `kr_symbol_universe` 회사명을 longest-match해 연결합니다. AT writer role의
+기존 테이블 전체 `SELECT` 권한을 사용합니다. 기사 행은 `news_articles`, 심볼
+연결은 `symbol_news_relevance`와 `news_article_related_symbols`에 저장합니다.
+최초 수신 시각은 첫 INSERT에서만 설정하고, `revised_at`은 실제 내용이 바뀔 때만
+갱신합니다. 한국 시각의 원문 발행 값과 UTC 값, 정밀도를 보존합니다.
+
+`naver_disclosures`는 대상 종목별 Naver disclosure feed를 읽고
+`(naver_disclosure, disclosure, kr, disclosureId)` identity로 저장합니다.
+timezone 없는 시각은 KST로 해석합니다. 페이지 탐색은 저장된 frontier까지 이어지며
+주기마다 최대 5페이지를 읽습니다. 다음 주기에는 저장된 cursor의 frontier와 겹치는
+페이지부터 이어서 읽습니다. 페이지 요청, DART 조회 또는 쓰기가 실패한 종목은
+이전 frontier를 유지하고 실패 페이지보다 한 페이지 앞부터 다시 시도합니다.
+같은 종목·KST 날짜·정규화 제목의 DART 결과가 하나인 경우에만 receipt를 기록합니다.
+
+`event-scheduler compare-news`는 별도의 읽기 전용 비교 role을 사용합니다. 해당 role은
+`news_articles` 전체와 `symbol_news_relevance`의 `article_id, market, symbol, feed_source,
+status, first_seen_at, hints`, `news_article_related_symbols`의 `article_id, market,
+symbol, display_name, source, matched_term, score, rank, relation_type, raw,
+relation_evidence, created_at`
+열을 읽을 수 있어야 합니다. Naver 뉴스와
+공시의 전환 증거는 별도 Python 기준 DB와 Go 후보 DB의 전체 KST 날짜 비교입니다.
+예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
 
 ### 상태 엔드포인트
 
