@@ -1,0 +1,21 @@
+[Unit]
+Description=fillwire event-scheduler container (digest pinned)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# 이 파일에는 IMAGE=ghcr.io/mgh3326/fillwire@sha256:<64자리 digest> 한 줄을 둡니다.
+EnvironmentFile=/etc/fillwire/event-scheduler.image
+# Infisical이 자식 docker 프로세스의 환경을 채웁니다. -e는 값이 아니라
+# 전달할 환경변수 이름만 지정합니다. 로컬 env-file이나 TOML에는 비밀을 두지 않습니다.
+ExecStart=/usr/bin/infisical run --env=prod --path=/fillwire/event-scheduler -- /usr/bin/docker run --rm --name event-scheduler --network host -e FILLWIRE_EVENT_SCHEDULER_DSN --volume /etc/fillwire/event-scheduler.toml:/etc/fillwire/event-scheduler.toml:ro --volume /etc/fillwire/market-calendar.json:/etc/fillwire/market-calendar.json:ro ${IMAGE} -config /etc/fillwire/event-scheduler.toml
+ExecStop=/usr/bin/docker stop --time 30 event-scheduler
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

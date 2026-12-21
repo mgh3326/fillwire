@@ -55,6 +55,7 @@ const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare-investor-flow -from RFC3339 -to RFC3339 -dry-run-file FILE -python-dsn-env NAME -role READ_ONLY_ROLE
        event-scheduler fnguide-consensus-dry-run [-config FILE]
        event-scheduler compare-fnguide-consensus -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE
+       event-scheduler migrate
 `
 
 const (
@@ -74,6 +75,8 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
+		case "migrate":
+			return runCheckpointMigration(ctx, args[1:], stdout, stderr)
 		case "kr-market-daily":
 			return runKRMarketDaily(ctx, args[1:], stdout, stderr)
 		case "market-events":
@@ -231,6 +234,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return exitOK
 	}
+}
+
+func runCheckpointMigration(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 {
+		fmt.Fprintln(stderr, "사용법: event-scheduler migrate")
+		return exitUsage
+	}
+	dsn := os.Getenv("FILLWIRE_EVENT_SCHEDULER_DSN")
+	if strings.TrimSpace(dsn) == "" {
+		fmt.Fprintln(stderr, "event-scheduler migrate: FILLWIRE_EVENT_SCHEDULER_DSN이 필요합니다")
+		return exitConfiguration
+	}
+	changed, err := eventscheduler.ApplyCheckpointMigration(ctx, dsn)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitFailed
+	}
+	if changed {
+		fmt.Fprintln(stdout, "fillwire_scheduler 체크포인트 스키마 마이그레이션 적용 완료")
+	} else {
+		fmt.Fprintln(stdout, "fillwire_scheduler 체크포인트 스키마가 이미 적용되어 있습니다")
+	}
+	return exitOK
 }
 
 // wiredScheduler keeps the scheduler and its sources together.

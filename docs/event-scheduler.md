@@ -631,6 +631,34 @@ event-scheduler compare \
 
 ## 실행·전환 런북
 
+### 컨테이너 배포
+
+게시된 `ghcr.io/mgh3326/fillwire@sha256:<digest>` 이미지에는
+`/usr/local/bin/event-scheduler`가 들어 있습니다. 이 명령은 이미지의 기본
+entrypoint를 바꾸지 않으므로 `--entrypoint /usr/local/bin/event-scheduler`로
+실행합니다. `deploy/systemd/event-scheduler.service.example`은 digest pin 파일,
+`--network host`, 읽기 전용 TOML·calendar mount와 `Restart=on-failure` 예시입니다.
+`deploy/systemd/event-scheduler.toml.example`은 모든 source를 꺼 둡니다.
+
+체크포인트 스키마를 처음 적용하거나 기존 설치를 확인하려면 같은 이미지로 실행합니다.
+Infisical wrapper가 `FILLWIRE_EVENT_SCHEDULER_DSN`을 자식 프로세스에 전달하며,
+명령줄에는 DSN 값을 넣지 않습니다.
+
+```sh
+docker run --rm --network host \
+  -e FILLWIRE_EVENT_SCHEDULER_DSN \
+  --entrypoint /usr/local/bin/event-scheduler \
+  ghcr.io/mgh3326/fillwire@sha256:<digest> migrate
+```
+
+`migrate`는 포함된 Goose up migration을 트랜잭션으로 적용하고
+`fillwire_scheduler.goose_db_version` 안에 버전을 기록합니다. 반복 실행은 이미 적용됨을
+알리고 변경하지 않습니다. 운영 유닛은 `-e FILLWIRE_EVENT_SCHEDULER_DSN`처럼 이름만
+전달합니다. 호스트 측 Infisical wrapper가 환경을 채우며, 비밀값을 unit이나 TOML에
+기록하지 않습니다. 프로세스 health는 `http://127.0.0.1:8793/healthz`에서 확인합니다.
+`WantedBy=multi-user.target`로 활성화한 unit은 호스트 재부팅 때 시작하고, 프로세스가
+실패하면 5초 뒤 재시작합니다.
+
 1. **마이그레이션.** `internal/eventscheduler/migrations/20261221000100_event_scheduler.sql`을
    fillwire 소유 스키마로 적용합니다. DSN은 fillwire 자체 로그인(`checkpoint_dsn_env`)입니다.
    shadow 실행은 격리된 체크포인트 store/schema를 씁니다.

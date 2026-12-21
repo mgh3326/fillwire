@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,15 +28,71 @@ import (
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "event-scheduler.toml")
-	if err := os.WriteFile(path, []byte(`health_listen = "127.0.0.1:0"`+"\n"), 0o600); err != nil {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
+	addr := listener.Addr().String()
+	listener.Close()
+	if err := os.WriteFile(path, []byte("health_listen = \""+addr+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AT_MARKETDATA_WRITER_DSN", "")
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "")
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 	var stdout, stderr bytes.Buffer
-	code := run(ctx, []string{"-config", path}, &stdout, &stderr)
-	if code != exitOK {
-		t.Fatalf("code %d stderr %s", code, stderr.String())
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"-config", path}, &stdout, &stderr) }()
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		response, err := client.Get("http://" + addr + "/healthz")
+		if err == nil {
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("health status=%d", response.StatusCode)
+			}
+			cancel()
+			if code := <-done; code != exitOK {
+				t.Fatalf("code %d stderr %s", code, stderr.String())
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	t.Fatalf("health endpoint did not start: %s", stderr.String())
+}
+
+func TestDeployExampleParsesWithEverySourceDisabled(t *testing.T) {
+	contents, err := os.ReadFile("../../deploy/systemd/event-scheduler.toml.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := eventscheduler.ParseConfig(contents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.KISKSD.Enabled || cfg.KRMarketDaily.Enabled || cfg.DARTDaily.Enabled || cfg.FinnhubEarnings.Enabled ||
+		cfg.CryptoNotices.Enabled || cfg.USMovers.Enabled || cfg.KRNews.Enabled || cfg.NaverResearch.Enabled ||
+		cfg.KRXOfficialDaily.Enabled || cfg.KRUniverse.Enabled || cfg.USUniverse.Enabled || cfg.UpbitUniverse.Enabled ||
+		cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRInvestorFlow.Enabled ||
+		cfg.FnGuideConsensus.Enabled || cfg.TossSymbolMaster.Enabled {
+		t.Fatal("deployment example enables an event source")
+	}
+}
+
+func TestCheckpointMigrationCommandDoesNotPrintDSN(t *testing.T) {
+	const sentinel = "postgres://username:do-not-print@127.0.0.1:1/db"
+	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", sentinel)
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"migrate"}, &stdout, &stderr); code != exitFailed {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String()+stderr.String(), sentinel) {
+		t.Fatal("migration command printed the DSN")
 	}
 }
 
