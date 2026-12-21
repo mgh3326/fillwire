@@ -41,7 +41,7 @@ board 페이지, Factortrail/AT MCP 도구, AT 의사결정 경로를 구체적�
 | `at-batch2-daily-candles-us` | 화–토 07:00 KST (월–금 22:00 UTC) → 달력상 ET 마감 + 30분, 미국 거래 세션 날짜의 익일 07:00 KST에 재시도 | `daily-candles sync -market us` 병합, 상주 타이머 필요 | KIS·Toss 해시 분할 및 실패 시 Yahoo (K/T/Y) | `KEEP` 확인 후 포트 |
 | `at-batch2-daily-candles-crypto` | 매일 09:00 → 09:02, 실패분만 09:10 재시도 | `daily-candles sync -market crypto` 병합, 상주 타이머 필요 | Upbit 일봉 (U), 마켓별 | `KEEP` 확인 후 포트 |
 | `at-binance-usdm-daily` | 매일(부록) → 09:02, 실패분만 09:10 재시도 | `daily-candles sync -market binance-usdm` 병합, 타이머와 오프라인 비교 보강 필요 | Binance USD-M Demo (F), 심볼별; 운영 시리즈와 분리 | `KEEP` 확인 후 포트 |
-| `at-intraday-movers` | KRX·NXT 전후장 5분 → 정규장 2분, NXT·장후 5분 | 이벤트 스케줄러의 KR 순위 수집 추가 | Naver Finance·KIS 순위 (N/K), 원천별 순위 유지 | `KEEP` 확인 후 포트 |
+| `at-intraday-movers` | KRX·NXT 전후장 5분 → 정규장 2분, NXT·장후 5분 | `kr-movers` 수집·기록·shadow 비교 경로 구현, 실측 parity와 운영 인계 필요 | Naver Finance·KIS 순위 (N/K), 원천별 순위 유지 | 한 거래일 비교 후 별도 인계 |
 | `at-us-intraday-movers` | 04:00–20:10 ET 지정 창 5분 → 정규장 2분, 그 밖의 기존 창 5분 | 이벤트 스케줄러의 US 순위 수집 추가 | Alpaca·KIS·Toss (A/K/T·W), 원천·세션별 | `KEEP` 확인 후 포트 |
 | `at-kr-news-timing` | 07:00–20:00 5분 → 검색 API 2분, Finance 표면 5분 | 이벤트 스케줄러의 KR 뉴스 수집 추가 | Naver 검색·Finance (S/N), 질의군별 | `KEEP` 확인 후 포트 |
 | `at-naver-disclosures` | 07:30–20:00 5분 → 기존 창 5분 | 이벤트 스케줄러의 Naver 공시 수집 추가 | Naver Finance (N), 페이지 커서 | `KEEP` 확인 후 포트 |
