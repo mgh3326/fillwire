@@ -31,6 +31,8 @@ import (
 )
 
 const usage = `usage: event-scheduler [-config FILE]
+       event-scheduler market-events -source dart|finnhub_earnings -slot RFC3339 [-config FILE] [-python-dsn-env NAME]
+       event-scheduler compare-market-events -dry-run-file FILE -python-dsn-env NAME [-role ROLE]
        event-scheduler universe-replay -market kr|us|upbit -captures DIR -before FILE [options]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
        event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
@@ -55,6 +57,14 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "market-events":
+			return runMarketEvents(ctx, args[1:], stdout, stderr)
+		case "compare-market-events":
+			return runCompareMarketEvents(ctx, args[1:], stdout, stderr)
+		}
+	}
 	if len(args) > 0 && args[0] == "universe-replay" {
 		return runUniverseReplay(ctx, args[1:], stdout, stderr)
 	}
@@ -120,7 +130,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled(krtradingflags.SourceNameNaverIntraday)
 	scheduler.SetDisabled("krx_official_daily")
 	configuredUniverses(cfg, scheduler.Scheduler)
-	var specs []eventscheduler.Spec
+	scheduler.SetDisabled("dart_daily")
+	scheduler.SetDisabled("finnhub_earnings")
+	specs := append([]eventscheduler.Spec(nil), scheduler.MarketEventSpecs...)
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
 			Name:     "crypto_notices",
@@ -186,13 +198,14 @@ type wiredScheduler struct {
 	KRTradingFlagsNaverIntraday eventscheduler.Source
 	KRXOfficialDaily            eventscheduler.Source
 	UniverseSpecs               []eventscheduler.Spec
+	MarketEventSpecs            []eventscheduler.Spec
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.NaverResearch.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -391,8 +404,17 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		return nil, nil, code
 	}
 	cleanupFns = append(cleanupFns, closeUniverse)
+	marketEventSpecs, closeMarketEvents, err := buildMarketEventSpecs(ctx, cfg)
+	if err != nil {
+		cleanup()
+		fmt.Fprintln(stderr, err)
+		return nil, nil, exitConfiguration
+	}
+	closeOther := cleanup
+	cleanup = func() { closeMarketEvents(); closeOther() }
+
 	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, UniverseSpecs: universeSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
