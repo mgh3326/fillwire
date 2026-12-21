@@ -1,0 +1,68 @@
+package krnews
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+)
+
+type fakeClient struct {
+	aggregate []map[string]any
+	bySymbol  map[string][]map[string]any
+	fail      string
+}
+
+func (f fakeClient) Aggregate(context.Context) ([]map[string]any, error) { return f.aggregate, nil }
+func (f fakeClient) SymbolNews(_ context.Context, s string) ([]map[string]any, error) {
+	if s == f.fail {
+		return nil, errors.New("fixture")
+	}
+	return f.bySymbol[s], nil
+}
+
+type fakeTargets []string
+
+func (f fakeTargets) Symbols(context.Context) ([]string, error) { return []string(f), nil }
+
+type fakeStore struct{ batches [][]Article }
+
+func (f *fakeStore) Upsert(_ context.Context, a []Article) (int, int, error) {
+	f.batches = append(f.batches, a)
+	return len(a), len(a), nil
+}
+
+func TestParsePublishTimeKeepsKSTPrecision(t *testing.T) {
+	at, p, reason := ParsePublishTime("2026-12-21 09:41")
+	if at == nil || p == nil || *p != "minute" || reason != nil || at.Format(time.RFC3339) != "2026-12-21T00:41:00Z" {
+		t.Fatalf("got %v %v %v", at, p, reason)
+	}
+}
+func TestParseRejectsUntrustedURLAndRetainsProviderFields(t *testing.T) {
+	received := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	row := map[string]any{"url": "https://n.news.naver.com/mnews/article/001/0001234?sid=1", "title": "기사", "datetime": "202612210941", "press": "언론"}
+	a, ok := Parse(row, ItemFeedSource, ptr("005930"), received)
+	if !ok || a.ProviderArticleID != "001/0001234" || a.PublishedAt == nil || a.PublishedRaw == nil || *a.PublishedRaw != "202612210941" {
+		t.Fatalf("article=%+v ok=%v", a, ok)
+	}
+	if _, ok := Parse(map[string]any{"url": "https://example.com/a", "title": "x"}, ItemFeedSource, nil, received); ok {
+		t.Fatal("accepted external URL")
+	}
+}
+func TestSourceKeepsAggregateAndContinuesAfterOneSymbolFailure(t *testing.T) {
+	store := &fakeStore{}
+	src := Source{Client: fakeClient{aggregate: []map[string]any{{"url": "https://n.news.naver.com/a", "title": "집계"}}, bySymbol: map[string][]map[string]any{"000660": {{"url": "https://n.news.naver.com/b", "title": "종목"}}}, fail: "005930"}, Targets: fakeTargets{"005930", "000660"}, Store: store, Now: func() time.Time { return time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC) }}
+	_, summary, err := src.Poll(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.batches) != 2 || len(store.batches[0]) != 1 || len(store.batches[1]) != 1 {
+		t.Fatalf("batches=%+v", store.batches)
+	}
+	got := summary.(map[string]any)["symbols"].([]any)
+	if len(got) != 2 || got[0].(map[string]any)["error"] != "fetch" {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
+func ptr(s string) *string { return &s }

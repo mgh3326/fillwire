@@ -19,6 +19,8 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/krnews"
+	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 )
 
 const usage = `usage: event-scheduler [-config FILE]
@@ -80,6 +82,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	scheduler.SetDisabled("crypto_notices")
+	scheduler.SetDisabled("kr_news")
+	scheduler.SetDisabled("naver_disclosures")
 	var specs []eventscheduler.Spec
 	if cfg.CryptoNotices.Enabled {
 		specs = append(specs, eventscheduler.Spec{
@@ -88,6 +92,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			Source:   scheduler.CryptoNotices,
 		})
 		// The disabled entry is replaced by register when Run starts.
+	}
+	if cfg.KRNews.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "kr_news", Interval: cfg.KRNews.Interval, Source: scheduler.KRNews})
+	}
+	if cfg.NaverDisclosures.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: "naver_disclosures", Interval: cfg.NaverDisclosures.Interval, Source: scheduler.NaverDisclosures})
 	}
 	healthDone := make(chan error, 1)
 	go func() { healthDone <- scheduler.Scheduler.ServeHealth(runCtx, cfg.HealthListen) }()
@@ -119,13 +129,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // wiredScheduler keeps the scheduler and the crypto source together.
 type wiredScheduler struct {
 	*eventscheduler.Scheduler
-	CryptoNotices eventscheduler.Source
+	CryptoNotices    eventscheduler.Source
+	KRNews           eventscheduler.Source
+	NaverDisclosures eventscheduler.Source
 }
 
 func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logger *slog.Logger, stderr io.Writer) (*wiredScheduler, func(), int) {
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
-	if !cfg.CryptoNotices.Enabled {
+	if !cfg.CryptoNotices.Enabled && !cfg.KRNews.Enabled && !cfg.NaverDisclosures.Enabled {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -139,34 +151,83 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		return nil, nil, exitConfiguration
 	}
 	writerDSN := os.Getenv(cfg.WriterDSNEnv)
-	if strings.TrimSpace(writerDSN) == "" {
-		checkpointStore.Close()
-		fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
-		return nil, nil, exitConfiguration
-	}
-	writer, err := cryptonotices.OpenPG(ctx, writerDSN, cfg.WriterRole)
-	if err != nil {
-		checkpointStore.Close()
-		fmt.Fprintln(stderr, err)
-		if errors.Is(err, cryptonotices.ErrDSN) || errors.Is(err, cryptonotices.ErrWrongRole) {
+	var source, newsSource, disclosureSource eventscheduler.Source
+	closers := []func(){checkpointStore.Close}
+	if cfg.CryptoNotices.Enabled {
+		if strings.TrimSpace(writerDSN) == "" {
+			checkpointStore.Close()
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for the market-data writer\n", cfg.WriterDSNEnv)
 			return nil, nil, exitConfiguration
 		}
-		return nil, nil, exitFailed
+		writer, openErr := cryptonotices.OpenPG(ctx, writerDSN, cfg.WriterRole)
+		if openErr != nil {
+			checkpointStore.Close()
+			fmt.Fprintln(stderr, openErr)
+			if errors.Is(openErr, cryptonotices.ErrDSN) || errors.Is(openErr, cryptonotices.ErrWrongRole) {
+				return nil, nil, exitConfiguration
+			}
+			return nil, nil, exitFailed
+		}
+		closers = append(closers, writer.Close)
+		client, clientErr := cryptonotices.NewClient()
+		if clientErr != nil {
+			for _, closeFn := range closers {
+				closeFn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: provider rate budget configuration failed")
+			return nil, nil, exitConfiguration
+		}
+		source = cryptonotices.NewSource(client, writer, cfg.CryptoNotices.Pages, nil, logger)
 	}
-	client, err := cryptonotices.NewClient()
-	if err != nil {
-		writer.Close()
-		checkpointStore.Close()
-		fmt.Fprintln(stderr, "event-scheduler: provider rate budget configuration failed")
-		return nil, nil, exitConfiguration
+	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled {
+		if cfg.KRTargetsURL == "" {
+			for _, closeFn := range closers {
+				closeFn()
+			}
+			fmt.Fprintln(stderr, "event-scheduler: kr_targets_url is required for KR news sources")
+			return nil, nil, exitConfiguration
+		}
+		token := os.Getenv(cfg.KRTargetsTokenEnv)
+		if strings.TrimSpace(token) == "" {
+			for _, closeFn := range closers {
+				closeFn()
+			}
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for KR news targets\n", cfg.KRTargetsTokenEnv)
+			return nil, nil, exitConfiguration
+		}
+		targets := krnews.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}
+		if cfg.KRNews.Enabled {
+			newsStore, openErr := krnews.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			if openErr != nil {
+				for _, closeFn := range closers {
+					closeFn()
+				}
+				fmt.Fprintln(stderr, openErr)
+				return nil, nil, exitConfiguration
+			}
+			closers = append(closers, newsStore.Close)
+			newsSource = &krnews.Source{Client: &krnews.HTTPClient{}, Store: newsStore, Targets: targets}
+		}
+		if cfg.NaverDisclosures.Enabled {
+			disclosureStore, openErr := naverdisclosures.OpenPG(ctx, writerDSN, cfg.WriterRole)
+			if openErr != nil {
+				for _, closeFn := range closers {
+					closeFn()
+				}
+				fmt.Fprintln(stderr, openErr)
+				return nil, nil, exitConfiguration
+			}
+			closers = append(closers, disclosureStore.Close)
+			disclosureSource = &naverdisclosures.Source{Client: &naverdisclosures.HTTPClient{}, Targets: naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}, Store: disclosureStore}
+		}
 	}
-	source := cryptonotices.NewSource(client, writer, cfg.CryptoNotices.Pages, nil, logger)
-	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
 	cleanup = func() {
-		writer.Close()
-		checkpointStore.Close()
+		for _, closeFn := range closers {
+			closeFn()
+		}
 	}
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: source}, cleanup, exitOK
+	scheduler = eventscheduler.NewScheduler(checkpointStore, logger, nil)
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: source, KRNews: newsSource, NaverDisclosures: disclosureSource}, cleanup, exitOK
 }
 
 func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) int {

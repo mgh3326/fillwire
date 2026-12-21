@@ -1,0 +1,308 @@
+// Package krnews collects the AT-compatible Naver Korean news feeds.
+package krnews
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/krcandles"
+)
+
+const (
+	AggregateURL        = "https://stock.naver.com/api/domestic/news/aggregate/home"
+	SymbolNewsURL       = "https://stock.naver.com/api/domestic/news/list"
+	AggregateFeedSource = "http_naver_stock_aggregate"
+	ItemFeedSource      = "naver_item_news"
+	TargetTokenHeader   = krcandles.DefaultTargetsTokenHeader
+)
+
+var articleCode = regexp.MustCompile(`(?:^|/)([0-9]{3})/([0-9]{6,})(?:\?|$)`)
+
+// Article is a normalized news_articles row and optional symbol link.
+type Article struct {
+	URL, Title                      string
+	Source, Summary                 *string
+	PublishedAt                     *time.Time
+	PublishedRaw, Precision, Reason *string
+	ProviderArticleID, FeedSource   string
+	Symbol                          *string
+	ReceivedAt                      time.Time
+}
+
+// Client fetches Naver aggregate and per-symbol items.
+type Client interface {
+	Aggregate(context.Context) ([]map[string]any, error)
+	SymbolNews(context.Context, string) ([]map[string]any, error)
+}
+
+// Store applies symbol_news_store-compatible article and relevance semantics.
+type Store interface {
+	Upsert(context.Context, []Article) (int, int, error)
+}
+
+// TargetSource supplies AT's selected KR target set.
+type TargetSource interface {
+	Symbols(context.Context) ([]string, error)
+}
+
+type Source struct {
+	Client  Client
+	Store   Store
+	Targets TargetSource
+	Now     func() time.Time
+}
+
+func (s *Source) Poll(ctx context.Context, _ json.RawMessage) (json.RawMessage, any, error) {
+	if s.Client == nil || s.Store == nil || s.Targets == nil {
+		return nil, nil, errors.New("kr_news: dependency unavailable")
+	}
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	report := map[string]any{"aggregate": map[string]any{}, "symbols": []any{}}
+	items, err := s.Client.Aggregate(ctx)
+	if err != nil {
+		return nil, report, err
+	}
+	aggregate := make([]Article, 0, len(items))
+	for _, item := range items {
+		if a, ok := Parse(item, AggregateFeedSource, nil, now()); ok {
+			aggregate = append(aggregate, a)
+		}
+	}
+	newArticles, newLinks, err := s.Store.Upsert(ctx, aggregate)
+	if err != nil {
+		return nil, report, err
+	}
+	report["aggregate"] = map[string]any{"fetched": len(items), "valid": len(aggregate), "new": newArticles, "links": newLinks}
+	symbols, err := s.Targets.Symbols(ctx)
+	if err != nil {
+		return nil, report, err
+	}
+	if len(symbols) > 30 {
+		symbols = symbols[:30]
+	}
+	results := make([]any, 0, len(symbols))
+	for _, symbol := range symbols {
+		rows, fetchErr := s.Client.SymbolNews(ctx, symbol)
+		if fetchErr != nil {
+			results = append(results, map[string]any{"symbol": symbol, "error": "fetch"})
+			continue
+		}
+		code := symbol
+		batch := make([]Article, 0, len(rows))
+		for _, row := range rows {
+			if a, ok := Parse(row, ItemFeedSource, &code, now()); ok {
+				batch = append(batch, a)
+			}
+		}
+		added, links, writeErr := s.Store.Upsert(ctx, batch)
+		if writeErr != nil {
+			results = append(results, map[string]any{"symbol": symbol, "error": "store"})
+			continue
+		}
+		results = append(results, map[string]any{"symbol": symbol, "fetched": len(rows), "valid": len(batch), "new": added, "links": links})
+	}
+	report["symbols"] = results
+	return json.RawMessage(`{}`), report, nil
+}
+
+func text(row map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := row[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+// Parse maps the recorded provider row to the shared news row contract.
+func Parse(row map[string]any, feed string, symbol *string, received time.Time) (Article, bool) {
+	u := text(row, "url", "articleUrl", "link", "mobileNewsUrl", "urlToArticle")
+	title := text(row, "title", "titleFull", "newsTitle")
+	if u == "" || title == "" {
+		return Article{}, false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || !(parsed.Host == "n.news.naver.com" || parsed.Host == "news.naver.com" || parsed.Host == "stock.naver.com") {
+		return Article{}, false
+	}
+	pubRaw := text(row, "time", "datetime", "publishedAt", "publishDate", "date", "officeDate", "writeDate")
+	a := Article{URL: u, Title: title, FeedSource: feed, Symbol: symbol, ReceivedAt: received.UTC()}
+	if source := text(row, "press", "officeHname", "officeName", "source", "pressName", "publisher"); source != "" {
+		a.Source = &source
+	}
+	if summary := text(row, "leadtext", "subcontent", "summary", "body", "description"); summary != "" {
+		a.Summary = &summary
+	}
+	if m := articleCode.FindStringSubmatch(u); len(m) == 3 {
+		a.ProviderArticleID = m[1] + "/" + m[2]
+	}
+	if pubRaw != "" {
+		a.PublishedRaw = &pubRaw
+		at, precision, reason := ParsePublishTime(pubRaw)
+		a.PublishedAt, a.Precision, a.Reason = at, precision, reason
+	}
+	return a, true
+}
+
+// ParsePublishTime keeps Naver's original value and assigns zone-less times to KST.
+func ParsePublishTime(raw string) (*time.Time, *string, *string) {
+	text := strings.TrimSpace(raw)
+	var parsed time.Time
+	var precision string
+	formats := []struct{ layout, precision string }{{"20060102150405", "second"}, {"200601021504", "minute"}, {"20060102", "date"}, {"2006-01-02 15:04:05", "second"}, {"2006-01-02 15:04", "minute"}, {"2006-01-02", "date"}, {time.RFC3339Nano, "second"}}
+	for _, f := range formats {
+		var err error
+		if strings.Contains(f.layout, "Z07") {
+			parsed, err = time.Parse(f.layout, text)
+		} else {
+			parsed, err = time.ParseInLocation(f.layout, text, time.FixedZone("Asia/Seoul", 9*60*60))
+		}
+		if err == nil {
+			precision = f.precision
+			p := parsed.UTC()
+			return &p, &precision, nil
+		}
+	}
+	if text == "" {
+		return nil, nil, nil
+	}
+	reason := "unparseable"
+	return nil, nil, &reason
+}
+
+// HTTPClient uses only fixed Naver hosts and refuses redirects.
+type HTTPClient struct{ HTTP *http.Client }
+
+func (c *HTTPClient) get(ctx context.Context, endpoint string, q url.Values) (any, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Host != "stock.naver.com" {
+		return nil, errors.New("kr_news: endpoint refused")
+	}
+	u.RawQuery = q.Encode()
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	clone := *client
+	clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, errors.New("kr_news: request refused")
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := clone.Do(req)
+	if err != nil {
+		return nil, errors.New("kr_news: request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("kr_news: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(data) > 1<<20 {
+		return nil, errors.New("kr_news: response too large")
+	}
+	var payload any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, errors.New("kr_news: invalid JSON")
+	}
+	return payload, nil
+}
+func rowsFrom(v any) []map[string]any {
+	a, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(a))
+	for _, x := range a {
+		if row, ok := x.(map[string]any); ok {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+func (c *HTTPClient) Aggregate(ctx context.Context) ([]map[string]any, error) {
+	q := url.Values{"flashNewsSize": {"100"}, "mainNewsSize": {"100"}, "rankingNewsSize": {"100"}, "focusSize": {"100"}}
+	v, err := c.get(ctx, AggregateURL, q)
+	if err != nil {
+		return nil, err
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, errors.New("kr_news: aggregate response shape")
+	}
+	out := []map[string]any{}
+	seen := map[string]bool{}
+	for _, key := range []string{"flashNews", "mainNews", "rankingNews"} {
+		for _, row := range rowsFrom(obj[key]) {
+			id := text(row, "url", "articleUrl", "link")
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, row)
+			}
+		}
+	}
+	for _, focus := range rowsFrom(obj["newsFocus"]) {
+		for _, row := range rowsFrom(focus["news"]) {
+			id := text(row, "url", "articleUrl", "link")
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, row)
+			}
+		}
+	}
+	return out, nil
+}
+func (c *HTTPClient) SymbolNews(ctx context.Context, symbol string) ([]map[string]any, error) {
+	if len(symbol) != 6 {
+		return nil, errors.New("kr_news: invalid symbol")
+	}
+	q := url.Values{"stockCode": {symbol}, "category": {"MAINNEWS|FLASHNEWS|RANKNEWS"}, "page": {"1"}, "pageSize": {"30"}}
+	v, err := c.get(ctx, SymbolNewsURL, q)
+	if err != nil {
+		return nil, err
+	}
+	if obj, ok := v.(map[string]any); ok {
+		if a := rowsFrom(obj["items"]); a != nil {
+			return a, nil
+		}
+		if a := rowsFrom(obj["news"]); a != nil {
+			return a, nil
+		}
+	}
+	if a := rowsFrom(v); a != nil {
+		return a, nil
+	}
+	return nil, errors.New("kr_news: symbol response shape")
+}
+
+// TargetAPI fetches the selected target list with AT's ingest token.
+type TargetAPI struct {
+	Client             *http.Client
+	URL, Header, Token string
+}
+
+func (t TargetAPI) Symbols(ctx context.Context) ([]string, error) {
+	set, err := krcandles.FetchTargets(ctx, t.Client, t.URL, t.Header, t.Token)
+	if err != nil {
+		return nil, err
+	}
+	if len(set.Symbols) > 30 {
+		set.Symbols = set.Symbols[:30]
+	}
+	return set.Symbols, nil
+}
+
+var _ eventscheduler.Source = (*Source)(nil)

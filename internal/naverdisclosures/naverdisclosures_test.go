@@ -1,0 +1,63 @@
+package naverdisclosures
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+type fakeTargets []string
+
+func (f fakeTargets) Symbols(context.Context) ([]string, error) { return []string(f), nil }
+
+type fakeClient struct {
+	calls map[string][]int
+	pages map[string]map[int][]map[string]any
+}
+
+func (f *fakeClient) Page(_ context.Context, s string, p int) ([]map[string]any, error) {
+	f.calls[s] = append(f.calls[s], p)
+	return f.pages[s][p], nil
+}
+
+type fakeStore struct {
+	newest map[string]*time.Time
+	darts  map[string][]string
+	events []Event
+}
+
+func (f *fakeStore) Newest(_ context.Context, s string) (*time.Time, error) { return f.newest[s], nil }
+func (f *fakeStore) DART(_ context.Context, _, _, _ string) ([]string, error) {
+	return f.darts["match"], nil
+}
+func (f *fakeStore) Insert(_ context.Context, e Event) (bool, error) {
+	f.events = append(f.events, e)
+	return true, nil
+}
+
+func TestParseKSTAndID(t *testing.T) {
+	d, err := Parse("005930", map[string]any{"disclosureId": "n1", "title": "실적 공시", "datetime": "2026-12-21T09:00:00"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ProviderAt.Format(time.RFC3339) != "2026-12-21T00:00:00Z" || d.EventDate() != "2026-12-21" || d.ID != "n1" {
+		t.Fatalf("%+v", d)
+	}
+}
+func TestPaginationStopsAtStoredFrontierAndOnlyLinksUniqueDARTTitle(t *testing.T) {
+	frontier := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	store := &fakeStore{newest: map[string]*time.Time{"005930": &frontier}, darts: map[string][]string{"match": {"rcept-1"}}}
+	client := &fakeClient{calls: map[string][]int{}, pages: map[string]map[int][]map[string]any{"005930": {1: {{"disclosureId": "n1", "title": "실적 공시", "datetime": "2026-12-21T09:00:00"}}, 2: {{"disclosureId": "old", "title": "과거", "datetime": "2026-12-20T09:00:00"}}}}}
+	src := Source{Client: client, Targets: fakeTargets{"005930"}, Store: store, Now: func() time.Time { return time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC) }}
+	_, summary, err := src.Poll(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(client.calls["005930"]) != 1 || len(store.events) != 1 || store.events[0].DartReceipt == nil || *store.events[0].DartReceipt != "rcept-1" {
+		t.Fatalf("calls=%v events=%+v", client.calls, store.events)
+	}
+	if summary.(map[string]any)["inserted"] != 1 {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
