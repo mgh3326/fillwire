@@ -16,6 +16,7 @@ import (
 type CompareWindow struct{ From, To time.Time }
 
 var ErrSameDatabase = errors.New("kr_news: comparison databases are identical")
+
 type NewsSnapshot struct {
 	URL                string            `json:"url"`
 	Title              string            `json:"title"`
