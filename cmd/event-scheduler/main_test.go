@@ -42,6 +42,18 @@ func TestKRXDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
 	cleanup()
 }
 
+func TestKRInvestorFlowDefaultOffBuildsNoProviderOrDatabaseWriter(t *testing.T) {
+	cfg, err := eventscheduler.ParseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, cleanup, code := buildScheduler(context.Background(), cfg, nil, io.Discard)
+	if code != exitOK || scheduler == nil || scheduler.KRInvestorFlow != nil {
+		t.Fatalf("code=%d source=%v", code, scheduler)
+	}
+	cleanup()
+}
+
 func TestUSMoversWriterExitDistinguishesConfigurationFromOutage(t *testing.T) {
 	if got := usMoversWriterExit(krmovers.ErrDSN); got != exitConfiguration {
 		t.Fatalf("DSN refusal exit=%d", got)

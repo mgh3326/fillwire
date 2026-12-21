@@ -41,6 +41,13 @@ type SourcesConfig struct {
 	UpbitUniverse               UniverseConfig                    `toml:"upbit_symbol_universe"`
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterConfig     `toml:"kr_trading_flags_kis_master"`
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayConfig `toml:"kr_trading_flags_naver_intraday"`
+	KRInvestorFlow              KRInvestorFlowConfig              `toml:"kr_investor_flow"`
+}
+
+// KRInvestorFlowConfig gates the daily investor-flow source and its writes.
+type KRInvestorFlowConfig struct {
+	Enabled bool `toml:"enabled"`
+	Write   bool `toml:"write"`
 }
 
 type KRMarketDailyConfig struct {
@@ -127,6 +134,12 @@ type RuntimeConfig struct {
 	UpbitUniverse               UniverseConfig
 	KRTradingFlagsKISMaster     KRTradingFlagsKISMasterRuntime
 	KRTradingFlagsNaverIntraday KRTradingFlagsNaverIntradayRuntime
+	KRInvestorFlow              KRInvestorFlowRuntime
+}
+
+type KRInvestorFlowRuntime struct {
+	Enabled bool
+	Write   bool
 }
 
 // KRTradingFlagsKISMasterRuntime holds the resolved KIS master settings.
@@ -240,6 +253,10 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 			Interval: DefaultKRTradingFlagsNaverIntradayInterval,
 			PageSize: DefaultKRTradingFlagsNaverPageSize,
 		},
+		KRInvestorFlow: KRInvestorFlowRuntime{Enabled: cfg.Sources.KRInvestorFlow.Enabled, Write: cfg.Sources.KRInvestorFlow.Write},
+	}
+	if out.KRInvestorFlow.Write && !out.KRInvestorFlow.Enabled {
+		return RuntimeConfig{}, errors.New("event-scheduler: sources.kr_investor_flow.write requires enabled = true")
 	}
 	for _, source := range []struct {
 		name   string
