@@ -56,6 +56,7 @@ func openKRMarketDailyWriter(ctx context.Context, cfg eventscheduler.RuntimeConf
 
 func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.RuntimeConfig, stderr io.Writer,
 	openWriter func(context.Context, eventscheduler.RuntimeConfig) (krMarketDailyWriter, func(), error),
+	setDisabled func(name, reason string),
 ) ([]eventscheduler.Spec, func(), error) {
 	cfg := runtime.KRMarketDaily
 	closeStore := func() {}
@@ -67,7 +68,7 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 		return nil, nil, err
 	}
 	var writer krMarketDailyWriter
-	dailyAllowed := true
+	breadthAllowed := true
 	if cfg.Write {
 		writer, closeStore, err = openWriter(ctx, runtime)
 		if err != nil {
@@ -77,28 +78,27 @@ func buildKRMarketDailySpecs(ctx context.Context, runtime eventscheduler.Runtime
 			closeStore()
 			return nil, nil, err
 		}
-		dailyAllowed, err = writer.HasBreadthSlotGrant(ctx)
+		breadthAllowed, err = writer.HasBreadthSlotGrant(ctx)
 		if err != nil {
 			closeStore()
 			return nil, nil, errors.New("KR market daily: breadth slot grant check failed")
 		}
-		if !dailyAllowed {
-			fmt.Fprintln(stderr, "KR market daily: daily write source disabled until AT grants breadth slot SELECT (hk 9652)")
+		if !breadthAllowed {
+			const reason = "kr_market_breadth SELECT 권한 없음 (hk 9652)"
+			setDisabled("kr_market_daily_breadth", reason)
+			fmt.Fprintln(stderr, "KR 시장 일일 breadth 수집 비활성:", reason)
 		}
 	}
 	client := krmarketdaily.NewClient()
 	var specs []eventscheduler.Spec
 	for _, mode := range []string{krmarketdaily.Daily, krmarketdaily.Confirm, krmarketdaily.Intraday} {
-		if mode == krmarketdaily.Daily && !dailyAllowed {
-			continue
-		}
 		name := "kr_market_daily_" + mode
 		if !cfg.Write {
 			name += "_dry_run"
 		}
 		specs = append(specs, eventscheduler.Spec{
 			Name: name, Interval: 24 * time.Hour,
-			Source: &krmarketdaily.Source{Mode: mode, Enabled: true, Write: cfg.Write, Calendar: calendar, Provider: client, Writer: writer},
+			Source: &krmarketdaily.Source{Mode: mode, Enabled: true, Write: cfg.Write, Calendar: calendar, Provider: client, Writer: writer, SkipBreadth: mode == krmarketdaily.Daily && !breadthAllowed},
 		})
 	}
 	return specs, closeStore, nil
