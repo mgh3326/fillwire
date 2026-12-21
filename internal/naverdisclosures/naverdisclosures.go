@@ -62,7 +62,10 @@ func Parse(symbol string, row map[string]any) (Disclosure, error) {
 	if !ok || strings.TrimSpace(raw) == "" {
 		return Disclosure{}, errors.New("naver_disclosures: datetime missing")
 	}
-	parsed, err := time.ParseInLocation("2006-01-02T15:04:05", raw, time.FixedZone("Asia/Seoul", 9*60*60))
+	parsed, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		parsed, err = time.ParseInLocation("2006-01-02T15:04:05", raw, time.FixedZone("Asia/Seoul", 9*60*60))
+	}
 	if err != nil {
 		parsed, err = time.ParseInLocation("2006-01-02 15:04:05", raw, time.FixedZone("Asia/Seoul", 9*60*60))
 	}

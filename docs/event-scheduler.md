@@ -3,8 +3,9 @@
 hk 9599. auto_trader에서 Python 컨테이너로 반복 실행하던 시장·이벤트 수집을
 fillwire Go 상주 수집기로 옮기는 첫 조각입니다. 상주 루프·소스별 주기·공급자
 예산·체크포인트·writer 역할·상태 엔드포인트를 `cmd/event-scheduler`와
-`internal/eventscheduler`에 두고, 첫 소스로 암호화폐 거래소 공지
-(`crypto_notices`)를 구현했습니다. **모든 소스는 설정에서 기본 꺼짐이고**,
+`internal/eventscheduler`에 둡니다. 첫 소스는 암호화폐 거래소 공지
+(`crypto_notices`)였고, 이제 한국 뉴스(`kr_news`)와 네이버 공시
+(`naver_disclosures`)를 추가합니다. **모든 소스는 설정에서 기본 꺼짐이고**,
 기본 설정으로는 어떤 HTTP 요청도, DB 쓰기도 하지 않습니다.
 
 ## 왜 별도 `cmd/event-scheduler`인가
@@ -304,7 +305,7 @@ D+1 00:00:00+09:00)`으로 지정합니다.
 ## 시험
 
 ```sh
-GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptonotices ./cmd/event-scheduler
+GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptonotices ./internal/krnews ./internal/naverdisclosures ./cmd/event-scheduler
 ```
 
 * 기록한 픽스처 `internal/cryptonotices/testdata/{upbit_page,upbit_category_all_page,bithumb_notices}.json`은
@@ -324,5 +325,5 @@ GOMAXPROCS=4 go test -p 2 -count=1 ./internal/eventscheduler ./internal/cryptono
 
 ## 범위 밖
 
-다른 소스(hk 9602, 9603), Dagu 변경·등록, 배포, 운영 DB 쓰기. auto_trader 스키마/역할
-변경은 AT 마이그레이션이 소유합니다.
+다른 소스, Dagu 변경·등록, 배포, 운영 DB 쓰기. auto_trader 스키마/역할
+변경은 AT 마이그레이션이 소유합니다. 뉴스 writer grants는 AT hk 9626 적용 뒤 사용할 수 있습니다.

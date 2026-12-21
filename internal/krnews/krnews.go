@@ -26,7 +26,6 @@ const (
 	TargetTokenHeader   = krcandles.DefaultTargetsTokenHeader
 )
 
-var articleCode = regexp.MustCompile(`(?:^|/)([0-9]{3})/([0-9]{6,})(?:\?|$)`)
 var canonicalPath = regexp.MustCompile(`^/(?:mnews/)?article/([0-9]+)/([0-9]+)/?$`)
 
 // Article is a normalized news_articles row and optional symbol link.
@@ -149,15 +148,17 @@ func Parse(row map[string]any, feed string, symbol *string, received time.Time) 
 	if source := text(row, "press", "officeHname", "officeName", "source", "pressName", "publisher"); source != "" {
 		a.Source = &source
 	}
-	if summary := text(row, "leadtext", "subcontent", "summary", "body", "description"); summary != "" {
+	summaryKeys := []string{"leadtext", "subcontent", "summary", "body", "description"}
+	if feed == ItemFeedSource {
+		summaryKeys = []string{"summary"}
+	}
+	if summary := text(row, summaryKeys...); summary != "" {
 		a.Summary = &summary
 	}
 	if id := text(row, "provider_article_id"); id != "" {
 		a.ProviderArticleID = id
 	} else if officeID, articleID := text(row, "officeId"), text(row, "articleId"); officeID != "" && articleID != "" {
 		a.ProviderArticleID = officeID + ":" + articleID
-	} else if m := articleCode.FindStringSubmatch(u); len(m) == 3 {
-		a.ProviderArticleID = m[1] + "/" + m[2]
 	}
 	if pubRaw != "" {
 		a.PublishedRaw = &pubRaw
