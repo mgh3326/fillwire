@@ -33,6 +33,16 @@ type Spec struct {
 // market cadences while keeping one checkpoint loop.
 type adaptiveIntervalSource interface{ IntervalAfterPoll() time.Duration }
 
+// scheduledSource supplies absolute slots instead of polling on startup.
+type scheduledSource interface {
+	NextPoll(after time.Time) time.Time
+}
+
+func (s *Scheduler) scheduledDelay(source scheduledSource) time.Duration {
+	now := s.clock()
+	return source.NextPoll(now).Sub(now)
+}
+
 // Checkpoint is the fillwire_scheduler.checkpoints row for one source.
 type Checkpoint struct {
 	Source              string
@@ -155,7 +165,12 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 	}
 	s.mu.Unlock()
 
-	timer := time.NewTimer(0)
+	schedule, scheduled := spec.Source.(scheduledSource)
+	var initialDelay time.Duration
+	if scheduled {
+		initialDelay = s.scheduledDelay(schedule)
+	}
+	timer := time.NewTimer(initialDelay)
 	defer timer.Stop()
 	for {
 		select {
@@ -168,7 +183,9 @@ func (s *Scheduler) loop(ctx context.Context, spec Spec) {
 			return
 		}
 		interval := spec.Interval
-		if adaptive, ok := spec.Source.(adaptiveIntervalSource); ok && adaptive.IntervalAfterPoll() > 0 {
+		if scheduled {
+			interval = s.scheduledDelay(schedule)
+		} else if adaptive, ok := spec.Source.(adaptiveIntervalSource); ok && adaptive.IntervalAfterPoll() > 0 {
 			interval = adaptive.IntervalAfterPoll()
 		}
 		timer.Reset(interval)
