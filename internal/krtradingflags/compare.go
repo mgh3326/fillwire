@@ -251,13 +251,13 @@ func databaseIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
 	return identity, nil
 }
 
-const loadWindowRowsSQL = `SELECT symbol, category, state, raw_code, reason_code, to_char(effective_date, 'YYYY-MM-DD'), source, observed_at
+const loadSourceRowsSQL = `SELECT symbol, category, state, raw_code, reason_code, to_char(effective_date, 'YYYY-MM-DD'), source, observed_at
 FROM public.kr_symbol_trading_flags
-WHERE observed_at >= $1 AND observed_at < $2
+WHERE source = ANY($1)
 ORDER BY symbol, category`
 
-func loadWindowRows(ctx context.Context, tx pgx.Tx, window CompareWindow) ([]Row, error) {
-	rows, err := tx.Query(ctx, loadWindowRowsSQL, window.From.UTC(), window.To.UTC())
+func loadSourceRows(ctx context.Context, tx pgx.Tx, sources []string) ([]Row, error) {
+	rows, err := tx.Query(ctx, loadSourceRowsSQL, sources)
 	if err != nil {
 		return nil, contractError("compare_read", "compare row read failed")
 	}
@@ -340,11 +340,11 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	if refIdentity != "" && refIdentity == candIdentity {
 		return CompareReport{}, ErrSameDatabase
 	}
-	refRows, err := loadWindowRows(ctx, refTx, window)
+	refRows, err := loadSourceRows(ctx, refTx, sources)
 	if err != nil {
 		return CompareReport{}, err
 	}
-	candRows, err := loadWindowRows(ctx, candTx, window)
+	candRows, err := loadSourceRows(ctx, candTx, sources)
 	if err != nil {
 		return CompareReport{}, err
 	}
@@ -438,7 +438,7 @@ func CompareDryRun(ctx context.Context, reference *pgxpool.Pool, dryRunPath stri
 		return CompareReport{}, contractError("compare_read", "compare reference snapshot failed")
 	}
 	defer refTx.Rollback(ctx)
-	refRows, err := loadWindowRows(ctx, refTx, window)
+	refRows, err := loadSourceRows(ctx, refTx, sources)
 	if err != nil {
 		return CompareReport{}, err
 	}
