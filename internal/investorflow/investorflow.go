@@ -59,12 +59,16 @@ type Fetcher interface {
 	Fetch(context.Context, string, int) ([]Trend, map[string]int, error)
 }
 
-// Trend is a validated row from Naver's trend response.
+// Trend is a row from Naver's trend response. Partial marks a trading session
+// whose foreign, institution or individual value is missing or invalid. Partial
+// sessions are never emitted, but they keep their place in the sequence so they
+// still break streaks, as AT's per-investor streak calculation does.
 type Trend struct {
 	Date                                      time.Time
 	ForeignNet, InstitutionNet, IndividualNet *int64
 	Close, ChangeRate, ForeignHoldingRate     *float64
 	Volume, ForeignHoldingShares              *int64
+	Partial                                   bool
 }
 
 // Client reads the public Naver Finance trend endpoint.
@@ -158,7 +162,7 @@ func parseDecimal(text string) (*float64, bool) {
 		return nil, true
 	}
 	n, err := strconv.ParseFloat(text, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 		return nil, false
 	}
 	return &n, true
@@ -176,8 +180,11 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 	}
 	var rows []Trend
 	skipped := map[string]int{}
+	complete := 0
 	for index, item := range raw {
-		if len(rows) >= days {
+		// The window is the newest `days` complete sessions. Partial sessions
+		// inside that window stay in the sequence so they can break streaks.
+		if complete >= days {
 			break
 		}
 		var provider providerRow
@@ -194,9 +201,11 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 		foreign, ok1 := rawSigned(provider.Foreign)
 		institution, ok2 := rawSigned(provider.Institution)
 		individual, ok3 := rawSigned(provider.Individual)
-		if !(ok1 && foreign != nil && ok2 && institution != nil && ok3 && individual != nil) {
+		partial := !(ok1 && foreign != nil && ok2 && institution != nil && ok3 && individual != nil)
+		if partial {
 			skipped["invalid numeric field"]++
-			continue
+		} else {
+			complete++
 		}
 		closeInt, _ := rawSigned(provider.Close)
 		var closeValue *float64
@@ -219,7 +228,7 @@ func Parse(body []byte, days int) ([]Trend, map[string]int, error) {
 				change = &pct
 			}
 		}
-		rows = append(rows, Trend{Date: date, ForeignNet: foreign, InstitutionNet: institution, IndividualNet: individual, Close: closeValue, ChangeRate: change, Volume: volume, ForeignHoldingRate: holding})
+		rows = append(rows, Trend{Date: date, ForeignNet: foreign, InstitutionNet: institution, IndividualNet: individual, Close: closeValue, ChangeRate: change, Volume: volume, ForeignHoldingRate: holding, Partial: partial})
 	}
 	return rows, skipped, nil
 }
@@ -282,8 +291,8 @@ func Build(ctx context.Context, symbols []string, fetch Fetcher, days int, at ti
 	}
 	semaphore := make(chan struct{}, concurrency)
 	type result struct {
-		rows    []Row
-		warning string
+		sessions []session
+		warning  string
 	}
 	results := make([]result, len(symbols))
 	var wg sync.WaitGroup
@@ -309,30 +318,35 @@ func Build(ctx context.Context, symbols []string, fetch Fetcher, days int, at ti
 					results[i].warning += fmt.Sprintf("%s: %d row(s) skipped: %s; ", symbol, skipped[key], key)
 				}
 			}
-			if len(trends) == 0 {
-				results[i].warning += symbol + ": no investor-flow rows returned"
-				return
-			}
+			emitted := 0
 			for _, trend := range trends {
 				individual := trend.IndividualNet
-				if individual == nil && trend.ForeignNet != nil && trend.InstitutionNet != nil {
+				// A partial session never derives a value: its missing investor stays nil.
+				if individual == nil && !trend.Partial && trend.ForeignNet != nil && trend.InstitutionNet != nil {
 					n := -(*trend.ForeignNet + *trend.InstitutionNet)
 					individual = &n
 				}
-				results[i].rows = append(results[i].rows, Row{Market: "kr", Symbol: symbol, SnapshotDate: trend.Date, ForeignNet: trend.ForeignNet, InstitutionNet: trend.InstitutionNet, IndividualNet: individual, Close: trend.Close, ChangeRate: trend.ChangeRate, Volume: trend.Volume, ForeignHoldingShares: trend.ForeignHoldingShares, ForeignHoldingRate: trend.ForeignHoldingRate, DoubleBuy: trend.ForeignNet != nil && trend.InstitutionNet != nil && *trend.ForeignNet > 0 && *trend.InstitutionNet > 0, DoubleSell: trend.ForeignNet != nil && trend.InstitutionNet != nil && *trend.ForeignNet < 0 && *trend.InstitutionNet < 0, Source: "naver_finance", CollectedAt: at.UTC()})
+				row := Row{Market: "kr", Symbol: symbol, SnapshotDate: trend.Date, ForeignNet: trend.ForeignNet, InstitutionNet: trend.InstitutionNet, IndividualNet: individual, Close: trend.Close, ChangeRate: trend.ChangeRate, Volume: trend.Volume, ForeignHoldingShares: trend.ForeignHoldingShares, ForeignHoldingRate: trend.ForeignHoldingRate, DoubleBuy: trend.ForeignNet != nil && trend.InstitutionNet != nil && *trend.ForeignNet > 0 && *trend.InstitutionNet > 0, DoubleSell: trend.ForeignNet != nil && trend.InstitutionNet != nil && *trend.ForeignNet < 0 && *trend.InstitutionNet < 0, Source: "naver_finance", CollectedAt: at.UTC()}
+				results[i].sessions = append(results[i].sessions, session{row: row, emit: !trend.Partial})
+				if !trend.Partial {
+					emitted++
+				}
+			}
+			if emitted == 0 {
+				results[i].warning += symbol + ": no investor-flow rows returned"
 			}
 		}()
 	}
 	wg.Wait()
-	var rows []Row
+	var sessions []session
 	var warnings []string
 	for _, result := range results {
-		rows = append(rows, result.rows...)
+		sessions = append(sessions, result.sessions...)
 		if result.warning != "" {
 			warnings = append(warnings, strings.TrimSuffix(result.warning, "; "))
 		}
 	}
-	applyRanksAndStreaks(rows)
+	rows := applyRanksAndStreaks(sessions)
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Symbol != rows[j].Symbol {
 			return rows[i].Symbol < rows[j].Symbol
@@ -359,12 +373,26 @@ func BuildBatches(ctx context.Context, symbols []string, fetch Fetcher, days int
 	return allRows, allWarnings
 }
 
-func applyRanksAndStreaks(rows []Row) {
+// session is one provider trading session of a symbol. Only complete sessions
+// are emitted and ranked; partial sessions stay in the per-symbol sequence so
+// that they break streaks where AT's calculation would.
+type session struct {
+	row  Row
+	emit bool
+}
+
+func applyRanksAndStreaks(sessions []session) []Row {
+	rows := make([]Row, len(sessions))
+	emit := make([]bool, len(sessions))
 	byDate := map[string][]int{}
 	bySymbol := map[string][]int{}
-	for i, row := range rows {
-		byDate[row.SnapshotDate.Format("2006-01-02")] = append(byDate[row.SnapshotDate.Format("2006-01-02")], i)
-		bySymbol[row.Symbol] = append(bySymbol[row.Symbol], i)
+	for i, s := range sessions {
+		rows[i], emit[i] = s.row, s.emit
+		bySymbol[s.row.Symbol] = append(bySymbol[s.row.Symbol], i)
+		if s.emit {
+			date := s.row.SnapshotDate.Format("2006-01-02")
+			byDate[date] = append(byDate[date], i)
+		}
 	}
 	// Rank values are dense positional ranks, matching AT's Python sorted order.
 	for _, indices := range byDate {
@@ -373,21 +401,21 @@ func applyRanksAndStreaks(rows []Row) {
 	}
 	for _, indices := range bySymbol {
 		sort.Slice(indices, func(i, j int) bool { return rows[indices[i]].SnapshotDate.After(rows[indices[j]].SnapshotDate) })
-		streak(indices, rows, func(r Row) *int64 { return r.ForeignNet }, func(i, n int, buy bool) {
+		streak(indices, rows, emit, func(r Row) *int64 { return r.ForeignNet }, func(i, n int, buy bool) {
 			if buy {
 				rows[i].ForeignConsecutiveBuyDays = &n
 			} else {
 				rows[i].ForeignConsecutiveSellDays = &n
 			}
 		})
-		streak(indices, rows, func(r Row) *int64 { return r.InstitutionNet }, func(i, n int, buy bool) {
+		streak(indices, rows, emit, func(r Row) *int64 { return r.InstitutionNet }, func(i, n int, buy bool) {
 			if buy {
 				rows[i].InstitutionConsecutiveBuyDays = &n
 			} else {
 				rows[i].InstitutionConsecutiveSellDays = &n
 			}
 		})
-		streak(indices, rows, func(r Row) *int64 { return r.IndividualNet }, func(i, n int, buy bool) {
+		streak(indices, rows, emit, func(r Row) *int64 { return r.IndividualNet }, func(i, n int, buy bool) {
 			if buy {
 				rows[i].IndividualConsecutiveBuyDays = &n
 			} else {
@@ -395,6 +423,13 @@ func applyRanksAndStreaks(rows []Row) {
 			}
 		})
 	}
+	var out []Row
+	for i, row := range rows {
+		if emit[i] {
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 func rank(indices []int, rows []Row, value func(Row) *int64, setBuy, setSell func(int, int)) {
@@ -419,8 +454,14 @@ func rank(indices []int, rows []Row, value func(Row) *int64, setBuy, setSell fun
 		setSell(idx, position+1)
 	}
 }
-func streak(indices []int, rows []Row, value func(Row) *int64, set func(int, int, bool)) {
+
+// streak counts consecutive sessions with the same sign, newest first. indices
+// holds every session of one symbol, so a partial or zero session ends the run.
+func streak(indices []int, rows []Row, emit []bool, value func(Row) *int64, set func(int, int, bool)) {
 	for pos, idx := range indices {
+		if !emit[idx] {
+			continue
+		}
 		v := value(rows[idx])
 		if v == nil || *v == 0 {
 			continue
