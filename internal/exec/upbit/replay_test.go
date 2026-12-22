@@ -151,7 +151,12 @@ func TestRule1And2ChildArrivesAfterOneSecondAndSweepsDisplayedDepth(t *testing.T
 // Rule 1 again: a frame inside the delay does not even count as arrival when
 // the recording has no later frame; the child is reported as not arrived.
 func TestRule1ChildNeverArrivesWithoutALaterFrame(t *testing.T) {
-	reports := runReplay(t, []ReplayIntent{buyIntent(t, nil)}, top(0, 2_999, 3_000), top(900, 2_999, 2_990))
+	reports := runReplay(t, []ReplayIntent{buyIntent(t, nil)}, top(0, 2_999, 3_000), top(900, 2_989, 2_990))
+	for _, rep := range reports {
+		if rep.Result.RefusedFrames != 0 {
+			t.Fatalf("%s refused_frames = %d, want 0: the 900 ms frame must be read", rep.Result.Rule, rep.Result.RefusedFrames)
+		}
+	}
 	c := byRule(t, reports, RuleThrough, TriggerNone).Children[0]
 	if c.Status != StatusNotArrived || c.ArrivedAt != nil || len(c.Fills) != 0 {
 		t.Fatalf("child = %+v", c)
@@ -248,7 +253,12 @@ func TestRule4ChildInFlightAtExpiryNeverArrives(t *testing.T) {
 	in := buyIntent(t, func(in *Intent) { in.ExpiresAt = testNow.Add(5 * time.Second) })
 	reports := runReplay(t, []ReplayIntent{in},
 		top(4_500, 2_999, 3_000),
-		top(5_200, 2_999, 2_990))
+		top(5_200, 2_989, 2_990))
+	for _, rep := range reports {
+		if rep.Result.RefusedFrames != 0 {
+			t.Fatalf("%s refused_frames = %d, want 0: the 5200 ms frame must be read", rep.Result.Rule, rep.Result.RefusedFrames)
+		}
+	}
 	submit := byRule(t, reports, RuleTouch, TriggerNone).Children[0]
 	if submit.Status != StatusCancelled || len(submit.Fills) != 0 || submit.ArrivedAt != nil {
 		t.Fatalf("submit = %+v", submit)
@@ -402,6 +412,34 @@ func TestRefusedFramesAreCountedAndPriceNothing(t *testing.T) {
 	reports := runReplay(t, []ReplayIntent{buyIntent(t, nil)}, top(0, 2_999, 3_000), bad, top(1_000, 2_999, 3_001))
 	if got := byRule(t, reports, RuleThrough, TriggerNone).Result.RefusedFrames; got != 1 {
 		t.Fatalf("refused = %d", got)
+	}
+}
+
+// A sell child in flight against an arrival book whose bid is above the plan's
+// price bound must finish the replay: the frame is refused, counted and prices
+// nothing, and the child still fills from a later valid book.
+func TestSellArrivalBookAboveThePriceBoundIsRefusedNotFatal(t *testing.T) {
+	sell := buyIntent(t, func(in *Intent) { in.Side = Sell })
+	high := top(1_000, maxLimitPriceKRW+1_000, maxLimitPriceKRW+2_000)
+	reports := runReplay(t, []ReplayIntent{sell},
+		top(0, 2_999, 3_000),
+		high,
+		top(2_000, 2_999, 3_000))
+	for _, rule := range FillRules {
+		rep := byRule(t, reports, rule, TriggerNone)
+		if rep.Result.RefusedFrames != 1 {
+			t.Fatalf("%s refused_frames = %d, want 1", rule, rep.Result.RefusedFrames)
+		}
+		if rep.Result.Filled.String() != "33" {
+			t.Fatalf("%s filled %s, want 33 from the later valid book", rule, rep.Result.Filled)
+		}
+		c := rep.Children[0]
+		if c.ArrivedAt == nil || !c.ArrivedAt.Equal(at(2_000)) {
+			t.Fatalf("%s arrival = %v, want the 2000 ms book; the refused frame must not land the child", rule, c.ArrivedAt)
+		}
+		if got := fillSummary(c); got != "33@2999/taker" {
+			t.Fatalf("%s fills = %q", rule, got)
+		}
 	}
 }
 
@@ -784,6 +822,35 @@ func TestSlotStopIssuedInsideAGapIsJudgedOnTheFirstBookAfterIt(t *testing.T) {
 	above := runReplay(t, []ReplayIntent{stopIntent(t)}, lines(2_950)...)
 	if r := byRule(t, above, RuleThrough, TriggerSlot).Result; r.Done != DoneNotTriggered {
 		t.Fatalf("a first post-gap bid above the stop started the run: %+v", r)
+	}
+}
+
+// A slot stop still waiting for its first post-gap book is not yet holding a
+// position, so a second long gap cannot expose it; once the book triggers it,
+// a third long gap while the position is unsold does.
+func TestSlotStopPendingItsFirstPostGapBookIsNotExposed(t *testing.T) {
+	in := stopIntent(t)
+	in.ExpiresAt = testNow.Add(5 * time.Minute)
+	pending := []string{
+		top(9_500, 2_950, 2_951),
+		markLine("gap", 9_800),
+		markLine("connected", 11_000), // closes the first gap without a book
+		markLine("gap", 12_000),
+		markLine("connected", 73_000), // 61 s, still no book
+	}
+	above := append(append([]string{}, pending...), top(73_500, 2_950, 2_951))
+	if r := byRule(t, runReplay(t, []ReplayIntent{in}, above...), RuleThrough, TriggerSlot).Result; r.GapExposed || r.Done != DoneNotTriggered {
+		t.Fatalf("pending slot stop judged above the stop: %+v", r)
+	}
+
+	triggeredLines := append(append([]string{}, pending...), top(73_500, 2_900, 2_901))
+	slot := byRule(t, runReplay(t, []ReplayIntent{in}, triggeredLines...), RuleThrough, TriggerSlot)
+	if slot.Result.GapExposed || len(slot.Children) == 0 || !slot.Children[0].DecidedAt.Equal(at(73_500)) {
+		t.Fatalf("stop triggered after the second gap: %+v / %+v", slot.Result, slot.Children)
+	}
+	third := append(append([]string{}, triggeredLines...), markLine("gap", 75_000), markLine("connected", 136_000))
+	if r := byRule(t, runReplay(t, []ReplayIntent{in}, third...), RuleThrough, TriggerSlot).Result; !r.GapExposed {
+		t.Fatalf("third 61 s gap after the trigger did not expose the unsold position: %+v", r)
 	}
 }
 

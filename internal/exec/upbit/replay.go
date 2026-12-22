@@ -657,12 +657,14 @@ func (r *run) checkExposure(at time.Time) {
 // positionHeld is whether this run has a position exposed to the market. A
 // buy holds one from its first fill on, to the end of the recording. A sell
 // holds the position it is selling from the run's start until it is done or
-// filled; a stop that never triggered under the slot value sells nothing.
+// filled; a stop that never triggered under the slot value sells nothing, and
+// a slot stop still waiting for its first post-gap book holds nothing until
+// that book judges it.
 func (r *run) positionHeld() bool {
 	if r.in.Side == Buy {
 		return !r.filled.IsZero()
 	}
-	return r.started && !r.dead && r.plan.Done() == "" && r.filled.Cmp(r.in.Target()) < 0
+	return r.started && !r.dead && !r.slotPending && r.plan.Done() == "" && r.filled.Cmp(r.in.Target()) < 0
 }
 
 func (r *run) closeGap(at time.Time) {
