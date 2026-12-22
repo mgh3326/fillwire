@@ -58,11 +58,17 @@ type gap struct {
 	LastTryAt time.Time `json:"last_try_at"`
 }
 
+type bootstrapReplay struct {
+	From             time.Time `json:"from"`
+	HistoryTruncated bool      `json:"history_truncated"`
+}
+
 type symbolState struct {
-	LastGapErrorAt *time.Time `json:"last_gap_error_at,omitempty"`
-	Head           time.Time  `json:"head"`
-	Gap            *gap       `json:"gap"`
-	AbsentSince    *time.Time `json:"absent_since,omitempty"`
+	Bootstrap      *bootstrapReplay `json:"bootstrap,omitempty"`
+	LastGapErrorAt *time.Time       `json:"last_gap_error_at,omitempty"`
+	Head           time.Time        `json:"head"`
+	Gap            *gap             `json:"gap"`
+	AbsentSince    *time.Time       `json:"absent_since,omitempty"`
 }
 
 func (state symbolState) gapDue(now time.Time) bool {
@@ -135,7 +141,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	if cp.Symbols == nil {
 		cp.Symbols = make(map[string]symbolState)
 	}
-	order := cp.orderTargets(symbols, now)
+	order, returned := cp.orderTargets(symbols, now)
 	summary := Summary{}
 	var deferred []string
 	for i, symbol := range order {
@@ -163,12 +169,13 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 			break
 		}
 		if err == nil && len(result.events) > 0 {
-			if !known {
+			if !known || returned[symbol] || (state.Head.IsZero() && state.Gap == nil) {
 				bootstrap := state
-				if bootstrap.Head.IsZero() {
+				if bootstrap.Head.IsZero() && bootstrap.Gap == nil {
 					// On replay, recover through the oldest row of the unacknowledged
 					// first scan, even if newer pages have arrived since it committed.
 					bootstrap.Gap = &gap{From: result.oldest, OpenedAt: now}
+					bootstrap.Bootstrap = &bootstrapReplay{From: result.oldest, HistoryTruncated: result.truncated}
 				}
 				err = s.journalBaseline(ctx, &cp, symbol, bootstrap)
 			}
@@ -216,18 +223,24 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	return next, summary, err
 }
 
-func (cp *cursor) orderTargets(symbols []string, now time.Time) []string {
+func (cp *cursor) orderTargets(symbols []string, now time.Time) ([]string, map[string]bool) {
 	targets := make(map[string]bool, len(symbols))
 	for _, symbol := range symbols {
 		targets[symbol] = true
 	}
+	returned := make(map[string]bool)
 	for symbol, state := range cp.Symbols {
 		switch {
 		case state.Gap == nil && state.AbsentSince != nil && now.Sub(*state.AbsentSince) >= retention:
 			delete(cp.Symbols, symbol)
 			continue
-		case targets[symbol]:
+		case targets[symbol] && state.AbsentSince != nil:
+			// Before inserting for a returning symbol, clear its absence
+			// durably so a restart cannot expire the old watermark.
+			returned[symbol] = true
 			state.AbsentSince = nil
+		case targets[symbol]:
+			continue
 		case state.AbsentSince == nil:
 			state.AbsentSince = &now
 		}
@@ -242,17 +255,22 @@ func (cp *cursor) orderTargets(symbols []string, now time.Time) []string {
 			}
 		}
 	}
-	return order
+	return order, returned
 }
 
 func (s *Source) journalBaseline(ctx context.Context, cp *cursor, symbol string, state symbolState) error {
+	previous, known := cp.Symbols[symbol]
 	cp.Symbols[symbol] = state
 	encoded, err := json.Marshal(cp)
 	if err == nil {
 		err = s.SaveBaseline(ctx, encoded)
 	}
 	if err != nil {
-		delete(cp.Symbols, symbol)
+		if known {
+			cp.Symbols[symbol] = previous
+		} else {
+			delete(cp.Symbols, symbol)
+		}
 	}
 	return err
 }
@@ -291,6 +309,9 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 				return scanResult{}, err
 			}
 			stopped = stopped || d.ProviderAt.Before(frontier)
+			if state.Bootstrap != nil && d.ProviderAt.Before(state.Bootstrap.From) {
+				continue
+			}
 			if d.ProviderAt.After(result.state.Head) {
 				result.state.Head = d.ProviderAt
 			}
@@ -306,11 +327,15 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 	switch {
 	case retry && stopped:
 		result.state.Gap = nil
+		result.state.Bootstrap = nil
+		if state.Bootstrap != nil {
+			result.truncated = state.Bootstrap.HistoryTruncated
+		}
 	case retry:
 		updated := *state.Gap
 		updated.LastTryAt = s.now()
 		result.state.Gap, result.unresolved = &updated, true
-	case !stopped && frontier.IsZero():
+	case !stopped && frontier.IsZero() && state.Gap == nil:
 		result.truncated = true
 	case !stopped && state.Gap == nil:
 		result.state.Gap = &gap{From: frontier, OpenedAt: now, LastTryAt: now}
@@ -318,7 +343,15 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 	return result, nil
 }
 
-// ExclusiveCycle requires a scheduler lease from checkpoint load through save.
-func (*Source) ExclusiveCycle() {}
+// AcquireCycle fences market event writes for the scheduler's entire cycle.
+func (s *Source) AcquireCycle(ctx context.Context, source string) (context.Context, func(), error) {
+	store, ok := s.Store.(interface {
+		AcquireCycle(context.Context, string) (context.Context, func(), error)
+	})
+	if !ok {
+		return ctx, nil, errors.New("naver_disclosures: writer lease unavailable")
+	}
+	return store.AcquireCycle(ctx, source)
+}
 
 var _ eventscheduler.Source = (*Source)(nil)

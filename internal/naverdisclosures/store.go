@@ -9,15 +9,31 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/mgh3326/fillwire/internal/eventscheduler"
 )
 
 type PGStore struct{ pool *pgxpool.Pool }
 
 func NewPGStore(pool *pgxpool.Pool) *PGStore { return &PGStore{pool: pool} }
 
+type writerConnKey struct{ store *PGStore }
+
+func (s *PGStore) AcquireCycle(ctx context.Context, source string) (context.Context, func(), error) {
+	conn, release, err := eventscheduler.AcquireCycleSession(ctx, s.pool, "public.market_events/"+source)
+	if err != nil || release == nil {
+		return ctx, release, err
+	}
+	return context.WithValue(ctx, writerConnKey{s}, conn), release, nil
+}
+
 func (s *PGStore) Newest(ctx context.Context, symbol string) (*time.Time, error) {
+	conn, ok := ctx.Value(writerConnKey{s}).(*pgxpool.Conn)
+	if !ok {
+		return nil, errors.New("naver_disclosures: writer lease required")
+	}
 	var at pgtype.Timestamptz
-	err := s.pool.QueryRow(ctx, `SELECT max(provider_created_at) FROM public.market_events
+	err := conn.QueryRow(ctx, `SELECT max(provider_created_at) FROM public.market_events
 WHERE source=$1 AND category='disclosure' AND market='kr' AND symbol=$2`, Provider, symbol).Scan(&at)
 	if err != nil || !at.Valid {
 		return nil, dbErr(err)
@@ -97,7 +113,11 @@ func (s *PGStore) InsertBatch(ctx context.Context, events []Event) (int, error) 
 	if len(events) == 0 {
 		return 0, nil
 	}
-	tx, err := s.pool.Begin(ctx)
+	conn, ok := ctx.Value(writerConnKey{s}).(*pgxpool.Conn)
+	if !ok {
+		return 0, errors.New("naver_disclosures: writer lease required")
+	}
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return 0, dbErr(err)
 	}

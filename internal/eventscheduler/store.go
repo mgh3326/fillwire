@@ -259,22 +259,31 @@ func (s *PGStore) cycleDB(ctx context.Context) cycleDB {
 // AcquireCycle pins the advisory lease and all checkpoint operations to one
 // session. If that session is lost, a stale cycle cannot save on a new one.
 func (s *PGStore) AcquireCycle(ctx context.Context, source string) (context.Context, func(), error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return ctx, nil, err
+	conn, release, err := AcquireCycleSession(ctx, s.pool, "fillwire_scheduler.checkpoints/"+source)
+	if err != nil || release == nil {
+		return ctx, release, err
 	}
-	key := "fillwire_scheduler.checkpoints/" + source
+	return context.WithValue(ctx, cycleConnKey{s}, conn), release, nil
+}
+
+// AcquireCycleSession leases and pins one PostgreSQL session. The caller
+// must perform its protected operations on the returned connection.
+func AcquireCycleSession(ctx context.Context, pool *pgxpool.Pool, key string) (*pgxpool.Conn, func(), error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	var leased bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&leased); err != nil {
 		// A cancelled or lost response may have acquired the lock.
 		closeCycleConn(conn)
-		return ctx, nil, err
+		return nil, nil, err
 	}
 	if !leased {
 		conn.Release()
-		return ctx, nil, nil
+		return nil, nil, nil
 	}
-	return context.WithValue(ctx, cycleConnKey{s}, conn), func() {
+	return conn, func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var unlocked bool

@@ -359,11 +359,14 @@ func TestOutsideWindowPreservesHealthWithoutDependencies(t *testing.T) {
 
 func TestEmptyBootstrapCrashThenSevenNewPages(t *testing.T) {
 	source, store, now, durable := fixtureSource()
+	source.Client = pageFunc(func(string, int) ([]map[string]any, error) { return nil, nil })
+	empty, _, _ := poll(t, source, nil)
+	*durable = empty
 	initial := monday.Add(-140 * time.Second)
 	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
 		return disclosurePage(symbol, page, 1, initial), nil
 	})
-	_, _, _ = poll(t, source, nil)
+	_, _, _ = poll(t, source, empty)
 	*now = now.Add(5 * time.Minute)
 	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
 		rows := disclosurePage(symbol, page, 141, monday)
@@ -414,5 +417,74 @@ func TestDeepGapFailureAllowsNormalPollingBeforeRetry(t *testing.T) {
 	_, status, err := source.Poll(t.Context(), next)
 	if err == nil || status.(Summary).Pages != 6 {
 		t.Fatalf("gap did not retry after cooldown: status=%+v err=%v", status, err)
+	}
+}
+
+func TestBootstrapReplayKeepsHistoryBoundaryAndEqualTimestamps(t *testing.T) {
+	source, store, now, durable := fixtureSource()
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		rows := disclosurePage(symbol, page, 120, monday)
+		if page == 6 {
+			// The next page may contain more IDs at the same boundary timestamp.
+			rows[0]["datetime"] = monday.Add(-99 * time.Second).Format(time.RFC3339)
+		}
+		return rows, nil
+	})
+	_, _, first := poll(t, source, nil)
+	if first.Inserted != 100 || len(first.HistoryTruncated) != 1 {
+		t.Fatalf("first poll: %+v", first)
+	}
+	*now = now.Add(5 * time.Minute)
+	_, cp, replay := poll(t, source, *durable)
+	if replay.Pages != 6 || replay.Inserted != 1 || len(store.rows) != 101 ||
+		cp.Symbols["005930"].Gap != nil || len(replay.HistoryTruncated) != 1 {
+		t.Fatalf("rows=%d replay=%+v state=%+v", len(store.rows), replay, cp.Symbols["005930"])
+	}
+	if _, exists := store.rows["005930/100"]; !exists {
+		t.Fatal("boundary timestamp was excluded")
+	}
+}
+
+func TestReturningSymbolCrashAcrossRetentionKeepsFrontier(t *testing.T) {
+	source, store, now, durable := fixtureSource()
+	absent := monday.Add(-retention + time.Minute)
+	head := monday.Add(-140 * time.Second)
+	previous, err := json.Marshal(cursor{Symbols: map[string]symbolState{
+		"005930": {Head: head, AbsentSince: &absent},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	*durable = previous
+	count := 142
+	firstAt := monday
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		rows := disclosurePage(symbol, page, count, firstAt)
+		if count == 162 {
+			// Shift the old pages back by 20 rows while preserving IDs.
+			for i, row := range rows {
+				index := (page-1)*pageSize + i - pageSize
+				row["disclosureId"] = fmt.Sprintf("%s/%d", symbol, index)
+			}
+		}
+		return rows, nil
+	})
+	_, _, first := poll(t, source, previous)
+	if first.Inserted != 100 {
+		t.Fatalf("initial summary=%+v", first)
+	}
+
+	// New rows arrive after the first writes, and the old absence now expires.
+	*now = now.Add(5 * time.Minute)
+	count, firstAt = 162, monday.Add(20*time.Second)
+	next, cp, replay := poll(t, source, *durable)
+	gap := cp.Symbols["005930"].Gap
+	if gap == nil || !gap.From.Equal(head) || store.reads != 0 || replay.Inserted != 20 {
+		t.Fatalf("replay gap=%+v DB reads=%d summary=%+v", gap, store.reads, replay)
+	}
+	*now = now.Add(time.Hour + time.Minute)
+	_, cp, recovered := poll(t, source, next)
+	if cp.Symbols["005930"].Gap != nil || len(store.rows) != 162 || recovered.Inserted != 42 {
+		t.Fatalf("recovered rows=%d state=%+v summary=%+v", len(store.rows), cp.Symbols["005930"], recovered)
 	}
 }

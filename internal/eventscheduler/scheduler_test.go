@@ -681,7 +681,25 @@ func (m *memStore) SaveDaily(_ context.Context, source string, cursor json.RawMe
 
 type exclusiveTestSource struct{ *scriptedSource }
 
-func (exclusiveTestSource) ExclusiveCycle() {}
+func (exclusiveTestSource) AcquireCycle(ctx context.Context, _ string) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}
+
+type writerBusySource struct{ exclusiveTestSource }
+
+func (writerBusySource) AcquireCycle(ctx context.Context, _ string) (context.Context, func(), error) {
+	return ctx, nil, nil
+}
+
+func TestExclusiveCycleSkipsWhileWriterLeaseIsHeld(t *testing.T) {
+	store := &exclusiveTestStore{memStore: newMemStore()}
+	source := &scriptedSource{cursor: json.RawMessage(`{"advanced":true}`)}
+	scheduler := NewScheduler(store, nil, nil)
+	scheduler.cycle(t.Context(), Spec{Name: "exclusive", Source: writerBusySource{exclusiveTestSource{source}}})
+	if source.polls != 0 || store.successes != 0 || store.held {
+		t.Fatalf("polls=%d saves=%d checkpoint lease held=%v", source.polls, store.successes, store.held)
+	}
+}
 
 type exclusiveTestStore struct {
 	*memStore
