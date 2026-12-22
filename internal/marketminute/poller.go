@@ -98,6 +98,13 @@ type ClosingReadSink interface {
 	WriteClosingRead(ctx context.Context, target Target, observedBefore time.Time, bar Bar) (refused bool, err error)
 }
 
+// HeldReadSink optionally names the bars of a held-minute recovery write that
+// it refused, so that those minutes stay held. Without it a nil error accepts
+// every bar.
+type HeldReadSink interface {
+	WriteHeldRead(ctx context.Context, target Target, observedBefore time.Time, bars []Bar) (refused []time.Time, err error)
+}
+
 // Reader performs exactly one minute-chart GET for a target.
 type Reader interface {
 	Fetch(context.Context, Target) FetchResult
@@ -200,6 +207,7 @@ type Poller struct {
 	// target that always fails cannot hold the probe.
 	dayProbe          int
 	heldEmpty         map[Target]map[time.Time]bool
+	heldRetry         map[Target]heldRetry
 	backfillBaseline  bool
 	backfillPending   []backfillEntry
 	backfillCompleted map[backfillEntry]bool
@@ -271,6 +279,7 @@ func NewPoller(config Config) (*Poller, error) {
 		emitted:           make(map[string]map[time.Time]BarFingerprint),
 		dayTargets:        dayTargets,
 		heldEmpty:         make(map[Target]map[time.Time]bool),
+		heldRetry:         make(map[Target]heldRetry),
 		backfillBaseline:  len(config.Targets) > 0,
 		backfillCompleted: make(map[backfillEntry]bool),
 		closing:           make(map[closingKey]closingState),
@@ -328,6 +337,11 @@ func (p *Poller) SetTargetPlan(targets []Target, snapshot *TargetSnapshot, backf
 		return err
 	}
 	p.queuePromotions(targets, backfill)
+	// A target that leaves with held minutes is still read for them, under the
+	// endpoint it was held on.
+	for target := range p.heldEmpty {
+		endpoints[target.Venue] = p.endpoint[target.Venue]
+	}
 	p.config.Targets = append([]Target(nil), targets...)
 	p.targetSnapshot = cloneTargetSnapshot(snapshot)
 	p.endpoint = endpoints
@@ -481,7 +495,7 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 		p.markEmitted(target, fresh)
 		if result.readErr == nil {
 			for _, bar := range result.bars {
-				delete(p.heldEmpty[target], bar.TimeUTC)
+				p.clearHeld(target, bar.TimeUTC)
 			}
 		}
 	}
