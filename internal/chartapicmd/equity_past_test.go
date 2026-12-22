@@ -19,6 +19,8 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/sourcepool"
+	"github.com/mgh3326/fillwire/internal/sourcepool/kissource"
 )
 
 func startEquityServe(t *testing.T, flags []string, now func() time.Time, pilot string) *http.Server {
@@ -72,13 +74,80 @@ type wireBars struct {
 
 func fixedNow(t time.Time) func() time.Time { return func() time.Time { return t } }
 
+type recordingOverseas struct {
+	mu       sync.Mutex
+	requests []struct{ keyb, next string }
+	body     []byte
+}
+
+func (f *recordingOverseas) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet || r.Header.Get("tr_id") != marketminute.OverseasTR || r.URL.Path != marketminute.OverseasPath {
+		return nil, fmt.Errorf("unexpected overseas request %s %s %s", r.Method, r.URL.Path, r.Header.Get("tr_id"))
+	}
+	query := r.URL.Query()
+	f.mu.Lock()
+	f.requests = append(f.requests, struct{ keyb, next string }{query.Get("KEYB"), query.Get("NEXT")})
+	f.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(f.body)), Request: r}, nil
+}
+
 func TestUSKISRoutingAtLatestClosedMinuteBoundary(t *testing.T) {
 	latestClosed := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
-	if useLiveKIS(latestClosed.Add(time.Minute), latestClosed) {
-		t.Fatal("To at latest closed minute + 1m should use the paged window read")
+	now := fixedNow(latestClosed.Add(70 * time.Second))
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !useLiveKIS(latestClosed.Add(2*time.Minute), latestClosed) {
-		t.Fatal("To one minute later should use the live path")
+	from := time.Date(2026, 12, 10, 14, 59, 0, 0, time.UTC)
+	var rows []map[string]string
+	for i := range 2 {
+		local := from.Add(time.Duration(i) * time.Minute).In(marketminute.Eastern)
+		rows = append(rows, map[string]string{
+			"xymd": local.Format("20060102"), "xhms": local.Format("150405"),
+			"open": "1", "high": "1", "low": "1", "last": "1", "evol": "1", "eamt": "1",
+		})
+	}
+	body, err := json.Marshal(map[string]any{"rt_cd": "0", "output2": rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		to   time.Time
+		keyb string
+		next string
+	}{
+		{"boundary uses the paged read", latestClosed.Add(time.Minute), "20261210100000", "1"},
+		{"one minute later uses the live read", latestClosed.Add(2 * time.Minute), "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &recordingOverseas{body: body}
+			client := &marketminute.Client{
+				Token:     func(context.Context) (string, error) { return "fixture-token", nil },
+				AppKey:    "fixture-key",
+				AppSecret: "fixture-secret",
+				Host:      marketminute.DefaultHost,
+				HTTP:      &http.Client{Transport: recorder},
+				Now:       now,
+			}
+			source := equityKIS{
+				Source:  &kissource.Source{Reader: client, Calendar: calendar, Clock: now},
+				minutes: client,
+			}
+			result := source.Fetch(t.Context(), sourcepool.Item{
+				Pool: sourcepool.PoolUSRegular, Symbol: "AAPL", Venue: "NASD",
+				From: from, To: tc.to,
+			})
+			if result.Err != nil || len(result.Bars) != 2 {
+				t.Fatalf("Fetch bars=%d err=%v", len(result.Bars), result.Err)
+			}
+			if len(recorder.requests) != 1 {
+				t.Fatalf("requests = %d, want 1", len(recorder.requests))
+			}
+			if got := recorder.requests[0]; got.keyb != tc.keyb || got.next != tc.next {
+				t.Fatalf("request KEYB=%q NEXT=%q, want KEYB=%q NEXT=%q", got.keyb, got.next, tc.keyb, tc.next)
+			}
+		})
 	}
 }
 
