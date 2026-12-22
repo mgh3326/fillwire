@@ -330,17 +330,35 @@ func TestOpenPingErrorCodePreservesWrongRole(t *testing.T) {
 	}
 }
 
-func TestClientPinsHostHeaderDateAndRefusesRedirect(t *testing.T) {
-	var gotPath, gotKey string
-	client, err := NewClient("test-secret")
+// forgetPacer drops the process-wide pacing state for key so the next user starts cold.
+func forgetPacer(key string) {
+	requestPacers.Lock()
+	defer requestPacers.Unlock()
+	delete(requestPacers.byKey, key)
+}
+
+// isolatedClient builds a constructed Client whose pacing state starts cold and is
+// dropped when the test ends, so no test sees spacing left behind by another test or run.
+func isolatedClient(t *testing.T, key string) *Client {
+	t.Helper()
+	key = strings.TrimSpace(key)
+	forgetPacer(key)
+	t.Cleanup(func() { forgetPacer(key) })
+	client, err := NewClient(key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return client
+}
+
+func TestClientPinsHostHeaderDateAndRefusesRedirect(t *testing.T) {
+	var gotPath, gotKey string
+	client := isolatedClient(t, "test-secret")
 	client.HTTP = httpDoerFunc(func(req *http.Request) (*http.Response, error) {
 		gotPath, gotKey = req.URL.Path+"?"+req.URL.RawQuery, req.Header.Get("AUTH_KEY")
 		return &http.Response{StatusCode: 302, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
 	})
-	_, err = client.Fetch(context.Background(), "kospi", time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC))
+	_, err := client.Fetch(context.Background(), "kospi", time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC))
 	if code(err) != "redirect_refused" || gotKey != "test-secret" || !strings.Contains(gotPath, "basDd=20261125") || !strings.Contains(gotPath, "/sto/stk_bydd_trd?") {
 		t.Fatalf("path=%q key=%q err=%v", gotPath, gotKey, err)
 	}
@@ -350,10 +368,7 @@ func TestClientPacesRequestsForSharedAuthKey(t *testing.T) {
 	now := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 	var waits []time.Duration
 	var requestTimes []time.Time
-	client, err := NewClient(" shared-pacer-test-key ")
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := isolatedClient(t, " shared-pacer-test-key ")
 	otherClient, err := NewClient("shared-pacer-test-key")
 	if err != nil {
 		t.Fatal(err)
@@ -395,10 +410,7 @@ func TestClientPacesRequestsForSharedAuthKey(t *testing.T) {
 }
 
 func TestClientPacingAdmissionObservesContextCancellation(t *testing.T) {
-	client, err := NewClient("queued-cancel-test-key")
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := isolatedClient(t, "queued-cancel-test-key")
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls int
@@ -433,7 +445,7 @@ func TestClientClassifiesUnauthorizedResponsesWithoutEchoingBody(t *testing.T) {
 	for _, test := range []struct{ message, want string }{
 		{"Unauthorized Key", "unauthorized_key"}, {"Unauthorized API Call", "service_not_approved"},
 	} {
-		client, _ := NewClient("secret-do-not-print")
+		client := isolatedClient(t, "secret-do-not-print")
 		client.HTTP = httpDoerFunc(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"respMsg":"` + test.message + `","echo":"secret-do-not-print"}`)), Request: req}, nil
 		})
@@ -441,6 +453,57 @@ func TestClientClassifiesUnauthorizedResponsesWithoutEchoingBody(t *testing.T) {
 		if code(err) != test.want || strings.Contains(err.Error(), "secret-do-not-print") {
 			t.Fatalf("code=%q error=%q", code(err), err)
 		}
+	}
+}
+
+func TestLiteralClientWithoutPacerFetches(t *testing.T) {
+	const key = "literal-fetch-test-key"
+	forgetPacer(key)
+	t.Cleanup(func() { forgetPacer(key) })
+	var calls int
+	client := &Client{key: key, HTTP: httpDoerFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"OutBlock_1":[]}`)), Request: req}, nil
+	})}
+	if _, err := client.Fetch(context.Background(), "kospi", time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("literal client Fetch: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("HTTP.Do calls=%d, want 1", calls)
+	}
+}
+
+func TestLiteralAndConstructedClientsShareSpacingForKey(t *testing.T) {
+	const key = "literal-shared-pacer-test-key"
+	forgetPacer(key)
+	t.Cleanup(func() { forgetPacer(key) })
+	now := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	var waits []time.Duration
+	shared := pacerForKey(key)
+	shared.now = func() time.Time { return now }
+	shared.wait = func(_ context.Context, delay time.Duration) error {
+		waits = append(waits, delay)
+		now = now.Add(delay)
+		return nil
+	}
+	doer := httpDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"OutBlock_1":[]}`)), Request: req}, nil
+	})
+	literal := &Client{key: key, HTTP: doer}
+	constructed, err := NewClient(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	constructed.HTTP = doer
+	day := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := literal.Fetch(context.Background(), "kospi", day); err != nil {
+		t.Fatalf("literal Fetch: %v", err)
+	}
+	if _, err := constructed.Fetch(context.Background(), "kosdaq", day); err != nil {
+		t.Fatalf("constructed Fetch: %v", err)
+	}
+	if len(waits) != 1 || waits[0] != time.Second {
+		t.Fatalf("waits=%v, want one one-second wait between literal and constructed clients", waits)
 	}
 }
 

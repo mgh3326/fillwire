@@ -195,11 +195,17 @@ func (c *Client) Fetch(ctx context.Context, market string, day time.Time) (json.
 	if client == nil {
 		return nil, coded("client_unconfigured")
 	}
-	if err := c.pacer.acquire(ctx); err != nil {
+	pacer := c.pacer
+	if pacer == nil {
+		// A Client built as a struct literal has no pacer; use the process-wide pacer that
+		// NewClient would have chosen for this key, so a literal cannot bypass pacing.
+		pacer = pacerForKey(strings.TrimSpace(c.key))
+	}
+	if err := pacer.acquire(ctx); err != nil {
 		return nil, coded("request_failed")
 	}
 	resp, err := client.Do(req)
-	c.pacer.attemptReturned()
+	pacer.attemptReturned()
 	if err != nil {
 		return nil, coded("transport")
 	}
