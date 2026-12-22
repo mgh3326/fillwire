@@ -83,6 +83,13 @@ func TestCompareReceiptLagUsesNearestRankAndPreservesMissingDifference(t *testin
 	if !reflect.DeepEqual(fields, []string{"first_received_at"}) {
 		t.Fatalf("missing receipt difference=%v", fields)
 	}
+	x.Received, y.Received = nil, nil
+	x.Links = []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", FirstSeen: timePtr(base)}}
+	y.Links = []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news"}}
+	fields = snapshotDifferences(x, y)
+	if !reflect.DeepEqual(fields, []string{"symbol_news_relevance"}) {
+		t.Fatalf("missing link receipt difference=%v", fields)
+	}
 }
 
 func TestCompareFiltersLoadedRowsToSelectedURLsAndIdentities(t *testing.T) {
