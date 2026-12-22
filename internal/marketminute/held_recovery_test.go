@@ -185,6 +185,28 @@ func TestHeldRecoveryWritesFirstSessionMinuteAtLeftEdge(t *testing.T) {
 	}
 }
 
+// The first session minute is written under the existing rule even when that
+// rule leaves its value NULL: no later page could add a predecessor.
+func TestHeldRecoveryWritesFirstSessionMinuteWithoutTurnover(t *testing.T) {
+	for venue, minute := range map[string]string{"KRX": "09:00", "NTX": "08:00"} {
+		for name, accumulated := range map[string]*string{"missing": nil, "invalid": new("x")} {
+			t.Run(venue+"/"+name, func(t *testing.T) {
+				h := newHeldPoller(t, minute[:3]+"01:30", []Target{{"kr", "005930", venue}}, minute)
+				h.answer = func(Target, string) FetchResult {
+					row := heldRow(minute, "0", "900")
+					row.Value = accumulated
+					return FetchResult{Rows: []FrameRow{row}}
+				}
+				h.clock.advance(11 * time.Minute)
+				report, _ := h.poll(t)
+				if report.Rows != 1 || report.HeldEmptyPending != 0 || !reflect.DeepEqual(h.written(), []string{minute + " null"}) {
+					t.Fatalf("first minute = %+v, rows %v", report, h.written())
+				}
+			})
+		}
+	}
+}
+
 // provenPage answers with the rows of 09:59 to the cursor.
 func provenPage(cursor string) FetchResult {
 	var rows []FrameRow

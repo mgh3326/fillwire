@@ -484,12 +484,14 @@ func (p *Poller) writeHeldPage(ctx context.Context, target Target, minute time.T
 	frame := barsFromFrame(page.response.Rows, target.Market, target.Symbol, target.Venue, page.observed, p.config.Calendar, true)
 	day := kstMidnight(minute)
 	oldest := slices.IndexFunc(frame.Bars, func(bar Bar) bool { return !bar.TimeUTC.Before(day) })
+	first, _ := firstMinute(target.Venue)
+	sessionOpen := day.Add(time.Duration(first) * time.Minute)
 	var bars []Bar
 	for index, bar := range frame.Bars {
 		// The page's oldest row of the day has no predecessor. Unless it is
-		// the first session minute, which has a value by itself, it stays
-		// held for the page that ends at it.
-		if index == oldest && bar.Value == nil {
+		// the first session minute, which none ever has, a row left without a
+		// value stays held for the page that ends at it.
+		if index == oldest && bar.Value == nil && !bar.TimeUTC.Equal(sessionOpen) {
 			continue
 		}
 		if !bar.TimeUTC.After(minute) && p.heldEmpty[target][bar.TimeUTC] {
