@@ -7,8 +7,154 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
+
+type closingTestClock struct{ now time.Time }
+
+func (c *closingTestClock) Now() time.Time { return c.now }
+
+type closingTestReader struct{ rows []marketminute.FrameRow }
+
+func (r *closingTestReader) Fetch(context.Context, marketminute.Target) marketminute.FetchResult {
+	return marketminute.FetchResult{}
+}
+
+func (r *closingTestReader) FetchDomesticMinutePage(_ context.Context, _ marketminute.Target, _ time.Time, admit func(context.Context) error) marketminute.FetchResult {
+	if err := admit(context.Background()); err != nil {
+		return marketminute.FetchResult{Err: err}
+	}
+	return marketminute.FetchResult{Rows: r.rows}
+}
+
+type closingTestWriter struct {
+	refuse int
+	writes int
+}
+
+func (w *closingTestWriter) WriteRead(_ context.Context, read Read, _ string) (Result, error) {
+	w.writes++
+	if w.refuse > 0 {
+		w.refuse--
+		return Result{Unstored: []time.Time{read.Bars[0].TimeUTC}}, nil
+	}
+	return Result{Inserted: len(read.Bars)}, nil
+}
+
+func closingPollerWithSink(t *testing.T, now *closingTestClock, reader *closingTestReader, sink *PollerSink) *marketminute.Poller {
+	t.Helper()
+	calendar, err := marketminute.LoadCalendar([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	domestic, _ := marketminute.Endpoint(VenueKRX)
+	limiter, err := ratebudget.New(ratebudget.Config{Providers: []ratebudget.Provider{{Name: "kis", AccountRef: "live", Limit: ratebudget.Limit{Rate: 1000, Burst: 100}, Endpoints: []ratebudget.Endpoint{{Name: domestic, Limit: ratebudget.Limit{Rate: 1000, Burst: 100}}}}}, ResearchShare: 1, Clock: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := marketminute.NewPoller(marketminute.Config{Targets: []marketminute.Target{krxTarget}, Reader: reader, Limiter: limiter, Reads: sink, Calendar: calendar, Provider: "kis", AccountRef: "live", Clock: now.Now, Workers: 1, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return poller
+}
+
+func closingTestRows() []marketminute.FrameRow {
+	return []marketminute.FrameRow{{DateTime: "2026-12-22 15:30", Open: new("100"), High: new("101"), Low: new("99"), Close: new("100"), Volume: new("5"), Value: new("500")}}
+}
+
+func closingTestTime(t *testing.T, hour, minute int) time.Time {
+	t.Helper()
+	return time.Date(2026, 12, 22, hour, minute, 0, 0, kst.Zone).UTC()
+}
+
+func TestPollerRetriesClosingBarRefusedByWriter(t *testing.T) {
+	clock := &closingTestClock{now: closingTestTime(t, 16, 5)}
+	reader := &closingTestReader{rows: closingTestRows()}
+	writer := &closingTestWriter{refuse: 1}
+	sink := NewPollerSink(writer)
+	poller := closingPollerWithSink(t, clock, reader, sink)
+
+	first, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Closing == nil || first.Closing.Refused != 1 || first.Closing.Revised != 0 || writer.writes != 1 {
+		t.Fatalf("16:05 report %+v writes %d, want refused 1 and revised 0", first.Closing, writer.writes)
+	}
+	clock.now = closingTestTime(t, 16, 10)
+	second, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Closing == nil || second.Closing.Refused != 0 || second.Closing.Revised != 1 || writer.writes != 2 {
+		t.Fatalf("16:10 report %+v writes %d, want revised 1 after retry", second.Closing, writer.writes)
+	}
+	clock.now = closingTestTime(t, 16, 15)
+	if _, err := poller.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if writer.writes != 2 {
+		t.Fatalf("writes after success = %d, want 2", writer.writes)
+	}
+}
+
+func TestPollerCountsLastRefusedClosingBarAtWindowEnd(t *testing.T) {
+	clock := &closingTestClock{now: closingTestTime(t, 16, 5)}
+	reader := &closingTestReader{rows: closingTestRows()}
+	writer := &closingTestWriter{refuse: 10}
+	sink := NewPollerSink(writer)
+	poller := closingPollerWithSink(t, clock, reader, sink)
+	for _, minute := range []int{5, 10, 15, 20, 25} {
+		clock.now = closingTestTime(t, 16, minute)
+		if _, err := poller.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock.now = closingTestTime(t, 16, 30)
+	report, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Closing == nil || report.Closing.RefusedAtClose != 1 || report.Closing.StillEmpty != 0 || writer.writes != 5 {
+		t.Fatalf("16:30 report %+v writes %d, want refused_at_close 1, still_empty 0, no late read", report.Closing, writer.writes)
+	}
+}
+
+func TestWriteClosingReadReportsGuardAndTableRefusals(t *testing.T) {
+	ctx := context.Background()
+	invalidBar := bar(t, VenueKRX, "2026-11-30 15:30:00", marketminute.SegmentKRXRegular, "1")
+	invalidBar.Volume = "invalid"
+	guardSink := NewPollerSink(DryWriter{})
+	wasRefused, err := guardSink.WriteClosingRead(ctx, krxTarget, invalidBar.TimeUTC.Add(time.Hour), invalidBar)
+	if err != nil || !wasRefused {
+		t.Fatalf("guard refusal = %v, %v; want true, nil", wasRefused, err)
+	}
+
+	for _, code := range []string{"22003", "23514"} {
+		t.Run(code, func(t *testing.T) {
+			db := newScriptDB()
+			valid := barForClosing(t)
+			db.fail[valid.TimeUTC] = refused(code)
+			writer, err := NewPGWriter(db, calendar(t), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := NewPollerSink(writer)
+			wasRefused, err := sink.WriteClosingRead(ctx, krxTarget, valid.TimeUTC.Add(time.Hour), valid)
+			if err != nil || !wasRefused {
+				t.Fatalf("table refusal = %v, %v; want true, nil", wasRefused, err)
+			}
+		})
+	}
+}
+
+func barForClosing(t *testing.T) marketminute.Bar {
+	t.Helper()
+	return bar(t, VenueKRX, "2026-11-30 15:30:00", marketminute.SegmentKRXRegular, "1")
+}
 
 type captureWriter struct {
 	attempts []Read

@@ -124,13 +124,21 @@ func (s *PollerSink) Failures() int {
 // WriteRead implements marketminute.ReadSink. A non-KR target is refused:
 // this sink feeds public.kr_candles_1m only.
 func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
-	return s.writeRead(ctx, target, observedBefore, bars, "")
+	_, err := s.writeRead(ctx, target, observedBefore, bars, "")
+	return err
+}
+
+// WriteClosingRead reports refusal of this bar while preserving WriteRead's
+// public error behavior for the live path.
+func (s *PollerSink) WriteClosingRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bar marketminute.Bar) (bool, error) {
+	return s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, "")
 }
 
 // WriteBackfillRead acknowledges recovery only after the shadow buffer, if
 // present, is flushed. Historical pages do not produce auction revisions.
 func (s *PollerSink) WriteBackfillRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) error {
-	return s.writeRead(ctx, target, observedBefore, bars, "backfill-")
+	_, err := s.writeRead(ctx, target, observedBefore, bars, "backfill-")
+	return err
 }
 
 const provisionalBatchPrefix = "backfill-seed-"
@@ -138,15 +146,16 @@ const provisionalBatchPrefix = "backfill-seed-"
 // WriteBackfillSeed persists the unproven live page edge, including on an
 // incomplete walk. The recovery can finalize just its turnover and batch.
 func (s *PollerSink) WriteBackfillSeed(ctx context.Context, target marketminute.Target, observedBefore time.Time, bar marketminute.Bar) error {
-	return s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, provisionalBatchPrefix)
+	_, err := s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, provisionalBatchPrefix)
+	return err
 }
 
-func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, batchPrefix string) error {
+func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, batchPrefix string) (bool, error) {
 	if target.Market != "kr" {
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
-		return classify(ErrRefused)
+		return false, classify(ErrRefused)
 	}
 	s.mu.Lock()
 	if s.batch == "" {
@@ -177,7 +186,14 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
-		return classify(err)
+		return false, classify(err)
+	}
+	refused := false
+	for _, bar := range fresh {
+		if slices.ContainsFunc(result.Unstored, bar.TimeUTC.Equal) {
+			refused = true
+			break
+		}
 	}
 	if !backfill || provisional {
 		// A refused bar is not marked: it is offered again while it stays
@@ -187,7 +203,7 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
-	return nil
+	return refused, nil
 }
 
 // stored is bars without the refused ones.

@@ -92,6 +92,12 @@ type ReadSink interface {
 	WriteRead(ctx context.Context, target Target, observedBefore time.Time, bars []Bar) error
 }
 
+// ClosingReadSink optionally reports whether the 15:30 bar was refused. A
+// sink without this capability keeps the historical closing-pass behavior.
+type ClosingReadSink interface {
+	WriteClosingRead(ctx context.Context, target Target, observedBefore time.Time, bar Bar) (refused bool, err error)
+}
+
 // Reader performs exactly one minute-chart GET for a target.
 type Reader interface {
 	Fetch(context.Context, Target) FetchResult
@@ -194,8 +200,8 @@ type Poller struct {
 	backfillPending   []backfillEntry
 	backfillCompleted map[backfillEntry]bool
 	// closing holds, per listed KRX target and KST day, whether its closing
-	// read has finished (a positive 15:30 bar was written). hk 9770.
-	closing map[closingKey]bool
+	// read is pending, refused, or finished. hk 9770.
+	closing map[closingKey]closingState
 }
 
 const (
@@ -262,7 +268,7 @@ func NewPoller(config Config) (*Poller, error) {
 		dayTargets:        dayTargets,
 		backfillBaseline:  len(config.Targets) > 0,
 		backfillCompleted: make(map[backfillEntry]bool),
-		closing:           make(map[closingKey]bool),
+		closing:           make(map[closingKey]closingState),
 	}, nil
 }
 
@@ -335,8 +341,9 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 }
 
 type jobResult struct {
-	page livePage
-	bars []Bar
+	page    livePage
+	bars    []Bar
+	refused bool
 	// readErr is the ReadSink's failure for this read. The sink is called
 	// by the worker right after the read, so retrieved_at is that read's
 	// receipt, not the end of the pass.
