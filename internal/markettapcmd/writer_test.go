@@ -159,11 +159,13 @@ func TestWriteModeRequiresDBRoleBeforeConnection(t *testing.T) {
 	writeFile(t, targets, `{"targets":[{"market":"us","symbol":"NVDA","venue":"NASD"}]}`)
 	writeFile(t, calendar, `{}`)
 	t.Setenv("FILLWIRE_TEST_INVALID_DSN", "not-a-postgres-dsn")
-	var stdout, stderr bytes.Buffer
-	code := Run([]string{"-enabled", "-once", "-calendar", calendar, "-targets", targets,
-		"-db-writer", "write", "-db-role", "", "-db-dsn-env", "FILLWIRE_TEST_INVALID_DSN"}, &stdout, &stderr)
-	if code != ExitConfiguration || !strings.Contains(stderr.String(), "non-empty -db-role") || strings.Contains(stderr.String(), "DSN variable") {
-		t.Fatalf("exit=%d stderr=%q; wanted role refusal before connection", code, stderr.String())
+	for _, role := range []string{"", " \t"} {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"-enabled", "-once", "-calendar", calendar, "-targets", targets,
+			"-db-writer", "write", "-db-role", role, "-db-dsn-env", "FILLWIRE_TEST_INVALID_DSN"}, &stdout, &stderr)
+		if code != ExitConfiguration || !strings.Contains(stderr.String(), "non-empty -db-role") || strings.Contains(stderr.String(), "DSN variable") {
+			t.Fatalf("role=%q exit=%d stderr=%q; wanted role refusal before connection", role, code, stderr.String())
+		}
 	}
 }
 
@@ -188,6 +190,10 @@ func TestOneShotUSFailureReasonsCarryCounts(t *testing.T) {
 	}
 	if reasons := onceUSFailures(marketminute.Report{Errors: []marketminute.TargetError{{Market: "kr"}}}, 0); len(reasons) != 0 {
 		t.Fatalf("KR-only error changed the US result: %q", reasons)
+	}
+	code, droppedReasons := onceUSExit(marketminute.Report{}, 3)
+	if code != 1 || len(droppedReasons) != 1 || !strings.Contains(droppedReasons[0], "3건") {
+		t.Fatalf("retry-drop exit=%d reasons=%q", code, droppedReasons)
 	}
 }
 
@@ -225,6 +231,31 @@ func TestOneShotFailedUSReadStillFlushesSuccessfulRows(t *testing.T) {
 	file.Close()
 	if err != nil || code != 1 || len(rows) != 1 || rows[0].Symbol != "NVDA" || !strings.Contains(stderr.String(), "미국 종목 읽기 실패 1건") {
 		t.Fatalf("exit=%d rows=%+v err=%v stderr=%q", code, rows, err, stderr.String())
+	}
+}
+
+func TestOneShotFailedUSReadWithoutWriterKeepsExitCode(t *testing.T) {
+	kis := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "upstream unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(kis.Close)
+	mini := miniredis.RunT(t)
+	if err := mini.Set(kisread.AccessTokenLiveKey,
+		fmt.Sprintf(`{"access_token":"fixture-token","expires_at":%d}`, time.Now().Add(time.Hour).Unix())); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	calendar, targets, output := filepath.Join(dir, "calendar.json"), filepath.Join(dir, "targets.json"), filepath.Join(dir, "rows.jsonl")
+	writeFile(t, calendar, `{}`)
+	writeFile(t, targets, `{"targets":[{"market":"us","symbol":"NVDA","venue":"NASD"}]}`)
+	t.Setenv("FILLWIRE_TEST_APP_KEY", "k")
+	t.Setenv("FILLWIRE_TEST_APP_SECRET", "s")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"-enabled", "-once", "-calendar", calendar, "-targets", targets, "-out", output,
+		"-host", kis.URL, "-token-redis", "redis://" + mini.Addr(),
+		"-app-key-env", "FILLWIRE_TEST_APP_KEY", "-app-secret-env", "FILLWIRE_TEST_APP_SECRET"}, &stdout, &stderr)
+	if code != 0 || strings.Contains(stderr.String(), "미국 종목 읽기 실패") {
+		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
 	}
 }
 

@@ -168,3 +168,11 @@ func TestCompareMatchingPairIsConclusive(t *testing.T) {
 		t.Fatalf("conclusive JSON = %s err=%v", encoded, err)
 	}
 }
+
+func TestCompareWindowWithoutRowsIsInconclusive(t *testing.T) {
+	rows := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	report := Compare(rows, nil, CompareOptions{From: start.Add(time.Hour), To: start.Add(2 * time.Hour)})
+	if report.OK || !report.Inconclusive || len(report.Venues) != 0 {
+		t.Fatalf("empty comparison window = %+v", report)
+	}
+}

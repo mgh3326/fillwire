@@ -469,12 +469,12 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 		}
 		if opts.once {
 			if writer.sink != nil {
-				reasons := onceUSFailures(report, retryDropped)
+				code, reasons := onceUSExit(report, retryDropped)
 				for _, reason := range reasons {
 					fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				}
-				if len(reasons) > 0 {
-					return 1
+				if code != 0 {
+					return code
 				}
 			}
 			if reason := onceBackfillFailure(report); reason != "" {

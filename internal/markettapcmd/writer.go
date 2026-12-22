@@ -80,6 +80,14 @@ func onceUSFailures(report marketminute.Report, retryDropped int) []string {
 	return reasons
 }
 
+func onceUSExit(report marketminute.Report, retryDropped int) (int, []string) {
+	reasons := onceUSFailures(report, retryDropped)
+	if len(reasons) > 0 {
+		return 1, reasons
+	}
+	return 0, nil
+}
+
 // writerRuntime holds the writer sink and the targets-API reader.
 type writerRuntime struct {
 	sink     *usminute.Sink
