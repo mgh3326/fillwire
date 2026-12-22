@@ -126,6 +126,8 @@ type Report struct {
 	Errors         []TargetError   `json:"errors,omitempty"`
 	// USDayMarket is absent unless the day-market source is on.
 	USDayMarket *DayMarketReport `json:"us_day_market,omitempty"`
+	// Closing is present only in a poll inside the KRX closing window (hk 9770).
+	Closing *ClosingReport `json:"closing,omitempty"`
 }
 
 // DayMarketReport says why the day-market source did or did not read, so a run
@@ -191,6 +193,9 @@ type Poller struct {
 	backfillBaseline  bool
 	backfillPending   []backfillEntry
 	backfillCompleted map[backfillEntry]bool
+	// closing holds, per listed KRX target and KST day, whether its closing
+	// read has finished (a positive 15:30 bar was written). hk 9770.
+	closing map[closingKey]bool
 }
 
 const (
@@ -257,6 +262,7 @@ func NewPoller(config Config) (*Poller, error) {
 		dayTargets:        dayTargets,
 		backfillBaseline:  len(config.Targets) > 0,
 		backfillCompleted: make(map[backfillEntry]bool),
+		closing:           make(map[closingKey]bool),
 	}, nil
 }
 
@@ -341,6 +347,8 @@ type jobResult struct {
 	empty          bool
 	refusals       []string
 	targetError    *TargetError
+	// made is true once a closing read's request went out (hk 9770).
+	made bool
 }
 
 // Run polls every target with a bounded worker pool. Bars are written in target
@@ -385,6 +393,9 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 		return report, err
 	}
 	liveFlushed = true
+	if err := p.closingPass(ctx, &report); err != nil {
+		return report, err
+	}
 	if !p.config.USDayMarket {
 		return report, nil
 	}
@@ -541,7 +552,18 @@ func (p *Poller) write(ctx context.Context, bars []Bar) error {
 // fanOut polls every target except skip with a bounded worker pool, storing
 // each result at the target's own index. A negative skip skips nothing.
 func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadline time.Time, results []jobResult, seeds map[Target]livePage) error {
-	workers := min(p.config.Workers, len(targets))
+	return runPool(ctx, p.config.Workers, len(targets), skip, func(index int) {
+		target := targets[index]
+		_, captureSeed := seeds[target]
+		results[index] = p.pollOne(ctx, target, deadline, captureSeed)
+	})
+}
+
+// runPool calls work for every index in [0, count) except skip, on at most
+// workers goroutines, and returns once they have all finished. It returns the
+// context's error when the context ends before every index was handed out.
+func runPool(ctx context.Context, workers, count, skip int, work func(index int)) error {
+	workers = min(workers, count)
 	jobs := make(chan int)
 	var wait sync.WaitGroup
 	for range workers {
@@ -549,13 +571,11 @@ func (p *Poller) fanOut(ctx context.Context, targets []Target, skip int, deadlin
 		go func() {
 			defer wait.Done()
 			for index := range jobs {
-				target := targets[index]
-				_, captureSeed := seeds[target]
-				results[index] = p.pollOne(ctx, target, deadline, captureSeed)
+				work(index)
 			}
 		}()
 	}
-	for index := range targets {
+	for index := range count {
 		if index == skip {
 			continue
 		}
