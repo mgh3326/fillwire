@@ -424,7 +424,7 @@ func runCompare(args []string, stdout, stderr io.Writer, getenv func(string) str
 		}
 	}
 	slices.SortFunc(order, func(a, b sk) int { return strings.Compare(string(a.v)+a.s, string(b.v)+b.s) })
-	rep := compareReport{From: from.Format(time.RFC3339), To: to.Format(time.RFC3339), OK: true}
+	rep := compareReport{From: from.Format(time.RFC3339Nano), To: to.Format(time.RFC3339Nano), OK: true}
 	for _, k := range order {
 		sr := binancebars.CompareSeries(k.v, k.s, fillBy[k], refBy[k], from, to)
 		rep.OK = rep.OK && sr.OHLCVEqual
