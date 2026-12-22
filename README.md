@@ -1269,9 +1269,7 @@ KIS 요청 형식은 [공식 주식일별분봉조회 샘플](https://github.com
 
 KR 후보 소스(Kiwoom·NH·KB)는 소스·거래소마다 최대 `--cross-check-days`개(기본 2개)의 종목·거래일을 KIS와 비교합니다.
 
-- 비교 구간: KRX 는 `KRX_REGULAR`, KIS 표본에 장후 분봉이 있으면 `KRX_AFTER` 까지입니다. NXT 는 `NXT_PRE`·`NXT_OVERLAP`·`NXT_POST` 입니다. 구간 안에서 분봉 시각 집합이나 OHLCV 가 다르면 불일치이므로, 정규장만 반환하는 소스는 KIS 에 장후 분봉이 있는 거래일과 일치하지 않습니다. 두 소스 모두 구간 안에 분봉이 없는 표본은 통과 근거가 아닙니다.
-- 구간 밖 분봉은 비교하지 않습니다. 15:30 종가 단일가 봉(`UNKNOWN`)도 비교 대상이 아닙니다.
-- Kiwoom 전용 추가 봉: 000100 2025-12-15 KRX 에서 Kiwoom `ka10080` 은 KIS 에 없는 봉을 하나 더 돌려줬습니다. 그 실행의 manifest 는 `reason="minute_count_mismatch reference=381 candidate=382"`, `segments={"KRX_REGULAR":380,"UNKNOWN":2}`, `last_bar` 06:35Z(15:35 KST)였습니다. 당시 비교는 개수를 보기 전에 앞의 381개 시각·OHLCV 를 순서대로 확인했으므로, 남는 봉은 `last_bar` 의 15:35 봉입니다(응답의 `cntr_tm` 분 표기에서 만든 값이며 원 응답은 보지 않았습니다). 이 봉에 담긴 거래의 종류는 [unverified] 입니다. 봉은 버리지 않고 `session_segment=UNKNOWN`, `source=KIWOOM` 으로 저장하며 `KRX_REGULAR` 행에는 영향이 없습니다.
+- KRX는 `KRX_REGULAR`를 비교하며 KIS나 후보 중 한쪽에라도 장후 분봉이 있으면 `KRX_AFTER`도 비교합니다. NXT는 `NXT_PRE`·`NXT_OVERLAP`·`NXT_POST`를 비교합니다. 비교 구간의 시각 집합이나 OHLCV가 다르면 후보를 제외하며, 양쪽에 비교할 분봉이 없으면 통과로 기록하지 않습니다. 표본과 일반 적재일 모두 KIS와 후보는 비교 구간의 분봉만 저장합니다. KRX의 15:30 KST 종가 단일가 봉과 Kiwoom의 15:35 KST 봉은 예외로 원래 `session_segment`를 유지해 저장합니다. 양쪽 15:30 봉의 OHLCV 차이는 후보 제외 없이 `closing_mismatch`로 집계합니다. 나머지 `UNKNOWN` 및 비교 구간 밖 분봉은 버리며, 실행 요약의 `dropped`는 표본과 적재 조회에서 버린 봉을 소스·거래소별로 집계합니다. manifest의 분봉 수와 체크섬은 이번 적재에서 실제로 삽입한 봉을 기준으로 합니다.
 - 기록: 결과는 `backfill_manifest` 에 `status=error`, `rows_inserted=0` 인 감사 행으로 남습니다. 통과는 `reason=cross_check_passed`, `params.cross_checked_with=KIS` 이고 실패가 아닙니다. 불일치는 그 사유와 `params.compared_with=KIS` 입니다. 감사 행은 작업을 완료하거나 봉을 넣지 않습니다. 소스·거래소마다 가장 최근 기록이 적용되며, 불일치면 이후 실행에서 제외합니다.
 - 다시 검증: 제외된 소스는 자동으로 복귀하지 않습니다. `--recheck KIWOOM:KRX`(반복 가능, 같은 실행에 해당 `--verified` 필요)를 주면 요청 범위에서 KIS 가 제공하는 날짜를 이미 완료된 작업까지 포함해 다시 비교합니다. 통과하면 그 실행부터 다시 사용하고, 불일치하거나 비교할 날짜가 없으면 제외를 유지합니다. 따라서 `--from`–`--to` 에 KIS 보존 기간 안의 거래일을 포함하세요. 기록이 없는 소스(이전 버전에서 통과한 경우 포함)도 `--recheck` 로, 이미 완료된 날짜를 비교해 첫 통과 기록을 만들 수 있습니다.
 - KIS 보존 기간 밖 날짜: 비교할 수 없으므로, `--verified` 가 그 날짜를 포함하고 같은 소스·거래소가 이번 실행이나 이전 manifest 기록에서 교차 검증을 통과한 경우에만 사용합니다. 아니면 `no_admitted_source` 오류로 남아 다음 실행에서 다시 시도합니다. KR 실행에는 `KIS` 가 필요합니다.
@@ -1297,7 +1295,7 @@ go build -o /tmp/minute-backfill ./cmd/minute-backfill
 - `backfill_manifest` 는 KR 과 같은 형식이며 `source=UPBIT`, `tr_id=candles/minutes/1` 입니다. 같은 명령을 다시 실행하면 `ok`·`empty` 작업을 건너뛰고 `error` 작업을 다시 시도합니다. 네트워크가 끊기면 그 뒤 작업이 연달아 `error` 가 될 수 있으니 복구한 뒤 다시 실행하세요.
 - probe 의 `rows` 는 요청일 안의 봉 수, `oldest_date_returned` 는 응답에서 본 가장 오래된 날짜입니다. `status=empty` 에 날짜가 비어 있으면 그날 이전의 봉이 없다는 뜻입니다. 확인한 가장 오래된 **요청일**을 `--verified UPBIT:UPBIT:<날짜>=<근거-ID>` 에 넣으세요. 그보다 앞선 날짜는 `no_admitted_source` 로 남습니다.
 - `--top` 은 실행 시점의 원화 마켓 목록과 24시간 거래대금으로 고릅니다(상장폐지 종목은 없습니다). 고른 목록을 stderr 에 출력하므로, 같은 종목으로 이어 받으려면 그 목록을 `--symbols` 에 넣으세요. N 이 마켓 수보다 크면 전체입니다.
-- 요청은 기본 8회/s, `--upbit-rate` 상한은 10회/s 입니다. 429 는 `Retry-After` 와 `Remaining-Req` 를 따라 물러나며 다시 시도합니다(한 페이지 6회). 418(일시 차단)은 `Retry-After` 가 있으면 그만큼(최소 1분) 쉬고, 없으면 해제 시각을 알 수 없으므로 실행 전체를 멈춥니다. 한동안 기다린 뒤 다시 실행하세요.
+- 요청은 기본 8회/s, `--upbit-rate` 상한은 10회/s 입니다. 429는 `Retry-After`와 `Remaining-Req`를 따라 다시 시도하며(한 페이지 6회), 마지막 시도도 429이면 해당 날짜만 실패 처리합니다. 418(일시 차단)은 유효한 `Retry-After`가 있으면 그만큼(최소 1분) 쉽니다. 유효한 값이 없거나 마지막 시도도 418이면 `upbit_blocked`로 실행을 멈추며 이후 날짜는 다시 시도할 수 있습니다. 한동안 기다린 뒤 다시 실행하세요.
 - Upbit 한도는 IP 단위이므로 **IP 마다 한 프로세스만** 실행하세요. 같은 IP 의 다른 캔들 조회(`fillwire upbit-minute`, chart API, auto_trader 수집기)도 같은 10회/s 를 나눠 씁니다. 함께 돌면 `--upbit-rate` 를 낮추세요.
 - 거래가 촘촘한 종목은 하루에 8회를 요청합니다. 8회/s 기준으로 1종목 × 1년(2,920회)은 약 6분, 100종목 × 1년은 약 10시간입니다. 워커는 하나라 응답이 125ms 보다 느리면 그만큼 더 걸립니다.
 ### 운영 DB Upbit 분봉 빈 구간 채우기 (`gaps` / `fill`)

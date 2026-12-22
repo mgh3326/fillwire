@@ -160,7 +160,7 @@ func TestCompareSessionMinutes(t *testing.T) {
 		{"after matches", "KRX", after, after, ""},
 		{"after OHLCV differs", "KRX", after, set(after, 16, 0), "ohlcv_mismatch"},
 		{"after missing", "KRX", after, day, "minute_count_mismatch"},
-		{"after only at candidate", "KRX", day, after, ""},
+		{"after only at candidate", "KRX", day, after, "minute_count_mismatch"},
 		{"NXT matches", "NXT", nxtDay, nxtDay, ""},
 		{"NXT pre differs", "NXT", nxtDay, set(nxtDay, 8, 0), "ohlcv_mismatch"},
 		{"NXT post missing", "NXT", nxtDay, drop(nxtDay, 15, 40), "minute_count_mismatch"},
@@ -300,5 +300,146 @@ func TestSampleWithoutSessionMinutesRecordsNoPass(t *testing.T) {
 	}
 	if checked, _ := store.CrossChecks(t.Context()); len(checked) != 0 {
 		t.Fatalf("recorded a comparison: %v", checked)
+	}
+}
+
+func TestAfterSessionDeterminesAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		reference, candidate bool
+	}{
+		{"candidate only", false, true},
+		{"reference only", true, false},
+		{"both", true, true},
+		{"neither", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := incidentPair(t)
+			read := func(source string, after bool) func(context.Context, Job) History {
+				return func(_ context.Context, job Job) History {
+					bars := []marketminute.Bar{minuteBar(t, job, source, 9, 0)}
+					if after {
+						bars = append(bars, minuteBar(t, job, source, 16, 0))
+					}
+					return History{Bars: bars}
+				}
+			}
+			p.kis.read, p.kiwoom.read = read("KIS", tc.reference), read("KIWOOM", tc.candidate)
+			store := &memoryStore{}
+			out := p.run(t, store, RunOptions{Jobs: []Job{retained, expired}})
+			checked, _ := store.CrossChecks(t.Context())
+			reason := out.Excluded[kiwoomKRX]
+			if tc.reference != tc.candidate {
+				if !strings.HasPrefix(reason, "minute_count_mismatch") || checked[kiwoomKRX] ||
+					written(t, store, expired).Reason != "no_admitted_source" {
+					t.Fatalf("expected exclusion: %+v, checks=%v", out, checked)
+				}
+			} else if reason != "" || !checked[kiwoomKRX] || written(t, store, expired).Source != "KIWOOM" {
+				t.Fatalf("expected admission: %+v, checks=%v", out, checked)
+			}
+		})
+	}
+}
+
+func TestRunSavesComparedSessionsAndNamedKRXCandles(t *testing.T) {
+	for _, venue := range []string{"KRX", "NXT"} {
+		t.Run(venue, func(t *testing.T) {
+			scope := Scope{"kr", venue}
+			first, second := Job{scope, "000100", "2025-12-15"}, Job{scope, "005930", "2025-12-15"}
+			type minute struct {
+				hour, min   int
+				segment     string
+				kis, kiwoom bool
+			}
+			rows := []minute{
+				{9, 0, marketminute.SegmentKRXRegular, true, true},
+				{15, 30, marketminute.SegmentUnknown, true, true},
+				{15, 35, marketminute.SegmentUnknown, false, true},
+				{15, 36, marketminute.SegmentUnknown, false, false},
+				{16, 0, marketminute.SegmentKRXAfter, true, true},
+				{16, 1, marketminute.SegmentNXTPost, false, false},
+			}
+			if venue == "NXT" {
+				rows = []minute{
+					{8, 0, marketminute.SegmentNXTPre, true, true},
+					{9, 0, marketminute.SegmentNXTOverlap, true, true},
+					{15, 30, marketminute.SegmentUnknown, false, false},
+					{15, 35, marketminute.SegmentUnknown, false, false},
+					{15, 36, marketminute.SegmentUnknown, false, false},
+					{16, 0, marketminute.SegmentNXTPost, true, true},
+					{16, 1, marketminute.SegmentKRXAfter, false, false},
+				}
+			}
+			bars := func(job Job, source string, savedOnly bool) []marketminute.Bar {
+				var out []marketminute.Bar
+				for _, row := range rows {
+					keep := source == "KIS" && row.kis || source == "KIWOOM" && row.kiwoom
+					if savedOnly && !keep {
+						continue
+					}
+					bar := minuteBar(t, job, source, row.hour, row.min)
+					bar.SessionSegment = row.segment
+					if source == "KIWOOM" && row.hour == 15 && row.min == 30 {
+						bar.Close = "101"
+					}
+					out = append(out, bar)
+				}
+				return out
+			}
+			p := pair{testSource("KIS", 4, scope), testSource("KIWOOM", 1, scope)}
+			p.kiwoom.Evidence[scope] = Verification{"fixture", "2025-12-01"}
+			p.kis.read = func(_ context.Context, job Job) History { return History{Bars: bars(job, "KIS", false)} }
+			p.kiwoom.read = func(_ context.Context, job Job) History { return History{Bars: bars(job, "KIWOOM", false)} }
+			store := &memoryStore{}
+			out := p.run(t, store, RunOptions{Jobs: []Job{first, second}})
+			if out.Completed != 2 || len(out.Excluded) != 0 {
+				t.Fatalf("run: %+v", out)
+			}
+			candidate := SourceVenue{"KIWOOM", scope}
+			wantClosing := 0
+			if venue == "KRX" {
+				wantClosing = 1
+			}
+			if out.ClosingMismatches[candidate] != wantClosing {
+				t.Fatalf("closing mismatches: %v, want %d", out.ClosingMismatches, wantClosing)
+			}
+			for _, job := range []Job{first, second} {
+				m := written(t, store, job)
+				wantSource := "KIS"
+				if job == second {
+					wantSource = "KIWOOM"
+				}
+				want := bars(job, wantSource, true)
+				for i := range want {
+					want[i].Venue = venue // The reader normalizes the provider's venue code.
+				}
+				if m.Source != wantSource || !slices.Equal(m.Bars, want) {
+					t.Fatalf("%s %s: saved=%+v, want=%+v", venue, wantSource, m.Bars, want)
+				}
+				key := SourceVenue{wantSource, scope}
+				if got, want := out.Dropped[key], 2*(len(rows)-len(want)); got != want {
+					t.Fatalf("%v: dropped=%d, want %d across the sample and write fetches", key, got, want)
+				}
+
+				expected := m
+				expected.Bars = want
+				hash, size, err := expected.checksum()
+				if err != nil {
+					t.Fatal(err)
+				}
+				values, err := manifestValues(m, int64(len(want)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if values[7] != len(want) || values[8] != int64(len(want)) || values[20] != hash || values[21] != size {
+					t.Fatalf("manifest row count or checksum differs from saved candles: %v", values)
+				}
+			}
+			for _, m := range store.attempts {
+				if m.CrossCheckedWith != "" && len(m.Bars) != 0 {
+					t.Fatal("cross-check audit manifest describes candles it did not save")
+				}
+			}
+		})
 	}
 }

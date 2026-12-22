@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -459,5 +460,34 @@ func TestNHBusinessErrorRemainsRetryable(t *testing.T) {
 		if m.Status != tc.status || done != (tc.status == "empty") {
 			t.Errorf("%s produced status=%s done=%v; want status=%s", tc.body, m.Status, done, tc.status)
 		}
+	}
+}
+
+func TestRunKeepsUSAndCryptoCandles(t *testing.T) {
+	for _, job := range []Job{
+		{Scope{"us", "COMBINED"}, "AAPL", "2026-11-30"},
+		upbitJob("KRW-BTC", "2026-11-30"),
+	} {
+		t.Run(job.Market, func(t *testing.T) {
+			source := testSource("FIXTURE", 4, job.Scope)
+			source.Evidence[job.Scope] = Verification{"fixture", job.Day}
+			first, second := fixtureBar(job, source.Name), fixtureBar(job, source.Name)
+			first.SessionSegment, second.SessionSegment = "", ""
+			if job.Market == "us" {
+				first.SessionSegment, second.SessionSegment = marketminute.SegmentUSPre, marketminute.SegmentUnknown
+			}
+			second.TimeUTC = second.TimeUTC.Add(time.Minute)
+			want := []marketminute.Bar{first, second}
+			source.read = func(context.Context, Job) History { return History{Bars: slices.Clone(want)} }
+			env := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+			store := &memoryStore{}
+			out, err := env.Run(t.Context(), store, RunOptions{Jobs: []Job{job}, Sources: []Source{source}, Batch: "fixture", CrossCheck: 1})
+			for i := range want {
+				want[i].Venue = job.Venue
+			}
+			if err != nil || out.Completed != 1 || len(out.Dropped) != 0 || !slices.Equal(written(t, store, job).Bars, want) {
+				t.Fatalf("saved candles changed: summary=%+v err=%v attempts=%+v", out, err, store.attempts)
+			}
+		})
 	}
 }

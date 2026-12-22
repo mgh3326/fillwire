@@ -275,9 +275,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 	}
 	summary, err := env.Run(ctx, store, minutebackfill.RunOptions{Jobs: jobs, Sources: sources, Batch: o.batch,
 		CrossCheck: o.crossCheck, Recheck: recheck, SkipPresentInPi: o.skipPresentPi, Pi: pi})
-	lines := make([]string, 0, len(summary.Excluded))
+	lines := make([]string, 0, len(summary.Excluded)+len(summary.Dropped)+len(summary.ClosingMismatches))
 	for key, why := range summary.Excluded {
 		lines = append(lines, fmt.Sprintf("excluded %s %s/%s (%s)", key.Source, key.Market, key.Venue, why))
+	}
+	for key, count := range summary.Dropped {
+		lines = append(lines, fmt.Sprintf("dropped %s %s/%s candles=%d", key.Source, key.Market, key.Venue, count))
+	}
+	for key, count := range summary.ClosingMismatches {
+		lines = append(lines, fmt.Sprintf("closing_mismatch %s %s/%s candles=%d", key.Source, key.Market, key.Venue, count))
 	}
 	slices.Sort(lines)
 	for _, line := range lines {

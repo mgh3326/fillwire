@@ -31,6 +31,7 @@ type execution struct {
 type fakeTx struct {
 	pgx.Tx
 	executions                                []execution
+	conflictAt                                time.Time
 	done, committed, rolledBack, failManifest bool
 }
 
@@ -54,6 +55,43 @@ func (tx *fakeTx) Exec(_ context.Context, query string, args ...any) (pgconn.Com
 	}
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
+
+type insertedTimes struct {
+	pgx.Rows
+	times []time.Time
+	at    time.Time
+}
+
+func (r *insertedTimes) Next() bool {
+	if len(r.times) == 0 {
+		return false
+	}
+	r.at, r.times = r.times[0], r.times[1:]
+	return true
+}
+
+func (r *insertedTimes) Scan(dest ...any) error {
+	*dest[0].(*time.Time) = r.at
+	return nil
+}
+func (*insertedTimes) Close()     {}
+func (*insertedTimes) Err() error { return nil }
+
+func (tx *fakeTx) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+	tx.executions = append(tx.executions, execution{query, args})
+	if !strings.HasSuffix(query, " RETURNING time_utc") {
+		panic("unexpected insert query")
+	}
+	rows := &insertedTimes{}
+	for i := 2; i < len(args); i += len(krInsert.columns) {
+		at := args[i].(time.Time)
+		if !at.Equal(tx.conflictAt) {
+			rows.times = append(rows.times, at)
+		}
+	}
+	return rows, nil
+}
+
 func (tx *fakeTx) Commit(context.Context) error   { tx.committed = true; return nil }
 func (tx *fakeTx) Rollback(context.Context) error { tx.rolledBack = !tx.committed; return nil }
 
@@ -528,5 +566,29 @@ func TestResearchDSNRefusesOtherDestinations(t *testing.T) {
 		if _, _, err := OpenPostgres(t.Context(), dsn); err == nil || strings.Contains(err.Error(), "fixture-secret") {
 			t.Fatalf("missing or unsafe refusal: %v", err)
 		}
+	}
+}
+
+func TestKRManifestOnlyDescribesInsertedRows(t *testing.T) {
+	job := Job{Scope{"kr", "KRX"}, "005930", "2026-11-30"}
+	existing := fixtureBar(job, "KIS")
+	inserted := existing
+	inserted.TimeUTC = inserted.TimeUTC.Add(time.Minute)
+	m := Manifest{Job: job, Source: "KIS", Status: "ok", History: History{Bars: []marketminute.Bar{existing, inserted}}}
+	tx := &fakeTx{conflictAt: existing.TimeUTC}
+	store := &Postgres{fakeDB{tx: tx}}
+	if err := store.Save(t.Context(), m); err != nil {
+		t.Fatal(err)
+	}
+	m.Bars = []marketminute.Bar{inserted}
+	hash, bytes, err := m.checksum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := toMap(manifestInsert.columns, tx.executions[2].args)
+	if row["rows"] != 1 || row["rows_inserted"] != int64(1) ||
+		row["sha256"] != hash || row["bytes"] != bytes ||
+		row["first_bar"] != inserted.TimeUTC || row["last_bar"] != inserted.TimeUTC {
+		t.Fatalf("manifest includes the conflicting row: %v", row)
 	}
 }

@@ -138,10 +138,6 @@ func Upbit(env Environment, client *http.Client, rate float64) Source {
 				wait = time.Second
 			}
 			rateLimited := response.status == http.StatusTooManyRequests || response.status == http.StatusTeapot
-			if response.status == http.StatusTeapot && response.retryAfter == 0 {
-				blocked = true
-				return fail("upbit_blocked", ErrUpbitBlocked)
-			}
 			if rateLimited {
 				// Without Retry-After the budget backs off exponentially.
 				wait = max(wait, response.retryAfter)
@@ -153,8 +149,12 @@ func Upbit(env Environment, client *http.Client, rate float64) Source {
 				hold = until
 			}
 			if rateLimited {
-				if limited++; limited < upbitAttempts {
+				if limited++; limited < upbitAttempts && (response.status != http.StatusTeapot || response.retryAfter > 0) {
 					continue
+				}
+				if response.status == http.StatusTeapot {
+					blocked = true
+					return fail("upbit_blocked", ErrUpbitBlocked)
 				}
 				return fail("rate_limited", err)
 			}

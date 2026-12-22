@@ -299,6 +299,7 @@ func (p *Postgres) Save(ctx context.Context, m Manifest) error {
 	}
 
 	var inserted int64
+	var saved []marketminute.Bar
 	if m.Status == "ok" {
 		spec, encode := krInsert, barValues
 		switch m.Market {
@@ -316,12 +317,37 @@ func (p *Postgres) Save(ctx context.Context, m Manifest) error {
 				}
 				args = append(args, values...)
 			}
+			if m.Market == "kr" {
+				rows, err := tx.Query(ctx, spec.statement(len(chunk))+" RETURNING time_utc", args...)
+				if err != nil {
+					return errors.New("cannot insert research minute bars")
+				}
+				times, err := pgx.CollectRows(rows, pgx.RowTo[time.Time])
+				if err != nil {
+					return errors.New("cannot read inserted research minute bars")
+				}
+				// RETURNING can omit conflicts. Keep the canonical input order.
+				insertedAt := make(map[int64]bool, len(times))
+				for _, at := range times {
+					insertedAt[at.Unix()] = true
+				}
+				for _, bar := range chunk {
+					if insertedAt[bar.TimeUTC.Unix()] {
+						saved = append(saved, bar)
+					}
+				}
+				inserted += int64(len(times))
+				continue
+			}
 			tag, err := tx.Exec(ctx, spec.statement(len(chunk)), args...)
 			if err != nil {
 				return errors.New("cannot insert research minute bars")
 			}
 			inserted += tag.RowsAffected()
 		}
+	}
+	if m.Market == "kr" {
+		m.Bars = saved
 	}
 	args, err := manifestValues(m, inserted)
 	if err != nil {
