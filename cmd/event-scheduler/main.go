@@ -369,11 +369,15 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
 	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled {
+		collector := "KR news"
+		if !cfg.KRNews.Enabled {
+			collector = naverdisclosures.SourceName
+		}
 		if cfg.KRTargetsURL == "" {
 			for _, fn := range cleanupFns {
 				fn()
 			}
-			fmt.Fprintln(stderr, "event-scheduler: kr_targets_url is required for KR source")
+			fmt.Fprintf(stderr, "event-scheduler: kr_targets_url is required for %s source\n", collector)
 			return nil, nil, exitConfiguration
 		}
 		token := os.Getenv(cfg.KRTargetsTokenEnv)
@@ -381,7 +385,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			for _, fn := range cleanupFns {
 				fn()
 			}
-			fmt.Fprintf(stderr, "event-scheduler: %s is required for KR targets\n", cfg.KRTargetsTokenEnv)
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for %s targets\n", cfg.KRTargetsTokenEnv, collector)
 			return nil, nil, exitConfiguration
 		}
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -970,10 +974,10 @@ func runCompareFlags(ctx context.Context, args []string, stdout, stderr io.Write
 
 func runCompare(ctx context.Context, disclosures bool, args []string, stdout, stderr io.Writer) int {
 	command, roleDefault := "compare", cryptonotices.DefaultRole
-	defaultSources, defaultCategory, defaultMarket := cryptonotices.UpbitSource+","+cryptonotices.BithumbSource, cryptonotices.Category, cryptonotices.Market
+	sourcesRaw, category, market := cryptonotices.UpbitSource+","+cryptonotices.BithumbSource, cryptonotices.Category, cryptonotices.Market
 	if disclosures {
 		command, roleDefault = "compare-naver-disclosures", ""
-		defaultSources, defaultCategory, defaultMarket = naverdisclosures.Provider, "disclosure", "kr"
+		sourcesRaw, category, market = naverdisclosures.Provider, "disclosure", "kr"
 	}
 	flags := flag.NewFlagSet("event-scheduler "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -982,9 +986,11 @@ func runCompare(ctx context.Context, disclosures bool, args []string, stdout, st
 	pythonEnv := flags.String("python-dsn-env", "", "environment variable holding the Python-side PostgreSQL DSN")
 	goEnv := flags.String("go-dsn-env", "", "environment variable holding the Go-side PostgreSQL DSN")
 	role := flags.String("role", roleDefault, "database group role every connection runs as (SET ROLE)")
-	sourcesRaw := flags.String("sources", defaultSources, "comma-separated provider sources")
-	category := flags.String("category", defaultCategory, "market_events category")
-	market := flags.String("market", defaultMarket, "market_events market")
+	if !disclosures {
+		flags.StringVar(&sourcesRaw, "sources", sourcesRaw, "comma-separated notice sources")
+		flags.StringVar(&category, "category", category, "market_events category")
+		flags.StringVar(&market, "market", market, "market_events market")
+	}
 	timeout := flags.Duration("timeout", 2*time.Minute, "compare read timeout")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -992,7 +998,7 @@ func runCompare(ctx context.Context, disclosures bool, args []string, stdout, st
 		}
 		return exitUsage
 	}
-	if flags.NArg() != 0 || (disclosures && (strings.TrimSpace(*role) == "" || *sourcesRaw != defaultSources || *category != defaultCategory || *market != defaultMarket)) || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *timeout <= 0 {
+	if flags.NArg() != 0 || (disclosures && strings.TrimSpace(*role) == "") || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *timeout <= 0 {
 		fmt.Fprint(stderr, usage)
 		return exitUsage
 	}
@@ -1008,14 +1014,14 @@ func runCompare(ctx context.Context, disclosures bool, args []string, stdout, st
 	}
 	var sources []string
 	seenSource := map[string]bool{}
-	for _, raw := range strings.Split(*sourcesRaw, ",") {
+	for _, raw := range strings.Split(sourcesRaw, ",") {
 		source := strings.TrimSpace(raw)
 		if source != "" && !seenSource[source] {
 			seenSource[source] = true
 			sources = append(sources, source)
 		}
 	}
-	if len(sources) == 0 || *category == "" || *market == "" {
+	if len(sources) == 0 || category == "" || market == "" {
 		fmt.Fprint(stderr, usage)
 		return exitUsage
 	}
@@ -1093,12 +1099,12 @@ func runCompare(ctx context.Context, disclosures bool, args []string, stdout, st
 		goConn.Release()
 		pythonConn.Release()
 	}()
-	pythonKeys, pythonCounts, err := pythonReader.EligibleKeys(readCtx, sources, *category, *market, window)
+	pythonKeys, pythonCounts, err := pythonReader.EligibleKeys(readCtx, sources, category, market, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database read failed")
 		return exitFailed
 	}
-	goKeys, goCounts, err := goReader.EligibleKeys(readCtx, sources, *category, *market, window)
+	goKeys, goCounts, err := goReader.EligibleKeys(readCtx, sources, category, market, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: go database read failed")
 		return exitFailed

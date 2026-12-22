@@ -53,10 +53,9 @@ type Source struct {
 }
 
 type gap struct {
-	From       time.Time `json:"from"`
-	OpenedAt   time.Time `json:"opened_at"`
-	LastTryAt  time.Time `json:"last_try_at"`
-	Unresolved bool      `json:"unresolved,omitempty"`
+	From      time.Time `json:"from"`
+	OpenedAt  time.Time `json:"opened_at"`
+	LastTryAt time.Time `json:"last_try_at"`
 }
 
 type symbolState struct {
@@ -184,7 +183,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	for _, state := range cp.Symbols {
 		if state.Gap != nil {
 			summary.OpenGaps++
-			if state.Gap.Unresolved {
+			if state.Gap.LastTryAt.After(state.Gap.OpenedAt) {
 				summary.UnresolvedGaps++
 			}
 		}
@@ -285,7 +284,7 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 		result.state.Gap = nil
 	case retry:
 		updated := *state.Gap
-		updated.LastTryAt, updated.Unresolved = s.now(), true
+		updated.LastTryAt = s.now()
 		result.state.Gap, result.unresolved = &updated, true
 	case !stopped && frontier.IsZero():
 		result.truncated = true
