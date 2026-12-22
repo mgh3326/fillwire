@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -593,5 +594,108 @@ func TestLateSocketProofDoesNotReplaceSuccessfulREST(t *testing.T) {
 	state.collect(&s, "KRW-BTC", until, until.Add(closeMargin+3*time.Second))
 	if len(state.pending) != 1 || state.pending[0].Source != SourceREST || len(state.gaps) != 0 {
 		t.Fatalf("successful REST settlement was replaced: %+v", state)
+	}
+}
+
+func TestRESTCooldownKeepsVerificationSampleForNextTurn(t *testing.T) {
+	from := fixtureMinute
+	window := minuteWindow{from, from.Add(time.Minute)}
+	states := func() map[string]*marketProgress {
+		return map[string]*marketProgress{"KRW-BTC": {gaps: []minuteWindow{window}}}
+	}
+	names := []string{"KRW-BTC"}
+	sample := func() *restRequest {
+		return &restRequest{market: "KRW-ETH", window: window, verify: true}
+	}
+	for _, tc := range []struct {
+		name     string
+		cooldown bool
+	}{
+		{"without cooldown", false},
+		{"cooldown before verification", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rest := restState{verification: sample()}
+			sent := 0
+			first, ok := rest.next(states(), names)
+			if !ok || first.verify || first.market != "KRW-BTC" {
+				t.Fatalf("first turn = %+v, want the recovery request", first)
+			}
+			rest.dispatched(first)
+			sent++
+			if rest.finished(first, nil) {
+				t.Fatal("recovery request is not a verification")
+			}
+			second, ok := rest.next(states(), names)
+			if !ok || !second.verify || second.market != "KRW-ETH" {
+				t.Fatalf("second turn = %+v, want the verification sample", second)
+			}
+			rest.dispatched(second)
+			if tc.cooldown {
+				if rest.finished(second, errRESTCooldown) {
+					t.Fatal("a request that was not sent verified the sample")
+				}
+				kept, ok := rest.next(states(), names)
+				if !ok || !kept.verify || kept.market != "KRW-ETH" || !rest.preferVerification {
+					t.Fatalf("after cooldown next turn = %+v, want the kept sample", kept)
+				}
+				rest.dispatched(kept)
+				sent++
+				if !rest.finished(kept, nil) {
+					t.Fatal("the kept sample was not verified on the next allowed turn")
+				}
+			} else {
+				sent++
+				if !rest.finished(second, nil) {
+					t.Fatal("the sample was not verified")
+				}
+			}
+			if rest.verification != nil {
+				t.Fatal("a verified sample was not used up")
+			}
+			if sent != 2 {
+				t.Fatalf("HTTP requests = %d, want 2 (one recovery and one verification)", sent)
+			}
+		})
+	}
+
+	// A request that did reach HTTP and failed still uses the sample up.
+	rest := restState{verification: sample()}
+	first, ok := rest.next(states(), names)
+	if !ok {
+		t.Fatal("missing recovery request")
+	}
+	rest.dispatched(first)
+	rest.finished(first, nil)
+	second, ok := rest.next(states(), names)
+	if !ok || !second.verify {
+		t.Fatalf("second turn = %+v, want the verification sample", second)
+	}
+	rest.dispatched(second)
+	if rest.finished(second, errors.New("Upbit /v1/candles/minutes/1: HTTP 429")) {
+		t.Fatal("a failed request verified the sample")
+	}
+	if next, ok := rest.next(states(), names); ok && next.verify {
+		t.Fatalf("a sent request that failed kept the sample: %+v", next)
+	}
+}
+
+func TestRESTCooldownBeforeRequestMakesNoHTTPRequest(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	client := publicClient{base: server.URL, http: server.Client()}
+	from := fixtureMinute
+	client.next = time.Now().Add(10 * time.Second)
+	if _, err := client.candles(t.Context(), "KRW-BTC", from, from.Add(time.Minute)); !errors.Is(err, errRESTCooldown) || requests.Load() != 0 {
+		t.Fatalf("cooldown error=%v requests=%d, want errRESTCooldown and no HTTP request", err, requests.Load())
+	}
+	client.next = time.Time{}
+	if _, err := client.candles(t.Context(), "KRW-BTC", from, from.Add(time.Minute)); err == nil || errors.Is(err, errRESTCooldown) || requests.Load() != 1 {
+		t.Fatalf("sent request error=%v requests=%d, want a sent HTTP failure", err, requests.Load())
 	}
 }

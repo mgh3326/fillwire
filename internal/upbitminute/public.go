@@ -21,6 +21,10 @@ const (
 	pageSize = 200
 )
 
+// errRESTCooldown reports that the shared client's cooldown still has more
+// than a second left, so no HTTP request was sent.
+var errRESTCooldown = errors.New("Upbit REST rate-limit cooldown")
+
 type publicClient struct {
 	base string
 	http *http.Client
@@ -31,7 +35,7 @@ type publicClient struct {
 
 func (p *publicClient) get(ctx context.Context, path string, query url.Values, out any, closedAt time.Time) (time.Time, error) {
 	if wait := time.Until(p.next); wait > time.Second {
-		return time.Time{}, errors.New("Upbit REST rate-limit cooldown")
+		return time.Time{}, errRESTCooldown
 	} else if wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()

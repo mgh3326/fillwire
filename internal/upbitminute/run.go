@@ -2,6 +2,7 @@ package upbitminute
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"time"
@@ -104,9 +105,7 @@ func (c collector) run(ctx context.Context) error {
 	selectionClient := *c.public
 	requests, results, stopREST := startREST(ctx, c.public.candles)
 	defer stopREST()
-	var restBusy, preferVerification bool
-	var lastMarket string
-	var verification *restRequest
+	var rest restState
 	var nextRefresh time.Time
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -158,7 +157,7 @@ func (c collector) run(ctx context.Context) error {
 		for market, state := range progress {
 			sample := state.collect(&stream, market, until, now)
 			if market == verifyMarket && sample != nil {
-				verification = sample
+				rest.verification = sample
 			}
 			if err := state.flush(ctx, market, c.write); err != nil && ctx.Err() == nil {
 				c.logger.Warn("Upbit minute delivery failed", "market", market, "error", err)
@@ -170,19 +169,13 @@ func (c collector) run(ctx context.Context) error {
 			}
 		}
 		stream.prune(now)
-		if !restBusy {
-			if req, ok := nextRESTRequest(progress, names, lastMarket, verification, preferVerification); ok {
+		if !rest.busy {
+			if req, ok := rest.next(progress, names); ok {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case requests <- req:
-					restBusy = true
-					preferVerification = !req.verify
-					if req.verify {
-						verification = nil
-					} else {
-						lastMarket = req.market
-					}
+					rest.dispatched(req)
 				}
 			}
 		}
@@ -191,8 +184,8 @@ func (c collector) run(ctx context.Context) error {
 			return ctx.Err()
 		case <-tick.C:
 		case result := <-results:
-			restBusy = false
 			req := result.request
+			verify := rest.finished(req, result.err)
 			if result.err != nil {
 				c.logger.Warn("Upbit candle REST request failed", "market", req.market, "from", req.window.from, "verify", req.verify, "error", result.err)
 				// A fast HTTP error must not turn into a tight retry loop.
@@ -201,7 +194,7 @@ func (c collector) run(ctx context.Context) error {
 					return ctx.Err()
 				case <-tick.C:
 				}
-			} else if req.verify {
+			} else if verify {
 				verifyMinute(c.logger, req, result.rows)
 			} else if state := progress[req.market]; state != nil {
 				state.recovered(req.window, result.rows)
@@ -209,6 +202,45 @@ func (c collector) run(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// restState is the collector's single REST turn: the in-flight request, the
+// last market served, and a verification sample waiting for its turn. A
+// request that returns in the shared client's cooldown before any HTTP request
+// was sent leaves the sample queued for the next allowed turn.
+type restState struct {
+	busy               bool
+	preferVerification bool
+	lastMarket         string
+	verification       *restRequest
+}
+
+func (s *restState) next(states map[string]*marketProgress, names []string) (restRequest, bool) {
+	return nextRESTRequest(states, names, s.lastMarket, s.verification, s.preferVerification)
+}
+
+func (s *restState) dispatched(req restRequest) {
+	s.busy = true
+	s.preferVerification = !req.verify
+	if req.verify {
+		s.verification = nil
+	} else {
+		s.lastMarket = req.market
+	}
+}
+
+// finished releases the REST turn and reports whether a verification request
+// succeeded. A cooldown error before the request left keeps the sample.
+func (s *restState) finished(req restRequest, err error) bool {
+	s.busy = false
+	if req.verify && errors.Is(err, errRESTCooldown) {
+		if s.verification == nil {
+			s.verification = &req
+		}
+		s.preferVerification = true
+		return false
+	}
+	return req.verify && err == nil
 }
 
 func updateTargets(states map[string]*marketProgress, previous, next []string, now time.Time, lookback time.Duration) {
