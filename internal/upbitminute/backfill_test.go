@@ -165,7 +165,9 @@ type candleServer struct {
 	date     time.Time // Upbit's clock
 	requests []string  // "market count to"
 	status   []int     // statuses answered before any candles
-	during   func()
+	// retryAfter is the Retry-After header sent with a 429 answer.
+	retryAfter string
+	during     func()
 }
 
 func (s *candleServer) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -181,6 +183,9 @@ func (s *candleServer) RoundTrip(r *http.Request) (*http.Response, error) {
 	if len(s.status) > 0 {
 		status := s.status[0]
 		s.status = s.status[1:]
+		if status == http.StatusTooManyRequests {
+			header.Set("Retry-After", s.retryAfter)
+		}
 		return respond(status, `{}`)
 	}
 	to, err := time.Parse(time.RFC3339, q.Get("to"))

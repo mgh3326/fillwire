@@ -600,84 +600,113 @@ func TestLateSocketProofDoesNotReplaceSuccessfulREST(t *testing.T) {
 func TestRESTCooldownKeepsVerificationSampleForNextTurn(t *testing.T) {
 	from := fixtureMinute
 	window := minuteWindow{from, from.Add(time.Minute)}
-	states := func() map[string]*marketProgress {
+	gapped := func() map[string]*marketProgress {
 		return map[string]*marketProgress{"KRW-BTC": {gaps: []minuteWindow{window}}}
 	}
-	names := []string{"KRW-BTC"}
 	sample := func() *restRequest {
 		return &restRequest{market: "KRW-ETH", window: window, verify: true}
 	}
-	for _, tc := range []struct {
-		name     string
-		cooldown bool
-	}{
-		{"without cooldown", false},
-		{"cooldown before verification", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rest := restState{verification: sample()}
-			sent := 0
-			first, ok := rest.next(states(), names)
-			if !ok || first.verify || first.market != "KRW-BTC" {
-				t.Fatalf("first turn = %+v, want the recovery request", first)
+	const (
+		btcRequest = "KRW-BTC 1 2026-11-30T04:20:00Z"
+		ethRequest = "KRW-ETH 1 2026-11-30T04:20:00Z"
+	)
+	// turns drives REST turns the way run does: the restState picks each
+	// request, the REST worker sends it through the real client, and the
+	// result is settled. Only the transport is replaced, so every request the
+	// client sends is recorded by server, in order.
+	turns := func(t *testing.T, server *candleServer, rest *restState, states func() map[string]*marketProgress, names []string) func() (restRequest, bool, error) {
+		t.Helper()
+		client := publicClient{base: restBase, http: &http.Client{Transport: server}}
+		sends, results, stop := startREST(t.Context(), client.candles)
+		t.Cleanup(stop)
+		return func() (restRequest, bool, error) {
+			req, ok := rest.next(states(), names)
+			if !ok {
+				t.Fatal("no REST turn")
 			}
-			rest.dispatched(first)
-			sent++
-			if rest.finished(first, nil) {
-				t.Fatal("recovery request is not a verification")
-			}
-			second, ok := rest.next(states(), names)
-			if !ok || !second.verify || second.market != "KRW-ETH" {
-				t.Fatalf("second turn = %+v, want the verification sample", second)
-			}
-			rest.dispatched(second)
-			if tc.cooldown {
-				if rest.finished(second, errRESTCooldown) {
-					t.Fatal("a request that was not sent verified the sample")
-				}
-				kept, ok := rest.next(states(), names)
-				if !ok || !kept.verify || kept.market != "KRW-ETH" || !rest.preferVerification {
-					t.Fatalf("after cooldown next turn = %+v, want the kept sample", kept)
-				}
-				rest.dispatched(kept)
-				sent++
-				if !rest.finished(kept, nil) {
-					t.Fatal("the kept sample was not verified on the next allowed turn")
-				}
-			} else {
-				sent++
-				if !rest.finished(second, nil) {
-					t.Fatal("the sample was not verified")
-				}
-			}
-			if rest.verification != nil {
-				t.Fatal("a verified sample was not used up")
-			}
-			if sent != 2 {
-				t.Fatalf("HTTP requests = %d, want 2 (one recovery and one verification)", sent)
-			}
-		})
+			sends <- req
+			rest.dispatched(req)
+			result := <-results
+			return result.request, rest.finished(result.request, result.err), result.err
+		}
 	}
 
-	// A request that did reach HTTP and failed still uses the sample up.
-	rest := restState{verification: sample()}
-	first, ok := rest.next(states(), names)
-	if !ok {
-		t.Fatal("missing recovery request")
-	}
-	rest.dispatched(first)
-	rest.finished(first, nil)
-	second, ok := rest.next(states(), names)
-	if !ok || !second.verify {
-		t.Fatalf("second turn = %+v, want the verification sample", second)
-	}
-	rest.dispatched(second)
-	if rest.finished(second, errors.New("Upbit /v1/candles/minutes/1: HTTP 429")) {
-		t.Fatal("a failed request verified the sample")
-	}
-	if next, ok := rest.next(states(), names); ok && next.verify {
-		t.Fatalf("a sent request that failed kept the sample: %+v", next)
-	}
+	t.Run("one 429, cooldown, then the allowed turn", func(t *testing.T) {
+		server := &candleServer{date: fixtureMinute.Add(24 * time.Hour), status: []int{http.StatusTooManyRequests}, retryAfter: "2"}
+		rest := restState{verification: sample()}
+		turn := turns(t, server, &rest, gapped, []string{"KRW-BTC"})
+
+		recovery, verified, err := turn()
+		var status *statusError
+		if recovery.verify || recovery.market != "KRW-BTC" || verified || !errors.As(err, &status) || status.status != http.StatusTooManyRequests {
+			t.Fatalf("first turn = %+v verified %v err %v, want the recovery request answered 429", recovery, verified, err)
+		}
+
+		second, verified, err := turn()
+		if !second.verify || second.market != "KRW-ETH" || verified || !errors.Is(err, errRESTCooldown) {
+			t.Fatalf("second turn = %+v verified %v err %v, want the sample refused by cooldown", second, verified, err)
+		}
+		if !slices.Equal(server.requests, []string{btcRequest}) {
+			t.Fatalf("cooldown turn reached HTTP: %q", server.requests)
+		}
+		if rest.verification == nil || !rest.preferVerification {
+			t.Fatal("cooldown dropped the verification sample")
+		}
+
+		// Retry-After is 2s. After 1.1s the client has less than its one-second
+		// cooldown threshold left, so the kept sample is sent.
+		time.Sleep(1100 * time.Millisecond)
+		kept, verified, err := turn()
+		if !kept.verify || kept.market != "KRW-ETH" || !verified || err != nil {
+			t.Fatalf("allowed turn = %+v verified %v err %v, want the kept sample verified", kept, verified, err)
+		}
+		if want := []string{btcRequest, ethRequest}; !slices.Equal(server.requests, want) {
+			t.Fatalf("HTTP requests %q, want %q", server.requests, want)
+		}
+		if rest.verification != nil {
+			t.Fatal("a verified sample was not used up")
+		}
+	})
+
+	t.Run("without cooldown the sample is verified in its own turn", func(t *testing.T) {
+		server := &candleServer{date: fixtureMinute.Add(24 * time.Hour)}
+		rest := restState{verification: sample()}
+		turn := turns(t, server, &rest, gapped, []string{"KRW-BTC"})
+
+		recovery, verified, err := turn()
+		if recovery.verify || recovery.market != "KRW-BTC" || verified || err != nil {
+			t.Fatalf("first turn = %+v verified %v err %v, want the recovery request", recovery, verified, err)
+		}
+		second, verified, err := turn()
+		if !second.verify || second.market != "KRW-ETH" || !verified || err != nil {
+			t.Fatalf("second turn = %+v verified %v err %v, want the sample verified", second, verified, err)
+		}
+		if want := []string{btcRequest, ethRequest}; !slices.Equal(server.requests, want) {
+			t.Fatalf("HTTP requests %q, want %q", server.requests, want)
+		}
+	})
+
+	t.Run("a verification that was sent and failed is not sent again", func(t *testing.T) {
+		server := &candleServer{date: fixtureMinute.Add(24 * time.Hour), status: []int{http.StatusTooManyRequests}, retryAfter: "2"}
+		rest := restState{verification: sample()}
+		noGaps := func() map[string]*marketProgress { return nil }
+		turn := turns(t, server, &rest, noGaps, nil)
+
+		sent, verified, err := turn()
+		var status *statusError
+		if !sent.verify || sent.market != "KRW-ETH" || verified || !errors.As(err, &status) || status.status != http.StatusTooManyRequests {
+			t.Fatalf("turn = %+v verified %v err %v, want the sample answered 429", sent, verified, err)
+		}
+		if rest.verification != nil {
+			t.Fatal("a sent verification that failed was kept for another turn")
+		}
+		if next, ok := rest.next(gapped(), []string{"KRW-BTC"}); ok && next.verify {
+			t.Fatalf("a sent verification that failed was queued again: %+v", next)
+		}
+		if want := []string{ethRequest}; !slices.Equal(server.requests, want) {
+			t.Fatalf("HTTP requests %q, want %q", server.requests, want)
+		}
+	})
 }
 
 func TestRESTCooldownBeforeRequestMakesNoHTTPRequest(t *testing.T) {
