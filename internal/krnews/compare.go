@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"reflect"
 	"sort"
@@ -18,7 +19,7 @@ import (
 
 type CompareWindow struct{ From, To time.Time }
 
-var ErrSameDatabase = errors.New("kr_news: comparison databases are identical")
+var ErrSameDatabase = errors.New("compare: comparison databases are identical")
 
 type NewsSnapshot struct {
 	URL                string            `json:"url"`
@@ -33,15 +34,24 @@ type NewsSnapshot struct {
 	Reason             *string           `json:"published_at_reason"`
 	ProviderArticleID  *string           `json:"provider_article_id"`
 	FeedSource         *string           `json:"feed_source"`
-	Received           bool              `json:"first_received"`
+	Received           *time.Time        `json:"first_received_at"`
 	Links              []LinkSnapshot    `json:"links"`
 	RelatedSymbols     []RelatedSnapshot `json:"related_symbols"`
 }
 type LinkSnapshot struct {
 	Symbol     string              `json:"symbol"`
 	FeedSource string              `json:"feed_source"`
-	FirstSeen  bool                `json:"first_seen"`
+	Status     string              `json:"status"`
+	FirstSeen  *time.Time          `json:"first_seen_at"`
 	Hints      map[string][]string `json:"hints"`
+}
+type ReceiptLag struct {
+	Count      int     `json:"count"`
+	MinSeconds float64 `json:"min_seconds"`
+	P50Seconds float64 `json:"p50_seconds"`
+	P95Seconds float64 `json:"p95_seconds"`
+	MaxSeconds float64 `json:"max_seconds"`
+	samples    []float64
 }
 type RelatedSnapshot struct {
 	Symbol       string          `json:"symbol"`
@@ -64,20 +74,23 @@ type CanonicalDuplicate struct {
 	URLs     []string `json:"urls"`
 }
 type CompareReport struct {
-	Window              CompareWindow        `json:"window"`
-	ReferenceRows       int                  `json:"reference_rows"`
-	CandidateRows       int                  `json:"candidate_rows"`
-	ReferenceObserved   int                  `json:"reference_observed_in_window"`
-	CandidateObserved   int                  `json:"candidate_observed_in_window"`
-	PythonOnly          []string             `json:"python_only"`
-	GoOnly              []string             `json:"go_only"`
-	Differences         []RowDifference      `json:"differences"`
-	CanonicalDuplicates []CanonicalDuplicate `json:"canonical_duplicates"`
-	CoverageComplete    bool                 `json:"coverage_complete"`
-	Inconclusive        bool                 `json:"inconclusive"`
-	Parity              bool                 `json:"parity"`
-	ReferenceFeeds      []string             `json:"reference_feeds"`
-	CandidateFeeds      []string             `json:"candidate_feeds"`
+	Window                     CompareWindow        `json:"window"`
+	ReferenceRows              int                  `json:"reference_rows"`
+	CandidateRows              int                  `json:"candidate_rows"`
+	ReferenceObserved          int                  `json:"reference_observed_in_window"`
+	CandidateObserved          int                  `json:"candidate_observed_in_window"`
+	PythonOnly                 []string             `json:"python_only"`
+	GoOnly                     []string             `json:"go_only"`
+	Differences                []RowDifference      `json:"differences"`
+	CanonicalDuplicates        []CanonicalDuplicate `json:"canonical_duplicates"`
+	CoverageComplete           bool                 `json:"coverage_complete"`
+	Inconclusive               bool                 `json:"inconclusive"`
+	Parity                     bool                 `json:"parity"`
+	ReferenceFeeds             []string             `json:"reference_feeds"`
+	CandidateFeeds             []string             `json:"candidate_feeds"`
+	LinksJudgedOnlyInReference int                  `json:"links_judged_only_in_reference"`
+	FirstReceivedAtLag         *ReceiptLag          `json:"first_received_at_lag,omitempty"`
+	FirstSeenAtLag             *ReceiptLag          `json:"first_seen_at_lag,omitempty"`
 }
 
 // CompareDBs selects keys observed during [from,to), then compares their rows
@@ -167,7 +180,7 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 			report.PythonOnly = append(report.PythonOnly, key)
 			continue
 		}
-		fields := snapshotDifferences(x, y)
+		fields := recordPairedSnapshotComparison(&report, x, y)
 		if len(fields) > 0 {
 			report.Differences = append(report.Differences, RowDifference{URL: key, Fields: fields})
 		}
@@ -224,6 +237,21 @@ func groupSnapshots(rows map[string]NewsSnapshot, side string) (map[string]NewsS
 }
 
 func snapshotDifferences(x, y NewsSnapshot) []string {
+	fields, _ := snapshotComparison(x, y)
+	if !reflect.DeepEqual(x.RelatedSymbols, y.RelatedSymbols) {
+		fields = append(fields, "news_article_related_symbols")
+	}
+	return fields
+}
+
+func recordPairedSnapshotComparison(report *CompareReport, reference, candidate NewsSnapshot) []string {
+	addSnapshotLags(report, reference, candidate)
+	fields, judgedOnly := snapshotComparison(reference, candidate)
+	report.LinksJudgedOnlyInReference += judgedOnly
+	return fields
+}
+
+func snapshotComparison(x, y NewsSnapshot) ([]string, int) {
 	relation := relateArticle(articleFromSnapshot(x), articleFromSnapshot(y), relationCompare)
 	fields := append([]string{}, relation.differences...)
 	if !relation.matches {
@@ -235,16 +263,82 @@ func snapshotDifferences(x, y NewsSnapshot) []string {
 	if !sameTime(x.ArticlePublishedAt, y.ArticlePublishedAt) {
 		fields = append(fields, "article_published_at")
 	}
-	if x.Received != y.Received {
+	if (x.Received == nil) != (y.Received == nil) {
 		fields = append(fields, "first_received_at")
 	}
-	if !reflect.DeepEqual(x.Links, y.Links) {
+	linkDifference, judged := compareLinkSnapshots(x.Links, y.Links)
+	if linkDifference {
 		fields = append(fields, "symbol_news_relevance")
 	}
-	if !reflect.DeepEqual(x.RelatedSymbols, y.RelatedSymbols) {
-		fields = append(fields, "news_article_related_symbols")
+	return fields, judged
+}
+
+func compareLinkSnapshots(reference, candidate []LinkSnapshot) (bool, int) {
+	refByKey := make(map[string]LinkSnapshot, len(reference))
+	candidateByKey := make(map[string]LinkSnapshot, len(candidate))
+	for _, link := range reference {
+		refByKey[link.Symbol+"\x00"+link.FeedSource] = link
 	}
-	return fields
+	for _, link := range candidate {
+		candidateByKey[link.Symbol+"\x00"+link.FeedSource] = link
+	}
+	judgedOnly := 0
+	different := len(refByKey) != len(candidateByKey)
+	for key, ref := range refByKey {
+		candidateLink, ok := candidateByKey[key]
+		if !ok {
+			different = true
+			continue
+		}
+		if (ref.FirstSeen == nil) != (candidateLink.FirstSeen == nil) || !reflect.DeepEqual(ref.Hints, candidateLink.Hints) {
+			different = true
+		}
+		if ref.Status != candidateLink.Status {
+			if (ref.Status == "confirmed" || ref.Status == "excluded") && candidateLink.Status == "pending" {
+				judgedOnly++
+				continue
+			}
+			different = true
+		}
+	}
+	return different, judgedOnly
+}
+
+func addSnapshotLags(report *CompareReport, reference, candidate NewsSnapshot) {
+	if reference.Received != nil && candidate.Received != nil {
+		if report.FirstReceivedAtLag == nil {
+			report.FirstReceivedAtLag = &ReceiptLag{}
+		}
+		report.FirstReceivedAtLag.add(candidate.Received.Sub(*reference.Received).Seconds())
+	}
+	refLinks := make(map[string]LinkSnapshot, len(reference.Links))
+	for _, link := range reference.Links {
+		refLinks[link.Symbol+"\x00"+link.FeedSource] = link
+	}
+	for _, link := range candidate.Links {
+		ref, ok := refLinks[link.Symbol+"\x00"+link.FeedSource]
+		if !ok || ref.FirstSeen == nil || link.FirstSeen == nil {
+			continue
+		}
+		if report.FirstSeenAtLag == nil {
+			report.FirstSeenAtLag = &ReceiptLag{}
+		}
+		report.FirstSeenAtLag.add(link.FirstSeen.Sub(*ref.FirstSeen).Seconds())
+	}
+}
+
+func (lag *ReceiptLag) add(seconds float64) {
+	lag.samples = append(lag.samples, seconds)
+	sort.Float64s(lag.samples)
+	lag.Count = len(lag.samples)
+	lag.MinSeconds, lag.MaxSeconds = lag.samples[0], lag.samples[len(lag.samples)-1]
+	lag.P50Seconds = lag.nearestRank(.50)
+	lag.P95Seconds = lag.nearestRank(.95)
+}
+
+func (lag *ReceiptLag) nearestRank(percentile float64) float64 {
+	rank := int(math.Ceil(float64(len(lag.samples)) * percentile))
+	return lag.samples[rank-1]
 }
 
 func articleFromSnapshot(row NewsSnapshot) storedArticle {
@@ -259,9 +353,13 @@ func articleFromSnapshot(row NewsSnapshot) storedArticle {
 func databaseIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
 	var identity string
 	if err := tx.QueryRow(ctx, databaseIdentitySQL).Scan(&identity); err != nil {
-		return "", errors.New("kr_news: compare database identity failed")
+		return "", compareIdentityError(err)
 	}
 	return identity, nil
+}
+
+func compareIdentityError(err error) error {
+	return fmt.Errorf("compare: database identity failed: %w", err)
 }
 
 const databaseIdentitySQL = "SELECT concat_ws('|', current_database(), (SELECT oid::text FROM pg_database WHERE datname=current_database()), extract(epoch FROM pg_postmaster_start_time())::text)"
@@ -297,7 +395,7 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 		return map[string]NewsSnapshot{}, nil
 	}
 	predicate, args := snapshotURLPredicate(keys)
-	query := `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,(a.first_received_at IS NOT NULL),COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'first_seen',r.first_seen_at IS NOT NULL,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE ` + predicate + ` AND a.market='kr' GROUP BY a.id`
+	query := `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,a.first_received_at,COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen_at',r.first_seen_at,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE ` + predicate + ` AND a.market='kr' GROUP BY a.id`
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, errors.New("kr_news: compare read failed")
@@ -309,8 +407,13 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 		var linksJSON string
 		var articlePublished pgtype.Timestamp
 		var published pgtype.Timestamptz
-		if err := rows.Scan(&row.URL, &row.Title, &row.Source, &row.Summary, &row.Market, &articlePublished, &row.PublishedAtRaw, &published, &row.Precision, &row.Reason, &row.ProviderArticleID, &row.FeedSource, &row.Received, &linksJSON); err != nil {
+		var received pgtype.Timestamptz
+		if err := rows.Scan(&row.URL, &row.Title, &row.Source, &row.Summary, &row.Market, &articlePublished, &row.PublishedAtRaw, &published, &row.Precision, &row.Reason, &row.ProviderArticleID, &row.FeedSource, &received, &linksJSON); err != nil {
 			return nil, errors.New("kr_news: compare decode failed")
+		}
+		if received.Valid {
+			v := received.Time.UTC()
+			row.Received = &v
 		}
 		if err := json.Unmarshal([]byte(linksJSON), &row.Links); err != nil {
 			return nil, errors.New("kr_news: compare links decode failed")
@@ -328,6 +431,7 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 	if err := rows.Err(); err != nil {
 		return nil, errors.New("kr_news: compare read failed")
 	}
+	retainSelectedSnapshots(out, keys)
 	if len(out) > 0 {
 		snapshotURLs := make([]string, 0, len(out))
 		for raw := range out {
@@ -364,6 +468,20 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 		}
 	}
 	return out, nil
+}
+
+func retainSelectedSnapshots(rows map[string]NewsSnapshot, keys []string) {
+	selectedURLs := make(map[string]bool, len(keys))
+	selectedIdentities := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		selectedURLs[key] = true
+		selectedIdentities[comparisonIdentity(key)] = true
+	}
+	for raw := range rows {
+		if !selectedURLs[raw] && !selectedIdentities[comparisonIdentity(raw)] {
+			delete(rows, raw)
+		}
+	}
 }
 
 func snapshotURLPredicate(keys []string) (string, []any) {
@@ -420,13 +538,13 @@ func EnsureDistinctDatabases(ctx context.Context, a, b *pgxpool.Pool) error {
 	check := func(pool *pgxpool.Pool) (string, error) {
 		conn, err := pool.Acquire(ctx)
 		if err != nil {
-			return "", err
+			return "", compareIdentityError(err)
 		}
 		defer conn.Release()
 		var identity string
 		err = conn.QueryRow(ctx, databaseIdentitySQL).Scan(&identity)
 		if err != nil {
-			return "", fmt.Errorf("kr_news: compare database identity failed: %w", err)
+			return "", compareIdentityError(err)
 		}
 		return identity, nil
 	}
@@ -448,10 +566,10 @@ func EnsureDistinctDatabases(ctx context.Context, a, b *pgxpool.Pool) error {
 func EnsureDistinctConnections(ctx context.Context, a, b *pgx.Conn) error {
 	var x, y string
 	if err := a.QueryRow(ctx, databaseIdentitySQL).Scan(&x); err != nil {
-		return fmt.Errorf("kr_news: compare database identity failed: %w", err)
+		return compareIdentityError(err)
 	}
 	if err := b.QueryRow(ctx, databaseIdentitySQL).Scan(&y); err != nil {
-		return fmt.Errorf("kr_news: compare database identity failed: %w", err)
+		return compareIdentityError(err)
 	}
 	if sameDatabaseIdentity(x, y) {
 		return ErrSameDatabase

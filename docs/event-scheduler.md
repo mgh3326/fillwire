@@ -143,7 +143,14 @@ Benzinga는 `BENZINGA_API_KEY`를 읽습니다. 값은 출력하거나 로그에
 최초 수신 시각은 첫 INSERT에서만 설정하고, `revised_at`은 실제 내용이 바뀔 때만
 갱신합니다. 한국 시각의 원문 발행 값과 UTC 값, 정밀도를 보존합니다.
 
-`event-scheduler compare-news`는 뉴스 행과 링크만 비교합니다. 별도의 읽기 전용 비교 role은
+`event-scheduler compare-news`는 뉴스 행과 링크를 비교하고 접수 시차를 보고합니다. JSON의
+`links_judged_only_in_reference`는 기준 DB에서 `confirmed` 또는 `excluded`로 판정됐고 후보 DB에서
+`pending`인 링크 수입니다. 이 링크 상태 차이는 parity 차이로 세지 않습니다. 다른 상태 불일치는
+`symbol_news_relevance` 차이로 보고합니다. `first_received_at_lag`와 `first_seen_at_lag`는 양쪽에
+값이 있는 대응 행의 후보 시각에서 기준 시각을 뺀 초 단위 시차 요약(`count`, `min_seconds`,
+`p50_seconds`, `p95_seconds`, `max_seconds`)이며, 값이 없으면 해당 블록을 생략합니다.
+
+별도의 읽기 전용 비교 role은
 `news_articles` 전체와 `symbol_news_relevance`의 `article_id, market, symbol, feed_source,
 status, first_seen_at, hints`, `news_article_related_symbols`의 `article_id, market,
 symbol, display_name, source, matched_term, score, rank, relation_type, raw,
