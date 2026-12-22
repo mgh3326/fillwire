@@ -16,6 +16,10 @@ const (
 	backfillBudget  = 30 * time.Second
 )
 
+// ClassBackfillWriteFailed is the Report.Errors class of a backfill sink
+// write failure, separate from a read failure.
+const ClassBackfillWriteFailed = "backfill_write_failed"
+
 type backfillReader interface {
 	FetchDomesticMinutePage(context.Context, Target, time.Time, func(context.Context) error) FetchResult
 	FetchOverseasPage(context.Context, Target, string, func(context.Context) error) FetchResult
@@ -130,7 +134,7 @@ func (p *Poller) runBackfills(ctx context.Context, selected []backfillEntry, see
 				report.BackfillCompleted++
 			} else {
 				report.BackfillWriteFailed++
-				report.Errors = append(report.Errors, TargetError{entry.target.Market, entry.target.Symbol, entry.target.Venue, readSinkClass(err)})
+				report.Errors = append(report.Errors, TargetError{entry.target.Market, entry.target.Symbol, entry.target.Venue, ClassBackfillWriteFailed})
 			}
 		}
 		i := slices.Index(p.backfillPending, entry)

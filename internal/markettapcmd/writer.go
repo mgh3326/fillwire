@@ -66,7 +66,7 @@ func checkWriterFlags(opts *options, mode usminute.Mode, stderr io.Writer) int {
 func onceUSFailures(report marketminute.Report, retryDropped int) []string {
 	readErrors := 0
 	for _, targetErr := range report.Errors {
-		if targetErr.Market == "us" {
+		if targetErr.Market == "us" && targetErr.Class != marketminute.ClassBackfillWriteFailed {
 			readErrors++
 		}
 	}
@@ -99,6 +99,16 @@ type writerRuntime struct {
 	privileges *minutepg.Monitor
 }
 
+// openUSWriterStore connects the write-mode store. Tests replace it with a
+// fake store and no pool.
+var openUSWriterStore = func(ctx context.Context, dsn, role string) (usminute.Store, *pgxpool.Pool, error) {
+	store, pool, err := usminute.OpenPGStore(ctx, dsn, role)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, pool, nil
+}
+
 // newWriter opens what the flags ask for: a database pool when the mode is
 // write or venues come from us_symbol_universe, the shadow file, and the
 // venue resolver. Off mode with no targets URL opens nothing.
@@ -114,7 +124,7 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 		closeAll()
 		return nil, func() {}, err
 	}
-	var store *usminute.PGStore
+	var store usminute.Store
 	var pool *pgxpool.Pool
 	if mode == usminute.ModeWrite || opts.usVenuesDB {
 		dsn := os.Getenv(opts.dbDSNEnv)
@@ -122,15 +132,17 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 			return fail(fmt.Errorf("database DSN variable %s is unset", opts.dbDSNEnv))
 		}
 		connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		opened, openedPool, err := usminute.OpenPGStore(connectCtx, dsn, opts.dbRole)
+		opened, openedPool, err := openUSWriterStore(connectCtx, dsn, opts.dbRole)
 		cancel()
 		if err != nil {
 			return fail(err)
 		}
 		store, pool = opened, openedPool
-		closers = append(closers, pool.Close)
+		if pool != nil {
+			closers = append(closers, pool.Close)
+		}
 	}
-	if mode == usminute.ModeWrite {
+	if mode == usminute.ModeWrite && pool != nil {
 		runtime.privileges = &minutepg.Monitor{Logger: logger, Check: func(ctx context.Context) ([]string, error) {
 			return usminute.MissingPrivileges(ctx, pool)
 		}}

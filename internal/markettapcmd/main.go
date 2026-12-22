@@ -468,17 +468,18 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 			pending, refused, retryDropped = written.RetryPending, written.Refused, written.RetryDropped
 		}
 		if opts.once {
+			code, usReasons := 0, []string(nil)
 			if writer.sink != nil {
-				code, reasons := onceUSExit(report, retryDropped)
-				for _, reason := range reasons {
-					fmt.Fprintf(stderr, "market-tap: %s\n", reason)
-				}
-				if code != 0 {
-					return code
-				}
+				code, usReasons = onceUSExit(report, retryDropped)
 			}
-			if reason := onceBackfillFailure(report); reason != "" {
+			backfillReason := onceBackfillFailure(report)
+			for _, reason := range usReasons {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+			}
+			if backfillReason != "" {
+				fmt.Fprintf(stderr, "market-tap: %s\n", backfillReason)
+			}
+			if code != 0 || backfillReason != "" {
 				return 1
 			}
 			if reason := onceRefusal(refused, usminute.Table); reason != "" {

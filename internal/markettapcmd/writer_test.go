@@ -2,7 +2,9 @@ package markettapcmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,8 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/mgh3326/fillwire/internal/kisread"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -423,5 +427,209 @@ func TestCompareFinalJSONLRow(t *testing.T) {
 				t.Fatalf("report: %s, decode: %v", &stdout, err)
 			}
 		})
+	}
+}
+
+type fakeUSStore struct {
+	mu          sync.Mutex
+	insertErr   error
+	backfillErr error
+	inserted    [][]usminute.Row
+	backfilled  [][]usminute.Row
+}
+
+func (s *fakeUSStore) Insert(_ context.Context, rows []usminute.Row) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inserted = append(s.inserted, append([]usminute.Row(nil), rows...))
+	if s.insertErr != nil {
+		return 0, s.insertErr
+	}
+	return len(rows), nil
+}
+
+func (s *fakeUSStore) InsertBackfill(_ context.Context, rows []usminute.Row) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.backfilled = append(s.backfilled, append([]usminute.Row(nil), rows...))
+	if s.backfillErr != nil {
+		return 0, s.backfillErr
+	}
+	return len(rows), nil
+}
+
+func useFakeUSStore(t *testing.T, store usminute.Store) {
+	t.Helper()
+	previous := openUSWriterStore
+	openUSWriterStore = func(context.Context, string, string) (usminute.Store, *pgxpool.Pool, error) {
+		return store, nil, nil
+	}
+	t.Cleanup(func() { openUSWriterStore = previous })
+}
+
+func usPageBody(start time.Time, count int) []byte {
+	var body strings.Builder
+	body.WriteString(`{"rt_cd":"0","output2":[`)
+	for i := range count {
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		local := start.Add(time.Duration(i) * time.Minute).In(marketminute.Eastern)
+		fmt.Fprintf(&body, `{"xymd":%q,"xhms":%q,"open":"1","high":"1","low":"1","last":"1","evol":"1","eamt":"1"}`,
+			local.Format("20060102"), local.Format("150405"))
+	}
+	body.WriteString(`]}`)
+	return []byte(body.String())
+}
+
+func runUSOnce(t *testing.T, now time.Time, symbols, backfill []string, kis http.HandlerFunc, store usminute.Store) (int, string) {
+	t.Helper()
+	mini := miniredis.RunT(t)
+	if err := mini.Set(kisread.AccessTokenLiveKey,
+		fmt.Sprintf(`{"access_token":"fixture-token","expires_at":%d}`, time.Now().Add(time.Hour).Unix())); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/trading/api/research-minutes/targets" {
+			payload, err := json.Marshal(map[string]any{
+				"market": "us", "targeted_symbols": symbols, "backfill": backfill,
+				"errors": []any{}, "computed_at": "2026-12-10T15:00:00Z", "age_seconds": 12.5,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer.Write(payload)
+			return
+		}
+		kis(writer, request)
+	}))
+	t.Cleanup(server.Close)
+	dir := t.TempDir()
+	calendar, venues := filepath.Join(dir, "calendar.json"), filepath.Join(dir, "venues.json")
+	writeFile(t, calendar, `{}`)
+	venueMap := make(map[string]string, len(symbols))
+	for _, symbol := range symbols {
+		venueMap[symbol] = "NASD"
+	}
+	venueJSON, err := json.Marshal(venueMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, venues, string(venueJSON))
+	t.Setenv("FILLWIRE_TEST_APP_KEY", "fixture-app-key")
+	t.Setenv("FILLWIRE_TEST_APP_SECRET", "fixture-app-secret")
+	t.Setenv("FILLWIRE_TEST_TARGETS_TOKEN", "fixture-targets-token")
+	t.Setenv("FILLWIRE_TEST_US_DSN", "postgres://unused")
+	useFakeUSStore(t, store)
+	opts, err := parseFlags([]string{
+		"-enabled", "-once", "-calendar", calendar,
+		"-targets-url", server.URL + "/trading/api/research-minutes/targets",
+		"-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN", "-us-venues", venues,
+		"-db-writer", "write", "-db-dsn-env", "FILLWIRE_TEST_US_DSN", "-db-role", "at_marketdata_writer",
+		"-host", server.URL, "-token-redis", "redis://" + mini.Addr(),
+		"-app-key-env", "FILLWIRE_TEST_APP_KEY", "-app-secret-env", "FILLWIRE_TEST_APP_SECRET",
+		"-rate", "1000", "-burst", "1000", "-endpoint-rate", "1000", "-endpoint-burst", "1000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	code := runPoll(opts, &stderr, func() time.Time { return now })
+	return code, stderr.String()
+}
+
+func marketTapReasonLines(stderr string) []string {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "market-tap: ") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func TestOneShotReasonsSeparateUSReadAndBackfillWriteFailures(t *testing.T) {
+	now := time.Date(2026, 12, 10, 16, 0, 0, 0, time.UTC)
+	body := usPageBody(now.Add(-6*time.Minute), 2)
+	kis := func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Query().Get("SYMB") == "AAPL" {
+			http.Error(writer, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writer.Write(body)
+	}
+	writeErr := errors.New("fixture backfill write failure")
+	for _, tc := range []struct {
+		name     string
+		symbols  []string
+		backfill []string
+		store    *fakeUSStore
+		want     []string
+	}{
+		{
+			name: "backfill write failure only", symbols: []string{"NVDA"}, backfill: []string{"NVDA"},
+			store: &fakeUSStore{backfillErr: writeErr},
+			want:  []string{"market-tap: 백필 미완료 1건, 쓰기 실패 1건"},
+		},
+		{
+			name: "read failure only", symbols: []string{"AAPL"}, store: &fakeUSStore{},
+			want: []string{"market-tap: 미국 종목 읽기 실패 1건"},
+		},
+		{
+			name: "both", symbols: []string{"AAPL", "NVDA"}, backfill: []string{"NVDA"},
+			store: &fakeUSStore{backfillErr: writeErr},
+			want:  []string{"market-tap: 미국 종목 읽기 실패 1건", "market-tap: 백필 미완료 1건, 쓰기 실패 1건"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stderr := runUSOnce(t, now, tc.symbols, tc.backfill, kis, tc.store)
+			if code != 1 {
+				t.Fatalf("exit=%d, want 1: %s", code, stderr)
+			}
+			if got := marketTapReasonLines(stderr); !slices.Equal(got, tc.want) {
+				t.Fatalf("reason lines = %q, want %q\n%s", got, tc.want, stderr)
+			}
+		})
+	}
+}
+
+func TestOneShotWriteOffersRowsToInsertAndReportsRetryDrop(t *testing.T) {
+	now := time.Date(2026, 12, 10, 16, 0, 0, 0, time.UTC)
+	symbols := make([]string, 22)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("S%02d", i)
+	}
+	const rowsPerSymbol = 1000
+	body := usPageBody(now.Add(-5*time.Minute).Add(-(rowsPerSymbol-1)*time.Minute), rowsPerSymbol)
+	store := &fakeUSStore{insertErr: errors.New("fixture insert failure")}
+	code, stderr := runUSOnce(t, now, symbols, nil, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Write(body)
+	}, store)
+	if code != 1 {
+		t.Fatalf("exit=%d, want 1: %s", code, stderr)
+	}
+	want := []string{"market-tap: 미국 분봉 재시도 대기열에서 2000건이 유실되었습니다"}
+	if got := marketTapReasonLines(stderr); !slices.Equal(got, want) {
+		t.Fatalf("reason lines = %q, want %q\n%s", got, want, stderr)
+	}
+	offered := map[string]int{}
+	for _, call := range store.inserted {
+		for _, row := range call {
+			offered[row.Symbol+"|"+row.TimeUTC.Format(time.RFC3339)]++
+		}
+	}
+	if len(offered) != len(symbols)*rowsPerSymbol {
+		t.Fatalf("offered %d distinct rows to Insert, want %d", len(offered), len(symbols)*rowsPerSymbol)
+	}
+	for _, symbol := range symbols {
+		count := 0
+		for key := range offered {
+			if strings.HasPrefix(key, symbol+"|") {
+				count++
+			}
+		}
+		if count != rowsPerSymbol {
+			t.Fatalf("symbol %s offered %d rows to Insert, want %d", symbol, count, rowsPerSymbol)
+		}
 	}
 }
