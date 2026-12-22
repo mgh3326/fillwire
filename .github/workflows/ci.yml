@@ -134,6 +134,13 @@ jobs:
           KR_AUCTION_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_AUCTION_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krauction -run 'Test(ContractMatchesAutoTraderSnapshot|PostgresInsertAgainstAutoTraderSnapshot)$'
+      # hk 9721: the KR and US minute writers against a real CHECK violation and
+      # column grants, in scratch databases. -v so the log names each test.
+      - name: Verify minute writers drop a refused bar alone and report missing privileges
+        env:
+          MINUTE_WRITERS_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          MINUTE_WRITERS_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 -v ./internal/krcandles ./internal/usminute -run '^TestPostgresMinute'
       # hk 7714: the DART disclosure writer, insert-only on public.market_events,
       # against the same service and the roles provisioned above.
       - name: Verify DART disclosure inserts against Auto Trader market_events

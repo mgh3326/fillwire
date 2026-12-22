@@ -2,10 +2,12 @@ package krminutews
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
 // fixtureLine is the kis-trade recording shape (received_at, tr, raw) plus a
@@ -356,5 +359,44 @@ func TestValueDecreaseInsideABarIsNull(t *testing.T) {
 	drain(t, a)
 	if len(writer.reads) != 1 || writer.reads[0].Bars[0].Value == nil || *writer.reads[0].Bars[0].Value != "200" {
 		t.Fatalf("monotone value: %+v", writer.reads)
+	}
+}
+
+type refusingWriter struct{ result krcandles.Result }
+
+func (w refusingWriter) WriteRead(context.Context, krcandles.Read, string) (krcandles.Result, error) {
+	return w.result, nil
+}
+
+// A refused bar is still a write error that is counted and logged, whether the
+// guard or the table refused it.
+func TestRunCountsAndLogsARefusedBar(t *testing.T) {
+	at := time.Date(2026, 11, 30, 0, 1, 0, 0, time.UTC)
+	good := marketminute.Bar{TimeUTC: at, SessionDate: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), Symbol: "005930",
+		Venue: krcandles.VenueKRX, SessionSegment: marketminute.SegmentKRXRegular, Source: krcandles.SourceKIS,
+		Open: "1", High: "1", Low: "1", Close: "1", Volume: "1"}
+	zeroPrice := good
+	zeroPrice.Low = "0"
+	table := refusingWriter{krcandles.Result{Refused: 1, Refusals: []minutepg.Refusal{{Symbol: "005930", Venue: krcandles.VenueKRX, Minute: at, Class: "check_violation"}}}}
+	for _, tc := range []struct {
+		class  string
+		writer krcandles.Writer
+		bar    marketminute.Bar
+	}{
+		{minutepg.ClassGuard, krcandles.DryWriter{}, zeroPrice},
+		{"check_violation", table, good},
+	} {
+		var logs bytes.Buffer
+		a, _ := New(Config{Calendar: testCalendar(t), Writer: tc.writer, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+			Clock: func() time.Time { return at.Add(time.Hour) }})
+		a.queue <- pendingBar{bar: tc.bar, readyAt: at}
+		drain(t, a)
+		stats := a.Stats()
+		if stats.WriteErrors != 1 || stats.LastWriteError != krcandles.ClassRefused || stats.Result.Refused != 1 || stats.Result.WouldWrite != 0 {
+			t.Fatalf("%s: stats %+v", tc.class, stats)
+		}
+		if got := logs.String(); !strings.Contains(got, "level=WARN") || !strings.Contains(got, "class=refused") || !strings.Contains(got, "refusal_class="+tc.class) {
+			t.Fatalf("%s: log %q", tc.class, got)
+		}
 	}
 }

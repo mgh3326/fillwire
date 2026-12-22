@@ -30,9 +30,9 @@ type Querier interface {
 // missingSQL returns the 1-based positions of the (table, column, privilege)
 // triples the session's current role lacks. An empty column asks about the
 // table.
-const missingSQL = `SELECT coalesce(array_agg(n.position::int ORDER BY n.position), '{}')
+const missingSQL = `SELECT coalesce(array_agg(n.ord::int ORDER BY n.ord), '{}')
 FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY
-     AS n(table_name, column_name, privilege, position)
+     AS n(table_name, column_name, privilege, ord)
 WHERE NOT CASE WHEN n.column_name = ''
                THEN has_table_privilege(n.table_name, n.privilege)
                ELSE has_column_privilege(n.table_name, n.column_name, n.privilege) END`
