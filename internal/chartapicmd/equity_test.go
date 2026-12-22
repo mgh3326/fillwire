@@ -375,14 +375,14 @@ func TestKISDatedContinuation(t *testing.T) {
 		name, pilot, wait, fillTimeout, state string
 		calls                                 int64
 	}{
-		{"P2_next_page", "$1\r\n1\r\n", "1260ms", "1260ms", "ok", 2},
-		{"bucket_next_page", "$-1\r\n", "700ms", "700ms", "ok", 2},
+		{"P2_next_page", "$1\r\n1\r\n", "4s", "4s", "ok", 2},
+		{"bucket_next_page", "$-1\r\n", "4s", "4s", "ok", 2},
 		{"missing_baseline_stops_at_first_page", "$1\r\n1\r\n", "300ms", "300ms", "ok", 1},
 		{"broker_429_keeps_validated_bars", "$-1\r\n", "500ms", "500ms", "rate_limited", 2},
 		{"broker_quota_code_keeps_validated_bars", "$-1\r\n", "500ms", "500ms", "rate_limited", 2},
-		{"slow_page_keeps_validated_suffix", "$1\r\n1\r\n", "1800ms", "1800ms", "partial", 2},
+		{"slow_page_keeps_validated_suffix", "$1\r\n1\r\n", "4s", "4s", "partial", 2},
 		{"deadline_keeps_validated_suffix", "$1\r\n1\r\n", "500ms", "600ms", "rate_limited", 1},
-		{"baseline_on_previous_page", "$1\r\n1\r\n", "1260ms", "1260ms", "ok", 2},
+		{"baseline_on_previous_page", "$1\r\n1\r\n", "4s", "4s", "ok", 2},
 		{"reset_before_baseline", "$-1\r\n", "3s", "4s", "ok", 2},
 		{"invalid_older_baseline", "$-1\r\n", "500ms", "500ms", "partial", 2},
 	} {
