@@ -1472,7 +1472,7 @@ ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run --rm --network 
   /work/minute-backfill probe --calendar /work/calendar.json --market kr --venues KRX --sources KIS,KIWOOM,KB --days 2026-01-02'
 ```
 
-6. 자격증명 호스트: 적재합니다. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
+6. 자격증명 호스트: 적재합니다. KIS 를 포함한 실행은 XKRX 거래일 08:00–20:00 KST 에는 즉시 끝나므로 그 시간대 밖에서 시작하세요. 검증한 소스의 `--verified` 만 남기세요. NH 를 빼면 `--nh-minute-time-field` 도 필요 없습니다. 근거 ID 와 시간 필드는 실제 값으로 바꿉니다.
 
 ```sh
 ssh -t "$BACKFILL_HOST" 'cd ~/minute-backfill && sudo docker run -d --name minute-backfill --network host --user "$(id -u):$(id -g)" \
