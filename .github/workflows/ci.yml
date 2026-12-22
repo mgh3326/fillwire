@@ -237,8 +237,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [verify, secrets]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.result == 'success' && needs.secrets.result == 'success' && (needs.upbit-minute-schema.result == 'success' || needs.upbit-minute-schema.result == 'skipped') }}
+    needs: [verify, secrets, upbit-minute-schema]
     runs-on: ubuntu-latest
     permissions:
       contents: read
