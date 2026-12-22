@@ -782,6 +782,126 @@ func TestAuthRecoveryComparesGatewaydTokenAndBoundsReplacement(t *testing.T) {
 	}
 }
 
+func TestAuthRevokedStopPreservesSecondRejectionCause(t *testing.T) {
+	const replacementToken = "synthetic-toss-ws-replacement"
+	for _, tc := range []struct {
+		name        string
+		first       string
+		second      string
+		appendFails bool
+		want        []error
+		notWant     []error
+	}{
+		{"handshake-401-stop-record", "frame", "401", false,
+			[]error{ErrAuthRevokedStop, errUnauthorized}, []error{errAuthRevoked, ErrRecord}},
+		{"auth-revoked-frame-stop-record", "401", "frame", false,
+			[]error{ErrAuthRevokedStop, errAuthRevoked}, []error{errUnauthorized, ErrRecord}},
+		{"handshake-401-append-fails", "frame", "401", true,
+			[]error{ErrAuthRevokedStop, errUnauthorized, ErrRecord}, []error{errAuthRevoked}},
+		{"auth-revoked-frame-append-fails", "401", "frame", true,
+			[]error{ErrAuthRevokedStop, errAuthRevoked, ErrRecord}, []error{errUnauthorized}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 11*time.Minute)
+				defer cancel()
+				tokens := &recoveryTokens{value: replacementToken}
+				var dials int
+				var attempt string
+				var records []Record
+				var logs bytes.Buffer
+				reader, err := New(Config{AccountSeq: "3", Tokens: tokens,
+					Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+					Append: func(r Record) error {
+						if tc.appendFails && r.Kind == "auth_revoked_stop" {
+							return errors.New("append failed after " + attempt)
+						}
+						records = append(records, r)
+						return nil
+					},
+					Dial: func(_ context.Context, _ string, h http.Header) (Socket, int, error) {
+						dials++
+						if dials > 2 {
+							return nil, 0, errors.New("unexpected dial")
+						}
+						expected := fakeToken
+						kind := tc.first
+						if dials == 2 {
+							expected = replacementToken
+							kind = tc.second
+						}
+						if h.Get("Authorization") != "Bearer "+expected {
+							t.Error("unexpected handshake token")
+						}
+						attempt = expected
+						if kind == "401" {
+							return nil, http.StatusUnauthorized, errors.New("dial rejected " + expected)
+						}
+						var id string
+						firstRead := true
+						return fakeSocket{
+							write: func(raw []byte) error {
+								if string(raw) != "PING" {
+									id = requestID(raw)
+								}
+								return nil
+							},
+							read: func(context.Context) ([]byte, error) {
+								if firstRead {
+									firstRead = false
+									return fmt.Appendf(nil, `{"type":"subscriptions","id":%q,"subscribed":["personal:order:3"],"rejected":[]}`, id), nil
+								}
+								return []byte(`{"type":"error","error":{"code":"auth-revoked","message":"` + expected + `"}}`), nil
+							},
+							close: func() {},
+						}, http.StatusSwitchingProtocols, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				runErr := reader.Run(ctx)
+				if dials != 2 {
+					t.Fatalf("dials = %d, want 2", dials)
+				}
+				for _, want := range tc.want {
+					if !errors.Is(runErr, want) {
+						t.Fatalf("run error %v does not match %v", runErr, want)
+					}
+				}
+				for _, unwanted := range tc.notWant {
+					if errors.Is(runErr, unwanted) {
+						t.Fatalf("run error %v unexpectedly matches %v", runErr, unwanted)
+					}
+				}
+				var stops int
+				for _, record := range records {
+					if record.Kind == "auth_revoked_stop" {
+						stops++
+						if record.Topic != "personal:order:3" || record.SessionID == "" || record.ReceivedAt.IsZero() {
+							t.Fatalf("invalid stop record: %+v", record)
+						}
+					}
+				}
+				wantStops := 1
+				if tc.appendFails {
+					wantStops = 0
+				}
+				if stops != wantStops {
+					t.Fatalf("stop rows = %d, want %d", stops, wantStops)
+				}
+				raw, _ := json.Marshal(records)
+				output := string(raw) + logs.String() + runErr.Error()
+				for _, token := range []string{fakeToken, replacementToken} {
+					if strings.Contains(output, token) {
+						t.Fatalf("credential %q appears in output", token)
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestQuoteRecorderFailureClosesConnection(t *testing.T) {
 	trade := fixture(t, "trade-us-asyncapi-example.json")
 	var reader *Reader

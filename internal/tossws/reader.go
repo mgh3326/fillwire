@@ -291,13 +291,13 @@ func (r *Reader) Run(ctx context.Context) (runErr error) {
 			case errUnauthorized, errAuthRevoked:
 				now := r.cfg.Clock.Now()
 				if !recoveryStarted.IsZero() && now.Sub(recoveryStarted) < authWindow {
-					if err := r.cfg.Append(Record{
+					if appendErr := r.cfg.Append(Record{
 						Kind: "auth_revoked_stop", ReceivedAt: now.UTC(), SessionID: id,
 						Topic: channel + ":" + r.cfg.AccountSeq,
-					}); err != nil {
-						return errors.Join(ErrAuthRevokedStop, ErrRecord)
+					}); appendErr != nil {
+						return errors.Join(ErrAuthRevokedStop, err, ErrRecord)
 					}
-					return ErrAuthRevokedStop
+					return errors.Join(ErrAuthRevokedStop, err)
 				}
 				rejected = value
 			default:
