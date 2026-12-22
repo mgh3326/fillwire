@@ -49,13 +49,16 @@ type closingReader interface {
 type ClosingReport struct {
 	// Reads counts closing reads whose request went out.
 	Reads int `json:"reads"`
-	// Revised counts targets whose 15:30 bar had positive volume and was
-	// written to the ReadSink. The writer decides whether a revision row was
-	// added; the poller cannot see that.
+	// Revised counts targets whose positive-volume 15:30 bar was accepted by
+	// the ReadSink. The writer decides whether a revision row was added.
 	Revised int `json:"revised"`
-	// StillEmpty counts targets whose 15:30 bar was not revised when the
-	// window closed at 16:30, including a target whose reads all failed.
+	// Refused counts 15:30 bars refused by a sink that can report it.
+	Refused int `json:"refused"`
+	// StillEmpty counts targets whose 15:30 bar was not revised and whose last
+	// read was not refused when the window closed at 16:30.
 	StillEmpty int `json:"still_empty"`
+	// RefusedAtClose counts targets whose last 15:30 bar was refused.
+	RefusedAtClose int `json:"refused_at_close"`
 	// Failed counts closing reads that failed or whose write failed. Each is
 	// tried again in the next poll cycle.
 	Failed int `json:"failed"`
@@ -66,6 +69,14 @@ type closingKey struct {
 	target Target
 	day    time.Time
 }
+
+type closingState uint8
+
+const (
+	closingPending closingState = iota
+	closingRefused
+	closingFinished
+)
 
 // closingTarget reports whether a listed target takes the closing read: a KR
 // target on the KRX venue. NTX is never read.
@@ -122,7 +133,10 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 			if report.Closing == nil {
 				report.Closing = &ClosingReport{}
 			}
-			if !finished {
+			switch finished {
+			case closingRefused:
+				report.Closing.RefusedAtClose++
+			case closingPending:
 				report.Closing.StillEmpty++
 			}
 			delete(p.closing, key)
@@ -138,12 +152,12 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 		}
 		key := closingKey{target: target, day: today}
 		if _, seen := p.closing[key]; !seen {
-			p.closing[key] = false
+			p.closing[key] = closingPending
 		}
 	}
 	var reads []Target
 	for _, target := range p.config.Targets {
-		if closingTarget(target) && !p.closing[closingKey{target: target, day: today}] {
+		if closingTarget(target) && p.closing[closingKey{target: target, day: today}] != closingFinished {
 			reads = append(reads, target)
 		}
 	}
@@ -181,9 +195,12 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
 			continue
 		}
-		if len(result.bars) == 1 && positiveVolume(result.bars[0].Volume) {
+		if result.refused {
+			report.Closing.Refused++
+			p.closing[key] = closingRefused
+		} else if len(result.bars) == 1 && positiveVolume(result.bars[0].Volume) {
 			report.Closing.Revised++
-			p.closing[key] = true
+			p.closing[key] = closingFinished
 		}
 	}
 	return nil
@@ -270,7 +287,11 @@ func (p *Poller) fetchClosing(ctx context.Context, reader closingReader, target 
 		}
 	}
 	if len(result.bars) > 0 {
-		result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, result.bars)
+		if sink, ok := p.config.Reads.(ClosingReadSink); ok {
+			result.refused, result.readErr = sink.WriteClosingRead(ctx, target, observedBefore, result.bars[0])
+		} else {
+			result.readErr = p.config.Reads.WriteRead(ctx, target, observedBefore, result.bars)
+		}
 	}
 	return result
 }
