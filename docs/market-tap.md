@@ -316,8 +316,10 @@ fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 �
 - `cross_source_day_market`: 둘 다 `US_DAY` 인 fillwire `KIS_DAY` 와 Python `TOSS_INTEGRATED`
   의 같은 분 대조(다른 피드라 판정하지 않음)
 - `internal_gaps`: 각 writer 의 종목·venue·세션일 안에서 빠진 분 수(체결 없는 분 포함, 정보용)
+- 정규 venue 에서 두 writer 의 키가 하나도 겹치지 않으면 `ok: false`, `inconclusive: true` 로 출력하고
+  종료 코드 `3` 을 반환합니다. 키가 하나라도 겹치면 `inconclusive` 는 생략되고 `ok` 는 겹친 키의 값 일치 여부를 뜻합니다.
 
-종료 코드 `0` 일치, `3` 같은 키에 다른 값, `2` 사용법, `78` 설정 거부. 표에 두 writer 가
+종료 코드 `0` 일치, `3` 같은 키에 다른 값 또는 비교 불충분, `2` 사용법, `78` 설정 거부. 표에 두 writer 가
 같은 키를 쓰면 먼저 쓴 쪽만 남으므로, 값 비교는 fillwire 를 `shadow` 로 돌리는 동안 합니다.
 
 ## 분봉 DB writer: 거부된 봉과 권한 (hk 9721)
@@ -337,9 +339,10 @@ KR 기록기(`-kr-writer`, [kr-minute-writer.md](kr-minute-writer.md))와 US 기
   지금까지처럼 읽기·묶음 전체의 실패입니다. 두 번째 시도 중에 나도 같습니다. `refused` 로도 `inserted` 로도 세지
   않습니다. 커밋 중 연결이 끊기면 결과는 알 수 없습니다. PostgreSQL 이 이미 커밋했을 수 있어 행이 남고, 다음
   시도에서 `already_present` 로 보고될 수 있습니다.
-- KR live 읽기 실패는 다음 읽기에서 다시 시도합니다. US live 쓰기 실패는 메모리 재시도 대기열에서 다시 씁니다.
-  US backfill 의 `WriteBack` 실패는 대기열에 넣지 않고 폴러에 반환해 `backfill_write_failed` 를 올립니다.
-  세션이 유효한 동안 폴러가 backfill walk 를 반복합니다.
+- KR live 읽기 실패는 다음 읽기에서 다시 시도합니다. US live 쓰기 실패는 메모리 재시도 대기열에 넣어
+  다음 flush 에서 다시 씁니다. 대기열이 가득 차면 오래된 행부터 버리고 `retry_dropped` 로 셉니다.
+- US backfill 의 `WriteBack` 실패는 live 재시도 대기열에 넣지 않고 폴러에 반환해 `backfill_write_failed` 를
+  올립니다. backfill 읽기는 확인 처리되지만, 세션이 유효한 동안 폴러가 backfill walk 를 다시 실행합니다.
 - KR 검사(guard)도 봉 단위입니다. 라벨·출처·분 정렬·세션 날짜·가격·거래량·거래대금이 어긋난 봉은
   `dry`·`shadow`·`write` 에서 그 봉만 거부합니다. 종목 형식이 틀렸거나 venue 를 모르거나 한 읽기에 종목·
   venue 가 섞이면 읽기 전체를 거절합니다. US 의 행 검사에서 거부된 봉도 같은 필드로 보고합니다.

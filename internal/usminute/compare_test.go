@@ -1,6 +1,8 @@
 package usminute
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -147,6 +149,10 @@ func TestCompareWithoutRegularOverlapIsInconclusive(t *testing.T) {
 			if report.OK || !report.Inconclusive {
 				t.Fatalf("report = %+v, want ok=false inconclusive=true", report)
 			}
+			encoded, err := json.Marshal(report)
+			if err != nil || !strings.Contains(string(encoded), `"inconclusive":true`) {
+				t.Fatalf("inconclusive JSON = %s err=%v", encoded, err)
+			}
 		})
 	}
 }
@@ -156,5 +162,9 @@ func TestCompareMatchingPairIsConclusive(t *testing.T) {
 	report := Compare(rows, rows, CompareOptions{To: start.Add(time.Minute)})
 	if !report.OK || report.Inconclusive {
 		t.Fatalf("report = %+v, want ok=true inconclusive=false", report)
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(encoded), `"inconclusive"`) {
+		t.Fatalf("conclusive JSON = %s err=%v", encoded, err)
 	}
 }

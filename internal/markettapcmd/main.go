@@ -419,7 +419,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				continue
 			}
 		}
-		refreshFailed, pending, refused := false, 0, 0
+		refreshFailed, pending, refused, retryDropped := false, 0, 0, 0
 		if opts.targetsURL != "" {
 			if err := writer.refreshTargets(ctx, poller); err != nil {
 				// The previous list stays; a first failure polls nothing.
@@ -465,9 +465,18 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 			written.MissingPrivileges = usMissing
 			encoded, _ := json.Marshal(written)
 			logger.Info("market-tap us_candles_1m", "report", string(encoded))
-			pending, refused = written.RetryPending, written.Refused
+			pending, refused, retryDropped = written.RetryPending, written.Refused, written.RetryDropped
 		}
 		if opts.once {
+			if writer.sink != nil {
+				reasons := onceUSFailures(report, retryDropped)
+				for _, reason := range reasons {
+					fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				}
+				if len(reasons) > 0 {
+					return 1
+				}
+			}
 			if reason := onceBackfillFailure(report); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				return 1

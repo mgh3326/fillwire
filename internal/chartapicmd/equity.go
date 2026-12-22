@@ -132,12 +132,16 @@ func (s equityKIS) Fetch(ctx context.Context, item sourcepool.Item) sourcepool.R
 		clock = time.Now
 	}
 	latestClosed := clock().Add(-70 * time.Second).Truncate(time.Minute)
-	if item.To.After(latestClosed) {
+	if useLiveKIS(item.To, latestClosed) {
 		result := s.Source.Fetch(ctx, item)
 		result.Partial = result.Incomplete && len(result.Bars) > 0
 		return result
 	}
 	return minutebackfill.ReadKISOverseasWindow(ctx, s.minutes, s.Calendar, item, s.Clock, s.admit)
+}
+
+func useLiveKIS(to, latestClosed time.Time) bool {
+	return to.Add(-time.Minute).After(latestClosed)
 }
 
 type equityDailyReader interface {

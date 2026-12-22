@@ -152,6 +152,82 @@ func TestWriterFlagRefusals(t *testing.T) {
 	}
 }
 
+func TestWriteModeRequiresDBRoleBeforeConnection(t *testing.T) {
+	dir := t.TempDir()
+	targets := filepath.Join(dir, "targets.json")
+	calendar := filepath.Join(dir, "calendar.json")
+	writeFile(t, targets, `{"targets":[{"market":"us","symbol":"NVDA","venue":"NASD"}]}`)
+	writeFile(t, calendar, `{}`)
+	t.Setenv("FILLWIRE_TEST_INVALID_DSN", "not-a-postgres-dsn")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"-enabled", "-once", "-calendar", calendar, "-targets", targets,
+		"-db-writer", "write", "-db-role", "", "-db-dsn-env", "FILLWIRE_TEST_INVALID_DSN"}, &stdout, &stderr)
+	if code != ExitConfiguration || !strings.Contains(stderr.String(), "non-empty -db-role") || strings.Contains(stderr.String(), "DSN variable") {
+		t.Fatalf("exit=%d stderr=%q; wanted role refusal before connection", code, stderr.String())
+	}
+}
+
+func TestCompareAllowsEmptyDBRole(t *testing.T) {
+	python := filepath.Join("..", "usminute", "testdata", "python_rows.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"compare", "-shadow", python, "-python", python, "-db-role", ""}, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), `"ok": true`) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestOneShotUSFailureReasonsCarryCounts(t *testing.T) {
+	report := marketminute.Report{Errors: []marketminute.TargetError{
+		{Market: "us", Symbol: "AAPL"},
+		{Market: "us", Symbol: "NVDA"},
+		{Market: "kr", Symbol: "005930"},
+	}}
+	reasons := onceUSFailures(report, 3)
+	if len(reasons) != 2 || !strings.Contains(reasons[0], "2건") || !strings.Contains(reasons[1], "3건") {
+		t.Fatalf("US one-shot reasons = %q", reasons)
+	}
+	if reasons := onceUSFailures(marketminute.Report{Errors: []marketminute.TargetError{{Market: "kr"}}}, 0); len(reasons) != 0 {
+		t.Fatalf("KR-only error changed the US result: %q", reasons)
+	}
+}
+
+func TestOneShotFailedUSReadStillFlushesSuccessfulRows(t *testing.T) {
+	label := time.Now().Add(-5 * time.Minute).In(marketminute.Eastern)
+	kis := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Query().Get("SYMB") == "AAPL" {
+			http.Error(writer, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(writer, `{"rt_cd":"0","output2":[{"xymd":%q,"xhms":%q,"open":"1","high":"1","low":"1","last":"1","evol":"1","eamt":"1"}]}`,
+			label.Format("20060102"), label.Format("150405"))
+	}))
+	t.Cleanup(kis.Close)
+	mini := miniredis.RunT(t)
+	if err := mini.Set(kisread.AccessTokenLiveKey,
+		fmt.Sprintf(`{"access_token":"fixture-token","expires_at":%d}`, time.Now().Add(time.Hour).Unix())); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	calendar, targets, shadow := filepath.Join(dir, "calendar.json"), filepath.Join(dir, "targets.json"), filepath.Join(dir, "shadow.jsonl")
+	writeFile(t, calendar, `{}`)
+	writeFile(t, targets, `{"targets":[{"market":"us","symbol":"NVDA","venue":"NASD"},{"market":"us","symbol":"AAPL","venue":"NASD"}]}`)
+	t.Setenv("FILLWIRE_TEST_APP_KEY", "k")
+	t.Setenv("FILLWIRE_TEST_APP_SECRET", "s")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"-enabled", "-once", "-calendar", calendar, "-targets", targets,
+		"-db-writer", "shadow", "-db-shadow-out", shadow, "-host", kis.URL,
+		"-token-redis", "redis://" + mini.Addr(), "-app-key-env", "FILLWIRE_TEST_APP_KEY", "-app-secret-env", "FILLWIRE_TEST_APP_SECRET"}, &stdout, &stderr)
+	file, err := os.Open(shadow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := usminute.ReadRows(file)
+	file.Close()
+	if err != nil || code != 1 || len(rows) != 1 || rows[0].Symbol != "NVDA" || !strings.Contains(stderr.String(), "미국 종목 읽기 실패 1건") {
+		t.Fatalf("exit=%d rows=%+v err=%v stderr=%q", code, rows, err, stderr.String())
+	}
+}
+
 // compare with -python reads both sides from files: the recorded fixture rows
 // agree with themselves, and a changed close makes the exit 3.
 func TestCompareCommand(t *testing.T) {
