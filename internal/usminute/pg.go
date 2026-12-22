@@ -181,13 +181,14 @@ const (
 
 // insertByRow is the second attempt at a group with a refused row. A failure
 // that is not about one row rolls all of it back.
-func (s *PGStore) insertByRow(ctx context.Context, rows []Row, statement string) (_ int, err error) {
+func (s *PGStore) insertByRow(ctx context.Context, rows []Row, statement string) (int, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
+	committed := false
 	defer func() {
-		if err != nil {
+		if !committed {
 			_ = tx.Rollback(ctx)
 		}
 	}()
@@ -217,6 +218,7 @@ func (s *PGStore) insertByRow(ctx context.Context, rows []Row, statement string)
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
+	committed = true
 	if len(refused) != 0 {
 		return inserted, &RefusedError{Rows: refused}
 	}
