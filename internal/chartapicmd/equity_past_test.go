@@ -72,6 +72,16 @@ type wireBars struct {
 
 func fixedNow(t time.Time) func() time.Time { return func() time.Time { return t } }
 
+func TestUSKISRoutingAtLatestClosedMinuteBoundary(t *testing.T) {
+	latestClosed := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	if useLiveKIS(latestClosed.Add(time.Minute), latestClosed) {
+		t.Fatal("To at latest closed minute + 1m should use the paged window read")
+	}
+	if !useLiveKIS(latestClosed.Add(2*time.Minute), latestClosed) {
+		t.Fatal("To one minute later should use the live path")
+	}
+}
+
 // fakeDatedPages serves KR dated minute pages (FHKST03010230) by end cursor.
 type fakeDatedPages struct {
 	mu        sync.Mutex

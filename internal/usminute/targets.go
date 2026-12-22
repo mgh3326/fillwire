@@ -217,6 +217,9 @@ func LoadStaticVenues(path string) (StaticVenues, error) {
 		if symbol == "" || !contains(RegularVenues, venue) {
 			return nil, fmt.Errorf("usminute: venues file entry %q=%q must name NASD, NYSE or AMEX", symbol, venue)
 		}
+		if existing, ok := out[symbol]; ok && existing != venue {
+			return nil, fmt.Errorf("usminute: venues file has conflicting exchanges for %s", symbol)
+		}
 		out[symbol] = venue
 	}
 	return out, nil

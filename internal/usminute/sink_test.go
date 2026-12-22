@@ -141,6 +141,27 @@ func TestFailedGroupIsReportedAndRetriedWithItsFirstReceipt(t *testing.T) {
 	}
 }
 
+func TestRetryQueueOverflowReportsDroppedRows(t *testing.T) {
+	store := &fakeStore{present: map[Key]bool{}, fail: map[string]error{"NVDA": errors.New("store unavailable")}}
+	sink, err := NewSink(Config{Mode: ModeWrite, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for minute := range maxRetryRows + 1 {
+		at := start.Add(time.Duration(minute) * time.Minute)
+		bar := usBar("NASD", SegmentRegular, at)
+		bar.Symbol = "NVDA"
+		bar.ReceivedAt = at.Add(time.Hour)
+		if err := sink.Write(context.Background(), bar); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := sink.StartBatch(start.Add(time.Duration(maxRetryRows+2) * time.Minute))
+	if err != nil || report.RetryDropped != 1 || report.RetryPending != maxRetryRows {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+}
+
 func TestShadowModeWritesLinesAndStartBatchRotates(t *testing.T) {
 	var out bytes.Buffer
 	sink, err := NewSink(Config{Mode: ModeShadow, Shadow: &out})

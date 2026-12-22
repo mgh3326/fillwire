@@ -419,7 +419,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				continue
 			}
 		}
-		refreshFailed, pending, refused := false, 0, 0
+		refreshFailed, pending, refused, retryDropped := false, 0, 0, 0
 		if opts.targetsURL != "" {
 			if err := writer.refreshTargets(ctx, poller); err != nil {
 				// The previous list stays; a first failure polls nothing.
@@ -465,9 +465,18 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 			written.MissingPrivileges = usMissing
 			encoded, _ := json.Marshal(written)
 			logger.Info("market-tap us_candles_1m", "report", string(encoded))
-			pending, refused = written.RetryPending, written.Refused
+			pending, refused, retryDropped = written.RetryPending, written.Refused, written.RetryDropped
 		}
 		if opts.once {
+			if writer.sink != nil {
+				code, reasons := onceUSExit(report, retryDropped)
+				for _, reason := range reasons {
+					fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				}
+				if code != 0 {
+					return code
+				}
+			}
 			if reason := onceBackfillFailure(report); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				return 1
@@ -515,7 +524,21 @@ func loadTargets(path string) ([]marketminute.Target, error) {
 	if len(file.Targets) == 0 {
 		return nil, errors.New("target list is empty")
 	}
-	return file.Targets, nil
+	seenUS := make(map[marketminute.Target]bool, len(file.Targets))
+	targets := make([]marketminute.Target, 0, len(file.Targets))
+	for _, target := range file.Targets {
+		if target.Market == "us" {
+			if symbols := usminute.NormalizeSymbols([]string{target.Symbol}); len(symbols) == 1 {
+				target.Symbol = symbols[0]
+			}
+			if seenUS[target] {
+				continue
+			}
+			seenUS[target] = true
+		}
+		targets = append(targets, target)
+	}
+	return targets, nil
 }
 
 func newLimiter(opts *options) (*ratebudget.Limiter, error) {

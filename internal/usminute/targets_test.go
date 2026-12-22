@@ -112,6 +112,32 @@ func TestLoadStaticVenues(t *testing.T) {
 	}
 }
 
+func TestLoadStaticVenuesRejectsConflictingNormalizedSymbols(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "venues.json")
+	for _, body := range []string{
+		`{"BRK/B":"NYSE","BRK-B":"NASD"}`,
+		`{"BRK/B":"NYSE","BRK.B":"NYSE"}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(body, `"NASD"`) {
+			for range 5 {
+				venues, err := LoadStaticVenues(path)
+				if err == nil || !strings.Contains(err.Error(), "BRK.B") {
+					t.Fatalf("conflicting normalized symbol accepted: venues=%v err=%v", venues, err)
+				}
+			}
+		} else {
+			venues, err := LoadStaticVenues(path)
+			if err != nil || venues["BRK.B"] != "NYSE" {
+				t.Fatalf("equal normalized exchanges: venues=%v err=%v", venues, err)
+			}
+		}
+	}
+}
+
 func TestUniverseQueryIsActiveOnlyAndReadOnly(t *testing.T) {
 	if !strings.Contains(universeSQL, "is_active IS TRUE") || !strings.HasPrefix(universeSQL, "SELECT ") {
 		t.Fatalf("universe SQL: %s", universeSQL)

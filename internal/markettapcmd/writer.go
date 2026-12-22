@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,6 +27,10 @@ func checkWriterFlags(opts *options, mode usminute.Mode, stderr io.Writer) int {
 	refuse := func(message string) int {
 		fmt.Fprintf(stderr, "market-tap: %s\n", message)
 		return 2
+	}
+	if mode == usminute.ModeWrite && strings.TrimSpace(opts.dbRole) == "" {
+		fmt.Fprintln(stderr, "market-tap: -db-writer write needs a non-empty -db-role")
+		return ExitConfiguration
 	}
 	switch mode {
 	case usminute.ModeShadow:
@@ -54,6 +59,33 @@ func checkWriterFlags(opts *options, mode usminute.Mode, stderr io.Writer) int {
 		return ExitConfiguration
 	}
 	return 0
+}
+
+// onceUSFailures explains one-shot US reads and retry rows that could not be
+// retained. Continuous runs keep these outcomes for their next poll.
+func onceUSFailures(report marketminute.Report, retryDropped int) []string {
+	readErrors := 0
+	for _, targetErr := range report.Errors {
+		if targetErr.Market == "us" {
+			readErrors++
+		}
+	}
+	var reasons []string
+	if readErrors > 0 {
+		reasons = append(reasons, fmt.Sprintf("미국 종목 읽기 실패 %d건", readErrors))
+	}
+	if retryDropped > 0 {
+		reasons = append(reasons, fmt.Sprintf("미국 분봉 재시도 대기열에서 %d건이 유실되었습니다", retryDropped))
+	}
+	return reasons
+}
+
+func onceUSExit(report marketminute.Report, retryDropped int) (int, []string) {
+	reasons := onceUSFailures(report, retryDropped)
+	if len(reasons) > 0 {
+		return 1, reasons
+	}
+	return 0, nil
 }
 
 // writerRuntime holds the writer sink and the targets-API reader.

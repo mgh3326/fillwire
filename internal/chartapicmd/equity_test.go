@@ -365,7 +365,7 @@ func TestUSKISTrailingPageWritesVerifiedBars(t *testing.T) {
 			}
 		}
 	}
-	if count != 120 || calls.Load() != 1 {
+	if count != 120 || calls.Load() != 2 {
 		t.Fatalf("wrote %d bars from %d pages", count, calls.Load())
 	}
 }

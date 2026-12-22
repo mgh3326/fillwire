@@ -1,6 +1,8 @@
 package usminute
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -82,8 +84,9 @@ func TestCompareReportsDayMarketAcrossSources(t *testing.T) {
 		cross.OnlyKISDay != 1 || cross.OnlyToss != 1 || cross.MaxCloseDiff != "0.050000" {
 		t.Fatalf("cross = %+v", cross)
 	}
-	// Different feeds never fail the same-key check, and Toss is never a venue row of its own.
-	if !report.OK || len(report.Venues) != 1 || report.Venues[0].Venue != VenueKISDay || report.Venues[0].OnlyFillwire != 3 {
+	// Different feeds are not compared for equality. With no regular venue
+	// overlap, the overall report is inconclusive; Toss is not a venue row.
+	if report.OK || !report.Inconclusive || len(report.Venues) != 1 || report.Venues[0].Venue != VenueKISDay || report.Venues[0].OnlyFillwire != 3 {
 		t.Fatalf("venues = %+v", report.Venues)
 	}
 }
@@ -133,5 +136,44 @@ func TestEmptyWindowIsNeverAMatch(t *testing.T) {
 	from, to, err := Window(rows, time.Time{}, time.Time{})
 	if err != nil || !from.Equal(start) || !to.Equal(start.Add(time.Minute)) {
 		t.Fatalf("implicit window %v %v %v", from, to, err)
+	}
+}
+
+func TestCompareWithoutRegularOverlapIsInconclusive(t *testing.T) {
+	fillwire := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	for name, python := range map[string][]Row{
+		"empty":      nil,
+		"other side": {cmpRow("NYSE", "NVDA", 0, "1", "1", 0, "session-minutes-us-x")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := Compare(fillwire, python, CompareOptions{To: start.Add(time.Minute)})
+			if report.OK || !report.Inconclusive {
+				t.Fatalf("report = %+v, want ok=false inconclusive=true", report)
+			}
+			encoded, err := json.Marshal(report)
+			if err != nil || !strings.Contains(string(encoded), `"inconclusive":true`) {
+				t.Fatalf("inconclusive JSON = %s err=%v", encoded, err)
+			}
+		})
+	}
+}
+
+func TestCompareMatchingPairIsConclusive(t *testing.T) {
+	rows := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	report := Compare(rows, rows, CompareOptions{To: start.Add(time.Minute)})
+	if !report.OK || report.Inconclusive {
+		t.Fatalf("report = %+v, want ok=true inconclusive=false", report)
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(encoded), `"inconclusive"`) {
+		t.Fatalf("conclusive JSON = %s err=%v", encoded, err)
+	}
+}
+
+func TestCompareWindowWithoutRowsIsInconclusive(t *testing.T) {
+	rows := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	report := Compare(rows, nil, CompareOptions{From: start.Add(time.Hour), To: start.Add(2 * time.Hour)})
+	if report.OK || !report.Inconclusive || len(report.Venues) != 0 {
+		t.Fatalf("empty comparison window = %+v", report)
 	}
 }
