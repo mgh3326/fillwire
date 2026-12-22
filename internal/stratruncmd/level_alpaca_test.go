@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -325,7 +326,7 @@ func TestAlpacaDryReplayCalendarAndPrecision(t *testing.T) {
 		{"early close stale session", "buy", "99.94", "100.61", "2026-12-24T17:59:59Z", 2 * time.Second, ""},
 		{"subcent entry", "buy", "100.50", "100.6199", "2026-12-11T15:00:00Z", 0, `"leg":"entry","limit_price_usd_cents":10062`},
 		{"subcent stop clamped", "reduce", "99.0499", "99.06", "2026-12-11T15:00:00Z", 0, `"leg":"stop","limit_price_usd_cents":9905`},
-		{"subcent stop above floor", "reduce", "99.9499", "99.96", "2026-12-11T15:00:00Z", 0, ""},
+		{"subcent stop above floor", "reduce", "99.9499", "99.96", "2026-12-11T15:00:00Z", 0, `"leg":"stop","limit_price_usd_cents":0,"outcome":"not_sent","reason":"bid_not_whole_cent"`},
 		{"subcent target", "reduce", "100.4001", "100.41", "2026-12-11T15:00:00Z", 0, `"leg":"target","limit_price_usd_cents":10040`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -377,5 +378,245 @@ func TestAlpacaReduceReplaySizeUnits(t *testing.T) {
 	if code := Run(context.Background(), args, strings.NewReader(deep), &output, &warn); code != 0 ||
 		!strings.Contains(output.String(), `"leg":"target"`) {
 		t.Fatalf("fifty shares: got exit %d, output %q, warning %q", code, &output, &warn)
+	}
+}
+
+func TestOldAlpacaRoundLotRowSkippedInNonUSReplay(t *testing.T) {
+	const oldRow = `{"kind":"quote","stream":"market_data","received_at":"2025-10-31T15:00:00Z","data":{"T":"q","S":"AAPL","t":"2025-10-31T15:00:00Z","bp":100.4,"ap":100.6,"bs":2,"as":3}}` + "\n"
+	t.Run("kr", func(t *testing.T) {
+		books := string(fixture(t, "testdata/level-books.jsonl"))
+		run := func(input string) (int, string, string) {
+			var out, warn bytes.Buffer
+			code := Run(context.Background(), []string{"-strategy", "level", "-level-plans-fixture", "testdata/level-plans.json"},
+				strings.NewReader(input), &out, &warn)
+			return code, out.String(), warn.String()
+		}
+		baseCode, baseOut, baseWarn := run(books)
+		if baseCode != 0 || baseOut == "" {
+			t.Fatalf("base replay: exit %d output %q warning %q", baseCode, baseOut, baseWarn)
+		}
+		code, out, warn := run(oldRow + books)
+		if code != 0 || out != baseOut {
+			t.Fatalf("replay with old Alpaca row: exit %d output %q (want %q) warning %q", code, out, baseOut, warn)
+		}
+	})
+	t.Run("upbit", func(t *testing.T) {
+		now := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
+		f := newFakeUpbitAT(t, "buy", now.Add(72*time.Hour))
+		line := upbitBook("KRW-BTC", now, "99998000.0", "0.25", "99999000.0", "0.5") + "\n"
+		args := []string{"-strategy", "level", "-market", "upbit", "-level-plans-url", f.url + levelPlansPath,
+			"-registry-token-env", "STRATRUN_TEST_PLANS_TOKEN"}
+		run := func(input string) (int, string, string) {
+			var out, warn bytes.Buffer
+			code := Run(context.Background(), args, strings.NewReader(input), &out, &warn)
+			return code, out.String(), warn.String()
+		}
+		baseCode, baseOut, baseWarn := run(line)
+		if baseCode != 0 || baseOut == "" {
+			t.Fatalf("base replay: exit %d output %q warning %q", baseCode, baseOut, baseWarn)
+		}
+		code, out, warn := run(oldRow + line)
+		if code != 0 || out != baseOut {
+			t.Fatalf("replay with old Alpaca row: exit %d output %q (want %q) warning %q", code, out, baseOut, warn)
+		}
+	})
+}
+
+type usStopFakeAT struct {
+	t                *testing.T
+	server           *httptest.Server
+	issues, children atomic.Int64
+}
+
+func newUSStopFakeAT(t *testing.T, expiry time.Time) *usStopFakeAT {
+	t.Helper()
+	f := &usStopFakeAT{t: t}
+	const stopID = testStopIntentID
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/execution-intents/level-plans/4/versions/2/intents":
+			f.issues.Add(1)
+			var body levelIssueBody
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || req.Header.Get(e1.ConfirmHeader) != "lp:4:2" ||
+				len(body.Legs) != 1 || body.Legs[0].Leg != "stop" || body.Legs[0].Quote.BestBid == "" {
+				t.Errorf("bad US stop issue: %+v err=%v headers=%v", body, err, req.Header)
+			}
+			fmt.Fprintf(w, `{"plan_id":4,"plan_version":2,"market":"us","symbol":"AAPL","side":"reduce","intents":[{"leg":"stop","status":"issued","intent_id":%q,"journal_key":"lps:%s","expires_at":%q,"max_quantity":2,"limit_price_krw":99,"order_price":99}]}`,
+				stopID, stopID, expiry.UTC().Format(time.RFC3339))
+		case levelChildrenPath:
+			f.children.Add(1)
+			want := fmt.Sprintf(`{"action":"submit","intent_id":%q,"idempotency_key":"lps:%s","quantity":2,"limit_price_krw":99}`, stopID, stopID)
+			raw, _ := io.ReadAll(req.Body)
+			if string(raw) != want || req.Header.Get(e1.ConfirmHeader) != "lps:"+stopID {
+				t.Errorf("bad US stop child: %s", raw)
+			}
+			fmt.Fprint(w, `{"status":"accepted"}`)
+		default:
+			t.Errorf("unexpected request %s", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+type usStopHarness struct {
+	t       *testing.T
+	plan    v3LevelPlan
+	runner  *levelPlanRunner
+	log     *bytes.Buffer
+	journal string
+	fake    *usStopFakeAT
+	clock   time.Time
+}
+
+func newUSStopHarness(t *testing.T, side string, now time.Time) *usStopHarness {
+	t.Helper()
+	row := usTestPlan(t, side, "us_regular")
+	if side == "reduce" {
+		row.Trigger.Params["stop_price"], row.Trigger.Params["target_price"] = "1.00", "1.10"
+		row.OrderPrice.LowerBound, row.OrderPrice.UpperBound = "0.99", "1.10"
+	}
+	expiry := now.Add(30 * time.Minute)
+	row.Expiry = &expiry
+	p, ok := compileV3Row(row, usMarket, usVenue, "", false)
+	if !ok {
+		t.Fatal("US plan did not compile")
+	}
+	cal, err := marketminute.LoadCalendar([]byte(usTestCalendar))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.usCalendar = cal
+	fake := newUSStopFakeAT(t, expiry)
+	client, err := newLevelPlanAT(fake.server.URL+levelChildrenPath, "gateway-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.http.CloseIdleConnections)
+	journal := t.TempDir()
+	var log bytes.Buffer
+	h := &usStopHarness{t: t, plan: p, log: &log, journal: journal, fake: fake, clock: now}
+	h.runner = &levelPlanRunner{at: client, journal: journal, maxAge: 3 * time.Second, warn: io.Discard,
+		log: json.NewEncoder(&log), superseded: make(map[string]int64), now: func() time.Time { return h.clock }}
+	h.runner.startDay(planDay(p, now))
+	return h
+}
+
+func (h *usStopHarness) quote(at time.Time, bid, ask string, depth int64) {
+	h.quoteAt(at, at, bid, ask, depth)
+}
+
+func (h *usStopHarness) quoteAt(clock, at time.Time, bid, ask string, depth int64) {
+	h.t.Helper()
+	h.clock = clock
+	book := Book{Instrument: h.plan.Instrument, At: at, Bid: bid, Ask: ask}
+	event := feedEvent{book: &book, bookBidDepth: depth, bookAskDepth: 1}
+	if err := h.runner.handle(context.Background(), h.plan, event); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func parseStopRecords(t *testing.T, log *bytes.Buffer) []levelPlanRecord {
+	t.Helper()
+	var out []levelPlanRecord
+	for _, line := range strings.Split(strings.TrimSpace(log.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec levelPlanRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Outcome == "not_sent" && rec.Reason == "bid_not_whole_cent" {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func TestAlpacaSubCentStopBidRecordsDiagnosisOnce(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	h := newUSStopHarness(t, "reduce", t0)
+	h.quote(t0, "0.9950", "1.0010", 2)
+	recs := parseStopRecords(t, h.log)
+	if len(recs) != 1 {
+		t.Fatalf("first sub-cent stop record: got %d, %+v", len(recs), recs)
+	}
+	rec := recs[0]
+	if rec.Strategy != usPlanStrategy(h.plan.row) || rec.Symbol != "AAPL" || rec.Version != h.plan.Version ||
+		rec.Leg != "stop" || rec.Outcome != "not_sent" || rec.Reason != "bid_not_whole_cent" ||
+		rec.Price != nil || rec.USDCents == nil || *rec.USDCents != 0 || rec.USDT != "" {
+		t.Fatalf("diagnosis record = %+v", rec)
+	}
+	if h.fake.issues.Load() != 0 || h.fake.children.Load() != 0 {
+		t.Fatalf("sub-cent stop made AT requests: issues=%d children=%d", h.fake.issues.Load(), h.fake.children.Load())
+	}
+	if entries, err := os.ReadDir(h.journal); err != nil || len(entries) != 0 {
+		t.Fatalf("sub-cent stop wrote the journal: %v entries=%d", err, len(entries))
+	}
+
+	h.quote(t0.Add(time.Second), "0.9950", "1.0010", 2)
+	if recs = parseStopRecords(t, h.log); len(recs) != 1 {
+		t.Fatalf("second sub-cent quote repeated the diagnosis: %+v", recs)
+	}
+	h.quote(t0.Add(2*time.Second), "1.0050", "1.0060", 2)
+	if recs = parseStopRecords(t, h.log); len(recs) != 1 {
+		t.Fatalf("a bid above the stop wrote a diagnosis: %+v", recs)
+	}
+	h.quote(t0.Add(3*time.Second), "0.9950", "1.0010", 2)
+	if recs = parseStopRecords(t, h.log); len(recs) != 2 {
+		t.Fatalf("sub-cent quote after re-arm: got %d, %+v", len(recs), recs)
+	}
+	h.quote(t0.Add(4*time.Second), "0.99", "1.0000", 2)
+	if h.fake.issues.Load() != 1 || h.fake.children.Load() != 1 {
+		t.Fatalf("whole-cent stop did not send as before: issues=%d children=%d", h.fake.issues.Load(), h.fake.children.Load())
+	}
+	if recs = parseStopRecords(t, h.log); len(recs) != 2 {
+		t.Fatalf("whole-cent stop wrote a diagnosis: %+v", recs)
+	}
+}
+
+func TestAlpacaSubCentStopBidNoDiagnosisCases(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name       string
+		side       string
+		clock, at  time.Time
+		bid, ask   string
+		depth      int64
+		setup      func(*usStopHarness)
+		wantIssues int64
+	}{
+		{name: "at lower bound", side: "reduce", clock: t0, at: t0, bid: "0.9850", ask: "1.0010", depth: 2, wantIssues: 1},
+		{name: "above stop", side: "reduce", clock: t0, at: t0, bid: "1.0050", ask: "1.0060", depth: 2},
+		{name: "stale", side: "reduce", clock: t0, at: t0.Add(-4 * time.Second), bid: "0.9950", ask: "1.0010", depth: 2},
+		{name: "no bid size", side: "reduce", clock: t0, at: t0, bid: "0.9950", ask: "1.0010", depth: 0},
+		{name: "after expiry", side: "reduce", clock: t0.Add(time.Hour), at: t0.Add(time.Hour), bid: "0.9950", ask: "1.0010", depth: 2},
+		{name: "superseded", side: "reduce", clock: t0, at: t0, bid: "0.9950", ask: "1.0010", depth: 2,
+			setup: func(h *usStopHarness) { h.runner.superseded["AAPL"] = h.plan.Version }},
+		{name: "stop already handled", side: "reduce", clock: t0, at: t0, bid: "0.9950", ask: "1.0010", depth: 2,
+			setup: func(h *usStopHarness) {
+				h.runner.handled[v3PlanLeg{h.plan.Symbol, h.plan.Version, "stop"}] = true
+			}},
+		{name: "buy row", side: "buy", clock: t0, at: t0, bid: "0.9950", ask: "101.00", depth: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUSStopHarness(t, tc.side, t0)
+			if tc.setup != nil {
+				tc.setup(h)
+			}
+			h.quoteAt(tc.clock, tc.at, tc.bid, tc.ask, tc.depth)
+			if recs := parseStopRecords(t, h.log); len(recs) != 0 {
+				t.Fatalf("unexpected diagnosis: %+v", recs)
+			}
+			if tc.wantIssues == 0 {
+				if h.fake.issues.Load() != 0 || h.fake.children.Load() != 0 {
+					t.Fatalf("unexpected AT requests: issues=%d children=%d", h.fake.issues.Load(), h.fake.children.Load())
+				}
+			} else if h.fake.issues.Load() != tc.wantIssues || h.fake.children.Load() != tc.wantIssues {
+				t.Fatalf("AT requests: issues=%d children=%d, want %d each", h.fake.issues.Load(), h.fake.children.Load(), tc.wantIssues)
+			}
+		})
 	}
 }
