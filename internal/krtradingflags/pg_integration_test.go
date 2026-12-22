@@ -278,13 +278,22 @@ func TestPostgresKRTradingFlagsCompare(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 21, 7, 0, 5, 0, time.UTC)
 	t1 := time.Date(2026, 12, 21, 9, 10, 0, 0, time.UTC)
+	window := CompareWindow{From: t0.Add(-time.Minute), To: t1.Add(time.Minute)}
 	refRows := []Row{
 		flagRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, "Y", t0),
 		flagRow("005930", CategoryManagement, "designated", SourceNaverIntraday, "1", t0),
+		flagRow("000001", CategoryManagement, "none", SourceNaverIntraday, "N", window.From.Add(-time.Nanosecond)),
+		flagRow("000002", CategoryMarketAlert, "caution", SourceNaverIntraday, "2", window.From),
+		flagRow("000003", CategoryTradingHalt, "halted", SourceNaverIntraday, "Y", window.To),
+		flagRow("000004", CategoryDelistingTrade, "none", SourceKISMaster, "N", window.To),
 	}
 	candRows := []Row{
 		flagRow("005930", CategoryTradingHalt, "halted", SourceNaverIntraday, "Y", t1),
 		flagRow("005930", CategoryManagement, "designated", SourceNaverIntraday, "1", t1),
+		flagRow("000001", CategoryManagement, "none", SourceNaverIntraday, "N", window.From.Add(-time.Nanosecond)),
+		flagRow("000002", CategoryMarketAlert, "caution", SourceNaverIntraday, "2", window.From),
+		flagRow("000003", CategoryTradingHalt, "halted", SourceNaverIntraday, "Y", window.To),
+		flagRow("000004", CategoryDelistingTrade, "none", SourceKISMaster, "N", window.To),
 	}
 	if _, err := refStore.Upsert(ctx, refRows); err != nil {
 		t.Fatal(err)
@@ -303,12 +312,11 @@ func TestPostgresKRTradingFlagsCompare(t *testing.T) {
 	}
 	defer candPool.Close()
 
-	window := CompareWindow{From: t0.Add(-time.Minute), To: t1.Add(time.Minute)}
 	report, err := CompareDBs(ctx, refPool, candPool, window, []string{SourceNaverIntraday})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !report.Parity || !report.CoverageComplete || report.Inconclusive || report.ReferenceRows != 2 || report.CandidateRows != 2 {
+	if !report.Parity || !report.CoverageComplete || report.Inconclusive || report.ReferenceRows != 3 || report.CandidateRows != 3 || report.ReferenceOutsideWindow != 2 || report.CandidateOutsideWindow != 2 {
 		t.Fatalf("parity report %+v", report)
 	}
 	if _, err := CompareDBs(ctx, refPool, refPool, window, []string{SourceNaverIntraday}); !IsSameDatabase(err) {
@@ -329,7 +337,7 @@ func TestPostgresKRTradingFlagsCompare(t *testing.T) {
 	}
 
 	// Dry-run rows compared against the reference database.
-	dryRun := Summary{Source: SourceNaverIntraday, DryRun: true, ObservedAt: t0, Rows: refRows}
+	dryRun := Summary{Source: SourceNaverIntraday, DryRun: true, ObservedAt: t0, Rows: refRows[:2]}
 	encoded, err := json.Marshal(dryRun)
 	if err != nil {
 		t.Fatal(err)
@@ -344,5 +352,8 @@ func TestPostgresKRTradingFlagsCompare(t *testing.T) {
 	}
 	if !dryReport.Parity || !dryReport.CoverageComplete || len(dryReport.Coverage) != 1 || dryReport.Coverage[0].Source != SourceNaverIntraday {
 		t.Fatalf("dry-run compare report %+v", dryReport)
+	}
+	if dryReport.ReferenceRows != 2 || dryReport.ReferenceOutsideWindow != 2 || dryReport.CandidateOutsideWindow != 0 {
+		t.Fatalf("dry-run outside-window counts %+v", dryReport)
 	}
 }
