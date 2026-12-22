@@ -66,13 +66,17 @@ func runInvestorFlowDryRun(ctx context.Context, args []string, stdout, stderr io
 	}
 	client := investorflow.NewClient()
 	client.Gate = naverbudget.Default()
-	rows, warnings := investorflow.BuildBatches(ctx, symbols, client, investorflow.SnapshotDays, time.Now().UTC(), 4, investorflow.SymbolBatchSize)
+	capturedAt := time.Now().UTC()
+	rows, warnings := investorflow.BuildBatches(ctx, symbols, client, investorflow.SnapshotDays, capturedAt, 4, investorflow.SymbolBatchSize)
 	result := struct {
-		Symbols  int                `json:"symbols"`
-		Rows     []investorflow.Row `json:"rows"`
-		Missing  []string           `json:"missing_symbols"`
-		Warnings []string           `json:"warnings"`
-	}{Symbols: len(symbols), Rows: rows, Warnings: warnings}
+		// captured_at is the provider capture time. Naver returns only the latest
+		// five trading days, so a comparison window must be one this capture covers.
+		CapturedAt time.Time          `json:"captured_at"`
+		Symbols    int                `json:"symbols"`
+		Rows       []investorflow.Row `json:"rows"`
+		Missing    []string           `json:"missing_symbols"`
+		Warnings   []string           `json:"warnings"`
+	}{CapturedAt: capturedAt, Symbols: len(symbols), Rows: rows, Warnings: warnings}
 	seen := map[string]bool{}
 	for _, row := range rows {
 		seen[row.Symbol] = true
