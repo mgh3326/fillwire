@@ -564,6 +564,60 @@ func TestParseDepthReadsEveryLevel(t *testing.T) {
 	}
 }
 
+// DecodeRecord accepts prices at the plan's bound and refuses a frame with
+// any bid or ask (including a deeper level) or trade price above it, with the
+// frame kind's reason. A bid at the bound cannot appear in an accepted book:
+// an uncrossed book then needs an ask above the bound.
+func TestDecodeRecordRefusesPricesAboveTheBound(t *testing.T) {
+	const (
+		bound     = maxLimitPriceKRW
+		aboveTick = bound + 1_000
+	)
+	cases := []struct {
+		name       string
+		line       string
+		wantKind   string
+		wantReason string
+	}{
+		{
+			"ask at the bound",
+			orderbookLine(0, []lvl{{bound, "1"}}, []lvl{{bound - 1_000, "1"}}),
+			EventBook, "",
+		},
+		{
+			"trade at the bound",
+			tradeLine(0, bound, "1"),
+			EventTrade, "",
+		},
+		{
+			"touch bid and ask above the bound",
+			orderbookLine(0, []lvl{{bound + 2_000, "1"}}, []lvl{{aboveTick, "1"}}),
+			EventRefused, "orderbook",
+		},
+		{
+			"only the ask one tick above the bound",
+			orderbookLine(0, []lvl{{aboveTick, "1"}}, []lvl{{2_999, "1"}}),
+			EventRefused, "orderbook",
+		},
+		{
+			"trade one tick above the bound",
+			tradeLine(0, aboveTick, "1"),
+			EventRefused, "trade",
+		},
+		{
+			"second book level above the bound",
+			orderbookLine(0, []lvl{{3_000, "1"}, {aboveTick, "1"}}, []lvl{{2_999, "1"}, {2_998, "1"}}),
+			EventRefused, "orderbook",
+		},
+	}
+	for _, c := range cases {
+		ev, err := DecodeRecord([]byte(c.line))
+		if err != nil || ev.Kind != c.wantKind || ev.Reason != c.wantReason {
+			t.Errorf("%s: event %+v, %v; want kind %q reason %q", c.name, ev, err, c.wantKind, c.wantReason)
+		}
+	}
+}
+
 func TestParseDepthRefusesWhatItCannotFillAgainst(t *testing.T) {
 	ok := []lvl{{3_000, "1"}, {3_001, "1"}}
 	okBids := []lvl{{2_999, "1"}, {2_998, "1"}}
