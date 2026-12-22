@@ -332,6 +332,41 @@ func TestScheduledSourceRecoversRecentlyMissedSlot(t *testing.T) {
 	}
 }
 
+// A dry-run that completed today's slot must not satisfy the write-mode
+// checkpoint after an operator promotes the same source to write=true.
+// Names mirror investorflow.CheckpointName(false) and CheckpointName(true).
+func TestDryRunCompletionDoesNotSatisfyWriteSlotAfterPromotion(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	slot := time.Date(2026, 12, 21, 9, 10, 0, 0, time.UTC) // 18:10 KST
+	now := slot.Add(time.Minute)
+	store := newMemStore()
+	store.cps["kr_investor_flow_dry_run"] = Checkpoint{
+		Source: "kr_investor_flow_dry_run", LastAttemptAt: new(slot), LastSuccessAt: new(slot),
+		Cursor: json.RawMessage(`{"slot":"2026-12-21T09:10:00Z","attempts":1,"completed":true}`),
+	}
+	source := &scheduledTestSource{
+		slot: slot, scheduleCalled: make(chan struct{}),
+		scriptedSource: scriptedSource{onPoll: func(int) { cancel() }},
+	}
+	scheduler := NewScheduler(store, nil, func() time.Time { return now })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scheduler.Run(ctx, []Spec{{Name: "kr_investor_flow_write", Source: source}})
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("write-mode slot was skipped because dry-run completed")
+	}
+	if source.polls != 1 {
+		t.Fatalf("write polls=%d, want the same-day write slot to run once", source.polls)
+	}
+}
+
 func TestDailyStartupRestoresHealthWithoutRepolling(t *testing.T) {
 	slot := time.Date(2026, 12, 21, 21, 15, 0, 0, time.UTC)
 	now := slot.Add(time.Minute)

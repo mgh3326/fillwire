@@ -81,6 +81,82 @@ func TestATRecordedFixturesSkipMalformedRowsAndMapSynthesizedTrend(t *testing.T)
 	}
 }
 
+func TestPartialSessionBreaksStreakButIsNotEmitted(t *testing.T) {
+	// 2026-09-24 has a negative foreign value but no institution value. It is
+	// excluded from the rows, yet it sits between two foreign buy sessions, so
+	// neither buy streak may bridge across it.
+	body := []byte(`[
+{"bizdate":"20260928","foreignerPureBuyQuant":100,"organPureBuyQuant":10,"individualPureBuyQuant":-110,"closePrice":1000},
+{"bizdate":"20260924","foreignerPureBuyQuant":-50,"individualPureBuyQuant":-10,"closePrice":990},
+{"bizdate":"20260922","foreignerPureBuyQuant":30,"organPureBuyQuant":5,"individualPureBuyQuant":-35,"closePrice":980},
+{"bizdate":"20260921","foreignerPureBuyQuant":10,"organPureBuyQuant":1,"individualPureBuyQuant":-11,"closePrice":970}]`)
+	trends, _, err := Parse(body, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trends) != 3 || !trends[1].Partial || trends[0].Partial || trends[2].Partial {
+		t.Fatalf("window must be the two newest complete sessions plus the partial between them: %+v", trends)
+	}
+	rows, _ := Build(context.Background(), []string{"000001"}, fakeFetcher{"000001": trends}, 2, time.Date(2026, 9, 28, 9, 0, 0, 0, time.UTC), 1)
+	if len(rows) != 2 {
+		t.Fatalf("emitted rows=%d, want the two complete sessions", len(rows))
+	}
+	for _, row := range rows {
+		if row.SnapshotDate.Format("2006-01-02") == "2026-09-24" {
+			t.Fatalf("partial session was emitted: %+v", row)
+		}
+		if row.ForeignConsecutiveBuyDays == nil || *row.ForeignConsecutiveBuyDays != 1 {
+			t.Fatalf("%s foreign buy streak=%v, want 1 across the partial session", row.SnapshotDate.Format("2006-01-02"), row.ForeignConsecutiveBuyDays)
+		}
+	}
+	for _, row := range rows {
+		if row.SnapshotDate.Format("2006-01-02") == "2026-09-28" && (row.InstitutionConsecutiveBuyDays == nil || *row.InstitutionConsecutiveBuyDays != 1) {
+			t.Fatalf("institution streak=%v, want 1 because the partial session has no institution value", row.InstitutionConsecutiveBuyDays)
+		}
+	}
+}
+
+func TestPartialSessionDoesNotDeriveIndividualValue(t *testing.T) {
+	// The partial session has foreign +50 and institution +20 but no individual
+	// value. Deriving -(foreign+institution) = -70 would extend the 09-28
+	// individual sell streak to 2; the correct streak is 1.
+	body := []byte(`[
+{"bizdate":"20260928","foreignerPureBuyQuant":100,"organPureBuyQuant":10,"individualPureBuyQuant":-110},
+{"bizdate":"20260924","foreignerPureBuyQuant":50,"organPureBuyQuant":20},
+{"bizdate":"20260922","foreignerPureBuyQuant":30,"organPureBuyQuant":5,"individualPureBuyQuant":-35}]`)
+	trends, _, err := Parse(body, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trends[1].IndividualNet != nil || !trends[1].Partial {
+		t.Fatalf("partial session kept individual value: %+v", trends[1])
+	}
+	rows, _ := Build(context.Background(), []string{"000001"}, fakeFetcher{"000001": trends}, 5, time.Date(2026, 9, 28, 9, 0, 0, 0, time.UTC), 1)
+	for _, row := range rows {
+		if row.SnapshotDate.Format("2006-01-02") == "2026-09-28" && (row.IndividualConsecutiveSellDays == nil || *row.IndividualConsecutiveSellDays != 1 || row.IndividualConsecutiveBuyDays != nil) {
+			t.Fatalf("individual streak sell=%v buy=%v, want sell 1 with the partial session breaking it", row.IndividualConsecutiveSellDays, row.IndividualConsecutiveBuyDays)
+		}
+	}
+}
+
+func TestParseRejectsNonFiniteDecimalsAsMissingWithoutLosingRows(t *testing.T) {
+	body := []byte(`[
+{"bizdate":"20260928","foreignerPureBuyQuant":100,"organPureBuyQuant":10,"individualPureBuyQuant":-110,"closePrice":1000,"foreignerHoldRatio":"NaN"},
+{"bizdate":"20260925","foreignerPureBuyQuant":20,"organPureBuyQuant":10,"individualPureBuyQuant":-30,"closePrice":990,"foreignerHoldRatio":"Inf"}]`)
+	rows, _, err := Parse(body, 5)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("rows=%d err=%v", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.ForeignHoldingRate != nil || row.ForeignNet == nil {
+			t.Fatalf("non-finite holding rate kept or row lost: %+v", row)
+		}
+	}
+	if _, err := json.Marshal(rows); err != nil {
+		t.Fatalf("capture no longer encodes: %v", err)
+	}
+}
+
 type fakeFetcher map[string][]Trend
 
 func (f fakeFetcher) Fetch(_ context.Context, symbol string, _ int) ([]Trend, map[string]int, error) {

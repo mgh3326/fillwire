@@ -195,9 +195,11 @@ GOMAXPROCS=4 go test -p 2 ./internal/tosssymbolmaster -run TestPollMatchesPython
 `investor_flow_snapshots` 행을 Naver Finance `/api/stock/{symbol}/trend`에서
 가져옵니다. 평일 18:10 KST에 활성 `kr_symbol_universe` 전체를 대상으로 최근
 5개 거래일을 요청하고 AT와 같은 100종목 batch 안에서 순위를 계산합니다.
-Naver Finance 공통 gate의 단일 동시 요청·2초 시작 간격을 지킵니다. 따라서
-전체 조회 소요 시간은 활성 종목 수에 따라 길어질 수 있으며 daily recovery
-window는 6시간입니다. 실패하거나 유효 행이 없는 종목은 쓰지 않고
+Naver Finance 공통 gate의 단일 동시 요청·2초 시작 간격을 지킵니다. 이 소스와
+KR 뉴스가 같은 gate를 공유하므로 한 번의 전체 조회는 최소 2초 × 활성 종목 수가
+걸립니다(예: 종목 2,000개면 약 67분 이상, 뉴스 요청이 끼면 그만큼 더 깁니다).
+이 poll에는 slot 시간 제한이 없고, 실패하거나 행이 0개인 poll은 daily recovery
+window 6시간 안에서 재시도됩니다. 실패하거나 유효 행이 없는 종목은 쓰지 않고
 `last_summary.missing_symbols`에 보고합니다. 성공한 다른 종목 행은 기록할 수
 있습니다.
 
@@ -214,10 +216,14 @@ poll은 summary와 함께 실패로 기록되어 recovery window 안에서 재�
 
 오프라인 fixture 검사는 `GOMAXPROCS=4 go test -p 2 ./internal/investorflow`로
 실행합니다. `event-scheduler kr-investor-flow-dry-run -config FILE`은 전체 종목의
-행과 누락 종목을 JSON으로 출력하며 저장하지 않습니다. 비교 날짜는 해당 출력의
-`snapshot_date` 범위와 AT 기준 DB의 날짜가 겹치는 한 거래일로 고릅니다. dry-run
-출력을 만들고 바로 보관하면 최근 5개 거래일의 후보 행을 재현할 수 있습니다.
-비교 창은 KST 날짜 경계로 해석하며 UTC 경계를 넣어도 같은 KST 거래일을 선택합니다.
+행과 누락 종목을 JSON으로 출력하며 저장하지 않습니다. Naver는 최근 5거래일만
+돌려주므로 dry-run은 과거 거래일을 나중에 다시 만들 수 없습니다. 비교 날짜는
+출력의 `captured_at` 시각에 그 거래일이 최근 5거래일 안에 있었던 날짜로만
+고르고, 출력 JSON과 비교 결과를 함께 보관합니다. 예를 들어 어떤 거래일은 그
+거래일 이후 최근 5거래일 안에서 capture한 출력으로만 비교할 수 있으며, 그 뒤에
+다시 실행하면 후보 행이 0개여서 `coverage=inconclusive`가 됩니다. 보관된 provider
+응답으로 과거 거래일을 재생하는 경로는 이 소스에 없습니다. 비교 창은 KST 날짜
+경계로 해석하며 UTC 경계를 넣어도 같은 KST 거래일을 선택합니다.
 
 ```sh
 event-scheduler kr-investor-flow-dry-run -config FILE > investor-flow.json
