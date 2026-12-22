@@ -30,7 +30,7 @@ type spoolEntry struct {
 type gap struct {
 	AccountFingerprint string     `json:"account_fingerprint"`
 	Product            product    `json:"product,omitempty"`
-	From               time.Time  `json:"from"`
+	From               *time.Time `json:"from"` // null when the start is unknown.
 	To                 *time.Time `json:"to"`
 	Reason             string     `json:"reason"`
 }
@@ -139,7 +139,11 @@ func (s *spool) recordGap(p product, from, to time.Time, reason string) error {
 			}
 		}
 	}
-	var upper *time.Time
+	var lower, upper *time.Time
+	if !from.IsZero() {
+		utc := from.UTC()
+		lower = &utc
+	}
 	if !to.IsZero() {
 		if to.Before(from) {
 			to = from
@@ -147,7 +151,7 @@ func (s *spool) recordGap(p product, from, to time.Time, reason string) error {
 		utc := to.UTC()
 		upper = &utc
 	}
-	return appendJSON(file, gap{s.fingerprint, p, from.UTC(), upper, reason})
+	return appendJSON(file, gap{s.fingerprint, p, lower, upper, reason})
 }
 
 func appendJSON(file *os.File, value any) error {

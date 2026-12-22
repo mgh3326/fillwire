@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -74,10 +75,13 @@ func (d delivery) retryPass(ctx context.Context, s *spool, log *slog.Logger) err
 func (d delivery) retryFile(ctx context.Context, s *spool, log *slog.Logger, dir, name string) error {
 	path := filepath.Join(dir, name)
 	raw, err := os.ReadFile(path)
-	var b batch
-	if err != nil || json.Unmarshal(raw, &b) != nil || b.SourceRunID == "" ||
-		len(b.Fills) == 0 || len(b.Fills) > batchSize {
+	if err != nil {
 		return errSpool
+	}
+	var b batch
+	if json.Unmarshal(raw, &b) != nil || b.SourceRunID == "" ||
+		len(b.Fills) == 0 || len(b.Fills) > batchSize {
+		return s.quarantine(log, dir, name, len(raw))
 	}
 	results, err := d.send(ctx, b)
 	if err != nil {
@@ -105,4 +109,42 @@ func (d delivery) retryFile(ctx context.Context, s *spool, log *slog.Logger, dir
 		}
 		return writeState(dir, name, string(raw))
 	}
+}
+
+// quarantine sets a corrupt retry file aside unchanged. The gap line is synced
+// before the rename: a crash between them can repeat the line, never lose it.
+func (s *spool) quarantine(log *slog.Logger, dir, name string, size int) error {
+	path := filepath.Join(dir, name)
+	info, err := os.Stat(path)
+	if err != nil {
+		return errSpool
+	}
+	if err := s.recordGap("", time.Time{}, info.ModTime(), "retry_corrupt"); err != nil {
+		return err
+	}
+	aside := filepath.Join(s.dir, "retry-corrupt")
+	if os.MkdirAll(aside, 0700) != nil || syncDir(s.dir) != nil {
+		return errSpool
+	}
+	// Rename replaces an existing file. The journal lock leaves this goroutine
+	// as the only writer, so a free name stays free until the rename.
+	target := filepath.Join(aside, name)
+	for n := 1; ; n++ {
+		_, err := os.Lstat(target)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return errSpool
+		}
+		target = filepath.Join(aside, name+"."+strconv.Itoa(n))
+	}
+	if os.Rename(path, target) != nil {
+		return errSpool
+	}
+	log.Error("Binance 손상 retry 파일 격리", "file", filepath.Base(target), "bytes", size)
+	if err := syncDir(aside); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }

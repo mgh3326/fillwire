@@ -150,7 +150,7 @@ func hasGap(t *testing.T, dir, reason string, p product) bool {
 	for _, line := range bytes.Split(raw, []byte{'\n'}) {
 		var g gap
 		if json.Unmarshal(line, &g) == nil && g.Reason == reason && g.Product == p &&
-			g.AccountFingerprint != "" && !g.From.IsZero() && (g.To == nil || !g.To.Before(g.From)) {
+			g.AccountFingerprint != "" && g.From != nil && !g.From.IsZero() && (g.To == nil || !g.To.Before(*g.From)) {
 			return true
 		}
 	}
