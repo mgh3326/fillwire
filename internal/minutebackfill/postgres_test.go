@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -170,7 +171,7 @@ func TestPostgresPersistsPiSkipEvenWhenResearchDayIsAlreadyDone(t *testing.T) {
 
 type recordRows struct {
 	pgx.Rows
-	records [][4]any
+	records [][5]any
 	next    int
 }
 
@@ -181,12 +182,13 @@ func (r *recordRows) Scan(dest ...any) error {
 	record := r.records[r.next-1]
 	*dest[0].(*string), *dest[1].(*string), *dest[2].(*string), *dest[3].(*bool) =
 		record[0].(string), record[1].(string), record[2].(string), record[3].(bool)
+	*dest[4].(*string) = record[4].(string)
 	return nil
 }
 
 type recordDB struct {
 	postgres
-	records [][4]any
+	records [][5]any
 	query   *string
 }
 
@@ -425,8 +427,9 @@ func (d recordDB) Query(_ context.Context, query string, _ ...any) (pgx.Rows, er
 
 func TestPostgresCrossCheckRecords(t *testing.T) {
 	var query string
-	store := &Postgres{recordDB{query: &query, records: [][4]any{
-		{"KIWOOM", "kr", "KRX", false}, {"NH", "kr", "KRX", true}, {"KIWOOM", "kr", "KRX", true}, {"NH", "kr", "KRX", false},
+	store := &Postgres{recordDB{query: &query, records: [][5]any{
+		{"KIWOOM", "kr", "KRX", false, ""}, {"NH", "kr", "KRX", true, "krx_after_either_side"},
+		{"KIWOOM", "kr", "KRX", true, "krx_after_either_side"}, {"NH", "kr", "KRX", false, ""},
 	}}}
 	checked, err := store.CrossChecks(t.Context())
 	krx := Scope{"kr", "KRX"}
@@ -447,8 +450,30 @@ func TestPostgresCrossCheckRecords(t *testing.T) {
 	row := toMap(manifestInsert.columns, tx.executions[1].args)
 	var params map[string]string
 	if err := json.Unmarshal(row["params"].([]byte), &params); err != nil || params["cross_checked_with"] != "KIS" ||
-		params["compared_with"] != "" || row["status"] != "error" || row["rows_inserted"] != int64(0) {
+		params["compared_with"] != "" || params["comparison_policy"] != "krx_after_either_side" || row["status"] != "error" || row["rows_inserted"] != int64(0) {
 		t.Fatalf("pass record row: %v, %v", row, err)
+	}
+}
+
+func TestPostgresIgnoresLegacyKRXPassForAdmission(t *testing.T) {
+	var query string
+	store := &Postgres{recordDB{query: &query, records: [][5]any{
+		{"KIWOOM", "kr", "KRX", true, ""},
+		{"KIWOOM", "kr", "NXT", true, ""},
+		{"NH", "kr", "KRX", false, ""},
+		{"KB", "kr", "KRX", true, "krx_after_either_side"},
+		{"OLD", "kr", "KRX", true, "krx_after_either_side"},
+		{"OLD", "kr", "KRX", true, ""},
+	}}}
+	got, err := store.CrossChecks(t.Context())
+	krx, nxt := Scope{"kr", "KRX"}, Scope{"kr", "NXT"}
+	want := map[SourceVenue]bool{
+		{"KIWOOM", nxt}: true,
+		{"NH", krx}:     false,
+		{"KB", krx}:     true,
+	}
+	if err != nil || !maps.Equal(got, want) {
+		t.Fatalf("admission records = %v, err = %v, want %v", got, err, want)
 	}
 }
 

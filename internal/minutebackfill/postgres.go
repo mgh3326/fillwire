@@ -82,10 +82,13 @@ func (p *Postgres) Done(ctx context.Context, job Job) (bool, error) {
 	return completed(ctx, p.db, job)
 }
 
-// CrossChecks replays the comparison records oldest first, so the latest one
-// per source and venue decides.
+const krxComparisonPolicy = "krx_after_either_side"
+
+// CrossChecks replays the comparison records oldest first. A pass under the
+// old KRX policy cannot certify the stricter after-session comparison.
 func (p *Postgres) CrossChecks(ctx context.Context) (map[SourceVenue]bool, error) {
-	rows, err := p.db.Query(ctx, `SELECT source, params->>'market', venue, params ? 'cross_checked_with'
+	rows, err := p.db.Query(ctx, `SELECT source, params->>'market', venue, params ? 'cross_checked_with',
+			COALESCE(params->>'comparison_policy', '')
 		FROM backfill_manifest
 		WHERE params ? 'cross_checked_with' OR (status = 'error' AND params ? 'compared_with')
 		ORDER BY id`)
@@ -96,9 +99,14 @@ func (p *Postgres) CrossChecks(ctx context.Context) (map[SourceVenue]bool, error
 	out := make(map[SourceVenue]bool)
 	for rows.Next() {
 		var key SourceVenue
+		var policy string
 		var passed bool
-		if err := rows.Scan(&key.Source, &key.Market, &key.Venue, &passed); err != nil {
+		if err := rows.Scan(&key.Source, &key.Market, &key.Venue, &passed, &policy); err != nil {
 			return nil, errors.New("cannot decode research cross-check records")
+		}
+		if key.Scope == (Scope{"kr", "KRX"}) && passed && policy != krxComparisonPolicy {
+			delete(out, key)
+			continue
 		}
 		out[key] = passed
 	}
@@ -244,6 +252,9 @@ func manifestValues(m Manifest, inserted int64) ([]any, error) {
 	}
 	if m.CrossCheckedWith != "" {
 		params["cross_checked_with"] = m.CrossCheckedWith
+		if m.Scope == (Scope{"kr", "KRX"}) {
+			params["comparison_policy"] = krxComparisonPolicy
+		}
 	}
 	checksum, bytes, err := m.checksum()
 	if err != nil {
