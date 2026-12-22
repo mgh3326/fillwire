@@ -29,6 +29,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/marketevents"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
+	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 	"github.com/mgh3326/fillwire/internal/naverresearch"
 	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -45,6 +46,7 @@ const usage = `usage: event-scheduler [-config FILE]
        event-scheduler compare-market-events -dry-run-file FILE -python-dsn-env NAME [-role ROLE]
        event-scheduler universe-replay -market kr|us|upbit -captures DIR -before FILE [options]
        event-scheduler compare -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME [options]
+       event-scheduler compare-naver-disclosures -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE
        event-scheduler compare-news -from RFC3339 -to RFC3339 -python-dsn-env NAME -go-dsn-env NAME -role READ_ONLY_ROLE [options]
        event-scheduler kr-market-daily [-mode daily|confirm|intraday] [-config FILE] [-date YYYY-MM-DD] [-slot RFC3339] [-dry-run]
        event-scheduler kr-trading-flags -source kis-master|naver-intraday [-write] [-config FILE] [-page-size N]
@@ -100,8 +102,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "universe-replay" {
 		return runUniverseReplay(ctx, args[1:], stdout, stderr)
 	}
-	if len(args) > 0 && args[0] == "compare" {
-		return runCompare(ctx, args[1:], stdout, stderr)
+	if len(args) > 0 && (args[0] == "compare" || args[0] == "compare-naver-disclosures") {
+		return runCompare(ctx, args[0] == "compare-naver-disclosures", args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "compare-news" {
 		return runCompareNews(ctx, args[1:], stdout, stderr)
@@ -157,6 +159,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	scheduler.SetDisabled("crypto_notices")
 	scheduler.SetDisabled("us_movers")
 	scheduler.SetDisabled("kr_news")
+	scheduler.SetDisabled(naverdisclosures.SourceName)
 	scheduler.SetDisabled(naverresearch.SourceName)
 	scheduler.SetDisabled(krtradingflags.SourceNameKISMaster)
 	scheduler.SetDisabled(krtradingflags.SourceNameNaverIntraday)
@@ -186,6 +189,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.KRNews.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: "kr_news", Interval: cfg.KRNews.Interval, Source: scheduler.KRNews})
+	}
+	if cfg.NaverDisclosures.Enabled {
+		specs = append(specs, eventscheduler.Spec{Name: naverdisclosures.SourceName, Interval: cfg.NaverDisclosures.Interval, Source: scheduler.NaverDisclosures})
 	}
 	if cfg.NaverResearch.Enabled {
 		specs = append(specs, eventscheduler.Spec{Name: naverresearch.SourceName, Interval: cfg.NaverResearch.Interval, Source: scheduler.NaverResearch})
@@ -264,6 +270,7 @@ type wiredScheduler struct {
 	*eventscheduler.Scheduler
 	CryptoNotices               eventscheduler.Source
 	USMovers                    eventscheduler.Source
+	NaverDisclosures            eventscheduler.Source
 	KRNews                      eventscheduler.Source
 	NaverResearch               eventscheduler.Source
 	KRTradingFlagsKISMaster     eventscheduler.Source
@@ -281,7 +288,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	scheduler := eventscheduler.NewScheduler(nil, logger, nil)
 	cleanup := func() {}
 	universes := configuredUniverses(cfg, nil)
-	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.KRInvestorFlow.Enabled && !cfg.FnGuideConsensus.Enabled && !cfg.TossSymbolMaster.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KISKSD.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
+	if !cfg.CryptoNotices.Enabled && !cfg.USMovers.Enabled && !cfg.KRNews.Enabled && !cfg.NaverDisclosures.Enabled && !cfg.KRTradingFlagsKISMaster.Enabled && !cfg.KRTradingFlagsNaverIntraday.Enabled && !cfg.KRXOfficialDaily.Enabled && !cfg.KRInvestorFlow.Enabled && !cfg.FnGuideConsensus.Enabled && !cfg.TossSymbolMaster.Enabled && !cfg.DARTDaily.Enabled && !cfg.FinnhubEarnings.Enabled && !cfg.KISKSD.Enabled && !cfg.KRMarketDaily.Enabled && !cfg.NaverResearch.Enabled && len(universes) == 0 {
 		return &wiredScheduler{Scheduler: scheduler}, cleanup, exitOK
 	}
 	checkpointDSN := os.Getenv(cfg.CheckpointDSNEnv)
@@ -296,7 +303,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	}
 	var cleanupFns []func()
 	cleanupFns = append(cleanupFns, checkpointStore.Close)
-	var cryptoSource, usSource, newsSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource, fnGuideSource, tossSymbolMasterSource eventscheduler.Source
+	var cryptoSource, usSource, newsSource, naverDisclosureSource, naverResearchSource, flagsKISSource, flagsNaverSource, krxSource, investorFlowSource, fnGuideSource, tossSymbolMasterSource eventscheduler.Source
 	var tossSymbolMasterDisabled bool
 	naverGate := naverbudget.Default()
 	if cfg.CryptoNotices.Enabled {
@@ -361,12 +368,16 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 		usSource = &usmovers.Source{Calendar: calendar, DB: writer, Store: krmovers.NewStore(writer), RegularInterval: cfg.USMovers.Interval}
 		cleanupFns = append(cleanupFns, writer.Close)
 	}
-	if cfg.KRNews.Enabled {
+	if cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled {
+		collector := "KR news"
+		if !cfg.KRNews.Enabled {
+			collector = naverdisclosures.SourceName
+		}
 		if cfg.KRTargetsURL == "" {
 			for _, fn := range cleanupFns {
 				fn()
 			}
-			fmt.Fprintln(stderr, "event-scheduler: kr_targets_url is required for KR news source")
+			fmt.Fprintf(stderr, "event-scheduler: kr_targets_url is required for %s source\n", collector)
 			return nil, nil, exitConfiguration
 		}
 		token := os.Getenv(cfg.KRTargetsTokenEnv)
@@ -374,7 +385,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			for _, fn := range cleanupFns {
 				fn()
 			}
-			fmt.Fprintf(stderr, "event-scheduler: %s is required for KR news targets\n", cfg.KRTargetsTokenEnv)
+			fmt.Fprintf(stderr, "event-scheduler: %s is required for %s targets\n", cfg.KRTargetsTokenEnv, collector)
 			return nil, nil, exitConfiguration
 		}
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)
@@ -386,9 +397,22 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			fmt.Fprintln(stderr, openErr)
 			return nil, nil, writerOpenExit(openErr)
 		}
-		store := krnews.NewPGStore(pool)
-		targets := krnews.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}
-		newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
+		if cfg.KRNews.Enabled {
+			store := krnews.NewPGStore(pool)
+			targets := krnews.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token}
+			newsSource = &krnews.Source{Client: &krnews.HTTPClient{Gate: naverGate}, Store: store, Targets: targets}
+		}
+		if cfg.NaverDisclosures.Enabled {
+			naverDisclosureSource = &naverdisclosures.Source{
+				Client:   &naverdisclosures.HTTPClient{Gate: naverGate},
+				Store:    naverdisclosures.NewPGStore(pool),
+				Targets:  naverdisclosures.TargetAPI{URL: cfg.KRTargetsURL, Header: cfg.KRTargetsTokenHeader, Token: token},
+				Interval: cfg.NaverDisclosures.Interval,
+				SaveBaseline: func(ctx context.Context, cursor json.RawMessage) error {
+					return checkpointStore.SaveBaseline(ctx, naverdisclosures.SourceName, cursor)
+				},
+			}
+		}
 		cleanupFns = append(cleanupFns, pool.Close)
 	}
 	if cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsNaverIntraday.Enabled {
@@ -598,7 +622,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 	cleanupFns = append(cleanupFns, closeKRMarket)
 	marketEventSpecs = append(marketEventSpecs, krMarketSpecs...)
 
-	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, FnGuideConsensus: fnGuideSource, TossSymbolMaster: tossSymbolMasterSource, TossSymbolMasterDisabled: tossSymbolMasterDisabled, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
+	return &wiredScheduler{Scheduler: scheduler, CryptoNotices: cryptoSource, USMovers: usSource, KRNews: newsSource, NaverDisclosures: naverDisclosureSource, NaverResearch: naverResearchSource, KRTradingFlagsKISMaster: flagsKISSource, KRTradingFlagsNaverIntraday: flagsNaverSource, KRXOfficialDaily: krxSource, KRInvestorFlow: investorFlowSource, FnGuideConsensus: fnGuideSource, TossSymbolMaster: tossSymbolMasterSource, TossSymbolMasterDisabled: tossSymbolMasterDisabled, UniverseSpecs: universeSpecs, MarketEventSpecs: marketEventSpecs}, cleanup, exitOK
 }
 
 func usMoversWriterExit(err error) int {
@@ -948,17 +972,25 @@ func runCompareFlags(ctx context.Context, args []string, stdout, stderr io.Write
 	return exitDifference
 }
 
-func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("event-scheduler compare", flag.ContinueOnError)
+func runCompare(ctx context.Context, disclosures bool, args []string, stdout, stderr io.Writer) int {
+	command, roleDefault := "compare", cryptonotices.DefaultRole
+	sourcesRaw, category, market := cryptonotices.UpbitSource+","+cryptonotices.BithumbSource, cryptonotices.Category, cryptonotices.Market
+	if disclosures {
+		command, roleDefault = "compare-naver-disclosures", ""
+		sourcesRaw, category, market = naverdisclosures.Provider, "disclosure", "kr"
+	}
+	flags := flag.NewFlagSet("event-scheduler "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	fromRaw := flags.String("from", "", "window start (RFC3339, inclusive)")
 	toRaw := flags.String("to", "", "window end (RFC3339, exclusive)")
 	pythonEnv := flags.String("python-dsn-env", "", "environment variable holding the Python-side PostgreSQL DSN")
 	goEnv := flags.String("go-dsn-env", "", "environment variable holding the Go-side PostgreSQL DSN")
-	role := flags.String("role", cryptonotices.DefaultRole, "database group role every connection runs as (SET ROLE)")
-	sourcesRaw := flags.String("sources", cryptonotices.UpbitSource+","+cryptonotices.BithumbSource, "comma-separated notice sources")
-	category := flags.String("category", cryptonotices.Category, "market_events category")
-	market := flags.String("market", cryptonotices.Market, "market_events market")
+	role := flags.String("role", roleDefault, "database group role every connection runs as (SET ROLE)")
+	if !disclosures {
+		flags.StringVar(&sourcesRaw, "sources", sourcesRaw, "comma-separated notice sources")
+		flags.StringVar(&category, "category", category, "market_events category")
+		flags.StringVar(&market, "market", market, "market_events market")
+	}
 	timeout := flags.Duration("timeout", 2*time.Minute, "compare read timeout")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -966,7 +998,7 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 		return exitUsage
 	}
-	if flags.NArg() != 0 || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *timeout <= 0 {
+	if flags.NArg() != 0 || (disclosures && strings.TrimSpace(*role) == "") || *fromRaw == "" || *toRaw == "" || *pythonEnv == "" || *goEnv == "" || *timeout <= 0 {
 		fmt.Fprint(stderr, usage)
 		return exitUsage
 	}
@@ -982,14 +1014,14 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	var sources []string
 	seenSource := map[string]bool{}
-	for _, raw := range strings.Split(*sourcesRaw, ",") {
+	for _, raw := range strings.Split(sourcesRaw, ",") {
 		source := strings.TrimSpace(raw)
 		if source != "" && !seenSource[source] {
 			seenSource[source] = true
 			sources = append(sources, source)
 		}
 	}
-	if len(sources) == 0 || *category == "" || *market == "" {
+	if len(sources) == 0 || category == "" || market == "" {
 		fmt.Fprint(stderr, usage)
 		return exitUsage
 	}
@@ -1067,12 +1099,12 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		goConn.Release()
 		pythonConn.Release()
 	}()
-	pythonKeys, pythonCounts, err := pythonReader.EligibleKeys(readCtx, sources, *category, *market, window)
+	pythonKeys, pythonCounts, err := pythonReader.EligibleKeys(readCtx, sources, category, market, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: python database read failed")
 		return exitFailed
 	}
-	goKeys, goCounts, err := goReader.EligibleKeys(readCtx, sources, *category, *market, window)
+	goKeys, goCounts, err := goReader.EligibleKeys(readCtx, sources, category, market, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "event-scheduler compare: go database read failed")
 		return exitFailed

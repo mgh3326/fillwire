@@ -39,3 +39,27 @@ func TestGateSpacesAndSerializesSharedRequests(t *testing.T) {
 		t.Fatalf("maximum concurrent requests=%d", got)
 	}
 }
+
+func TestGateSharesSlotAcrossIntervals(t *testing.T) {
+	gate := New(30 * time.Millisecond)
+	ctx := t.Context()
+	start := time.Now()
+	release, err := gate.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := gate.AcquireAtInterval(cancelled, time.Millisecond); err == nil {
+		t.Fatal("shorter interval bypassed the shared slot")
+	}
+	release()
+	release, err = gate.AcquireAtInterval(ctx, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Fatalf("shorter interval bypassed previous spacing: %s", elapsed)
+	}
+}

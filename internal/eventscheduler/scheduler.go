@@ -21,6 +21,12 @@ type Source interface {
 	Poll(ctx context.Context, previous json.RawMessage) (next json.RawMessage, summary any, err error)
 }
 
+// cycleLeaser is implemented by sources that fence writes across processes
+// and by their scheduler store. A nil release without error means contention.
+type cycleLeaser interface {
+	AcquireCycle(context.Context, string) (context.Context, func(), error)
+}
+
 // Spec binds one source to its poll interval.
 type Spec struct {
 	Name     string
@@ -206,6 +212,29 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 func (s *Scheduler) runCycle(serviceCtx context.Context, spec Spec, daily *dailyState) {
 	ctx := serviceCtx
 	attemptAt := s.clock().UTC()
+	if source, exclusive := spec.Source.(cycleLeaser); exclusive {
+		store, ok := s.store.(cycleLeaser)
+		if !ok {
+			s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_lease", nil)
+			return
+		}
+		// Acquire in the same order on every worker. A checkpoint connection
+		// loss alone must not let a replacement race a live writer.
+		for _, lease := range []cycleLeaser{store, source} {
+			leasedCtx, release, err := lease.AcquireCycle(ctx, spec.Name)
+			if err != nil {
+				s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_lease", nil)
+				s.logger.Error("collection lease failed", "source", spec.Name, "code", "checkpoint_lease")
+				return
+			}
+			if release == nil {
+				return
+			}
+			defer release()
+			ctx = leasedCtx
+		}
+		serviceCtx = ctx
+	}
 	if daily != nil {
 		slotCtx, cancel := s.slotContext(ctx, spec, daily.Slot)
 		defer cancel()

@@ -152,7 +152,58 @@ relation_evidence, created_at`
 전체 KST 날짜 비교입니다.
 예: `event-scheduler compare-news -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 -python-dsn-env PYTHON_NEWS_DSN -go-dsn-env GO_NEWS_DSN -role news_compare_reader`.
 두 피드의 윈도우 내 관측이 모두 있어야 coverage가 complete입니다. `n.news.naver.com`의 정규 URL 중복은 `canonical_duplicates`에 표시되고 parity를 통과하지 못합니다.
-종목별 공시 수집과 재개 가능한 페이지 frontier는 hk 9635에서 별도로 다룹니다.
+
+### 네이버 종목별 공시 (hk 9635)
+
+`[sources.naver_disclosures]`는 기본 꺼짐입니다. 켜면 KR 뉴스와 같은
+`kr_targets_url` 및 토큰으로 대상 종목을 읽고, 평일 07:30–20:00 KST에
+5분 간격으로 공시를 조회합니다. 요청은 공유 Naver 게이트에서 0.5초 간격으로
+제한되며, 다른 소스와 함께 사용할 때는 두 요청 중 더 긴 간격을 적용합니다.
+
+종목별 체크포인트의 `head`는 완료한 스캔의 최신 접수 시각입니다.
+첫 조회 전에만 DB의 최신 접수 시각을 기준으로 삼습니다. 최초 삽입 전에는
+이 기준 시각을 먼저 기록합니다. 기존 행이 없는 종목의 첫 조회가 목록 끝에
+도달하면, 삽입 직후 체크포인트 저장이 실패해 재시작할 때도 목록 끝까지
+다시 읽습니다. 최초 조회가 5페이지를 모두 채워 이력을 잘랐을 때만 가장
+오래된 접수 시각을 복구 기준으로 기록합니다. 재시작 시 그 시각보다 오래된
+행은 제외하고, 같은 시각의 행은 포함합니다. 앞선 주기에 빈 목록으로 확인한
+종목은 이후 5페이지 한도에 닿으면 공백을 열고 목록 끝까지 복구를 시도합니다.
+
+체크포인트 연결과 공시 writer 연결을 같은 순서로 잠급니다. 체크포인트
+연결이 끊겨도 기존 writer가 끝날 때까지 다른 주기는 시작하지 않습니다.
+두 DSN은 PostgreSQL에 직접 연결하거나 세션 단위 풀을 사용해야 합니다.
+
+평상시에는 `head`보다 엄격히 오래된 행이나 20행 미만 페이지까지 최대 5페이지를
+읽습니다. 상한에 닿으면 이전 `head`를 공백의 시작점으로 보존합니다.
+기존 행이 없는 종목에서 5페이지를 채우면 `history_truncated`를 기록합니다.
+
+공백은 마지막 시도로부터 60분을 초과하면 첫 페이지부터 최대 25페이지로
+재시도합니다. 깊은 스캔이 실패하면 기존 공백을 유지하며, 60분 동안
+평상시 스캔을 계속합니다. 한 주기에는 총 400페이지를 요청하고, 남은 종목을 다음 주기
+맨 앞에 배치합니다. 대상에서 빠진 종목은 조회하지 않으며, 체크포인트는
+공백 유무와 관계없이 계속 보관합니다. 다시 대상에 포함되면 저장된
+기준 시각부터 수집을 재개합니다.
+실패한 종목의 스캔은 롤백하고 다음 종목을
+처리합니다. 성공한 종목의 행을 먼저 커밋한 뒤 체크포인트를 갱신합니다.
+
+공시 행은 `public.market_events`에 삽입하며, 같은 제공자 키의 기존 행과
+`first_received_at`은 그대로 보존합니다. DART 접수번호는 동일 종목과 KST 날짜,
+NFKC 및 공백을 정규화한 제목이 저장된 DART 공시 한 건과 일치할 때만 기록합니다.
+`/healthz`의 `last_summary`에는 `open_gaps`, `unresolved_gaps`,
+`symbols_deferred_by_budget`, `symbol_errors`와 해당 주기의
+`gap_unresolved`, `history_truncated`, `failed_symbols` 목록이 표시됩니다.
+
+섀도 실행 후 서로 다른 AT 기준 DB와 Go 후보 DB를 읽기 전용 역할로 비교합니다.
+역할에는 `market_events`와 `market_event_revisions`의 조회 권한이 필요합니다.
+비교 구간은 각 행의 최초 수신 시각 기준이며, 양쪽의 구간 내 관측이 있어야
+coverage가 complete입니다.
+
+```sh
+event-scheduler compare-naver-disclosures \
+  -from 2026-12-21T00:00:00+09:00 -to 2026-12-22T00:00:00+09:00 \
+  -python-dsn-env PYTHON_EVENTS_DSN -go-dsn-env GO_EVENTS_DSN -role events_compare_reader
+```
+
 
 ### Toss KR·US 심볼 master와 market cap
 
@@ -332,7 +383,7 @@ Python 기준과 Go 후보의 live compare는 아직 검증되지 않았습니�
 * `last_error`는 닫힌 코드(`http_5xx`, `http_4xx`, `quota`, `redirect_refused`,
   `timeout`, `transport`, `not_json`, `invalid_json`, `bad_response`,
   `host_allowlist`, `rate_limited`, `store`, `revision_conflict`,
-  `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `baseline_missed`,
+  `checkpoint_lease`, `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `baseline_missed`,
   `shape`, `invalid_row`, `bad_cursor`, `bad_request`, `not_configured`, `error`).
 * 비밀·DSN·URL·키는 로그와 상태에 넣지 않습니다.
 

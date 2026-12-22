@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krnews"
 	"github.com/mgh3326/fillwire/internal/krtradingflags"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
+	"github.com/mgh3326/fillwire/internal/naverdisclosures"
 	"github.com/mgh3326/fillwire/internal/naverresearch"
 	"github.com/mgh3326/fillwire/internal/tosssymbolmaster"
 )
@@ -28,16 +31,23 @@ import (
 func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "event-scheduler.toml")
+	var targetRequests atomic.Int32
+	targets := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetRequests.Add(1)
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer targets.Close()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := listener.Addr().String()
 	listener.Close()
-	if err := os.WriteFile(path, []byte("health_listen = \""+addr+"\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("health_listen = \""+addr+"\"\nkr_targets_url = \""+targets.URL+"\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AT_MARKETDATA_WRITER_DSN", "")
+	t.Setenv("RESEARCH_MINUTES_INGEST_TOKEN", "test-token")
 	t.Setenv("FILLWIRE_EVENT_SCHEDULER_DSN", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -49,13 +59,26 @@ func TestDefaultOffConfigServesAndStops(t *testing.T) {
 	for time.Now().Before(deadline) {
 		response, err := client.Get("http://" + addr + "/healthz")
 		if err == nil {
+			var health struct {
+				Sources map[string]eventscheduler.SourceStatus `json:"sources"`
+			}
+			decodeErr := json.NewDecoder(response.Body).Decode(&health)
 			response.Body.Close()
+			if decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			if naver, ok := health.Sources[naverdisclosures.SourceName]; !ok || naver.Enabled || naver.State != "disabled" {
+				t.Fatalf("Naver disclosure default status: %+v (present=%v)", naver, ok)
+			}
 			if response.StatusCode != http.StatusOK {
 				t.Fatalf("health status=%d", response.StatusCode)
 			}
 			cancel()
 			if code := <-done; code != exitOK {
 				t.Fatalf("code %d stderr %s", code, stderr.String())
+			}
+			if targetRequests.Load() != 0 {
+				t.Fatal("disabled sources requested KR targets")
 			}
 			return
 		}
@@ -79,7 +102,7 @@ func TestDeployExampleParsesWithEverySourceDisabled(t *testing.T) {
 		t.Fatalf("deployment example health listen=%q", cfg.HealthListen)
 	}
 	if cfg.KISKSD.Enabled || cfg.KRMarketDaily.Enabled || cfg.DARTDaily.Enabled || cfg.FinnhubEarnings.Enabled ||
-		cfg.CryptoNotices.Enabled || cfg.USMovers.Enabled || cfg.KRNews.Enabled || cfg.NaverResearch.Enabled ||
+		cfg.CryptoNotices.Enabled || cfg.USMovers.Enabled || cfg.KRNews.Enabled || cfg.NaverDisclosures.Enabled || cfg.NaverResearch.Enabled ||
 		cfg.KRXOfficialDaily.Enabled || cfg.KRUniverse.Enabled || cfg.USUniverse.Enabled || cfg.UpbitUniverse.Enabled ||
 		cfg.KRTradingFlagsKISMaster.Enabled || cfg.KRTradingFlagsNaverIntraday.Enabled || cfg.KRInvestorFlow.Enabled ||
 		cfg.FnGuideConsensus.Enabled || cfg.TossSymbolMaster.Enabled {
@@ -414,5 +437,14 @@ func TestFnGuideConsensusDryRunExitCodesMatchCollectorAttentionContract(t *testi
 	}
 	if fnGuideConsensusDryRunExit(fnguide.Summary{}, errors.New("write failed")) != exitFailed {
 		t.Fatal("collection failure was not exit 1")
+	}
+}
+
+func TestNaverDisclosureCompareRequiresRoleAndFixedProvider(t *testing.T) {
+	args := []string{"compare-naver-disclosures", "-from", "2026-12-21T00:00:00+09:00", "-to", "2026-12-22T00:00:00+09:00", "-python-dsn-env", "TEST_PY_DSN", "-go-dsn-env", "TEST_GO_DSN"}
+	for _, suffix := range [][]string{nil, {"-role", "read_only", "-sources", "dart"}} {
+		if code := run(t.Context(), append(args, suffix...), io.Discard, io.Discard); code != exitUsage {
+			t.Fatalf("compare with args %v: exit %d", suffix, code)
+		}
 	}
 }

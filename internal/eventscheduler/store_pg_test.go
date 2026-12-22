@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func jsonbEqual(t *testing.T, ctx context.Context, conn *pgx.Conn, a, b []byte) bool {
@@ -114,6 +115,80 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	t.Run("exclusive cycle across pools", func(t *testing.T) {
+		other, err := OpenCheckpointStore(ctx, scratchDSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Close()
+		const source = "exclusive_lease"
+		firstCtx, releaseFirst, err := store.AcquireCycle(ctx, source)
+		if err != nil || releaseFirst == nil {
+			t.Fatalf("first lease failed: %v", err)
+		}
+		defer func() {
+			if releaseFirst != nil {
+				releaseFirst()
+			}
+		}()
+		if err := store.SaveBaseline(firstCtx, source, json.RawMessage(`{"head":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, release, err := other.AcquireCycle(ctx, source); err != nil || release != nil {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("overlapping lease: %v", err)
+		}
+
+		writerKey := "public.market_events/" + source
+		_, releaseWriter, err := AcquireCycleSession(ctx, store.Pool(), writerKey)
+		if err != nil || releaseWriter == nil {
+			t.Fatalf("writer lease failed: %v", err)
+		}
+		defer func() {
+			if releaseWriter != nil {
+				releaseWriter()
+			}
+		}()
+
+		// Losing the pinned session must not let the stale cycle save on a new one.
+		conn := firstCtx.Value(cycleConnKey{store}).(*pgxpool.Conn)
+		if err := conn.Conn().Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveSuccess(firstCtx, source, json.RawMessage(`{"head":99}`), time.Now()); err == nil {
+			t.Fatal("stale lease saved checkpoint")
+		}
+		releaseFirst()
+		releaseFirst = nil
+
+		replacementCtx, cancelReplacement := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelReplacement()
+		nextCtx, release, err := acquireReplacementCycle(replacementCtx, source, other.AcquireCycle)
+		if err != nil || release == nil {
+			t.Fatalf("replacement lease failed: %v", err)
+		}
+		defer release()
+		if _, release, err := AcquireCycleSession(nextCtx, other.Pool(), writerKey); err != nil || release != nil {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("replacement acquired a live writer lease: %v", err)
+		}
+		releaseWriter()
+		releaseWriter = nil
+		_, releaseNextWriter, err := AcquireCycleSession(nextCtx, other.Pool(), writerKey)
+		if err != nil || releaseNextWriter == nil {
+			t.Fatalf("replacement writer lease failed: %v", err)
+		}
+		defer releaseNextWriter()
+
+		cp, err := other.Load(nextCtx, source)
+		if err != nil || !jsonbEqual(t, ctx, scratch, cp.Cursor, []byte(`{"head":1}`)) {
+			t.Fatalf("replacement checkpoint=%s err=%v", cp.Cursor, err)
+		}
+	})
 
 	cp, err := store.Load(ctx, "crypto_notices")
 	if err != nil {
@@ -330,4 +405,37 @@ func TestApplyCheckpointMigrationWithPrecreatedSchemaAgainstPostgres(t *testing.
 	if changed, err := ApplyCheckpointMigration(ctx, dsn); err != nil || changed {
 		t.Fatalf("second migration changed=%v err=%v", changed, err)
 	}
+}
+
+func acquireReplacementCycle(ctx context.Context, source string, acquire func(context.Context, string) (context.Context, func(), error)) (context.Context, func(), error) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		leasedCtx, release, err := acquire(ctx, source)
+		if err != nil || release != nil {
+			return leasedCtx, release, err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx, nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestReplacementLeaseWaitsForSessionTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	calls := 0
+	_, release, err := acquireReplacementCycle(ctx, "exclusive", func(ctx context.Context, _ string) (context.Context, func(), error) {
+		calls++
+		if calls == 1 {
+			return ctx, nil, nil
+		}
+		return ctx, func() {}, nil
+	})
+	if err != nil || release == nil || calls != 2 {
+		t.Fatalf("attempts=%d release=%v err=%v", calls, release != nil, err)
+	}
+	release()
 }
