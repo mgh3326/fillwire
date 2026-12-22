@@ -151,11 +151,11 @@ jobs:
           GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krdisclosure -run 'Test(PostgresInsertAgainstAutoTraderMarketEvents|ColumnsMatchSnapshotWhenExported)$'
           GOMAXPROCS=4 go test -p 2 -count=1 ./internal/marketevents -run '^TestPostgresDailyMarketEventWriterACL$'
       # hk 9626 grants the same writer role for KR news articles and links.
-      - name: Verify KR news upserts against Auto Trader writer grants
+      - name: Verify KR news upserts and compare reads against PostgreSQL
         env:
           KR_NEWS_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_NEWS_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
-        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krnews -run '^TestPostgresUpsertAgainstAutoTraderNews$'
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krnews -run '^TestPostgres(UpsertAgainstAutoTraderNews|CompareLoadsStatusAndUTCReceiptTimes)$'
       # hk 9599: crypto notices write market_events + market_event_revisions as
       # at_marketdata_writer; the fixture database simulates the AT grants this
       # PR requests (UPDATE on market_events; SELECT/INSERT + sequence on

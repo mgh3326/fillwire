@@ -1,8 +1,11 @@
 package krnews
 
 import (
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompareRequiresNaverMainAndItemEvidence(t *testing.T) {
@@ -15,15 +18,114 @@ func TestCompareRequiresNaverMainAndItemEvidence(t *testing.T) {
 }
 
 func TestCompareDetectsReceiptPresenceAndNullableFeedSource(t *testing.T) {
-	ref := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", FeedSource: strPtr("http_naver_stock_aggregate"), Received: true}
-	candidate := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", FeedSource: strPtr("http_naver_mstock_mainnews"), Received: false}
+	at := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	later := at.Add(time.Minute)
+	ref := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", FeedSource: strPtr("http_naver_stock_aggregate"), Received: &at}
+	candidate := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", FeedSource: strPtr("http_naver_mstock_mainnews"), Received: nil}
 	fields := snapshotDifferences(ref, candidate)
 	if len(fields) != 1 || fields[0] != "first_received_at" {
 		t.Fatalf("fields=%v", fields)
 	}
 	ref.FeedSource, candidate.FeedSource = nil, strPtr("http_naver_mstock_mainnews")
-	if got := snapshotDifferences(ref, candidate); len(got) != 2 || got[0] != "feed_source" || got[1] != "first_received_at" {
+	candidate.Received = &later
+	if got := snapshotDifferences(ref, candidate); !reflect.DeepEqual(got, []string{"feed_source"}) {
 		t.Fatalf("nullable feed fields=%v", got)
+	}
+}
+
+func TestCompareLinkStatusRules(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		reference  string
+		candidate  string
+		wantDiff   bool
+		wantJudged int
+	}{
+		{name: "equal", reference: "confirmed", candidate: "confirmed"},
+		{name: "confirmed judged only in reference", reference: "confirmed", candidate: "pending", wantJudged: 1},
+		{name: "excluded judged only in reference", reference: "excluded", candidate: "pending", wantJudged: 1},
+		{name: "candidate confirmed", reference: "pending", candidate: "confirmed", wantDiff: true},
+		{name: "confirmed versus excluded", reference: "confirmed", candidate: "excluded", wantDiff: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			x := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", Links: []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", Status: tt.reference}}}
+			y := NewsSnapshot{URL: x.URL, Links: []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", Status: tt.candidate}}}
+			report := CompareReport{}
+			fields := recordPairedSnapshotComparison(&report, x, y)
+			if got := len(fields) > 0; got != tt.wantDiff || report.LinksJudgedOnlyInReference != tt.wantJudged {
+				t.Fatalf("fields=%v judged=%d", fields, report.LinksJudgedOnlyInReference)
+			}
+		})
+	}
+}
+
+func TestCompareReceiptLagUsesNearestRankAndPreservesMissingDifference(t *testing.T) {
+	base := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	deltas := []int{5, 1, 4, 2, 3}
+	report := CompareReport{}
+	for i, delta := range deltas {
+		x := NewsSnapshot{URL: "https://n.news.naver.com/article/001/" + string(rune('1'+i)), Received: timePtr(base), Links: []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", FirstSeen: timePtr(base)}}}
+		y := NewsSnapshot{URL: x.URL, Received: timePtr(base.Add(time.Duration(delta) * time.Second)), Links: []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", FirstSeen: timePtr(base.Add(time.Duration(delta*2) * time.Second))}}}
+		addSnapshotLags(&report, x, y)
+		if fields := snapshotDifferences(x, y); len(fields) != 0 {
+			t.Fatalf("receipt times caused parity difference: %v", fields)
+		}
+	}
+	if !reflect.DeepEqual(report.FirstReceivedAtLag.samples, []float64{5, 1, 4, 2, 3}) || report.FirstReceivedAtLag.Count != 0 {
+		t.Fatalf("lag samples finalized during collection: %+v", report.FirstReceivedAtLag)
+	}
+	finalizeReceiptLags(&report)
+	wantReceived := &ReceiptLag{Count: 5, MinSeconds: 1, P50Seconds: 3, P95Seconds: 5, MaxSeconds: 5}
+	wantSeen := &ReceiptLag{Count: 5, MinSeconds: 2, P50Seconds: 6, P95Seconds: 10, MaxSeconds: 10}
+	if !sameReceiptLag(report.FirstReceivedAtLag, wantReceived) || !sameReceiptLag(report.FirstSeenAtLag, wantSeen) {
+		t.Fatalf("received lag=%+v seen lag=%+v", report.FirstReceivedAtLag, report.FirstSeenAtLag)
+	}
+
+	x := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", Received: timePtr(base)}
+	y := NewsSnapshot{URL: x.URL}
+	fields := snapshotDifferences(x, y)
+	if !reflect.DeepEqual(fields, []string{"first_received_at"}) {
+		t.Fatalf("missing receipt difference=%v", fields)
+	}
+	x.Received, y.Received = nil, nil
+	x.Links = []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", FirstSeen: timePtr(base)}}
+	y.Links = []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news"}}
+	fields = snapshotDifferences(x, y)
+	if !reflect.DeepEqual(fields, []string{"symbol_news_relevance"}) {
+		t.Fatalf("missing link receipt difference=%v", fields)
+	}
+}
+
+func TestCompareFiltersLoadedRowsToSelectedURLsAndIdentities(t *testing.T) {
+	selected := "https://n.news.naver.com/article/001/123"
+	variant := "https://n.news.naver.com/mnews/article/001/123?sid=101"
+	longer := "https://n.news.naver.com/article/001/1234"
+	rows := map[string]NewsSnapshot{
+		selected: {URL: selected}, variant: {URL: variant}, longer: {URL: longer},
+	}
+	retainSelectedSnapshots(rows, []string{selected})
+	if len(rows) != 2 || rows[selected].URL == "" || rows[variant].URL == "" {
+		t.Fatalf("retained rows=%v", rows)
+	}
+}
+
+func TestCompareSharedIdentityErrorsAreSourceNeutral(t *testing.T) {
+	cause := errors.New("connection failed database=kr_news")
+	wrapped := compareIdentityError(cause)
+	if wrapped.Error() != "compare: database identity failed" || !errors.Is(wrapped, cause) {
+		t.Fatalf("public error=%q cause preserved=%v", wrapped, errors.Is(wrapped, cause))
+	}
+	for _, err := range []error{ErrSameDatabase, wrapped} {
+		if strings.Contains(err.Error(), "kr_news") || !strings.HasPrefix(err.Error(), "compare:") {
+			t.Fatalf("error is not source-neutral: %v", err)
+		}
+	}
+}
+
+func TestEnsureDistinctDatabaseIdentityReturnsSameDatabaseSentinel(t *testing.T) {
+	err := ensureDistinctDatabaseIdentity("app|16384|server", "app|16384|server")
+	if !errors.Is(err, ErrSameDatabase) {
+		t.Fatalf("same-database identity was lost: %v", err)
 	}
 }
 
@@ -112,10 +214,16 @@ func TestCompareIdentityQueryDoesNotFormatConnectionPointers(t *testing.T) {
 func TestCompareChecksRelatedSymbolEvidence(t *testing.T) {
 	ref := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", RelatedSymbols: []RelatedSnapshot{{Symbol: "005930", MatchedTerm: "삼성전자"}}}
 	candidate := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1"}
-	fields := snapshotDifferences(ref, candidate)
+	fields := recordPairedSnapshotComparison(&CompareReport{}, ref, candidate)
 	if len(fields) != 1 || fields[0] != "news_article_related_symbols" {
 		t.Fatalf("fields=%v", fields)
 	}
 }
 
 func strPtr(value string) *string { return &value }
+
+func timePtr(value time.Time) *time.Time { return &value }
+
+func sameReceiptLag(a, b *ReceiptLag) bool {
+	return a != nil && b != nil && a.Count == b.Count && a.MinSeconds == b.MinSeconds && a.P50Seconds == b.P50Seconds && a.P95Seconds == b.P95Seconds && a.MaxSeconds == b.MaxSeconds
+}
