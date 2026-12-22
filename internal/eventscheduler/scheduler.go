@@ -302,16 +302,16 @@ func (s *Scheduler) runCycle(serviceCtx context.Context, spec Spec, daily *daily
 		}
 		cursor = encoded
 	}
+	checkpointCtx := ctx
+	if daily != nil && spec.OrderedDailyCheckpoint {
+		// A finished poll gets a fresh checkpoint timeout even if its slot expires.
+		checkpointCtx = serviceCtx
+	}
 	if pollErr != nil {
 		code := errorCode(pollErr)
 		var saveErr error
 		if daily != nil && spec.OrderedDailyCheckpoint {
 			var written bool
-			checkpointCtx := ctx
-			if slotExpired {
-				// The poll deadline has expired, but the failure still needs a checkpoint.
-				checkpointCtx = serviceCtx
-			}
 			writeCtx, cancel := spec.checkpointContext(checkpointCtx)
 			written, saveErr = s.store.SaveDaily(writeCtx, spec.Name, cursor, attemptAt, code)
 			cancel()
@@ -331,7 +331,7 @@ func (s *Scheduler) runCycle(serviceCtx context.Context, spec Spec, daily *daily
 		return
 	}
 	poll := successfulPoll{attemptAt: attemptAt, cursor: cursor, summary: summary}
-	saved := s.saveSuccessfulPoll(ctx, spec, daily, poll)
+	saved := s.saveSuccessfulPoll(checkpointCtx, spec, daily, poll)
 	if daily != nil {
 		daily.Completed = saved
 		if !saved {

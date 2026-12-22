@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -435,11 +436,15 @@ func TestOrderedDailyPollInterruption(t *testing.T) {
 
 type interruptionStore struct {
 	*memStore
-	saves int
+	saves      int
+	beforeSave func()
 }
 
 func (s *interruptionStore) SaveDaily(ctx context.Context, source string, cursor json.RawMessage, at time.Time, code string) (bool, error) {
 	s.saves++
+	if s.beforeSave != nil {
+		s.beforeSave()
+	}
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) > checkpointTimeout {
 		return false, errors.New("missing checkpoint timeout")
@@ -448,6 +453,81 @@ func (s *interruptionStore) SaveDaily(ctx context.Context, source string, cursor
 		return false, err
 	}
 	return s.memStore.SaveDaily(ctx, source, cursor, at, code)
+}
+
+func TestOrderedDailyCheckpointSurvivesSlotExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		errorCode string
+	}{
+		{name: "success_after_poll_cleanup"},
+		{name: "failure_during_save", errorCode: "provider_fetch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attemptAt := time.Now().UTC()
+				slot := attemptAt.Add(time.Second - dailyRecoveryWindow)
+				store := &interruptionStore{memStore: newMemStore()}
+				previousSuccess := slot.Add(-24 * time.Hour)
+				if err := store.SaveSuccess(t.Context(), "daily", nil, previousSuccess); err != nil {
+					t.Fatal(err)
+				}
+
+				var pollCtx context.Context
+				source := interruptedDailySource{poll: func(ctx context.Context) error {
+					pollCtx = ctx
+					deadline, ok := ctx.Deadline()
+					if !ok || !deadline.Equal(slot.Add(dailyRecoveryWindow)) || ctx.Err() != nil {
+						t.Fatalf("poll deadline=%v, error=%v", deadline, ctx.Err())
+					}
+					if tc.errorCode != "" {
+						return &codedError{code: tc.errorCode}
+					}
+					// Model a committed refresh whose lock cleanup crosses the deadline.
+					<-ctx.Done()
+					return nil
+				}}
+				if tc.errorCode != "" {
+					store.beforeSave = func() {
+						if err := pollCtx.Err(); err != nil {
+							t.Fatalf("slot expired before the write started: %v", err)
+						}
+						// Model a checkpoint write waiting on a row lock.
+						<-pollCtx.Done()
+					}
+				}
+
+				spec := Spec{Name: "daily", Source: source, OrderedDailyCheckpoint: true}
+				scheduler := NewScheduler(store, nil, nil)
+				scheduler.register(spec.Name)
+				cursor := json.RawMessage(`{"position":42}`)
+				state := dailyState{Slot: slot, SourceCursor: cursor}
+				scheduler.runCycle(t.Context(), spec, &state)
+
+				cp, err := store.Load(t.Context(), spec.Name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved dailyState
+				if err := json.Unmarshal(cp.Cursor, &saved); err != nil {
+					t.Fatalf("decode checkpoint cursor %q after %d save(s), health error %q: %v",
+						cp.Cursor, store.saves, scheduler.statuses[spec.Name].LastError, err)
+				}
+				success := tc.errorCode == ""
+				wantLastSuccess, wantFailures := previousSuccess, 1
+				if success {
+					wantLastSuccess, wantFailures = attemptAt, 0
+				}
+				if store.saves != 1 || !sameTime(cp.LastAttemptAt, &attemptAt) ||
+					!sameTime(cp.LastSuccessAt, &wantLastSuccess) || cp.LastError != tc.errorCode ||
+					cp.ConsecutiveFailures != wantFailures || !saved.Slot.Equal(slot) ||
+					saved.Attempts != 1 || saved.Completed != success || state.Completed != success ||
+					string(saved.SourceCursor) != string(cursor) {
+					t.Fatalf("saves=%d checkpoint=%+v saved=%+v state=%+v", store.saves, cp, saved, state)
+				}
+			})
+		})
+	}
 }
 
 func sameTime(got, want *time.Time) bool {
