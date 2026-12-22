@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 )
@@ -92,12 +93,18 @@ type RunOptions struct {
 type Summary struct {
 	Completed, Skipped, Failed int
 	Excluded                   map[SourceVenue]string
+	// Counts are observations, including sample reads. A later fetch of the
+	// same job is counted separately.
+	Dropped, ClosingMismatches map[SourceVenue]int
 }
 
 // Run checks a sample before starting workers so a failing source cannot
 // commit bars for a venue while its sample is still being checked.
 func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Summary, error) {
-	summary := Summary{Excluded: make(map[SourceVenue]string)}
+	summary := Summary{
+		Excluded: make(map[SourceVenue]string), Dropped: make(map[SourceVenue]int),
+		ClosingMismatches: make(map[SourceVenue]int),
+	}
 	if e.Calendar == nil || opts.CrossCheck < 1 || opts.Batch == "" {
 		return summary, errors.New("calendar, batch and a positive cross-check count are required")
 	}
@@ -168,7 +175,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 			summary.Excluded[key] = "recorded OHLCV mismatch"
 		}
 	}
-	if err := e.crossCheck(ctx, store, requested, pending, readers, opts, checked, summary.Excluded); err != nil {
+	if err := e.crossCheck(ctx, store, requested, pending, readers, opts, checked, &summary); err != nil {
 		return summary, err
 	}
 
@@ -196,6 +203,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 
 	type outcome struct {
 		completed, failed int
+		dropped           map[SourceVenue]int
 		err               error
 	}
 	results := make(chan outcome, len(readers))
@@ -208,8 +216,13 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 		}
 		r := readers[i]
 		workers.Go(func() {
-			var out outcome
-			defer func() { results <- out }()
+			out := outcome{dropped: make(map[SourceVenue]int)}
+			defer func() {
+				if out.err == ErrUpbitBlocked {
+					cancel()
+				}
+				results <- out
+			}()
 			for _, job := range jobs {
 				if workCtx.Err() != nil {
 					return
@@ -218,7 +231,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 				if workCtx.Err() != nil {
 					return
 				}
-				// A halt ends this source's run, not only the job.
+				// Save the failed attempt before stopping on a ban.
 				var halt error
 				for _, reason := range []error{ErrDaytime, ErrUpbitBlocked} {
 					if errors.Is(m.Err, reason) {
@@ -229,6 +242,7 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 					out.err = halt
 					return
 				}
+				m.filterBars(out.dropped)
 				if err := store.Save(workCtx, m); err != nil {
 					out.err = err
 					cancel()
@@ -252,6 +266,9 @@ func (e Environment) Run(ctx context.Context, store Store, opts RunOptions) (Sum
 	for out := range results {
 		summary.Completed += out.completed
 		summary.Failed += out.failed
+		for key, count := range out.dropped {
+			summary.Dropped[key] += count
+		}
 		runErr = errors.Join(runErr, out.err)
 	}
 	return summary, errors.Join(runErr, ctx.Err())
@@ -284,8 +301,9 @@ func (r reader) manifest(ctx context.Context, job Job, batch string) Manifest {
 // A source KIS cannot be compared with in this run (every day it would take is
 // outside KIS retention) is admitted only on an earlier recorded pass.
 func (e Environment) crossCheck(ctx context.Context, store Store, requested, pending []Job, readers []reader,
-	opts RunOptions, checked map[SourceVenue]bool, excluded map[SourceVenue]string,
+	opts RunOptions, checked map[SourceVenue]bool, summary *Summary,
 ) error {
+	excluded := summary.Excluded
 	reference := slices.IndexFunc(readers, func(r reader) bool { return r.Name == sourcepool.SourceKIS })
 	if reference < 0 {
 		for _, r := range readers {
@@ -323,6 +341,7 @@ func (e Environment) crossCheck(ctx context.Context, store Store, requested, pen
 			base, ok := cache[job]
 			if !ok {
 				base = readers[reference].manifest(ctx, job, opts.Batch)
+				base.filterBars(summary.Dropped)
 				cache[job] = base
 			}
 			if base.Status == "error" {
@@ -334,7 +353,12 @@ func (e Environment) crossCheck(ctx context.Context, store Store, requested, pen
 				excluded[key] = "candidate sample unavailable"
 				continue
 			}
+			candidate.filterBars(summary.Dropped)
+			if job.Market == "kr" && job.Venue == "KRX" && closingMismatch(base.Bars, candidate.Bars) {
+				summary.ClosingMismatches[key]++
+			}
 			reason, compared := compare(job.Venue, base.Bars, candidate.Bars)
+			candidate.Bars = nil // Cross-check manifests are audit records only.
 			if reason != "" {
 				excluded[key] = reason
 				candidate.Status, candidate.Reason, candidate.ComparedWith = "error", reason, base.Source
@@ -377,23 +401,53 @@ func (e Environment) crossCheck(ctx context.Context, store Store, requested, pen
 	return nil
 }
 
-// sessionMinutes keeps the minutes both sources are expected to return for
-// the venue: the KRX regular session (and the after session when the
-// reference has it), or the three NXT sessions. Other minutes, such as the
-// 15:30 single-price bar and Kiwoom's 15:35 bar, are stored under their own
-// segment (UNKNOWN) but not compared.
-func sessionMinutes(venue string, bars []marketminute.Bar, after bool) []marketminute.Bar {
+func comparedSegment(venue, segment string) bool {
+	switch venue {
+	case "KRX":
+		return sourcepool.PoolKRXRegular.AcceptsSegment(segment) || segment == marketminute.SegmentKRXAfter
+	case "NXT":
+		return sourcepool.PoolNXT.AcceptsSegment(segment)
+	default:
+		return false
+	}
+}
+
+func isKSTMinute(bar marketminute.Bar, hour, minute int) bool {
+	at := bar.TimeUTC.In(kst.Zone)
+	return at.Hour() == hour && at.Minute() == minute
+}
+
+func (m *Manifest) filterBars(dropped map[SourceVenue]int) {
+	if m.Market != "kr" || m.Status != "ok" {
+		return
+	}
+	kept := make([]marketminute.Bar, 0, len(m.Bars))
+	for _, bar := range m.Bars {
+		if comparedSegment(m.Venue, bar.SessionSegment) ||
+			m.Venue == "KRX" && (isKSTMinute(bar, 15, 30) ||
+				m.Source == sourcepool.SourceKiwoom && isKSTMinute(bar, 15, 35)) {
+			kept = append(kept, bar)
+		}
+	}
+	if count := len(m.Bars) - len(kept); count > 0 {
+		dropped[SourceVenue{m.Source, m.Scope}] += count
+	}
+	m.Bars = kept
+	if len(kept) == 0 {
+		m.Status, m.Reason = "empty", "no_bars_on_date"
+	}
+}
+
+func closingMismatch(want, got []marketminute.Bar) bool {
+	isClose := func(bar marketminute.Bar) bool { return isKSTMinute(bar, 15, 30) }
+	i, j := slices.IndexFunc(want, isClose), slices.IndexFunc(got, isClose)
+	return i >= 0 && j >= 0 && len(sourcepool.DifferingFields(want[i], got[j])) > 0
+}
+
+func sessionMinutes(venue string, bars []marketminute.Bar) []marketminute.Bar {
 	var out []marketminute.Bar
 	for _, bar := range bars {
-		var expected bool
-		switch venue {
-		case "KRX":
-			expected = sourcepool.PoolKRXRegular.AcceptsSegment(bar.SessionSegment) ||
-				after && bar.SessionSegment == marketminute.SegmentKRXAfter
-		case "NXT":
-			expected = sourcepool.PoolNXT.AcceptsSegment(bar.SessionSegment)
-		}
-		if expected {
+		if comparedSegment(venue, bar.SessionSegment) {
 			out = append(out, bar)
 		}
 	}
@@ -403,8 +457,7 @@ func sessionMinutes(venue string, bars []marketminute.Bar, after bool) []marketm
 // compare returns why got differs from want inside the venue's sessions, or
 // "" and the number of minutes that matched.
 func compare(venue string, want, got []marketminute.Bar) (string, int) {
-	after := slices.ContainsFunc(want, func(bar marketminute.Bar) bool { return bar.SessionSegment == marketminute.SegmentKRXAfter })
-	want, got = sessionMinutes(venue, want, after), sessionMinutes(venue, got, after)
+	want, got = sessionMinutes(venue, want), sessionMinutes(venue, got)
 	for i := 0; i < min(len(want), len(got)); i++ {
 		if !want[i].TimeUTC.Equal(got[i].TimeUTC) {
 			return fmt.Sprintf("minute_set_mismatch at %s versus %s", want[i].TimeUTC.UTC().Format(time.RFC3339), got[i].TimeUTC.UTC().Format(time.RFC3339)), 0

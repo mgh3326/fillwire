@@ -564,3 +564,38 @@ func TestUpbitBodyReadFailureBacksOffTheNextJob(t *testing.T) {
 		t.Fatalf("next request after %s", gap)
 	}
 }
+
+func TestUpbitRetryExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		reason string
+	}{
+		{http.StatusTeapot, "upbit_blocked"},
+		{http.StatusTooManyRequests, "rate_limited"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+			fake, env, source := upbitFixture(t, now, nil)
+			fake.answer = func(n int) (int, http.Header, bool) {
+				return tc.status, http.Header{"Retry-After": {"1"}}, n < upbitAttempts
+			}
+			first := upbitJob("KRW-BTC", "2026-11-28")
+			next := upbitJob("KRW-BTC", "2026-11-29")
+			store := &memoryStore{}
+			out, err := env.Run(t.Context(), store, RunOptions{
+				Jobs: []Job{first, next}, Sources: []Source{source}, Batch: "fixture", CrossCheck: 1,
+			})
+			if out.Failed != 1 || written(t, store, first).Reason != tc.reason {
+				t.Errorf("first day: summary=%+v reason=%s", out, written(t, store, first).Reason)
+			}
+			if tc.status == http.StatusTeapot {
+				done, doneErr := store.Done(t.Context(), next)
+				if !errors.Is(err, ErrUpbitBlocked) || doneErr != nil || done || len(fake.at) != upbitAttempts || len(store.attempts) != 1 {
+					t.Fatalf("ban: err=%v requests=%d manifests=%d next done=%t (%v)", err, len(fake.at), len(store.attempts), done, doneErr)
+				}
+			} else if err != nil || out.Completed != 1 || len(fake.at) != upbitAttempts+1 || written(t, store, next).Status != "empty" {
+				t.Fatalf("throttle: err=%v requests=%d summary=%+v", err, len(fake.at), out)
+			}
+		})
+	}
+}
