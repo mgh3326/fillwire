@@ -65,10 +65,18 @@ func DecodeRecord(line []byte) (Event, error) {
 			ev.Kind, ev.Reason = EventRefused, "orderbook"
 			return ev, nil
 		}
+		if !depthWithinBound(d) {
+			ev.Kind, ev.Reason = EventRefused, "orderbook"
+			return ev, nil
+		}
 		ev.Kind, ev.Book = EventBook, d
 	case EventTrade:
 		t, err := ParseTrade(rec.Raw, ev.At)
 		if err != nil || t.Market != rec.Market {
+			ev.Kind, ev.Reason = EventRefused, "trade"
+			return ev, nil
+		}
+		if t.PriceKRW > maxLimitPriceKRW {
 			ev.Kind, ev.Reason = EventRefused, "trade"
 			return ev, nil
 		}
@@ -78,6 +86,23 @@ func DecodeRecord(line []byte) (Event, error) {
 		ev.Kind = EventOther
 	}
 	return ev, nil
+}
+
+// depthWithinBound reports whether every price in d is at or below the plan's
+// price bound. DecodeRecord refuses a frame with any level above it, because a
+// replay fill at that price would be rejected by Plan.Fill and abort the run.
+func depthWithinBound(d Depth) bool {
+	for _, lvl := range d.Asks {
+		if lvl.PriceKRW > maxLimitPriceKRW {
+			return false
+		}
+	}
+	for _, lvl := range d.Bids {
+		if lvl.PriceKRW > maxLimitPriceKRW {
+			return false
+		}
+	}
+	return true
 }
 
 // ReadRecords streams the records of one recorder file to fn in file order; a
