@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/url"
 	"reflect"
@@ -46,12 +45,12 @@ type LinkSnapshot struct {
 	Hints      map[string][]string `json:"hints"`
 }
 type ReceiptLag struct {
-	Count      int     `json:"count"`
-	MinSeconds float64 `json:"min_seconds"`
-	P50Seconds float64 `json:"p50_seconds"`
-	P95Seconds float64 `json:"p95_seconds"`
-	MaxSeconds float64 `json:"max_seconds"`
-	samples    []float64
+	Count      int       `json:"count"`
+	MinSeconds float64   `json:"min_seconds"`
+	P50Seconds float64   `json:"p50_seconds"`
+	P95Seconds float64   `json:"p95_seconds"`
+	MaxSeconds float64   `json:"max_seconds"`
+	samples    []float64 `json:"-"`
 }
 type RelatedSnapshot struct {
 	Symbol       string          `json:"symbol"`
@@ -117,8 +116,8 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	if err != nil {
 		return CompareReport{}, err
 	}
-	if sameDatabaseIdentity(refIdentity, candidateIdentity) {
-		return CompareReport{}, ErrSameDatabase
+	if err := ensureDistinctDatabaseIdentity(refIdentity, candidateIdentity); err != nil {
+		return CompareReport{}, err
 	}
 	refKeys, refFeeds, err := eligibleKeys(ctx, refTx, window)
 	if err != nil {
@@ -188,6 +187,7 @@ func CompareDBs(ctx context.Context, reference, candidate *pgxpool.Pool, window 
 	report.CoverageComplete = feedsComplete(refFeeds) && feedsComplete(candidateFeeds)
 	report.Inconclusive = !report.CoverageComplete
 	report.Parity = report.CoverageComplete && len(report.PythonOnly) == 0 && len(report.GoOnly) == 0 && len(report.Differences) == 0 && len(report.CanonicalDuplicates) == 0
+	finalizeReceiptLags(&report)
 	return report, nil
 }
 
@@ -329,11 +329,26 @@ func addSnapshotLags(report *CompareReport, reference, candidate NewsSnapshot) {
 
 func (lag *ReceiptLag) add(seconds float64) {
 	lag.samples = append(lag.samples, seconds)
+}
+
+func (lag *ReceiptLag) finalize() {
+	if len(lag.samples) == 0 {
+		return
+	}
 	sort.Float64s(lag.samples)
 	lag.Count = len(lag.samples)
 	lag.MinSeconds, lag.MaxSeconds = lag.samples[0], lag.samples[len(lag.samples)-1]
 	lag.P50Seconds = lag.nearestRank(.50)
 	lag.P95Seconds = lag.nearestRank(.95)
+}
+
+func finalizeReceiptLags(report *CompareReport) {
+	if report.FirstReceivedAtLag != nil {
+		report.FirstReceivedAtLag.finalize()
+	}
+	if report.FirstSeenAtLag != nil {
+		report.FirstSeenAtLag.finalize()
+	}
 }
 
 func (lag *ReceiptLag) nearestRank(percentile float64) float64 {
@@ -359,8 +374,13 @@ func databaseIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
 }
 
 func compareIdentityError(err error) error {
-	return fmt.Errorf("compare: database identity failed: %w", err)
+	return compareIdentityFailure{cause: err}
 }
+
+type compareIdentityFailure struct{ cause error }
+
+func (e compareIdentityFailure) Error() string { return "compare: database identity failed" }
+func (e compareIdentityFailure) Unwrap() error { return e.cause }
 
 const databaseIdentitySQL = "SELECT concat_ws('|', current_database(), (SELECT oid::text FROM pg_database WHERE datname=current_database()), extract(epoch FROM pg_postmaster_start_time())::text)"
 
@@ -395,7 +415,7 @@ func loadSnapshot(ctx context.Context, tx pgx.Tx, keys []string) (map[string]New
 		return map[string]NewsSnapshot{}, nil
 	}
 	predicate, args := snapshotURLPredicate(keys)
-	query := `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,a.first_received_at,COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen_at',r.first_seen_at,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE ` + predicate + ` AND a.market='kr' GROUP BY a.id`
+	query := `SELECT a.url,a.title,a.source,a.summary,a.market,a.article_published_at,a.published_at_raw,a.published_at,a.published_precision,a.published_at_reason,a.provider_article_id,a.feed_source,a.first_received_at,COALESCE(jsonb_agg(jsonb_build_object('symbol',r.symbol,'feed_source',r.feed_source,'status',r.status,'first_seen_at',CASE WHEN r.first_seen_at IS NULL THEN NULL ELSE to_char(r.first_seen_at,'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END,'hints',r.hints) ORDER BY r.symbol) FILTER (WHERE r.symbol IS NOT NULL),'[]'::jsonb)::text FROM public.news_articles a LEFT JOIN public.symbol_news_relevance r ON r.article_id=a.id AND r.market='kr' WHERE ` + predicate + ` AND a.market='kr' GROUP BY a.id`
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, errors.New("kr_news: compare read failed")
@@ -556,10 +576,7 @@ func EnsureDistinctDatabases(ctx context.Context, a, b *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	if sameDatabaseIdentity(x, y) {
-		return ErrSameDatabase
-	}
-	return nil
+	return ensureDistinctDatabaseIdentity(x, y)
 }
 
 // EnsureDistinctConnections verifies the server/database identity on the exact connections used for snapshots.
@@ -571,7 +588,11 @@ func EnsureDistinctConnections(ctx context.Context, a, b *pgx.Conn) error {
 	if err := b.QueryRow(ctx, databaseIdentitySQL).Scan(&y); err != nil {
 		return compareIdentityError(err)
 	}
-	if sameDatabaseIdentity(x, y) {
+	return ensureDistinctDatabaseIdentity(x, y)
+}
+
+func ensureDistinctDatabaseIdentity(a, b string) error {
+	if sameDatabaseIdentity(a, b) {
 		return ErrSameDatabase
 	}
 	return nil

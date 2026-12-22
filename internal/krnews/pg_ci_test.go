@@ -2,6 +2,7 @@ package krnews
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -243,5 +244,117 @@ func TestPostgresUpsertAgainstAutoTraderNews(t *testing.T) {
 	var titleRunes int
 	if err := admin.QueryRow(ctx, "SELECT char_length(title) FROM public.news_articles WHERE url=$1", clipped.URL).Scan(&titleRunes); err != nil || titleRunes != 500 {
 		t.Fatalf("stored title length=%d err=%v", titleRunes, err)
+	}
+}
+
+func TestPostgresCompareLoadsStatusAndUTCReceiptTimes(t *testing.T) {
+	adminDSN := os.Getenv("KR_NEWS_CI_ADMIN_DSN")
+	if adminDSN == "" {
+		t.Skip("requires the isolated PostgreSQL CI service")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	server, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	database := fmt.Sprintf("kr_news_compare_ci_%d", time.Now().UnixNano())
+	quotedDatabase := (pgx.Identifier{database}).Sanitize()
+	if _, err := server.Exec(ctx, "CREATE DATABASE "+quotedDatabase); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = server.Exec(context.Background(), "DROP DATABASE IF EXISTS "+quotedDatabase+" WITH (FORCE)")
+	}()
+
+	config, err := pgxpool.ParseConfig(newsScratchDSN(t, adminDSN, database))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET TIME ZONE 'Asia/Seoul'")
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	statements := []string{
+		`CREATE TABLE public.news_articles (
+			id bigserial PRIMARY KEY, url text NOT NULL UNIQUE, title text NOT NULL,
+			source text, summary text, market text NOT NULL, article_published_at timestamp,
+			published_at_raw text, published_at timestamptz, published_precision text,
+			published_at_reason text, provider_article_id text, feed_source text,
+			first_received_at timestamptz
+		)`,
+		`CREATE TABLE public.symbol_news_relevance (
+			id bigserial PRIMARY KEY, article_id bigint NOT NULL, market text NOT NULL,
+			symbol text NOT NULL, feed_source text, status text NOT NULL,
+			first_seen_at timestamp NOT NULL, hints jsonb
+		)`,
+		`CREATE TABLE public.news_article_related_symbols (
+			id bigserial PRIMARY KEY, article_id bigint NOT NULL, market text NOT NULL,
+			symbol text NOT NULL, display_name text, source text NOT NULL,
+			matched_term text, relation_type text, score double precision, rank integer,
+			raw jsonb, relation_evidence jsonb
+		)`,
+	}
+	for _, statement := range statements {
+		if _, err := pool.Exec(ctx, statement); err != nil {
+			t.Fatalf("fixture %.70q: %v", statement, err)
+		}
+	}
+	articleURL := "https://n.news.naver.com/article/001/123"
+	firstReceived := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	firstSeen := time.Date(2026, 12, 21, 1, 2, 3, 456000000, time.UTC)
+	firstSeenUTCWall := "2026-12-21 01:02:03.456"
+	if _, err := pool.Exec(ctx, `INSERT INTO public.news_articles
+		(url,title,market,feed_source,first_received_at) VALUES ($1,'기사','kr','naver_item_news',$2)`, articleURL, firstReceived); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.symbol_news_relevance
+		(article_id,market,symbol,feed_source,status,first_seen_at,hints)
+		SELECT id,'kr','005930','naver_item_news','confirmed',$2::timestamp,'{}'::jsonb
+		FROM public.news_articles WHERE url=$1`, articleURL, firstSeenUTCWall); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	rows, err := loadSnapshot(ctx, tx, []string{articleURL})
+	if err != nil {
+		t.Fatalf("load snapshot with UTC wall timestamps: %v", err)
+	}
+	row, ok := rows[articleURL]
+	if !ok || row.Received == nil || !row.Received.Equal(firstReceived) || len(row.Links) != 1 || row.Links[0].Status != "confirmed" || row.Links[0].FirstSeen == nil || !row.Links[0].FirstSeen.Equal(firstSeen) {
+		t.Fatalf("snapshot received=%v links=%+v", row.Received, row.Links)
+	}
+
+	otherPool, err := pgxpool.New(ctx, newsScratchDSN(t, adminDSN, database))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherPool.Close()
+	if err := EnsureDistinctDatabases(ctx, pool, otherPool); !errors.Is(err, ErrSameDatabase) {
+		t.Fatalf("same database pool check error=%v", err)
+	}
+	connA, err := pgx.Connect(ctx, newsScratchDSN(t, adminDSN, database))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connA.Close(context.Background())
+	connB, err := pgx.Connect(ctx, newsScratchDSN(t, adminDSN, database))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connB.Close(context.Background())
+	if err := EnsureDistinctConnections(ctx, connA, connB); !errors.Is(err, ErrSameDatabase) {
+		t.Fatalf("same database connection check error=%v", err)
 	}
 }

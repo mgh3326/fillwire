@@ -61,7 +61,7 @@ func TestCompareLinkStatusRules(t *testing.T) {
 
 func TestCompareReceiptLagUsesNearestRankAndPreservesMissingDifference(t *testing.T) {
 	base := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
-	deltas := []int{1, 2, 3, 4, 5}
+	deltas := []int{5, 1, 4, 2, 3}
 	report := CompareReport{}
 	for i, delta := range deltas {
 		x := NewsSnapshot{URL: "https://n.news.naver.com/article/001/" + string(rune('1'+i)), Received: timePtr(base), Links: []LinkSnapshot{{Symbol: "005930", FeedSource: "naver_item_news", FirstSeen: timePtr(base)}}}
@@ -71,6 +71,10 @@ func TestCompareReceiptLagUsesNearestRankAndPreservesMissingDifference(t *testin
 			t.Fatalf("receipt times caused parity difference: %v", fields)
 		}
 	}
+	if !reflect.DeepEqual(report.FirstReceivedAtLag.samples, []float64{5, 1, 4, 2, 3}) || report.FirstReceivedAtLag.Count != 0 {
+		t.Fatalf("lag samples finalized during collection: %+v", report.FirstReceivedAtLag)
+	}
+	finalizeReceiptLags(&report)
 	wantReceived := &ReceiptLag{Count: 5, MinSeconds: 1, P50Seconds: 3, P95Seconds: 5, MaxSeconds: 5}
 	wantSeen := &ReceiptLag{Count: 5, MinSeconds: 2, P50Seconds: 6, P95Seconds: 10, MaxSeconds: 10}
 	if !sameReceiptLag(report.FirstReceivedAtLag, wantReceived) || !sameReceiptLag(report.FirstSeenAtLag, wantSeen) {
@@ -106,13 +110,22 @@ func TestCompareFiltersLoadedRowsToSelectedURLsAndIdentities(t *testing.T) {
 }
 
 func TestCompareSharedIdentityErrorsAreSourceNeutral(t *testing.T) {
-	for _, err := range []error{ErrSameDatabase, compareIdentityError(errors.New("query failed"))} {
+	cause := errors.New("connection failed database=kr_news")
+	wrapped := compareIdentityError(cause)
+	if wrapped.Error() != "compare: database identity failed" || !errors.Is(wrapped, cause) {
+		t.Fatalf("public error=%q cause preserved=%v", wrapped, errors.Is(wrapped, cause))
+	}
+	for _, err := range []error{ErrSameDatabase, wrapped} {
 		if strings.Contains(err.Error(), "kr_news") || !strings.HasPrefix(err.Error(), "compare:") {
 			t.Fatalf("error is not source-neutral: %v", err)
 		}
 	}
-	if !errors.Is(ErrSameDatabase, ErrSameDatabase) {
-		t.Fatal("same-database identity was lost")
+}
+
+func TestEnsureDistinctDatabaseIdentityReturnsSameDatabaseSentinel(t *testing.T) {
+	err := ensureDistinctDatabaseIdentity("app|16384|server", "app|16384|server")
+	if !errors.Is(err, ErrSameDatabase) {
+		t.Fatalf("same-database identity was lost: %v", err)
 	}
 }
 
