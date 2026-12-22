@@ -506,10 +506,15 @@ func (p *Poller) writeHeldPage(ctx context.Context, target Target, minute time.T
 	}
 	// These are first receipts for held minutes, not provisional promotion
 	// rows. Use the same writer and deduplication as a regular read.
-	if p.config.Reads != nil {
-		if err := p.config.Reads.WriteRead(ctx, target, page.observed, bars); err != nil {
-			return err
-		}
+	var refused []time.Time
+	var err error
+	if sink, ok := p.config.Reads.(HeldReadSink); ok {
+		refused, err = sink.WriteHeldRead(ctx, target, page.observed, bars)
+	} else if p.config.Reads != nil {
+		err = p.config.Reads.WriteRead(ctx, target, page.observed, bars)
+	}
+	if err != nil {
+		return err
 	}
 	fresh := p.unemittedBars(target, bars)
 	if err := writeBackfillSink(ctx, p.config.Sink, bars, fresh); err != nil {
@@ -519,7 +524,9 @@ func (p *Poller) writeHeldPage(ctx context.Context, target Target, minute time.T
 	report.Rows += len(fresh)
 	p.markEmitted(target, fresh)
 	for _, bar := range bars {
-		p.clearHeld(target, bar.TimeUTC)
+		if !slices.ContainsFunc(refused, bar.TimeUTC.Equal) {
+			p.clearHeld(target, bar.TimeUTC)
+		}
 	}
 	return nil
 }

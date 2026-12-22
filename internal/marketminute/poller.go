@@ -98,6 +98,13 @@ type ClosingReadSink interface {
 	WriteClosingRead(ctx context.Context, target Target, observedBefore time.Time, bar Bar) (refused bool, err error)
 }
 
+// HeldReadSink optionally names the bars of a held-minute recovery write that
+// it refused, so that those minutes stay held. Without it a nil error accepts
+// every bar.
+type HeldReadSink interface {
+	WriteHeldRead(ctx context.Context, target Target, observedBefore time.Time, bars []Bar) (refused []time.Time, err error)
+}
+
 // Reader performs exactly one minute-chart GET for a target.
 type Reader interface {
 	Fetch(context.Context, Target) FetchResult

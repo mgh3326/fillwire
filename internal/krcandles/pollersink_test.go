@@ -496,3 +496,53 @@ func TestHeldKRAuctionBarInWriteAndShadowModes(t *testing.T) {
 		})
 	}
 }
+
+// A held minute the writer refuses stays held, also after its target has left
+// the plan, until a later recovery read is accepted.
+func TestRefusedHeldMinuteStaysPendingUntilAccepted(t *testing.T) {
+	ctx := context.Background()
+	clock := &closingTestClock{now: closingTestTime(t, 10, 1).Add(48 * time.Second)}
+	row := func(at, volume string) marketminute.FrameRow {
+		return marketminute.FrameRow{DateTime: "2026-12-22 " + at, Open: new("100"), High: new("101"), Low: new("99"), Close: new("100"), Volume: &volume, Value: new("500")}
+	}
+	table := newFakeTable()
+	writer, err := NewPGWriter(table, calendar(t), clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &closingTestReader{live: []marketminute.FrameRow{row("09:58", "0"), row("10:00", "0")}}
+	poller := closingPollerWithSink(t, clock, reader, NewPollerSink(writer))
+	poll := func(pages, pending int) {
+		t.Helper()
+		report, err := poller.Run(ctx)
+		if err != nil || reader.closingCalls != pages || report.HeldEmptyPending != pending {
+			t.Fatalf("poll at %v = %+v, %v; pages %d, want %d pages and %d pending", clock.now, report, err, reader.closingCalls, pages, pending)
+		}
+	}
+	poll(0, 2)
+	if err := poller.SetTargets(nil); err != nil {
+		t.Fatal(err)
+	}
+	refused := row("10:00", "0")
+	refused.Open = new("0")
+	reader.rows = []marketminute.FrameRow{row("09:57", "5"), row("09:58", "0"), row("09:59", "5"), refused}
+	stored := func(minute int) bool {
+		_, ok := table.rows[key(closingTestTime(t, 10, 0).Add(time.Duration(minute)*time.Minute), krxTarget.Symbol, krxTarget.Venue)]
+		return ok
+	}
+
+	clock.now = closingTestTime(t, 10, 11)
+	poll(1, 1)
+	if !stored(-2) || stored(0) {
+		t.Fatalf("want only the accepted minute stored: %v", table.rows)
+	}
+	// The accepted minute cleared the wait; the next refusal alone starts one.
+	poll(2, 1)
+	reader.rows[3] = row("10:00", "0")
+	poll(2, 1)
+	clock.now = clock.now.Add(time.Minute)
+	poll(3, 0)
+	if !stored(0) || len(table.rows) != 2 {
+		t.Fatalf("want the corrected minute stored: %v", table.rows)
+	}
+}

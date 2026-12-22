@@ -131,7 +131,14 @@ func (s *PollerSink) WriteRead(ctx context.Context, target marketminute.Target, 
 // WriteClosingRead reports refusal of this bar while preserving WriteRead's
 // public error behavior for the live path.
 func (s *PollerSink) WriteClosingRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bar marketminute.Bar) (bool, error) {
-	return s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, "")
+	refused, err := s.writeRead(ctx, target, observedBefore, []marketminute.Bar{bar}, "")
+	return len(refused) > 0, err
+}
+
+// WriteHeldRead implements marketminute.HeldReadSink: WriteRead, naming the
+// refused minutes.
+func (s *PollerSink) WriteHeldRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar) ([]time.Time, error) {
+	return s.writeRead(ctx, target, observedBefore, bars, "")
 }
 
 // WriteBackfillRead acknowledges recovery only after the shadow buffer, if
@@ -150,12 +157,12 @@ func (s *PollerSink) WriteBackfillSeed(ctx context.Context, target marketminute.
 	return err
 }
 
-func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, batchPrefix string) (bool, error) {
+func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, observedBefore time.Time, bars []marketminute.Bar, batchPrefix string) ([]time.Time, error) {
 	if target.Market != "kr" {
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
-		return false, classify(ErrRefused)
+		return nil, classify(ErrRefused)
 	}
 	s.mu.Lock()
 	if s.batch == "" {
@@ -186,14 +193,7 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
-		return false, classify(err)
-	}
-	refused := false
-	for _, bar := range fresh {
-		if slices.ContainsFunc(result.Unstored, bar.TimeUTC.Equal) {
-			refused = true
-			break
-		}
+		return nil, classify(err)
 	}
 	if !backfill || provisional {
 		// A refused bar is not marked: it is offered again while it stays
@@ -203,7 +203,7 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
-	return refused, nil
+	return result.Unstored, nil
 }
 
 // stored is bars without the refused ones.
