@@ -62,7 +62,7 @@ func TestPostgresMinuteUSWriter(t *testing.T) {
 	}
 	run(string(schema))
 	run(`ALTER TABLE public.us_candles_1m ADD CONSTRAINT ck_ci_high CHECK (high < 1000000)`)
-	run(`GRANT USAGE ON SCHEMA public TO at_marketdata_writer`)
+	run(`REVOKE ALL ON SCHEMA public FROM PUBLIC`)
 	var updateGrant string
 	for _, need := range WriteNeeds() {
 		columns := ""
@@ -89,9 +89,16 @@ func TestPostgresMinuteUSWriter(t *testing.T) {
 			RetrievedAt: start.Add(time.Hour), BatchID: "fillwire-minutes-us-ci"}
 	}
 
+	// Without USAGE on the schema the check still answers, and names it.
+	missing, err := MissingPrivileges(ctx, pool)
+	if err != nil || !slices.Equal(missing, []string{"schema public USAGE"}) {
+		t.Fatalf("without USAGE: %q %v", missing, err)
+	}
+	run(`GRANT USAGE ON SCHEMA public TO at_marketdata_writer`)
+
 	// Without column UPDATE the role is reported and every insert is refused
 	// as a whole, which is not a row refusal.
-	missing, err := MissingPrivileges(ctx, pool)
+	missing, err = MissingPrivileges(ctx, pool)
 	want := []string{"public.us_candles_1m UPDATE(session_date, session_segment, source, retrieved_at, batch_id, receipt_ohlcv)"}
 	if err != nil || !slices.Equal(missing, want) {
 		t.Fatalf("missing %q %v, want %q", missing, err, want)
@@ -122,6 +129,17 @@ func TestPostgresMinuteUSWriter(t *testing.T) {
 	var stored int
 	if err := scratch.QueryRow(ctx, `SELECT count(*) FROM public.us_candles_1m`).Scan(&stored); err != nil || stored != 3 {
 		t.Fatalf("stored %d %v", stored, err)
+	}
+
+	// A later copy of a refused key is stored.
+	bad, corrected := row(5, "2000000"), row(5, "2")
+	corrected.RetrievedAt = bad.RetrievedAt.Add(time.Minute)
+	if n, err := store.Insert(ctx, []Row{bad, corrected}); n != 1 || !errors.As(err, &refusedError) || len(refusedError.Rows) != 1 {
+		t.Fatalf("correction: %d %v", n, err)
+	}
+	var received time.Time
+	if err := scratch.QueryRow(ctx, `SELECT retrieved_at FROM public.us_candles_1m WHERE time = $1`, corrected.TimeUTC).Scan(&received); err != nil || !received.Equal(corrected.RetrievedAt) {
+		t.Fatalf("corrected row retrieved_at %v %v", received, err)
 	}
 
 	// The DO UPDATE branch itself (a legacy row takes its receipt) runs with

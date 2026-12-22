@@ -75,13 +75,17 @@ WHERE (time, symbol, venue) = ($1::timestamptz, $2::text, $3::text)
   AND batch_id NOT ILIKE '%backfill%' AND batch_id NOT ILIKE 'promote-%'
 ON CONFLICT (time_utc, symbol, venue) DO NOTHING`
 
-// The privileges the statements above need (keep in step with them). UPDATE is
+// The privileges the statements above need (keep in step with them). INSERT is
+// the target column lists, which a table grant also satisfies. UPDATE is
 // the SET list of the two upserts. SELECT is every column PostgreSQL reads:
 // the conflict WHERE, and also the conflict target and the EXCLUDED columns,
 // for which the INSERT documentation requires SELECT too.
 var (
-	upsertUpdateColumns = []string{"session_date_kst", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"}
-	upsertSelectColumns = []string{"time", "symbol", "venue", "session_date_kst", "session_segment", "source",
+	insertColumns = []string{"time", "session_date_kst", "symbol", "venue", "session_segment", "source",
+		"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
+	revisionInsertColumns = []string{"time_utc", "symbol", "venue", "open", "high", "low", "close", "volume", "value", "revised_at"}
+	upsertUpdateColumns   = []string{"session_date_kst", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"}
+	upsertSelectColumns   = []string{"time", "symbol", "venue", "session_date_kst", "session_segment", "source",
 		"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
 	// revisionSQL reads these of Table; its own conflict target is
 	// revisionKeyColumns of RevisionTable.
@@ -98,10 +102,10 @@ func WriteNeeds() []minutepg.Need {
 		}
 	}
 	return []minutepg.Need{
-		{Table: Table, Privilege: "INSERT"},
+		{Table: Table, Privilege: "INSERT", Columns: insertColumns},
 		{Table: Table, Privilege: "UPDATE", Columns: upsertUpdateColumns},
 		{Table: Table, Privilege: "SELECT", Columns: selected},
-		{Table: RevisionTable, Privilege: "INSERT"},
+		{Table: RevisionTable, Privilege: "INSERT", Columns: revisionInsertColumns},
 		{Table: RevisionTable, Privilege: "SELECT", Columns: revisionKeyColumns},
 	}
 }

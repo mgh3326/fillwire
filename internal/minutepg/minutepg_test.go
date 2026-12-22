@@ -38,7 +38,7 @@ func TestMissingNamesTableAndColumns(t *testing.T) {
 		{Table: "public.a", Privilege: "UPDATE", Columns: []string{"x", "y", "z"}},
 		{Table: "public.b", Privilege: "SELECT", Columns: []string{"k"}},
 	}
-	db := &answer{missing: []int32{1, 2, 4}}
+	db := &answer{missing: []int32{2, 3, 5}}
 	got, err := Missing(context.Background(), db, needs)
 	if err != nil {
 		t.Fatal(err)
@@ -47,8 +47,17 @@ func TestMissingNamesTableAndColumns(t *testing.T) {
 		t.Fatalf("missing %q, want %q", got, want)
 	}
 	columns := db.args[1].([]string)
-	if want := []string{"", "x", "y", "z", "k"}; !slices.Equal(columns, want) {
+	if want := []string{"", "", "x", "y", "z", "k"}; !slices.Equal(columns, want) {
 		t.Fatalf("asked %q", columns)
+	}
+	// One schema USAGE question for both tables, asked first and named as such.
+	tables, privileges := db.args[0].([]string), db.args[2].([]string)
+	if tables[0] != "public" || privileges[0] != "USAGE" || slices.Index(privileges[1:], "USAGE") >= 0 {
+		t.Fatalf("asked %q %q", tables, privileges)
+	}
+	db.missing = []int32{1}
+	if got, err := Missing(context.Background(), db, needs); err != nil || !slices.Equal(got, []string{"schema public USAGE"}) {
+		t.Fatalf("missing %q %v", got, err)
 	}
 	db.missing = []int32{}
 	if got, err := Missing(context.Background(), db, needs); err != nil || len(got) != 0 {

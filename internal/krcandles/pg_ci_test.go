@@ -63,7 +63,7 @@ func TestPostgresMinuteKRWriter(t *testing.T) {
 	}
 	run(string(schema))
 	run(`ALTER TABLE public.kr_candles_1m ADD CONSTRAINT ck_ci_high CHECK (high < 1000000)`)
-	run(`GRANT USAGE ON SCHEMA public TO at_marketdata_writer`)
+	run(`REVOKE ALL ON SCHEMA public FROM PUBLIC`)
 	var updateGrant string
 	for _, need := range WriteNeeds() {
 		columns := ""
@@ -95,9 +95,16 @@ func TestPostgresMinuteKRWriter(t *testing.T) {
 	bad.High = "2000000"
 	read := Read{ObservedBefore: observed, Bars: []marketminute.Bar{good, bad, after}}
 
+	// Without USAGE on the schema the check still answers, and names it.
+	missing, err := pool.MissingPrivileges(ctx)
+	if err != nil || !slices.Equal(missing, []string{"schema public USAGE"}) {
+		t.Fatalf("without USAGE: %q %v", missing, err)
+	}
+	run(`GRANT USAGE ON SCHEMA public TO at_marketdata_writer`)
+
 	// Without column UPDATE the role is reported and the read fails as a
 	// whole, which is not a row refusal.
-	missing, err := pool.MissingPrivileges(ctx)
+	missing, err = pool.MissingPrivileges(ctx)
 	want := []string{"public.kr_candles_1m UPDATE(session_date_kst, session_segment, source, retrieved_at, batch_id, receipt_ohlcv)"}
 	if err != nil || !slices.Equal(missing, want) {
 		t.Fatalf("missing %q %v, want %q", missing, err, want)

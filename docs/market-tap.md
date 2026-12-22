@@ -331,6 +331,8 @@ KR 기록기(`-kr-writer`, [kr-minute-writer.md](kr-minute-writer.md))와 US 기
   symbol × venue 묶음(US) 하나를 savepoint 없이 지금까지와 같은 문장으로 씁니다. 행 거부가 나면 롤백하고
   새 트랜잭션에서 봉마다 `SAVEPOINT` 를 두고 다시 씁니다. 거부된 봉만 빠지고 나머지는 커밋됩니다. KR 은
   봉의 insert 와 경매 정정이 같은 savepoint 를 씁니다. 전부 거부돼도 빈 결과를 커밋하며 오류가 아닙니다.
+- US 는 거부된 행과 같은 key(시각·종목·거래소)의 뒤 수신본(정정본)이 같은 묶음에 있으면 수신 순서대로
+  다음 것을 씁니다.
 - **그 밖의 실패**(`42501`, `40xxx`, `53xxx`, `55xxx`, `57xxx`, `08xxx`, 시간 초과, 연결 오류, 커밋 실패)는
   지금까지처럼 읽기·묶음 전체의 실패입니다. 두 번째 시도 중에 나도 같습니다. 아무 것도 저장하지 않고,
   `refused` 로도 `inserted` 로도 세지 않으며, KR 은 다음 읽기에서, US 는 재시도 대기열에서 다시 씁니다.
@@ -359,9 +361,10 @@ KR 기록기(`-kr-writer`, [kr-minute-writer.md](kr-minute-writer.md))와 US 기
 
 풀을 열고 역할을 바꾼 뒤 `has_table_privilege`/`has_column_privilege` 로 확인합니다.
 
-- 대상 표의 `INSERT`, upsert `SET` 컬럼의 `UPDATE`(auto_trader hk 8857), PostgreSQL 이 읽는 컬럼의
+- 대상 표 스키마의 `USAGE`. 없으면 `schema public USAGE` 만 보고하고, 표 권한은 그 뒤 확인에서 봅니다.
+- insert 대상 컬럼의 `INSERT`(표 단위 권한도 인정), upsert `SET` 컬럼의 `UPDATE`(auto_trader hk 8857), PostgreSQL 이 읽는 컬럼의
   `SELECT`(충돌 `WHERE`, 충돌 대상, `EXCLUDED` 컬럼).
-- KR 은 `public.kr_auction_minute_revisions` 의 `INSERT`·충돌 대상 `SELECT` 와, 정정 쿼리가
+- KR 은 `public.kr_auction_minute_revisions` 의 insert 컬럼 `INSERT`·충돌 대상 `SELECT` 와, 정정 쿼리가
   `public.kr_candles_1m` 에서 읽는 컬럼의 `SELECT`.
 
 모자라면 표와 권한을 적은 ERROR 로그 한 줄을 남기고 폴 보고에 `missing_privileges` 를 넣습니다. 프로세스는

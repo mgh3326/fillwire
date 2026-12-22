@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,19 +54,31 @@ WHERE us_candles_1m.batch_id IS NULL
 // A DO UPDATE statement may not propose a key twice: PostgreSQL would refuse
 // the whole group, and the retry queue would offer the same group again.
 func onePerKey(rows []Row) []Row {
-	index := make(map[Key]int, len(rows))
 	out := make([]Row, 0, len(rows))
-	for _, row := range rows {
-		position, seen := index[row.Key()]
-		switch {
-		case !seen:
-			index[row.Key()] = len(out)
-			out = append(out, row)
-		case row.RetrievedAt.Before(out[position].RetrievedAt):
-			out[position] = row
-		}
+	for _, copies := range copiesPerKey(rows) {
+		out = append(out, copies[0])
 	}
 	return out
+}
+
+// copiesPerKey groups the rows by key, keys in first-seen order and each key's
+// copies in receipt order.
+func copiesPerKey(rows []Row) [][]Row {
+	index := make(map[Key]int, len(rows))
+	var keys [][]Row
+	for _, row := range rows {
+		position, seen := index[row.Key()]
+		if !seen {
+			position = len(keys)
+			index[row.Key()] = position
+			keys = append(keys, nil)
+		}
+		keys[position] = append(keys[position], row)
+	}
+	for _, copies := range keys {
+		slices.SortStableFunc(copies, func(a, b Row) int { return a.RetrievedAt.Compare(b.RetrievedAt) })
+	}
+	return keys
 }
 
 // insertArgs builds the fourteen array parameters of insertSQL.
@@ -90,7 +103,8 @@ func insertArgs(rows []Row) []any {
 		text[5], text[6], text[7], text[8], text[9], values, retrieved, text[10]}
 }
 
-// The privileges the statements above need (keep in step with them). UPDATE is
+// The privileges the statements above need (keep in step with them). INSERT is
+// the target column list, which a table grant also satisfies. UPDATE is
 // the SET list of insertSQL. SELECT is every column PostgreSQL reads: the
 // conflict WHERE (batch_id), and also the conflict target and the EXCLUDED
 // columns, for which the INSERT documentation requires SELECT too.
@@ -103,7 +117,7 @@ var (
 // WriteNeeds is what the writer's role must hold.
 func WriteNeeds() []minutepg.Need {
 	return []minutepg.Need{
-		{Table: Table, Privilege: "INSERT"},
+		{Table: Table, Privilege: "INSERT", Columns: Columns},
 		{Table: Table, Privilege: "UPDATE", Columns: upsertUpdateColumns},
 		{Table: Table, Privilege: "SELECT", Columns: upsertSelectColumns},
 	}
@@ -130,8 +144,9 @@ type PGStore struct {
 }
 
 // RefusedError reports rows the table refused alone. The transaction
-// committed: every other row of the group is stored, the named rows are not,
-// and offering them again would be refused again.
+// committed: every other key of the group is stored, the named rows are not,
+// and offering them again would be refused again. A key with a later copy that
+// the table took is stored and still has its refused copy named.
 type RefusedError struct{ Rows []minutepg.Refusal }
 
 func (e *RefusedError) Error() string {
@@ -141,8 +156,9 @@ func (e *RefusedError) Error() string {
 // Insert implements Store: one transaction per group, like
 // SqlMinuteWriter.insert. The group goes as one statement; only when the table
 // refuses a row (minutepg.RowRefusal) is it run again one row per statement,
-// each in its own savepoint, and the refused rows come back in a
-// *RefusedError. Any other failure stores nothing.
+// each in its own savepoint; a key whose row is refused is offered its next
+// copy, and the refused rows come back in a *RefusedError. Any other failure
+// stores nothing.
 func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
 	return s.insert(ctx, rows, insertSQL)
 }
@@ -195,25 +211,19 @@ func (s *PGStore) insertByRow(ctx context.Context, rows []Row, statement string)
 	}()
 	inserted := 0
 	var refused []minutepg.Refusal
-	for _, row := range onePerKey(rows) {
-		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
-			return 0, err
-		}
-		added, err := execInsert(ctx, tx, []Row{row}, statement)
-		class, rowRefused := minutepg.RowRefusal(err)
-		switch {
-		case err == nil:
-			inserted += added
-		case rowRefused:
-			if _, err := tx.Exec(ctx, rollbackSQL); err != nil {
+	for _, copies := range copiesPerKey(rows) {
+		// The earliest receipt first, as onePerKey; a later copy (a
+		// correction) only when the table refused the one before it.
+		for _, row := range copies {
+			added, class, err := insertOne(ctx, tx, row, statement)
+			if err != nil {
 				return 0, err
 			}
+			if class == "" {
+				inserted += added
+				break
+			}
 			refused = append(refused, minutepg.Refusal{Symbol: row.Symbol, Venue: row.Venue, Minute: row.TimeUTC.UTC(), Class: class})
-		default:
-			return 0, err
-		}
-		if _, err := tx.Exec(ctx, releaseSQL); err != nil {
-			return 0, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -224,6 +234,27 @@ func (s *PGStore) insertByRow(ctx context.Context, rows []Row, statement string)
 		return inserted, &RefusedError{Rows: refused}
 	}
 	return inserted, nil
+}
+
+// insertOne writes one row inside its own savepoint. A row the table refuses
+// is rolled back and named by its class, and the transaction stays usable.
+func insertOne(ctx context.Context, db execer, row Row, statement string) (int, string, error) {
+	if _, err := db.Exec(ctx, savepointSQL); err != nil {
+		return 0, "", err
+	}
+	added, err := execInsert(ctx, db, []Row{row}, statement)
+	class, refused := minutepg.RowRefusal(err)
+	if refused {
+		if _, err := db.Exec(ctx, rollbackSQL); err != nil {
+			return 0, "", err
+		}
+	} else if err != nil {
+		return 0, "", err
+	}
+	if _, err := db.Exec(ctx, releaseSQL); err != nil {
+		return 0, "", err
+	}
+	return added, class, nil
 }
 
 func insertGroup(ctx context.Context, db execer, rows []Row) (int, error) {

@@ -441,6 +441,22 @@ func TestWriteNeedsFollowTheStatements(t *testing.T) {
 			t.Fatalf("backfillInsertSQL sets %s, which is not checked", column)
 		}
 	}
+	// INSERT is asked for the columns each statement names, not the table.
+	targets := map[string][]string{}
+	for _, need := range WriteNeeds() {
+		if need.Privilege == "INSERT" {
+			targets[need.Table] = need.Columns
+		}
+	}
+	for table, sql := range map[string]string{Table: insertSQL, RevisionTable: revisionSQL} {
+		_, target, _ := strings.Cut(sql, "INSERT INTO "+table)
+		_, target, _ = strings.Cut(target, "(")
+		target, _, _ = strings.Cut(target, ")")
+		named := strings.FieldsFunc(target, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' })
+		if !slices.Equal(targets[table], named) {
+			t.Fatalf("the statement inserts %v into %s, checked %v", named, table, targets[table])
+		}
+	}
 	// PostgreSQL requires SELECT on every column read through EXCLUDED.
 	for _, sql := range []string{insertSQL, backfillInsertSQL} {
 		for _, match := range excludedColumn.FindAllStringSubmatch(sql, -1) {

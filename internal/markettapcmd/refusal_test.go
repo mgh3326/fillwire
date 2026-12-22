@@ -23,17 +23,29 @@ import (
 	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
-// grantDB answers the privilege check: the positions it says are missing.
+// grantDB answers the privilege check: the "table column privilege" triples it
+// lacks.
 type grantDB struct {
-	missing []int32
-	err     error
+	lacks []string
+	err   error
+
+	positions []int32
 }
 
-func (g *grantDB) QueryRow(context.Context, string, ...any) pgx.Row { return g }
+func (g *grantDB) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
+	tables, columns, privileges := args[0].([]string), args[1].([]string), args[2].([]string)
+	g.positions = nil
+	for i := range tables {
+		if slices.Contains(g.lacks, tables[i]+" "+columns[i]+" "+privileges[i]) {
+			g.positions = append(g.positions, int32(i+1))
+		}
+	}
+	return g
+}
 
 func (g *grantDB) Scan(dest ...any) error {
 	if g.err == nil {
-		*dest[0].(*[]int32) = g.missing
+		*dest[0].(*[]int32) = g.positions
 	}
 	return g.err
 }
@@ -63,7 +75,6 @@ func TestKRMissingPrivilegeIsReportedUntilGranted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Position 2 is the first UPDATE column of krcandles.WriteNeeds.
 	grants := &grantDB{err: errors.New("connection reset")}
 	writer := &krWriter{mode: krcandles.ModeWrite, sink: krcandles.NewPollerSink(pg),
 		privileges: &minutepg.Monitor{Logger: logger, Check: func(ctx context.Context) ([]string, error) {
@@ -89,7 +100,7 @@ func TestKRMissingPrivilegeIsReportedUntilGranted(t *testing.T) {
 		t.Fatalf("a failed check is not missing: %+v\n%s", report, &logs)
 	}
 	logs.Reset()
-	grants.err, grants.missing = nil, []int32{2}
+	grants.err, grants.lacks = nil, []string{"public.kr_candles_1m session_date_kst UPDATE"}
 	want := []string{"public.kr_candles_1m UPDATE(session_date_kst)"}
 	for minute := 1; minute <= 2; minute++ {
 		if report := poll(minute); !slices.Equal(report.MissingPrivileges, want) || report.Result.Inserted != 1 {
@@ -101,7 +112,7 @@ func TestKRMissingPrivilegeIsReportedUntilGranted(t *testing.T) {
 		t.Fatalf("log %s", got)
 	}
 	logs.Reset()
-	grants.missing = []int32{}
+	grants.lacks = nil
 	if report := poll(3); report.MissingPrivileges != nil || strings.Contains(logs.String(), "missing_privileges") {
 		t.Fatalf("after the grant: %+v\n%s", report, &logs)
 	}

@@ -26,14 +26,20 @@ type scriptDB struct {
 	rows map[Key]bool
 	// fail is the error of any insert statement proposing that minute of the
 	// symbol.
-	fail      map[string]error
+	fail map[string]error
+	// badHigh refuses the rows proposing this high, so that two copies of one
+	// key can differ. received is the retrieved_at each added row carried.
+	badHigh   string
+	received  map[Key]time.Time
 	commitErr error
 	log       []string
 	rollbacks int
 	commits   int
 }
 
-func newScriptDB() *scriptDB { return &scriptDB{rows: map[Key]bool{}, fail: map[string]error{}} }
+func newScriptDB() *scriptDB {
+	return &scriptDB{rows: map[Key]bool{}, fail: map[string]error{}, received: map[Key]time.Time{}}
+}
 
 func failKey(symbol string, minute int) string { return symbol + "/" + strconv.Itoa(minute) }
 
@@ -70,14 +76,20 @@ func (tx *scriptTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Com
 	}
 	times, symbols, venues := args[0].([]time.Time), args[2].([]string), args[3].([]string)
 	tx.db.log = append(tx.db.log, fmt.Sprintf("insert %d", len(times)))
+	highs := args[7].([]string)
 	added := 0
 	for i := range times {
+		if tx.db.badHigh != "" && highs[i] == tx.db.badHigh {
+			tx.aborted = true
+			return pgconn.CommandTag{}, refused("23514")
+		}
 		if err := tx.db.fail[failKey(symbols[i], int(times[i].Sub(start)/time.Minute))]; err != nil {
 			tx.aborted = true
 			return pgconn.CommandTag{}, err
 		}
 		if key := (Key{TimeUTC: times[i], Symbol: symbols[i], Venue: venues[i]}); !tx.db.rows[key] && !tx.pending[key] {
 			tx.pending[key] = true
+			tx.db.received[key] = args[12].([]time.Time)[i]
 			added++
 		}
 	}
@@ -272,8 +284,92 @@ func TestAlreadyPresentNeverCountsARefusedBar(t *testing.T) {
 	sink := scriptSink(t, db, nil)
 	writeBars(t, sink, spec{"NVDA", "NASD", 0}, spec{"NVDA", "NASD", 1}, spec{"NVDA", "NASD", 1})
 	flush(t, sink)
-	if report := sink.Snapshot(); report.Refused != 1 || report.AlreadyPresent != 1 || report.Inserted != 0 {
+	// Both copies of minute 1 were offered and refused.
+	if report := sink.Snapshot(); report.Refused != 2 || report.AlreadyPresent != 1 || report.Inserted != 0 {
 		t.Fatalf("report %+v", report)
+	}
+}
+
+// nvdaCopy writes one receipt of NVDA's first minute.
+func nvdaCopy(t *testing.T, sink *Sink, high string, received time.Duration) {
+	t.Helper()
+	bar := usBar("NASD", SegmentRegular, start)
+	bar.Symbol, bar.High, bar.ReceivedAt = "NVDA", high, start.Add(time.Hour+received)
+	if err := sink.Write(context.Background(), bar); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var firstNVDA = Key{TimeUTC: start, Symbol: "NVDA", Venue: "NASD"}
+
+// A correction that joins a queued bad receipt of the same minute is stored
+// with its own receipt time: the table refuses the earlier copy and takes the
+// next one. The first attempt still proposes one row for the key.
+func TestCorrectionOfARefusedReceiptIsStored(t *testing.T) {
+	db := newScriptDB()
+	db.badHigh = "999"
+	sink := scriptSink(t, db, nil)
+	db.commitErr = errors.New("connection lost")
+	nvdaCopy(t, sink, "999", time.Minute)
+	flush(t, sink)
+	if len(sink.retry) != 1 {
+		t.Fatalf("the failed group was not queued: %+v", sink.Snapshot())
+	}
+	db.commitErr, db.log = nil, nil
+	nvdaCopy(t, sink, "100", 2*time.Minute)
+	flush(t, sink)
+	if report := sink.Snapshot(); report.Refused != 1 || len(report.Refusals) != 1 || report.Inserted != 1 || report.AlreadyPresent != 0 || len(sink.retry) != 0 {
+		t.Fatalf("report %+v retry %d", report, len(sink.retry))
+	}
+	want := []string{"begin", "insert 1", "begin", "savepoint", "insert 1", "rollback to", "release", "savepoint", "insert 1", "release"}
+	if !slices.Equal(db.log, want) || !db.rows[firstNVDA] {
+		t.Fatalf("statements %v", db.log)
+	}
+	if got := db.received[firstNVDA]; !got.Equal(start.Add(time.Hour + 2*time.Minute)) {
+		t.Fatalf("stored retrieved_at %v, want the second copy's own", got)
+	}
+}
+
+// Once a copy of a key is taken or already stored, the key's other copies are
+// not offered and count as already present.
+func TestCopiesAfterAnAcceptedOneAreNotOffered(t *testing.T) {
+	for name, present := range map[string]bool{"stored": false, "already present": true} {
+		db := newScriptDB()
+		db.badHigh = "999"
+		db.fail[failKey("NVDA", 1)] = refused("23514") // sends the group row by row
+		if present {
+			db.rows[firstNVDA] = true
+		}
+		sink := scriptSink(t, db, nil)
+		nvdaCopy(t, sink, "100", time.Minute)
+		nvdaCopy(t, sink, "999", 2*time.Minute)
+		writeBars(t, sink, spec{"NVDA", "NASD", 1})
+		flush(t, sink)
+		inserted := 1
+		if present {
+			inserted = 0
+		}
+		// Offered: the first copy of minute 0 and minute 1, and no third row.
+		if report := sink.Snapshot(); report.Refused != 1 || report.Inserted != inserted || report.AlreadyPresent != 2-inserted {
+			t.Fatalf("%s: report %+v statements %v", name, report, db.log)
+		}
+		if got := strings.Count(strings.Join(db.log, ","), "savepoint"); got != 2 {
+			t.Fatalf("%s: %d rows offered: %v", name, got, db.log)
+		}
+	}
+}
+
+// A key whose every copy is refused reports each and queues nothing.
+func TestEveryCopyRefusedQueuesNothing(t *testing.T) {
+	db := newScriptDB()
+	db.badHigh = "999"
+	sink := scriptSink(t, db, nil)
+	nvdaCopy(t, sink, "999", time.Minute)
+	nvdaCopy(t, sink, "999", 2*time.Minute)
+	flush(t, sink)
+	if report := sink.Snapshot(); report.Refused != 2 || len(report.Refusals) != 2 || report.Inserted != 0 || report.AlreadyPresent != 0 ||
+		report.RetryPending != 0 || len(sink.retry) != 0 {
+		t.Fatalf("report %+v retry %d", report, len(sink.retry))
 	}
 }
 
@@ -337,6 +433,12 @@ func TestWriteNeedsFollowTheStatement(t *testing.T) {
 		if !slices.Contains(upsertSelectColumns, match[1]) {
 			t.Fatalf("the statement reads EXCLUDED.%s, which is not checked", match[1])
 		}
+	}
+	// INSERT is asked for the columns the statement names, not the table.
+	_, target, _ := strings.Cut(insertSQL, "INSERT INTO "+Table+" (")
+	target, _, _ = strings.Cut(target, ")")
+	if need := WriteNeeds()[0]; need.Privilege != "INSERT" || !slices.Equal(need.Columns, strings.Split(target, ", ")) {
+		t.Fatalf("insertSQL inserts %s, checked %+v", target, need)
 	}
 	for _, column := range ConflictKey {
 		if !slices.Contains(upsertSelectColumns, column) {

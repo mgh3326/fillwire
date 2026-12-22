@@ -364,20 +364,13 @@ func (s *Sink) insertGroup(ctx context.Context, group []Row, backfill bool) erro
 		s.logf("usminute: insert failed symbol=%s venue=%s rows=%d class=%s", group[0].Symbol, group[0].Venue, len(group), class)
 		return err
 	}
-	// A refused row is neither retried nor counted as already present, and
-	// neither is another copy of its key in this group.
+	// A refused row is neither retried nor counted as already present.
 	stored := len(group)
 	if refused != nil {
-		keys := make(map[Key]bool, len(refused.Rows))
+		stored -= len(refused.Rows)
 		for _, one := range refused.Rows {
-			keys[Key{TimeUTC: one.Minute.UTC(), Symbol: one.Symbol, Venue: one.Venue}] = true
 			if s.refuse(one) {
 				s.logf("usminute: 분봉 행 거부 symbol=%s venue=%s minute=%s class=%s", one.Symbol, one.Venue, one.Minute.UTC().Format(time.RFC3339), one.Class)
-			}
-		}
-		for _, row := range group {
-			if keys[row.Key()] {
-				stored--
 			}
 		}
 	}
