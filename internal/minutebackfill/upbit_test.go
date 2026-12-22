@@ -534,6 +534,29 @@ func TestUpbitBlockWithoutExpiryStopsTheRun(t *testing.T) {
 	}
 }
 
+func TestUpbitBlockedTextClaimsNoHeaderState(t *testing.T) {
+	var texts []string
+	for _, tc := range []struct {
+		header   http.Header
+		requests int
+	}{
+		{nil, 1},
+		{http.Header{"Retry-After": {"1"}}, upbitAttempts},
+	} {
+		fake, env, source := upbitFixture(t, time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC), nil)
+		fake.answer = func(int) (int, http.Header, bool) { return http.StatusTeapot, tc.header, true }
+		_, err := env.Run(t.Context(), &memoryStore{}, RunOptions{
+			Jobs: []Job{upbitJob("KRW-BTC", "2026-11-28")}, Sources: []Source{source}, Batch: "fixture", CrossCheck: 1})
+		if !errors.Is(err, ErrUpbitBlocked) || len(fake.at) != tc.requests {
+			t.Fatalf("%v: err=%v requests=%d", tc.header, err, len(fake.at))
+		}
+		texts = append(texts, err.Error())
+	}
+	if texts[0] != texts[1] || !strings.Contains(texts[0], "418") || strings.Contains(texts[0], "Retry-After") {
+		t.Fatalf("error texts: %q", texts)
+	}
+}
+
 type failingBody struct{}
 
 func (failingBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }

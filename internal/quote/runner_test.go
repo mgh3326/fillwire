@@ -609,10 +609,9 @@ func TestRunnerRedisFailureNeverStallsSocket(t *testing.T) {
 		}
 	}()
 	waitFor(t, "all frames read", func() bool { return l.runner.Counters().Frames.Load() >= frames })
+	// The writer counts errors on its own goroutine, after the frames are read.
 	c := l.runner.Counters()
-	if c.XAddErrors.Load() == 0 {
-		t.Fatal("no XADD error observed")
-	}
+	waitFor(t, "an XADD error", func() bool { return c.XAddErrors.Load() > 0 })
 	if c.XAddErrors.Load()+c.DropBufferFull.Load()+c.TicksWritten.Load() > frames {
 		t.Fatalf("tick accounting exceeds frames: %v", c.logArgs())
 	}

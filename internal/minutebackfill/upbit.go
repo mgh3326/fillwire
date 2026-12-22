@@ -34,9 +34,10 @@ const (
 )
 
 var (
-	// ErrUpbitBlocked stops the run: Upbit blocked this IP and did not say
-	// until when, so another request could extend the block.
-	ErrUpbitBlocked = errors.New("Upbit returned 418 without a usable Retry-After; wait before running again")
+	// ErrUpbitBlocked stops the run on 418, Upbit's temporary IP block: Upbit
+	// gave no usable wait, or the page's upbitAttempts are spent. Another
+	// request could extend the block.
+	ErrUpbitBlocked = errors.New("Upbit refused with 418 and the run stopped; wait before running again")
 	errDayUnproven  = errors.New("Upbit's Date does not show the day as closed")
 )
 

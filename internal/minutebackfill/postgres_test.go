@@ -471,9 +471,36 @@ func TestPostgresIgnoresLegacyKRXPassForAdmission(t *testing.T) {
 		{"KIWOOM", nxt}: true,
 		{"NH", krx}:     false,
 		{"KB", krx}:     true,
+		{"OLD", krx}:    true,
 	}
 	if err != nil || !maps.Equal(got, want) {
 		t.Fatalf("admission records = %v, err = %v, want %v", got, err, want)
+	}
+}
+
+func TestPostgresLegacyKRXPassKeepsEarlierState(t *testing.T) {
+	var (
+		mismatch = [5]any{"KIWOOM", "kr", "KRX", false, ""}
+		oldPass  = [5]any{"KIWOOM", "kr", "KRX", true, ""}
+		newPass  = [5]any{"KIWOOM", "kr", "KRX", true, "krx_after_either_side"}
+	)
+	for _, tc := range []struct {
+		name    string
+		records [][5]any
+		want    map[SourceVenue]bool
+	}{
+		{"mismatch then old pass", [][5]any{mismatch, oldPass}, map[SourceVenue]bool{kiwoomKRX: false}},
+		{"old pass only", [][5]any{oldPass}, map[SourceVenue]bool{}},
+		{"new pass then old pass", [][5]any{newPass, oldPass}, map[SourceVenue]bool{kiwoomKRX: true}},
+		{"mismatch then new pass", [][5]any{mismatch, newPass}, map[SourceVenue]bool{kiwoomKRX: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var query string
+			got, err := (&Postgres{recordDB{query: &query, records: tc.records}}).CrossChecks(t.Context())
+			if err != nil || !maps.Equal(got, tc.want) {
+				t.Fatalf("replay = %v, err = %v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 

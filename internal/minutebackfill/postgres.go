@@ -85,7 +85,8 @@ func (p *Postgres) Done(ctx context.Context, job Job) (bool, error) {
 const krxComparisonPolicy = "krx_after_either_side"
 
 // CrossChecks replays the comparison records oldest first. A pass under the
-// old KRX policy cannot certify the stricter after-session comparison.
+// old KRX policy cannot certify the stricter after-session comparison, so it is
+// skipped: a mismatch or a pass recorded before it stays.
 func (p *Postgres) CrossChecks(ctx context.Context) (map[SourceVenue]bool, error) {
 	rows, err := p.db.Query(ctx, `SELECT source, params->>'market', venue, params ? 'cross_checked_with',
 			COALESCE(params->>'comparison_policy', '')
@@ -105,7 +106,6 @@ func (p *Postgres) CrossChecks(ctx context.Context) (map[SourceVenue]bool, error
 			return nil, errors.New("cannot decode research cross-check records")
 		}
 		if key.Scope == (Scope{"kr", "KRX"}) && passed && policy != krxComparisonPolicy {
-			delete(out, key)
 			continue
 		}
 		out[key] = passed
