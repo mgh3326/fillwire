@@ -238,9 +238,6 @@ func groupSnapshots(rows map[string]NewsSnapshot, side string) (map[string]NewsS
 
 func snapshotDifferences(x, y NewsSnapshot) []string {
 	fields, _ := snapshotComparison(x, y)
-	if !reflect.DeepEqual(x.RelatedSymbols, y.RelatedSymbols) {
-		fields = append(fields, "news_article_related_symbols")
-	}
 	return fields
 }
 
@@ -269,6 +266,9 @@ func snapshotComparison(x, y NewsSnapshot) ([]string, int) {
 	linkDifference, judged := compareLinkSnapshots(x.Links, y.Links)
 	if linkDifference {
 		fields = append(fields, "symbol_news_relevance")
+	}
+	if !reflect.DeepEqual(x.RelatedSymbols, y.RelatedSymbols) {
+		fields = append(fields, "news_article_related_symbols")
 	}
 	return fields, judged
 }

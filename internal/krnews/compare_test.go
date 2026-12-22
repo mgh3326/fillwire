@@ -201,7 +201,7 @@ func TestCompareIdentityQueryDoesNotFormatConnectionPointers(t *testing.T) {
 func TestCompareChecksRelatedSymbolEvidence(t *testing.T) {
 	ref := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1", RelatedSymbols: []RelatedSnapshot{{Symbol: "005930", MatchedTerm: "삼성전자"}}}
 	candidate := NewsSnapshot{URL: "https://n.news.naver.com/article/001/1"}
-	fields := snapshotDifferences(ref, candidate)
+	fields := recordPairedSnapshotComparison(&CompareReport{}, ref, candidate)
 	if len(fields) != 1 || fields[0] != "news_article_related_symbols" {
 		t.Fatalf("fields=%v", fields)
 	}
