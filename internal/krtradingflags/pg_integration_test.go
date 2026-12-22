@@ -337,7 +337,8 @@ func TestPostgresKRTradingFlagsCompare(t *testing.T) {
 	}
 
 	// Dry-run rows compared against the reference database.
-	dryRun := Summary{Source: SourceNaverIntraday, DryRun: true, ObservedAt: t0, Rows: refRows[:2]}
+	dryRunRows := []Row{refRows[0], refRows[1], refRows[3]}
+	dryRun := Summary{Source: SourceNaverIntraday, DryRun: true, ObservedAt: t0, Rows: dryRunRows}
 	encoded, err := json.Marshal(dryRun)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +354,7 @@ func TestPostgresKRTradingFlagsCompare(t *testing.T) {
 	if !dryReport.Parity || !dryReport.CoverageComplete || len(dryReport.Coverage) != 1 || dryReport.Coverage[0].Source != SourceNaverIntraday {
 		t.Fatalf("dry-run compare report %+v", dryReport)
 	}
-	if dryReport.ReferenceRows != 2 || dryReport.ReferenceOutsideWindow != 2 || dryReport.CandidateOutsideWindow != 0 {
+	if dryReport.ReferenceRows != 3 || dryReport.ReferenceOutsideWindow != 2 || dryReport.CandidateRows != 3 || dryReport.CandidateOutsideWindow != 0 {
 		t.Fatalf("dry-run outside-window counts %+v", dryReport)
 	}
 }
