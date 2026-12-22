@@ -4,6 +4,7 @@ package tosscompare
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,7 @@ type summary struct {
 	QuantityDiff  int      `json:"quantity_disagree"`
 	WSOnly        int      `json:"ws_only"`
 	RESTOnly      int      `json:"rest_only"`
+	WSUnverified  int      `json:"ws_unverified"`
 	MedianLeadMS  *float64 `json:"median_ws_lead_ms"`
 	P95LeadMS     *float64 `json:"p95_ws_lead_ms"`
 }
@@ -60,6 +62,7 @@ type report struct {
 	To         time.Time     `json:"to"`
 	AccountSeq string        `json:"account_seq"`
 	WSFiles    int           `json:"ws_files"`
+	WSNotice   string        `json:"ws_notice,omitempty"`
 	RESTStatus string        `json:"rest_status"`
 	RESTNotice string        `json:"rest_notice,omitempty"`
 	Orders     []orderResult `json:"orders"`
@@ -97,36 +100,75 @@ func gather(orders map[string]*history, row observation, from, to time.Time) err
 	return nil
 }
 
-func scanJSONL(path string, file *os.File, visit func([]byte) error) error {
+func scanJSONL(path string, file *os.File, allowUnfinishedLast bool, visit func([]byte) error) (bool, error) {
 	var input io.Reader = file
 	if strings.HasSuffix(path, ".gz") {
 		compressed, err := gzip.NewReader(file)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return false, fmt.Errorf("%s: %w", path, err)
 		}
 		defer compressed.Close()
 		input = compressed
+		allowUnfinishedLast = false
 	}
 	scan := bufio.NewScanner(input)
 	scan.Buffer(make([]byte, 64<<10), 2<<20)
+	terminated := false
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		terminated = false
+		if atEOF && len(data) == 0 {
+			return 0, nil, nil
+		}
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			terminated = true
+			return i + 1, dropCR(data[:i]), nil
+		}
+		if atEOF {
+			return len(data), dropCR(data), nil
+		}
+		return 0, nil, nil
+	})
+	skipped := false
 	for line := 1; scan.Scan(); line++ {
+		if !terminated && allowUnfinishedLast && !json.Valid(scan.Bytes()) {
+			skipped = true
+			continue
+		}
 		if err := visit(scan.Bytes()); err != nil {
-			return fmt.Errorf("%s:%d: %w", path, line, err)
+			return skipped, fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return skipped, fmt.Errorf("%s: %w", path, err)
 	}
-	return nil
+	return skipped, nil
 }
 
-func readWS(directory, account string, from, to time.Time, orders map[string]*history) (int, error) {
+func dropCR(data []byte) []byte {
+	if len(data) > 0 && data[len(data)-1] == '\r' {
+		return data[:len(data)-1]
+	}
+	return data
+}
+
+type provenRange struct {
+	first time.Time
+	last  time.Time
+}
+
+type wsReading struct {
+	files   int
+	ranges  map[string]provenRange
+	notices []string
+}
+
+func readWS(directory, account string, from, to time.Time, orders map[string]*history) (wsReading, error) {
+	reading := wsReading{ranges: make(map[string]provenRange)}
 	root := filepath.Join(directory, "toss-order")
 	days, err := os.ReadDir(root)
 	if err != nil {
-		return 0, err
+		return reading, err
 	}
-	count := 0
 	for _, day := range days {
 		date, err := time.Parse(time.DateOnly, day.Name())
 		// DailyWriter can store a backward timestamp in a later open
@@ -141,10 +183,10 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 				continue
 			}
 			if err != nil {
-				return count, err
+				return reading, err
 			}
 			inWindow := false
-			err = scanJSONL(path, file, func(line []byte) error {
+			skipped, err := scanJSONL(path, file, suffix == ".jsonl", func(line []byte) error {
 				var record tossws.Record
 				if err := json.Unmarshal(line, &record); err != nil {
 					return errors.New("잘못된 WS JSONL")
@@ -164,6 +206,19 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 					return errors.New("잘못된 WS 주문 레코드 또는 계좌 불일치")
 				}
 				inWindow = true
+				at := record.ReceivedAt.UTC()
+				span, seen := reading.ranges[record.SessionID]
+				if !seen {
+					reading.ranges[record.SessionID] = provenRange{first: at, last: at}
+				} else {
+					if at.Before(span.first) {
+						span.first = at
+					}
+					if at.After(span.last) {
+						span.last = at
+					}
+					reading.ranges[record.SessionID] = span
+				}
 				if !order.IsFill() {
 					return nil
 				}
@@ -171,14 +226,17 @@ func readWS(directory, account string, from, to time.Time, orders map[string]*hi
 			})
 			_ = file.Close()
 			if err != nil {
-				return count, err
+				return reading, err
+			}
+			if skipped {
+				reading.notices = append(reading.notices, fmt.Sprintf("%s: 마지막 줄이 완성되지 않은 JSON이어서 건너뛰었습니다. 기록 범위가 불완전할 수 있습니다.", path))
 			}
 			if inWindow {
-				count++
+				reading.files++
 			}
 		}
 	}
-	return count, nil
+	return reading, nil
 }
 
 func readREST(path string, from, to time.Time, orders map[string]*history) (string, error) {
@@ -194,16 +252,28 @@ func readREST(path string, from, to time.Time, orders map[string]*history) (stri
 		return fmt.Sprintf("REST 폴러 내보내기 파일을 열 수 없습니다. WS 관측만 표시합니다. (%v)", err), nil
 	}
 	defer file.Close()
-	return "", scanJSONL(path, file, func(line []byte) error {
-		var row observation
-		if err := json.Unmarshal(line, &row); err != nil {
-			return errors.New("잘못된 REST JSONL")
-		}
-		return gather(orders, row, from, to)
-	})
+	return "", func() error {
+		_, err := scanJSONL(path, file, false, func(line []byte) error {
+			var row observation
+			if err := json.Unmarshal(line, &row); err != nil {
+				return errors.New("잘못된 REST JSONL")
+			}
+			return gather(orders, row, from, to)
+		})
+		return err
+	}()
 }
 
-func (r *report) compare(ws, rest map[string]*history) {
+func provenByWS(t time.Time, ranges map[string]provenRange) bool {
+	for _, span := range ranges {
+		if !t.Before(span.first) && !t.After(span.last) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *report) compare(ws, rest map[string]*history, ranges map[string]provenRange) {
 	ids := make([]string, 0, len(ws)+len(rest))
 	for id := range ws {
 		ids = append(ids, id)
@@ -227,8 +297,13 @@ func (r *report) compare(ws, rest map[string]*history) {
 			row.Result = "ws_only"
 			r.Summary.WSOnly++
 		case row.WS == nil:
-			row.Result = "rest_only"
-			r.Summary.RESTOnly++
+			if provenByWS(row.REST.First, ranges) {
+				row.Result = "rest_only"
+				r.Summary.RESTOnly++
+			} else {
+				row.Result = "ws_unverified"
+				r.Summary.WSUnverified++
+			}
 		default:
 			row.Result = "matched"
 			r.Summary.Matched++
@@ -275,12 +350,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ws, rest := make(map[string]*history), make(map[string]*history)
-	wsFiles, err := readWS(*directory, *account, from, to, ws)
+	reading, err := readWS(*directory, *account, from, to, ws)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if wsFiles == 0 {
+	if reading.files == 0 {
 		fmt.Fprintf(stderr, "계좌 %s의 지정 범위에 WS 관측 기록이 없습니다\n", *account)
 		return 1
 	}
@@ -289,11 +364,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	r := report{From: from.UTC(), To: to.UTC(), AccountSeq: *account, WSFiles: wsFiles, RESTStatus: "available", RESTNotice: notice}
+	r := report{From: from.UTC(), To: to.UTC(), AccountSeq: *account, WSFiles: reading.files, WSNotice: strings.Join(reading.notices, "\n"), RESTStatus: "available", RESTNotice: notice}
 	if notice != "" {
 		r.RESTStatus = "unavailable"
 	}
-	r.compare(ws, rest)
+	r.compare(ws, rest, reading.ranges)
 	output := json.NewEncoder(stdout)
 	output.SetIndent("", "  ")
 	if err := output.Encode(r); err != nil {
