@@ -19,7 +19,6 @@ const (
 	gapPages    = 25
 	pageBudget  = 400
 	gapRetry    = time.Hour
-	retention   = 30 * 24 * time.Hour
 )
 
 type TargetAPI struct {
@@ -63,7 +62,6 @@ type symbolState struct {
 	LastGapErrorAt *time.Time `json:"last_gap_error_at,omitempty"`
 	Head           time.Time  `json:"head"`
 	Gap            *gap       `json:"gap"`
-	AbsentSince    *time.Time `json:"absent_since,omitempty"`
 }
 
 func (state symbolState) gapDue(now time.Time) bool {
@@ -136,7 +134,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	if cp.Symbols == nil {
 		cp.Symbols = make(map[string]symbolState)
 	}
-	order, returned := cp.orderTargets(symbols, now)
+	order := cp.orderTargets(symbols)
 	summary := Summary{}
 	var deferred []string
 	for i, symbol := range order {
@@ -164,7 +162,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 			break
 		}
 		if err == nil && len(result.events) > 0 {
-			if !known || returned[symbol] || (state.Head.IsZero() && state.Gap == nil) {
+			if !known || (state.Head.IsZero() && state.Gap == nil) {
 				bootstrap := state
 				if bootstrap.Head.IsZero() && bootstrap.Gap == nil {
 					// An unacknowledged complete first scan replays to the end
@@ -220,28 +218,10 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	return next, summary, err
 }
 
-func (cp *cursor) orderTargets(symbols []string, now time.Time) ([]string, map[string]bool) {
+func (cp *cursor) orderTargets(symbols []string) []string {
 	targets := make(map[string]bool, len(symbols))
 	for _, symbol := range symbols {
 		targets[symbol] = true
-	}
-	returned := make(map[string]bool)
-	for symbol, state := range cp.Symbols {
-		switch {
-		case state.Gap == nil && state.AbsentSince != nil && now.Sub(*state.AbsentSince) >= retention:
-			delete(cp.Symbols, symbol)
-			continue
-		case targets[symbol] && state.AbsentSince != nil:
-			// Before inserting for a returning symbol, clear its absence
-			// durably so a restart cannot expire the old watermark.
-			returned[symbol] = true
-			state.AbsentSince = nil
-		case targets[symbol]:
-			continue
-		case state.AbsentSince == nil:
-			state.AbsentSince = &now
-		}
-		cp.Symbols[symbol] = state
 	}
 	order := make([]string, 0, len(targets))
 	for _, list := range [][]string{cp.Deferred, symbols} {
@@ -252,7 +232,7 @@ func (cp *cursor) orderTargets(symbols []string, now time.Time) ([]string, map[s
 			}
 		}
 	}
-	return order, returned
+	return order
 }
 
 func (s *Source) journalBaseline(ctx context.Context, cp *cursor, symbol string, state symbolState) error {

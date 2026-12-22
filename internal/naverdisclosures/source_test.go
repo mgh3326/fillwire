@@ -254,36 +254,6 @@ func TestSymbolErrorsRollbackAndKeepPolling(t *testing.T) {
 	}
 }
 
-func TestAbsentSymbolsExpireExceptOpenGaps(t *testing.T) {
-	source, _, now, _ := fixtureSource()
-	source.Targets = targetList{}
-	source.Client = pageFunc(func(string, int) ([]map[string]any, error) {
-		t.Fatal("fetched an absent symbol")
-		return nil, nil
-	})
-	previous, err := json.Marshal(cursor{Symbols: map[string]symbolState{
-		"no_gap": {Head: monday},
-		"gap":    {Head: monday, Gap: &gap{From: monday.Add(-time.Hour), OpenedAt: monday, LastTryAt: monday}},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, cp, _ := poll(t, source, previous)
-	if len(cp.Symbols) != 2 || !cp.Symbols["no_gap"].AbsentSince.Equal(monday) {
-		t.Fatalf("initial absence state=%+v", cp.Symbols)
-	}
-	*now = monday.AddDate(0, 0, 29)
-	next, cp, _ = poll(t, source, next)
-	if len(cp.Symbols) != 2 {
-		t.Fatalf("premature expiry: state=%+v", cp.Symbols)
-	}
-	*now = monday.AddDate(0, 0, 30)
-	_, cp, summary := poll(t, source, next)
-	if len(cp.Symbols) != 1 || cp.Symbols["gap"].Gap == nil || summary.OpenGaps != 1 {
-		t.Fatalf("expired state=%+v summary=%+v", cp.Symbols, summary)
-	}
-}
-
 func TestBudgetDefersPartialSymbolAndRotates(t *testing.T) {
 	source, store, _, _ := fixtureSource()
 	symbols := make(targetList, 401)
@@ -445,50 +415,6 @@ func TestBootstrapReplayKeepsHistoryBoundaryAndEqualTimestamps(t *testing.T) {
 	}
 }
 
-func TestReturningSymbolCrashAcrossRetentionKeepsFrontier(t *testing.T) {
-	source, store, now, durable := fixtureSource()
-	absent := monday.Add(-retention + time.Minute)
-	head := monday.Add(-140 * time.Second)
-	previous, err := json.Marshal(cursor{Symbols: map[string]symbolState{
-		"005930": {Head: head, AbsentSince: &absent},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	*durable = previous
-	count := 142
-	firstAt := monday
-	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
-		rows := disclosurePage(symbol, page, count, firstAt)
-		if count == 162 {
-			// Shift the old pages back by 20 rows while preserving IDs.
-			for i, row := range rows {
-				index := (page-1)*pageSize + i - pageSize
-				row["disclosureId"] = fmt.Sprintf("%s/%d", symbol, index)
-			}
-		}
-		return rows, nil
-	})
-	_, _, first := poll(t, source, previous)
-	if first.Inserted != 100 {
-		t.Fatalf("initial summary=%+v", first)
-	}
-
-	// New rows arrive after the first writes, and the old absence now expires.
-	*now = now.Add(5 * time.Minute)
-	count, firstAt = 162, monday.Add(20*time.Second)
-	next, cp, replay := poll(t, source, *durable)
-	gap := cp.Symbols["005930"].Gap
-	if gap == nil || !gap.From.Equal(head) || store.reads != 0 || replay.Inserted != 20 {
-		t.Fatalf("replay gap=%+v DB reads=%d summary=%+v", gap, store.reads, replay)
-	}
-	*now = now.Add(time.Hour + time.Minute)
-	_, cp, recovered := poll(t, source, next)
-	if cp.Symbols["005930"].Gap != nil || len(store.rows) != 162 || recovered.Inserted != 42 {
-		t.Fatalf("recovered rows=%d state=%+v summary=%+v", len(store.rows), cp.Symbols["005930"], recovered)
-	}
-}
-
 func TestCompleteBootstrapReplayCollectsOlderDelayedDisclosure(t *testing.T) {
 	source, store, now, durable := fixtureSource()
 	original := monday.Add(-140 * time.Second)
@@ -559,4 +485,50 @@ func replayFeed(symbol string, page, count int) []map[string]any {
 		row["disclosureId"] = fmt.Sprintf("%s/%d", symbol, (page-1)*pageSize+i-140)
 	}
 	return rows
+}
+
+func TestEstablishedBacklogSurvivesCrashAndFortyDaysAbsent(t *testing.T) {
+	source, store, now, durable := fixtureSource()
+	const symbol = "005930"
+	head := monday.Add(-140 * time.Second)
+	previous, err := json.Marshal(cursor{Symbols: map[string]symbolState{symbol: {Head: head}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	*durable = previous
+	feed := pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		return disclosurePage(symbol, page, 142, monday), nil
+	})
+	source.Client = feed
+	_, _, first := poll(t, source, previous)
+	if first.Inserted != 100 || first.OpenGaps != 1 {
+		t.Fatalf("first commit summary=%+v", first)
+	}
+	firstReceived := store.rows[symbol+"/0"].ReceivedAt
+
+	// Lose the final checkpoint, then remove the symbol for forty days.
+	source.Targets = targetList{}
+	source.Client = pageFunc(func(string, int) ([]map[string]any, error) {
+		t.Fatal("fetched a symbol while it was absent")
+		return nil, nil
+	})
+	*now = monday.AddDate(0, 0, 2)
+	absent, _, _ := poll(t, source, *durable)
+	*now = now.AddDate(0, 0, 40)
+	absent, absentState, _ := poll(t, source, absent)
+
+	source.Targets, source.Client = targetList{symbol}, feed
+	next, cp, resumed := poll(t, source, absent)
+	g := cp.Symbols[symbol].Gap
+	if !absentState.Symbols[symbol].Head.Equal(head) || store.reads != 0 ||
+		g == nil || !g.From.Equal(head) || resumed.Inserted != 0 {
+		t.Fatalf("absent state=%+v gap=%+v DB reads=%d resumed=%+v", absentState.Symbols[symbol], g, store.reads, resumed)
+	}
+
+	*now = now.Add(time.Hour + time.Minute)
+	_, cp, recovered := poll(t, source, next)
+	if len(store.rows) != 142 || recovered.Inserted != 42 || cp.Symbols[symbol].Gap != nil ||
+		!store.rows[symbol+"/0"].ReceivedAt.Equal(firstReceived) {
+		t.Fatalf("rows=%d recovered=%+v state=%+v", len(store.rows), recovered, cp.Symbols[symbol])
+	}
 }
