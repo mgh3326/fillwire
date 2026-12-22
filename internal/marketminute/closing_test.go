@@ -173,9 +173,13 @@ func TestClosingReadRevisesOnceAt1605(t *testing.T) {
 	reads := &readRecorder{}
 	poller := closingPoller(t, fake, reads, clock, tradingCalendar(t), []Target{samsung})
 
+	if report := runCycle(t, poller); report.HeldEmpty != 1 || len(reads.take()) != 0 {
+		t.Fatalf("15:32 live read should hold the empty 15:30 bar: %+v", report)
+	}
+	clock.now = closingTestAt(t, "2026-12-22 15:41:00")
 	runCycle(t, poller)
 	if calls := reads.take(); len(calls) != 1 || calls[0].bars[0].Volume != "0" {
-		t.Fatalf("15:32 live read should store the 15:30 bar with volume 0, got %+v", calls)
+		t.Fatalf("15:41 live read should store the mature empty 15:30 bar, got %+v", calls)
 	}
 	if len(fake.closingCalls()) != 0 {
 		t.Fatal("no closing read before 16:05")

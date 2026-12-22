@@ -491,6 +491,8 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				return 1
 			}
 		}
+		// Keep regular KR polls running past the session ends so the
+		// last empty bars can mature and be read again.
 		if opts.once || errors.Is(err, context.Canceled) {
 			return 0
 		}

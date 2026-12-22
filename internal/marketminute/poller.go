@@ -122,6 +122,9 @@ type Report struct {
 	Rows                int `json:"rows"`
 	SkippedForming      int `json:"skipped_forming"`
 	SkippedInvalid      int `json:"skipped_invalid"`
+	HeldEmpty           int `json:"held_empty"`
+	HeldEmptyPending    int `json:"held_empty_pending,omitempty"`
+	HeldEmptyExpired    int `json:"held_empty_expired,omitempty"`
 	NullValue           int `json:"null_value"`
 	EmptyReads          int `json:"empty_reads"`
 	Duplicates          int `json:"duplicates"`
@@ -196,6 +199,7 @@ type Poller struct {
 	// on the next day pass. It advances after every day pass that reads, so a
 	// target that always fails cannot hold the probe.
 	dayProbe          int
+	heldEmpty         map[Target]map[time.Time]bool
 	backfillBaseline  bool
 	backfillPending   []backfillEntry
 	backfillCompleted map[backfillEntry]bool
@@ -266,6 +270,7 @@ func NewPoller(config Config) (*Poller, error) {
 		endpoint:          endpoints,
 		emitted:           make(map[string]map[time.Time]BarFingerprint),
 		dayTargets:        dayTargets,
+		heldEmpty:         make(map[Target]map[time.Time]bool),
 		backfillBaseline:  len(config.Targets) > 0,
 		backfillCompleted: make(map[backfillEntry]bool),
 		closing:           make(map[closingKey]closingState),
@@ -343,6 +348,7 @@ func (p *Poller) Key(target Target) ratebudget.Key {
 type jobResult struct {
 	page    livePage
 	bars    []Bar
+	held    []time.Time
 	refused bool
 	// readErr is the ReadSink's failure for this read. The sink is called
 	// by the worker right after the read, so retrieved_at is that read's
@@ -387,6 +393,9 @@ func (p *Poller) Run(ctx context.Context) (report Report, err error) {
 		}
 		if err == nil && len(selected) != 0 {
 			p.runBackfills(ctx, selected, seeds, &report)
+		}
+		if err == nil {
+			p.recoverHeldEmpties(ctx, &report)
 		}
 		report.BackfillIncomplete = len(p.backfillPending)
 	}()
@@ -462,6 +471,7 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 			// JSONL/Redis sink (whose rows a later re-read cannot restore).
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
 		}
+		p.recordHeldEmpties(target, result.held, report)
 		fresh := p.unemittedBars(target, result.bars)
 		report.Duplicates += len(result.bars) - len(fresh)
 		if err := p.write(ctx, fresh); err != nil {
@@ -469,6 +479,11 @@ func (p *Poller) pass(ctx context.Context, targets []Target, probe int, deadline
 		}
 		report.Rows += len(fresh)
 		p.markEmitted(target, fresh)
+		if result.readErr == nil {
+			for _, bar := range result.bars {
+				delete(p.heldEmpty[target], bar.TimeUTC)
+			}
+		}
 	}
 	return nil
 }
@@ -703,8 +718,16 @@ func (p *Poller) fetch(ctx context.Context, target Target, key ratebudget.Key, o
 		frame.Bars[index].ReceivedAt = receivedAt
 	}
 	result.bars = frame.Bars
-	if p.config.Reads != nil && len(frame.Bars) > 0 {
-		result.readErr = p.writeLiveRead(ctx, target, observedBefore, frame.Bars, recovering)
+	var unfilteredEdge time.Time
+	if len(frame.Bars) > 0 {
+		unfilteredEdge = frame.Bars[0].TimeUTC
+	}
+	if target.Market == "kr" {
+		result.bars, result.held = holdEmptyBars(frame.Bars, func(Bar) time.Time { return observedBefore })
+	}
+	if p.config.Reads != nil && len(result.bars) > 0 {
+		provisionalEdge := recovering && result.bars[0].TimeUTC.Equal(unfilteredEdge)
+		result.readErr = p.writeLiveRead(ctx, target, observedBefore, result.bars, provisionalEdge)
 	}
 	result.skippedForming = frame.SkippedForming
 	result.skippedInvalid = frame.SkippedInvalid

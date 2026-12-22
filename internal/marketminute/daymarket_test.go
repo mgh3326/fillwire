@@ -343,3 +343,19 @@ func TestNewPollerRefusesAListedDayVenueAndAMissingDayCalendar(t *testing.T) {
 		t.Errorf("source off without day windows: %v", err)
 	}
 }
+
+func TestUSEmptyBarsPassOnFirstClosedRead(t *testing.T) {
+	target := Target{"us", "AAA", "NASD"}
+	h := newDayHarness(t, true, []Target{target}, func(target Target) FetchResult {
+		label := "2026-11-24 10:08"
+		if target.Venue == "NASD" {
+			label = "2026-11-23 20:08"
+		}
+		return FetchResult{Rows: []FrameRow{krRow(label, "0")}}
+	})
+	report := h.runAt(t, kstAt(t, "2026-11-24T10:10:00"))
+	bars := h.sink.bars
+	if report.HeldEmpty != 0 || len(bars) != 2 || bars[0].Venue != "NASD" || bars[1].Venue != VenueDayNASD {
+		t.Fatalf("US regular/day empty rows = %v, report %+v", bars, report)
+	}
+}

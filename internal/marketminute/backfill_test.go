@@ -344,3 +344,41 @@ func TestBackfillDoesNotAppendBeforeDurableWriterAcknowledges(t *testing.T) {
 		t.Fatalf("acknowledged recovery should append once: %+v; rows %v", report, appended.bars)
 	}
 }
+
+func TestBackfillRecoversHeldEmptyAfterLivePageMoves(t *testing.T) {
+	end := closingTestAt(t, "2026-12-22 10:01:00")
+	clock := &testClock{now: end.Add(48 * time.Second)}
+	target := Target{"kr", "005930", "KRX"}
+	empty := krRow("2026-12-22 10:00", "0")
+	reader := &recoveryReader{scriptedReader: scriptedReader{results: map[string]FetchResult{
+		target.Symbol: {Rows: []FrameRow{empty}},
+	}}}
+	pageReads := 0
+	reader.page = func(_ Target, cursor string) FetchResult {
+		pageReads++
+		if cursor != "20261222100000" {
+			t.Fatalf("gap cursor = %s, want missing minute", cursor)
+		}
+		return FetchResult{Rows: []FrameRow{empty, krRow("2026-12-22 09:59", "11")}}
+	}
+	output := &recordSink{}
+	p := newTestPoller(t, reader, output, clock, []Target{target}, 1)
+	if report := runRecovery(t, p); report.HeldEmpty != 1 || report.Rows != 0 {
+		t.Fatalf("first poll = %+v", report)
+	}
+	reader.results[target.Symbol] = FetchResult{}
+	clock.now = end.Add(599 * time.Second)
+	if report := runRecovery(t, p); report.HeldEmptyPending != 1 || pageReads != 0 {
+		t.Fatalf("young missing minute = %+v, reads %d", report, pageReads)
+	}
+	clock.now = end.Add(35 * time.Minute)
+	if report := runRecovery(t, p); report.HeldEmptyPending != 0 || report.Rows != 1 || pageReads != 1 {
+		t.Fatalf("mature missing minute = %+v, reads %d", report, pageReads)
+	}
+	if bar := output.bars[0]; bar.Volume != "0" || !bar.ReceivedAt.Equal(clock.now) || !bar.TimeUTC.Equal(end.Add(-time.Minute)) {
+		t.Fatalf("recovered bar = %+v", bar)
+	}
+	if report := runRecovery(t, p); report.Rows != 0 || pageReads != 1 {
+		t.Fatalf("recovered minute repeated: %+v, reads %d", report, pageReads)
+	}
+}

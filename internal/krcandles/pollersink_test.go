@@ -1,7 +1,9 @@
 package krcandles
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -17,13 +19,14 @@ type closingTestClock struct{ now time.Time }
 func (c *closingTestClock) Now() time.Time { return c.now }
 
 type closingTestReader struct {
+	live []marketminute.FrameRow
 	rows []marketminute.FrameRow
 	// closingCalls counts every closing page fetch that starts, admitted or not.
 	closingCalls int
 }
 
 func (r *closingTestReader) Fetch(context.Context, marketminute.Target) marketminute.FetchResult {
-	return marketminute.FetchResult{}
+	return marketminute.FetchResult{Rows: r.live}
 }
 
 func (r *closingTestReader) FetchDomesticMinutePage(_ context.Context, _ marketminute.Target, _ time.Time, admit func(context.Context) error) marketminute.FetchResult {
@@ -421,5 +424,75 @@ func TestProvisionalSeedDedupeDoesNotSuppressEnrichmentOrLive(t *testing.T) {
 	}
 	if len(writer.reads) != 3 || writer.reads[1].Bars[0].Value == nil || writer.reads[2].Backfill {
 		t.Fatalf("expected provisional, enriched, and genuine writes: %+v", writer.reads)
+	}
+}
+
+func TestHeldKRAuctionBarInWriteAndShadowModes(t *testing.T) {
+	for _, volume := range []string{"0", "5"} {
+		t.Run("released-volume-"+volume, func(t *testing.T) {
+			ctx := context.Background()
+			end := closingTestTime(t, 15, 20)
+			clock := &closingTestClock{now: end.Add(48 * time.Second)}
+			// Distinguish the receipt of the page from the writer's own clock.
+			writerClock := func() time.Time { return clock.Now().Add(time.Second) }
+			table := newFakeTable()
+			writer, err := NewPGWriter(table, calendar(t), writerClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var shadow bytes.Buffer
+			writeSink := NewPollerSink(writer)
+			shadowSink := NewPollerSink(NewShadowWriter(&shadow, writerClock))
+			row := closingTestRows()[0]
+			row.DateTime = "2026-12-22 15:19"
+			row.Volume = new("0")
+			reader := &closingTestReader{live: []marketminute.FrameRow{row}}
+			pollers := []*marketminute.Poller{
+				closingPollerWithSink(t, clock, reader, writeSink),
+				closingPollerWithSink(t, clock, reader, shadowSink),
+			}
+			poll := func(at time.Time, held int) {
+				t.Helper()
+				clock.now = at
+				for _, poller := range pollers {
+					report, err := poller.Run(ctx)
+					if err != nil || report.HeldEmpty != held {
+						t.Fatalf("poll at %v = %+v, %v, want %d held", at, report, err, held)
+					}
+				}
+			}
+			poll(clock.now, 1)
+			if volume == "0" {
+				poll(end.Add(599*time.Second), 1)
+			}
+			if table.began != 0 || shadow.Len() != 0 {
+				t.Fatal("young empty bar reached a writer")
+			}
+			released := end.Add(600 * time.Second)
+			if volume != "0" {
+				released = end.Add(350 * time.Second)
+			}
+			reader.live[0].Volume = &volume
+			poll(released, 0)
+			if volume == "0" {
+				poll(released.Add(time.Minute), 0)
+			}
+			for _, row := range table.rows {
+				if row.args[10] != volume || !row.retrieved.Equal(released) {
+					t.Fatalf("stored receipt = %+v", row)
+				}
+			}
+			if len(table.rows) != 1 || len(table.revisions) != 0 ||
+				strings.Count(shadow.String(), "\n") != 1 {
+				t.Fatalf("want one ordinary insert and one shadow row, got rows=%v revisions=%v shadow=%s", table.rows, table.revisions, &shadow)
+			}
+			var captured struct {
+				Volume  string    `json:"volume"`
+				Receipt time.Time `json:"retrieved_at"`
+			}
+			if err := json.Unmarshal(shadow.Bytes(), &captured); err != nil || captured.Volume != volume || !captured.Receipt.Equal(released) {
+				t.Fatalf("shadow receipt = %+v, %v", captured, err)
+			}
+		})
 	}
 }
