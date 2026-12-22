@@ -488,3 +488,75 @@ func TestReturningSymbolCrashAcrossRetentionKeepsFrontier(t *testing.T) {
 		t.Fatalf("recovered rows=%d state=%+v summary=%+v", len(store.rows), cp.Symbols["005930"], recovered)
 	}
 }
+
+func TestCompleteBootstrapReplayCollectsOlderDelayedDisclosure(t *testing.T) {
+	source, store, now, durable := fixtureSource()
+	original := monday.Add(-140 * time.Second)
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		return disclosurePage(symbol, page, 1, original), nil
+	})
+	poll(t, source, nil)
+
+	*now = now.Add(5 * time.Minute)
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		return replayFeed(symbol, page, 142), nil
+	})
+	_, cp, replay := poll(t, source, *durable)
+	if len(store.rows) != 142 || replay.Inserted != 141 || cp.Symbols["005930"].Gap != nil {
+		t.Fatalf("rows=%d replay=%+v state=%+v", len(store.rows), replay, cp.Symbols["005930"])
+	}
+}
+
+func TestTruncatedBootstrapSkipsInvalidFieldsBelowCutoff(t *testing.T) {
+	source, store, now, durable := fixtureSource()
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		return disclosurePage(symbol, page, 120, monday.Add(-140*time.Second)), nil
+	})
+	poll(t, source, nil)
+
+	*now = now.Add(5 * time.Minute)
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		rows := replayFeed(symbol, page, 260)
+		if page == 13 {
+			rows[0]["title"] = " "
+			delete(rows[0], "disclosureId")
+		}
+		return rows, nil
+	})
+	_, cp, replay := poll(t, source, *durable)
+	if len(store.rows) != 240 || replay.Inserted != 140 || replay.Pages != 13 ||
+		cp.Symbols["005930"].Gap != nil || len(replay.HistoryTruncated) != 1 {
+		t.Fatalf("rows=%d replay=%+v state=%+v", len(store.rows), replay, cp.Symbols["005930"])
+	}
+}
+
+func TestKnownEmptyFeedOpensGapInsteadOfTruncating(t *testing.T) {
+	source, store, now, _ := fixtureSource()
+	source.Client = pageFunc(func(string, int) ([]map[string]any, error) { return nil, nil })
+	empty, _, _ := poll(t, source, nil)
+
+	*now = now.Add(5 * time.Minute)
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		return disclosurePage(symbol, page, 140, monday), nil
+	})
+	next, cp, first := poll(t, source, empty)
+	g := cp.Symbols["005930"].Gap
+	if g == nil || !g.From.IsZero() || first.Inserted != 100 || len(first.HistoryTruncated) != 0 {
+		t.Fatalf("gap=%+v first=%+v", g, first)
+	}
+
+	*now = now.Add(time.Hour + time.Minute)
+	_, cp, replay := poll(t, source, next)
+	if len(store.rows) != 140 || replay.Inserted != 40 || cp.Symbols["005930"].Gap != nil {
+		t.Fatalf("rows=%d replay=%+v state=%+v", len(store.rows), replay, cp.Symbols["005930"])
+	}
+}
+
+// replayFeed prepends 140 rows without changing the older provider keys.
+func replayFeed(symbol string, page, count int) []map[string]any {
+	rows := disclosurePage(symbol, page, count, monday)
+	for i, row := range rows {
+		row["disclosureId"] = fmt.Sprintf("%s/%d", symbol, (page-1)*pageSize+i-140)
+	}
+	return rows
+}

@@ -44,9 +44,17 @@ func Parse(symbol string, row map[string]any) (Disclosure, error) {
 	if !ok || strings.TrimFunc(title, pythonSpace) == "" {
 		return Disclosure{}, errors.New("naver_disclosures: title missing")
 	}
+	raw, at, err := parseTime(row)
+	if err != nil {
+		return Disclosure{}, err
+	}
+	return Disclosure{ID: id, Symbol: symbol, Title: strings.TrimFunc(title, pythonSpace), RawTime: raw, ProviderAt: at}, nil
+}
+
+func parseTime(row map[string]any) (string, time.Time, error) {
 	raw, ok := row["datetime"].(string)
 	if !ok || strings.TrimSpace(raw) == "" {
-		return Disclosure{}, errors.New("naver_disclosures: datetime missing")
+		return "", time.Time{}, errors.New("naver_disclosures: datetime missing")
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
@@ -56,9 +64,9 @@ func Parse(symbol string, row map[string]any) (Disclosure, error) {
 		parsed, err = time.ParseInLocation("2006-01-02 15:04:05", raw, kst.Zone)
 	}
 	if err != nil {
-		return Disclosure{}, errors.New("naver_disclosures: datetime invalid")
+		return "", time.Time{}, errors.New("naver_disclosures: datetime invalid")
 	}
-	return Disclosure{ID: id, Symbol: symbol, Title: strings.TrimFunc(title, pythonSpace), RawTime: raw, ProviderAt: parsed.UTC().Truncate(time.Microsecond)}, nil
+	return raw, parsed.UTC().Truncate(time.Microsecond), nil
 }
 
 func disclosureID(value any) (string, bool) {

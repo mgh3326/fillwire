@@ -53,22 +53,17 @@ type Source struct {
 }
 
 type gap struct {
-	From      time.Time `json:"from"`
-	OpenedAt  time.Time `json:"opened_at"`
-	LastTryAt time.Time `json:"last_try_at"`
-}
-
-type bootstrapReplay struct {
 	From             time.Time `json:"from"`
-	HistoryTruncated bool      `json:"history_truncated"`
+	OpenedAt         time.Time `json:"opened_at"`
+	LastTryAt        time.Time `json:"last_try_at"`
+	HistoryTruncated bool      `json:"history_truncated,omitempty"`
 }
 
 type symbolState struct {
-	Bootstrap      *bootstrapReplay `json:"bootstrap,omitempty"`
-	LastGapErrorAt *time.Time       `json:"last_gap_error_at,omitempty"`
-	Head           time.Time        `json:"head"`
-	Gap            *gap             `json:"gap"`
-	AbsentSince    *time.Time       `json:"absent_since,omitempty"`
+	LastGapErrorAt *time.Time `json:"last_gap_error_at,omitempty"`
+	Head           time.Time  `json:"head"`
+	Gap            *gap       `json:"gap"`
+	AbsentSince    *time.Time `json:"absent_since,omitempty"`
 }
 
 func (state symbolState) gapDue(now time.Time) bool {
@@ -163,7 +158,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 				state.Head = *head
 			}
 		}
-		result, err := s.scan(ctx, symbol, state, now, &summary.Pages)
+		result, err := s.scan(ctx, symbol, state, known, now, &summary.Pages)
 		if errors.Is(err, errBudget) {
 			deferred = order[i:]
 			break
@@ -172,10 +167,12 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 			if !known || returned[symbol] || (state.Head.IsZero() && state.Gap == nil) {
 				bootstrap := state
 				if bootstrap.Head.IsZero() && bootstrap.Gap == nil {
-					// On replay, recover through the oldest row of the unacknowledged
-					// first scan, even if newer pages have arrived since it committed.
-					bootstrap.Gap = &gap{From: result.oldest, OpenedAt: now}
-					bootstrap.Bootstrap = &bootstrapReplay{From: result.oldest, HistoryTruncated: result.truncated}
+					// An unacknowledged complete first scan replays to the end
+					// of the feed. Only a truncated scan has a history cutoff.
+					bootstrap.Gap = &gap{OpenedAt: now, HistoryTruncated: result.truncated}
+					if result.truncated {
+						bootstrap.Gap.From = result.oldest
+					}
 				}
 				err = s.journalBaseline(ctx, &cp, symbol, bootstrap)
 			}
@@ -284,7 +281,7 @@ type scanResult struct {
 	truncated, unresolved bool
 }
 
-func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now time.Time, pages *int) (scanResult, error) {
+func (s *Source) scan(ctx context.Context, symbol string, state symbolState, known bool, now time.Time, pages *int) (scanResult, error) {
 	frontier, limit := state.Head, normalPages
 	retry := state.gapDue(now)
 	if retry {
@@ -304,14 +301,21 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 		received := s.now()
 		stopped = len(rows) < pageSize
 		for _, row := range rows {
+			if state.Gap != nil && state.Gap.HistoryTruncated {
+				_, at, err := parseTime(row)
+				if err != nil {
+					return scanResult{}, err
+				}
+				if at.Before(state.Gap.From) {
+					stopped = true
+					continue
+				}
+			}
 			d, err := Parse(symbol, row)
 			if err != nil {
 				return scanResult{}, err
 			}
 			stopped = stopped || d.ProviderAt.Before(frontier)
-			if state.Bootstrap != nil && d.ProviderAt.Before(state.Bootstrap.From) {
-				continue
-			}
 			if d.ProviderAt.After(result.state.Head) {
 				result.state.Head = d.ProviderAt
 			}
@@ -327,15 +331,12 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 	switch {
 	case retry && stopped:
 		result.state.Gap = nil
-		result.state.Bootstrap = nil
-		if state.Bootstrap != nil {
-			result.truncated = state.Bootstrap.HistoryTruncated
-		}
+		result.truncated = state.Gap.HistoryTruncated
 	case retry:
 		updated := *state.Gap
 		updated.LastTryAt = s.now()
 		result.state.Gap, result.unresolved = &updated, true
-	case !stopped && frontier.IsZero() && state.Gap == nil:
+	case !stopped && !known && frontier.IsZero():
 		result.truncated = true
 	case !stopped && state.Gap == nil:
 		result.state.Gap = &gap{From: frontier, OpenedAt: now, LastTryAt: now}
