@@ -515,7 +515,21 @@ func loadTargets(path string) ([]marketminute.Target, error) {
 	if len(file.Targets) == 0 {
 		return nil, errors.New("target list is empty")
 	}
-	return file.Targets, nil
+	seenUS := make(map[marketminute.Target]bool, len(file.Targets))
+	targets := make([]marketminute.Target, 0, len(file.Targets))
+	for _, target := range file.Targets {
+		if target.Market == "us" {
+			if symbols := usminute.NormalizeSymbols([]string{target.Symbol}); len(symbols) == 1 {
+				target.Symbol = symbols[0]
+			}
+			if seenUS[target] {
+				continue
+			}
+			seenUS[target] = true
+		}
+		targets = append(targets, target)
+	}
+	return targets, nil
 }
 
 func newLimiter(opts *options) (*ratebudget.Limiter, error) {

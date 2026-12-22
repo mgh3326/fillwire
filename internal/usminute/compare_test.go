@@ -135,3 +135,26 @@ func TestEmptyWindowIsNeverAMatch(t *testing.T) {
 		t.Fatalf("implicit window %v %v %v", from, to, err)
 	}
 }
+
+func TestCompareWithoutRegularOverlapIsInconclusive(t *testing.T) {
+	fillwire := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	for name, python := range map[string][]Row{
+		"empty":      nil,
+		"other side": {cmpRow("NYSE", "NVDA", 0, "1", "1", 0, "session-minutes-us-x")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := Compare(fillwire, python, CompareOptions{To: start.Add(time.Minute)})
+			if report.OK || !report.Inconclusive {
+				t.Fatalf("report = %+v, want ok=false inconclusive=true", report)
+			}
+		})
+	}
+}
+
+func TestCompareMatchingPairIsConclusive(t *testing.T) {
+	rows := []Row{cmpRow("NASD", "NVDA", 0, "1", "1", 0, "fillwire-minutes-us-a")}
+	report := Compare(rows, rows, CompareOptions{To: start.Add(time.Minute)})
+	if !report.OK || report.Inconclusive {
+		t.Fatalf("report = %+v, want ok=true inconclusive=false", report)
+	}
+}

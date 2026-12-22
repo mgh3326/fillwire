@@ -125,7 +125,8 @@ type CompareReport struct {
 	Gaps          []SymbolGaps   `json:"internal_gaps,omitempty"`
 	// OK is true when every matched key is equal (gaps are reported, not
 	// judged: the two writers poll on their own schedules).
-	OK bool `json:"ok"`
+	OK           bool `json:"ok"`
+	Inconclusive bool `json:"inconclusive,omitempty"`
 }
 
 // Window resolves the comparison window: a zero bound takes the span of the
@@ -179,12 +180,20 @@ func Compare(fillwire, python []Row, options CompareOptions) CompareReport {
 			venues[key.Venue] = true
 		}
 	}
+	regularMatches := 0
 	for _, venue := range sortedKeys(venues) {
 		result := compareVenue(venue, ours, theirs, options.Examples)
 		if result.Mismatched > 0 {
 			report.OK = false
 		}
+		if contains(RegularVenues, venue) {
+			regularMatches += result.Matched
+		}
 		report.Venues = append(report.Venues, result)
+	}
+	if regularMatches == 0 {
+		report.OK = false
+		report.Inconclusive = true
 	}
 	report.CrossSource = crossSource(ours, theirs)
 	report.Gaps = append(internalGaps("fillwire", ours), internalGaps("python", theirs)...)

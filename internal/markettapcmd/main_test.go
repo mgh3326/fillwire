@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
 func TestDisabledByDefault(t *testing.T) {
@@ -115,5 +118,32 @@ func TestTargetListIsStrict(t *testing.T) {
 	}
 	if _, err := loadTargets(path); err == nil {
 		t.Fatal("empty target list accepted")
+	}
+}
+
+func TestLoadTargetsNormalizesAndDeduplicatesUSOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "targets.json")
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"targets":[{"market":"us","symbol":"BRK/B","venue":"NYSE"},{"market":"us","symbol":"BRK-B","venue":"NYSE"},{"market":"us","symbol":"BRK.B","venue":"NYSE"},{"market":"us","symbol":"BRK.B","venue":"NASD"}]}`)
+	got, err := loadTargets(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []marketminute.Target{{Market: "us", Symbol: "BRK.B", Venue: "NYSE"}, {Market: "us", Symbol: "BRK.B", Venue: "NASD"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("US targets = %+v, want %+v", got, want)
+	}
+	write(`{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"},{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
+	got, err = loadTargets(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Symbol != "005930" || got[1].Symbol != "005930" {
+		t.Fatalf("KR targets changed: %+v", got)
 	}
 }
