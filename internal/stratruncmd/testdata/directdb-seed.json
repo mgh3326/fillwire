@@ -123,7 +123,10 @@
     "strategy_events": [
       {"strategy_id": "level_plan_v3", "code_sha": "0123456789abcdef0123456789abcdef01234567", "markets": ["kr", "us_day"], "price_inputs": [], "non_price_inputs": [], "stage": "paused", "version": 1},
       {"strategy_id": "level_plan_v3", "code_sha": "0123456789abcdef0123456789abcdef01234567", "markets": ["kr", "us_day"], "price_inputs": [], "non_price_inputs": [], "stage": "mock_running", "version": 3},
+      {"strategy_id": "live_then_paused", "code_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "markets": ["kr"], "price_inputs": [], "non_price_inputs": [], "stage": "live", "version": 1},
+      {"strategy_id": "live_then_paused", "code_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "markets": ["kr"], "price_inputs": [], "non_price_inputs": [], "stage": "paused", "version": 2},
       {"strategy_id": "other", "code_sha": "ffffffffffffffffffffffffffffffffffffffff", "markets": ["kr"], "price_inputs": [], "non_price_inputs": [], "stage": "live", "version": 2},
+      {"strategy_id": "retired_one", "code_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "markets": ["kr"], "price_inputs": [], "non_price_inputs": [], "stage": "mock_running", "version": 4},
       {"strategy_id": "retired_one", "code_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "markets": ["kr"], "price_inputs": [], "non_price_inputs": [], "stage": "retired", "version": 5},
       {"strategy_id": "us_only", "code_sha": "dddddddddddddddddddddddddddddddddddddddd", "markets": ["us_day"], "price_inputs": [], "non_price_inputs": [], "stage": "live", "version": 1}
     ]
