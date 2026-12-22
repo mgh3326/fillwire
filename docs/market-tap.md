@@ -221,7 +221,7 @@ at_marketdata_writer` 를 실행해 그 그룹의 권한만으로 동작합니�
 있습니다.
 
 `-once` 실행은 targets 읽기가 실패했거나 마지막 flush 뒤에도 쓰지 못한 행(`retry_pending`)이
-남으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
+남거나 거부된 봉(`refused`)이 있으면 exit 1 입니다. 재시도 대기열은 메모리에만 있으므로 프로세스가 끝나면 사라집니다. DSN 은 loopback·유닉스 소켓이 아니면 `sslmode=require`/`verify-ca`/`verify-full`
 이어야 합니다.
 
 ### 행 규칙 (auto_trader Python writer 와 동일)
@@ -252,12 +252,14 @@ hk 7488 계약·스키마 스냅샷이 나오기 전까지 auto_trader origin/ma
   양수가 아니거나 OHLC 가 맞지 않거나 거래량·거래대금이 음수이면 거부합니다.
 - 종목은 DB 점 표기(`BRK/B`·`brk-b` → `BRK.B`)로 씁니다. 정적 `-targets` 의 표기와 무관하게
   auto_trader 와 같은 키가 됩니다.
-- 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 실패한 묶음은 `write_errors`(SQLSTATE
+- 쓰기는 symbol × venue 묶음마다 한 트랜잭션입니다. 표가 거부한 행은 그 행만 버리고
+  ([아래](#분봉-db-writer-거부된-봉과-권한-hk-9721)), 그 밖의 이유로 실패한 묶음은 `write_errors`(SQLSTATE
   종류만, 메시지 없음)로 보고하고 다음 flush 에 다시 넣습니다(최대 20000행). 폴러의 값 지문 중복 제거로
   같은 봉을 다시 내보내지 않으므로 이 재시도가 없으면 재시작 전까지 빠집니다.
 
 폴 보고 뒤에 `market-tap us_candles_1m` 로그로 `rows`, `inserted`, `already_present`,
-`refused`, `other_market`, `by_venue`, `write_errors`, `retry_pending` 을 남깁니다.
+`refused`, `refusals`, `other_market`, `by_venue`, `write_errors`, `retry_pending`, `missing_privileges` 를
+남깁니다.
 
 Python 수집기와의 차이(비교 도구에 gap 으로 나타남):
 
@@ -317,6 +319,56 @@ fillwire 행의 첫 분~마지막 분이고, 비었거나 거꾸로 된 창은 �
 
 종료 코드 `0` 일치, `3` 같은 키에 다른 값, `2` 사용법, `78` 설정 거부. 표에 두 writer 가
 같은 키를 쓰면 먼저 쓴 쪽만 남으므로, 값 비교는 fillwire 를 `shadow` 로 돌리는 동안 합니다.
+
+## 분봉 DB writer: 거부된 봉과 권한 (hk 9721)
+
+KR 기록기(`-kr-writer`, [kr-minute-writer.md](kr-minute-writer.md))와 US 기록기(`-db-writer`)에 같이
+적용됩니다.
+
+### 거부된 봉은 그 봉만 버립니다
+
+- **행 거부**는 PostgreSQL 의 SQLSTATE 클래스 `22`(데이터 예외)·`23`(제약 위반)입니다. 평소에는 읽기(KR)나
+  symbol × venue 묶음(US) 하나를 savepoint 없이 지금까지와 같은 문장으로 씁니다. 행 거부가 나면 롤백하고
+  새 트랜잭션에서 봉마다 `SAVEPOINT` 를 두고 다시 씁니다. 거부된 봉만 빠지고 나머지는 커밋됩니다. KR 은
+  봉의 insert 와 경매 정정이 같은 savepoint 를 씁니다. 전부 거부돼도 빈 결과를 커밋하며 오류가 아닙니다.
+- **그 밖의 실패**(`42501`, `40xxx`, `53xxx`, `55xxx`, `57xxx`, `08xxx`, 시간 초과, 연결 오류, 커밋 실패)는
+  지금까지처럼 읽기·묶음 전체의 실패입니다. 두 번째 시도 중에 나도 같습니다. 아무 것도 저장하지 않고,
+  `refused` 로도 `inserted` 로도 세지 않으며, KR 은 다음 읽기에서, US 는 재시도 대기열에서 다시 씁니다.
+- KR 검사(guard)도 봉 단위입니다. 라벨·출처·분 정렬·세션 날짜·가격·거래량·거래대금이 어긋난 봉은
+  `dry`·`shadow`·`write` 에서 그 봉만 거부합니다. 종목 형식이 틀렸거나 venue 를 모르거나 한 읽기에 종목·
+  venue 가 섞이면 읽기 전체를 거절합니다. US 의 행 검사에서 거부된 봉도 같은 필드로 보고합니다.
+- 거부된 봉의 재시도: KR 은 "기록함"으로 표시하지 않으므로 그 봉이 페이지에 남아 있는 동안 다시
+  시도합니다. backfill 읽기는 확인 처리해 복구를 반복하지 않습니다. US 는 재시도 대기열에 넣지 않습니다.
+
+### 보고
+
+`market-tap kr writer` 의 `result` 와 `market-tap us_candles_1m` 보고의 필드:
+
+| 필드 | 값 |
+|---|---|
+| `refused` | 그 폴에서 거부된 봉 수(US 보고에서는 0이면 생략). `already_present` 에는 넣지 않음. KR 에서 같은 봉을 다시 시도해 또 거부되면 다시 셈 |
+| `refusals` | 최대 20건의 `{symbol, venue, minute, class}`. `class` 는 `check_violation`, `not_null_violation`, `sqlstate_<코드>`, `guard` 중 하나. 가격과 DB 메시지는 싣지 않음 |
+| `missing_privileges` | 쓰기 권한이 모자랄 때만. 예: `public.kr_candles_1m UPDATE(receipt_ohlcv)` |
+
+거부된 봉은 WARN 로그로도 남깁니다(폴당 최대 20줄). 웹소켓 기록기는 봉 하나가 읽기 하나라서 거부되면
+`write_errors` 를 올리고 `last_write_error` 를 `refused` 로 둔 뒤 로그를 남깁니다.
+
+`-once` 실행은 봉이 하나라도 거부되면 exit 1 입니다(KR·US, `dry`·`shadow` 의 검사 거부 포함).
+
+### 쓰기 권한 확인 (`write` 모드)
+
+풀을 열고 역할을 바꾼 뒤 `has_table_privilege`/`has_column_privilege` 로 확인합니다.
+
+- 대상 표의 `INSERT`, upsert `SET` 컬럼의 `UPDATE`(auto_trader hk 8857), PostgreSQL 이 읽는 컬럼의
+  `SELECT`(충돌 `WHERE`, 충돌 대상, `EXCLUDED` 컬럼).
+- KR 은 `public.kr_auction_minute_revisions` 의 `INSERT`·충돌 대상 `SELECT` 와, 정정 쿼리가
+  `public.kr_candles_1m` 에서 읽는 컬럼의 `SELECT`.
+
+모자라면 표와 권한을 적은 ERROR 로그 한 줄을 남기고 폴 보고에 `missing_privileges` 를 넣습니다. 프로세스는
+멈추지 않고, JSONL/Redis 출력과 쓰기 시도는 계속됩니다. 모자라는 동안에는 폴 시작마다 다시 확인하고,
+권한이 주어지면 필드가 사라집니다. 확인 쿼리 자체가 실패하면 WARN(`privilege_check_failed`)만 남기고
+권한 부족으로 보지 않으며 다음 폴에서 다시 확인합니다. 웹소켓 기록기는 기동 때 한 번 확인해 로그만
+남깁니다.
 
 ## 행 규칙 (Python 과 동일)
 
