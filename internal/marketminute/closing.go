@@ -195,12 +195,19 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
 			continue
 		}
-		if result.refused {
+		// The completed read decides the state: a refusal counts at close,
+		// a positive 15:30 bar finishes the target, and any other accepted
+		// read (volume 0, or no 15:30 bar) leaves it still empty. A failed
+		// read has continued above and keeps the previous state.
+		switch {
+		case result.refused:
 			report.Closing.Refused++
 			p.closing[key] = closingRefused
-		} else if len(result.bars) == 1 && positiveVolume(result.bars[0].Volume) {
+		case len(result.bars) == 1 && positiveVolume(result.bars[0].Volume):
 			report.Closing.Revised++
 			p.closing[key] = closingFinished
+		default:
+			p.closing[key] = closingPending
 		}
 	}
 	return nil
