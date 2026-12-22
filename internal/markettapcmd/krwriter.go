@@ -2,14 +2,17 @@ package markettapcmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/krdiscovery"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
 // krWriter is the hk 7492 KR minute writer wiring: the poller's ReadSink,
@@ -21,6 +24,8 @@ type krWriter struct {
 	shadow *krcandles.ShadowWriter
 	file   *rotatingShadow
 	pool   *krcandles.Pool
+	// privileges is set in write mode only.
+	privileges *minutepg.Monitor
 
 	targetsURL    string
 	targetsHeader string
@@ -72,9 +77,42 @@ func validateKRWriterOptions(opts *options, mode krcandles.Mode) error {
 	return nil
 }
 
+// krReport is one poll's "market-tap kr writer" report.
+type krReport struct {
+	Mode              krcandles.Mode   `json:"mode"`
+	Targets           *krTargetsReport `json:"targets,omitempty"`
+	Result            krcandles.Result `json:"result"`
+	Failures          int              `json:"failed_reads"`
+	MissingPrivileges []string         `json:"missing_privileges,omitempty"`
+}
+
+// logReport logs the poll's report and one WARN line per refused bar it names.
+func (w *krWriter) logReport(logger *slog.Logger, targets *krTargetsReport, missing []string) krReport {
+	report := krReport{Mode: w.mode, Targets: targets, Result: w.sink.Result(), Failures: w.sink.Failures(), MissingPrivileges: missing}
+	for _, refused := range report.Result.Refusals {
+		logger.Warn("분봉 행 거부", "symbol", refused.Symbol, "venue", refused.Venue, "minute", refused.Minute, "class", refused.Class)
+	}
+	encoded, _ := json.Marshal(report)
+	logger.Info("market-tap kr writer", "report", string(encoded))
+	return report
+}
+
+// onceKRFailures is why a one-shot run must not exit 0: refused bars and
+// reads that were not written.
+func onceKRFailures(report krReport) []string {
+	var reasons []string
+	if reason := onceRefusal(report.Result.Refused, krcandles.Table); reason != "" {
+		reasons = append(reasons, reason)
+	}
+	if report.Failures > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d KR reads were not written to %s", report.Failures, krcandles.Table))
+	}
+	return reasons
+}
+
 // newKRWriter builds the writer. A wrong database role is a configuration
 // error (exit 78); a failed connection is a run failure (exit 1).
-func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calendar *marketminute.Calendar) (*krWriter, int, error) {
+func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calendar *marketminute.Calendar, logger *slog.Logger) (*krWriter, int, error) {
 	w := &krWriter{mode: mode, targetsURL: opts.krTargetsURL, targetsHeader: opts.krTargetsTokenHeader}
 	if opts.krTargetsTokenEnv != "" {
 		w.targetsToken = os.Getenv(opts.krTargetsTokenEnv)
@@ -109,6 +147,8 @@ func newKRWriter(ctx context.Context, opts *options, mode krcandles.Mode, calend
 			return nil, ExitConfiguration, err
 		}
 		writer = pg
+		w.privileges = &minutepg.Monitor{Logger: logger, Check: w.pool.MissingPrivileges}
+		w.privileges.Poll(ctx)
 	default:
 		return nil, ExitConfiguration, fmt.Errorf("KR writer mode %q", mode)
 	}

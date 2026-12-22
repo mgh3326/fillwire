@@ -322,16 +322,31 @@ func (a *Aggregator) Run(ctx context.Context) error {
 			batch, batchDay = krcandles.NewBatchID(krcandles.BatchPrefixWS, now), day
 		}
 		result, err := a.cfg.Writer.WriteRead(ctx, krcandles.Read{ObservedBefore: now, Bars: []marketminute.Bar{item.bar}}, batch)
+		var class string
+		var detail []any
+		switch {
+		case err != nil:
+			class = errorClass(err)
+		case result.Refused > 0:
+			// One bar per read, so a refused bar is a write that stored
+			// nothing, the same as a refused read.
+			class = krcandles.ClassRefused
+			if len(result.Refusals) > 0 {
+				refused := result.Refusals[0]
+				detail = []any{"venue", refused.Venue, "minute", refused.Minute, "refusal_class", refused.Class}
+			}
+		}
 		a.mu.Lock()
-		if err != nil {
-			a.stats.WriteErrors++
-			a.stats.LastWriteError = errorClass(err)
-		} else {
+		if err == nil {
 			a.stats.Result.Add(result)
 		}
+		if class != "" {
+			a.stats.WriteErrors++
+			a.stats.LastWriteError = class
+		}
 		a.mu.Unlock()
-		if err != nil && a.cfg.Logger != nil {
-			a.cfg.Logger.Warn("KR 웹소켓 분봉 쓰기 실패", "symbol", item.bar.Symbol, "class", errorClass(err))
+		if class != "" && a.cfg.Logger != nil {
+			a.cfg.Logger.Warn("KR 웹소켓 분봉 쓰기 실패", append([]any{"symbol", item.bar.Symbol, "class", class}, detail...)...)
 		}
 	}
 }

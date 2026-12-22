@@ -16,6 +16,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 	"github.com/mgh3326/fillwire/internal/usminute"
 )
 
@@ -62,6 +63,8 @@ type writerRuntime struct {
 	opts     *options
 	logger   *slog.Logger
 	http     *http.Client
+	// privileges is set in write mode only.
+	privileges *minutepg.Monitor
 }
 
 // newWriter opens what the flags ask for: a database pool when the mode is
@@ -94,6 +97,12 @@ func newWriter(ctx context.Context, opts *options, mode usminute.Mode, logger *s
 		}
 		store, pool = opened, openedPool
 		closers = append(closers, pool.Close)
+	}
+	if mode == usminute.ModeWrite {
+		runtime.privileges = &minutepg.Monitor{Logger: logger, Check: func(ctx context.Context) ([]string, error) {
+			return usminute.MissingPrivileges(ctx, pool)
+		}}
+		runtime.privileges.Poll(ctx)
 	}
 	if mode != usminute.ModeOff {
 		var shadow io.Writer
@@ -143,6 +152,14 @@ func onceFailure(refreshFailed bool, pending int) string {
 	default:
 		return ""
 	}
+}
+
+// onceRefusal is why a one-shot run that dropped a bar must not exit 0, or "".
+func onceRefusal(refused int, table string) string {
+	if refused == 0 {
+		return ""
+	}
+	return fmt.Sprintf("분봉 %d건이 거부되어 %s 에 저장되지 않았습니다", refused, table)
 }
 
 // refreshTargets reads auto_trader's US targets and replaces the poller's

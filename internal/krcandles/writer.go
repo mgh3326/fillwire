@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
 // Mode selects what the writer does with closed bars.
@@ -60,6 +61,21 @@ type Result struct {
 	// RevisionsInserted the ones that added a row.
 	RevisionsOffered  int `json:"revisions_offered"`
 	RevisionsInserted int `json:"revisions_inserted"`
+	// Refused counts bars dropped alone by the guard or the table. No other
+	// counter includes them. Refusals names at most minutepg.MaxRefusals.
+	Refused  int                `json:"refused"`
+	Refusals []minutepg.Refusal `json:"refusals,omitempty"`
+	// Unstored holds the start of every refused bar of one WriteRead, so the
+	// sink does not mark it written. Add does not fold it.
+	Unstored []time.Time `json:"-"`
+}
+
+func (r *Result) refuse(refused ...minutepg.Refusal) {
+	for _, one := range refused {
+		r.Refused++
+		r.Refusals = minutepg.Append(r.Refusals, one)
+		r.Unstored = append(r.Unstored, one.Minute)
+	}
 }
 
 // Add folds other into r.
@@ -69,6 +85,8 @@ func (r *Result) Add(other Result) {
 	r.WouldWrite += other.WouldWrite
 	r.RevisionsOffered += other.RevisionsOffered
 	r.RevisionsInserted += other.RevisionsInserted
+	r.Refused += other.Refused
+	r.Refusals = minutepg.Append(r.Refusals, other.Refusals...)
 }
 
 // Writer stores one read. Implementations are safe for concurrent use.
@@ -81,10 +99,13 @@ type DryWriter struct{}
 
 // WriteRead implements Writer.
 func (DryWriter) WriteRead(_ context.Context, read Read, _ string) (Result, error) {
-	if err := ValidateRead(read.Bars); err != nil {
+	bars, refused, err := screenRead(read.Bars)
+	if err != nil {
 		return Result{}, err
 	}
-	return Result{WouldWrite: len(read.Bars)}, nil
+	result := Result{WouldWrite: len(bars)}
+	result.refuse(refused...)
+	return result, nil
 }
 
 // ShadowWriter appends the exact rows write mode would insert, one JSON line
@@ -108,7 +129,8 @@ func NewShadowWriter(w io.Writer, clock func() time.Time) *ShadowWriter {
 
 // WriteRead implements Writer.
 func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (Result, error) {
-	if err := ValidateRead(read.Bars); err != nil {
+	bars, refused, err := screenRead(read.Bars)
+	if err != nil {
 		return Result{}, err
 	}
 	retrieved := s.clock().UTC()
@@ -117,7 +139,7 @@ func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (
 	if s.err != nil {
 		return Result{}, s.err
 	}
-	for _, bar := range read.Bars {
+	for _, bar := range bars {
 		receipt := retrieved
 		if read.Backfill && !bar.ReceivedAt.IsZero() {
 			receipt = bar.ReceivedAt.UTC()
@@ -136,7 +158,9 @@ func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (
 			return Result{}, err
 		}
 	}
-	return Result{WouldWrite: len(read.Bars)}, nil
+	result := Result{WouldWrite: len(bars)}
+	result.refuse(refused...)
+	return result, nil
 }
 
 // Flush reports a terminal write error, including one the poller recorded

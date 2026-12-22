@@ -337,7 +337,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 	var kr *krWriter
 	var reads marketminute.ReadSink
 	if krOn {
-		built, code, err := newKRWriter(ctx, opts, krMode, calendar)
+		built, code, err := newKRWriter(ctx, opts, krMode, calendar, logger)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap: %v\n", err)
 			return code
@@ -396,6 +396,13 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 		logDiscoveryPass(logger)(pass, err)
 	}
 	for {
+		// Privileges are checked at the start of each poll while any is
+		// missing; the writers run either way.
+		var krMissing []string
+		if kr != nil {
+			krMissing = kr.privileges.Poll(ctx)
+		}
+		usMissing := writer.privileges.Poll(ctx)
 		var krTargets *krTargetsReport
 		if kr != nil {
 			krTargets, err = kr.prepare(ctx, poller, time.Now())
@@ -412,7 +419,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				continue
 			}
 		}
-		refreshFailed, pending := false, 0
+		refreshFailed, pending, refused := false, 0, 0
 		if opts.targetsURL != "" {
 			if err := writer.refreshTargets(ctx, poller); err != nil {
 				// The previous list stays; a first failure polls nothing.
@@ -436,18 +443,17 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				fmt.Fprintf(stderr, "market-tap: KR shadow write failed: %v\n", err)
 				return 1
 			}
-			krReport, _ := json.Marshal(struct {
-				Mode     krcandles.Mode   `json:"mode"`
-				Targets  *krTargetsReport `json:"targets,omitempty"`
-				Result   krcandles.Result `json:"result"`
-				Failures int              `json:"failed_reads"`
-			}{krMode, krTargets, kr.sink.Result(), kr.sink.Failures()})
-			logger.Info("market-tap kr writer", "report", string(krReport))
-			// A one-shot run that did not write every read must not look
-			// successful; a continuous run retries them on its next poll.
-			if failed := kr.sink.Failures(); opts.once && failed > 0 {
-				fmt.Fprintf(stderr, "market-tap: %d KR reads were not written to %s\n", failed, krcandles.Table)
-				return 1
+			summary := kr.logReport(logger, krTargets, krMissing)
+			// A one-shot run that did not write every read and bar must not
+			// look successful; a continuous run retries on its next poll.
+			if opts.once {
+				reasons := onceKRFailures(summary)
+				for _, reason := range reasons {
+					fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				}
+				if len(reasons) > 0 {
+					return 1
+				}
 			}
 		}
 		if writer.sink != nil {
@@ -456,12 +462,17 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				fmt.Fprintf(stderr, "market-tap: %v\n", err)
 				return 1
 			}
+			written.MissingPrivileges = usMissing
 			encoded, _ := json.Marshal(written)
 			logger.Info("market-tap us_candles_1m", "report", string(encoded))
-			pending = written.RetryPending
+			pending, refused = written.RetryPending, written.Refused
 		}
 		if opts.once {
 			if reason := onceBackfillFailure(report); reason != "" {
+				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
+				return 1
+			}
+			if reason := onceRefusal(refused, usminute.Table); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				return 1
 			}

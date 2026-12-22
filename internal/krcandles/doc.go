@@ -20,8 +20,10 @@
 // Bars come from internal/marketminute (closed-bar and accumulated-value
 // rules, session labels) or from the websocket trade aggregator in
 // internal/krminutews. This package never computes a bar; it checks that every
-// bar it is handed belongs to one KR venue and that venue's own session labels
-// (KRX and NTX never mix) and refuses the whole read otherwise.
+// bar it is handed belongs to one KR venue (a read that mixes symbols or
+// venues is refused whole) and carries that venue's own session labels (a bar
+// that does not is refused alone). A row the table refuses is also dropped
+// alone; any other database failure fails the whole read.
 //
 // Three modes, default off: dry (count only), shadow (JSONL of the exact rows
 // that would be inserted) and write (Postgres, role at_marketdata_writer).

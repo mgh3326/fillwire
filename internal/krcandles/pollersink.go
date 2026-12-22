@@ -3,6 +3,7 @@ package krcandles
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -108,7 +109,9 @@ func (s *PollerSink) StartBatch(now time.Time) string {
 func (s *PollerSink) Result() Result {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.result
+	result := s.result
+	result.Refusals = slices.Clone(result.Refusals)
+	return result
 }
 
 // Failures counts reads since StartBatch whose write failed or was refused.
@@ -177,12 +180,24 @@ func (s *PollerSink) writeRead(ctx context.Context, target marketminute.Target, 
 		return classify(err)
 	}
 	if !backfill || provisional {
-		s.markWritten(fresh, provisional)
+		// A refused bar is not marked: it is offered again while it stays
+		// on the page.
+		s.markWritten(stored(fresh, result.Unstored), provisional)
 	}
 	s.mu.Lock()
 	s.result.Add(result)
 	s.mu.Unlock()
 	return nil
+}
+
+// stored is bars without the refused ones.
+func stored(bars []marketminute.Bar, unstored []time.Time) []marketminute.Bar {
+	if len(unstored) == 0 {
+		return bars
+	}
+	return slices.DeleteFunc(slices.Clone(bars), func(bar marketminute.Bar) bool {
+		return slices.ContainsFunc(unstored, bar.TimeUTC.Equal)
+	})
 }
 
 // unwrittenBars suppresses unchanged values after a successful write.

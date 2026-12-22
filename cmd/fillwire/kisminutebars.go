@@ -12,6 +12,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/krminutews"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -150,6 +151,9 @@ func newMinuteBars(ctx context.Context, settings minuteBarSettings, targets []ki
 		}
 		writer = pg
 		closeAll = pool.Close
+		// The start-up check only: it logs what is missing and the writer
+		// runs either way.
+		(&minutepg.Monitor{Logger: logger, Check: pool.MissingPrivileges}).Poll(ctx)
 	default:
 		return nil, nop, minuteBarsConfigError{errors.New("kis_book_tape: minute_bars mode")}
 	}

@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
 // insertSQL is auto_trader _KR_INSERT with positional parameters. Explicit
@@ -73,6 +75,41 @@ WHERE (time, symbol, venue) = ($1::timestamptz, $2::text, $3::text)
   AND batch_id NOT ILIKE '%backfill%' AND batch_id NOT ILIKE 'promote-%'
 ON CONFLICT (time_utc, symbol, venue) DO NOTHING`
 
+// The privileges the statements above need (keep in step with them). INSERT is
+// the target column lists, which a table grant also satisfies. UPDATE is
+// the SET list of the two upserts. SELECT is every column PostgreSQL reads:
+// the conflict WHERE, and also the conflict target and the EXCLUDED columns,
+// for which the INSERT documentation requires SELECT too.
+var (
+	insertColumns = []string{"time", "session_date_kst", "symbol", "venue", "session_segment", "source",
+		"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
+	revisionInsertColumns = []string{"time_utc", "symbol", "venue", "open", "high", "low", "close", "volume", "value", "revised_at"}
+	upsertUpdateColumns   = []string{"session_date_kst", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"}
+	upsertSelectColumns   = []string{"time", "symbol", "venue", "session_date_kst", "session_segment", "source",
+		"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
+	// revisionSQL reads these of Table; its own conflict target is
+	// revisionKeyColumns of RevisionTable.
+	revisionReadColumns = []string{"time", "symbol", "venue", "retrieved_at", "batch_id"}
+	revisionKeyColumns  = []string{"time_utc", "symbol", "venue"}
+)
+
+// WriteNeeds is what the writer's role must hold.
+func WriteNeeds() []minutepg.Need {
+	selected := slices.Clone(upsertSelectColumns)
+	for _, column := range revisionReadColumns {
+		if !slices.Contains(selected, column) {
+			selected = append(selected, column)
+		}
+	}
+	return []minutepg.Need{
+		{Table: Table, Privilege: "INSERT", Columns: insertColumns},
+		{Table: Table, Privilege: "UPDATE", Columns: upsertUpdateColumns},
+		{Table: Table, Privilege: "SELECT", Columns: selected},
+		{Table: RevisionTable, Privilege: "INSERT", Columns: revisionInsertColumns},
+		{Table: RevisionTable, Privilege: "SELECT", Columns: revisionKeyColumns},
+	}
+}
+
 // Tx is the transaction surface PGWriter uses.
 type Tx interface {
 	// Exec runs one statement and returns the affected row count.
@@ -127,67 +164,135 @@ func NewPGWriter(db DB, calendar *marketminute.Calendar, clock func() time.Time)
 	return &PGWriter{db: db, calendar: calendar, clock: clock, timeout: DefaultWriteTimeout}, nil
 }
 
+// readWrite is what both attempts at one read share.
+type readWrite struct {
+	read      Read
+	bars      []marketminute.Bar // the bars the guard kept
+	batchID   string
+	statement string
+	retrieved time.Time
+	window    AuctionWindow
+	revise    bool
+}
+
 // WriteRead implements Writer. retrieved_at is read once per read, after the
 // request returned, as auto_trader passes retrieved_at=clock() to insert.
-func (w *PGWriter) WriteRead(ctx context.Context, read Read, batchID string) (result Result, err error) {
-	if err := ValidateRead(read.Bars); err != nil {
+//
+// The read is one transaction of plain statements. Only when the table refuses
+// a row (minutepg.RowRefusal) is it rolled back and run again with each bar in
+// its own savepoint, so the refused bar is dropped alone. Both attempts share
+// one deadline.
+func (w *PGWriter) WriteRead(ctx context.Context, read Read, batchID string) (Result, error) {
+	bars, guarded, err := screenRead(read.Bars)
+	if err != nil {
 		return Result{}, err
 	}
-	if len(read.Bars) == 0 {
-		return Result{}, nil
+	if len(bars) == 0 {
+		var result Result
+		result.refuse(guarded...)
+		return result, nil
 	}
-	var window AuctionWindow
-	revise := false
-	if read.Revise && read.Bars[0].Venue == VenueKRX {
-		window, revise = AuctionWindowAt(read.ObservedBefore, w.calendar)
+	job := readWrite{read: read, bars: bars, batchID: batchID, statement: insertSQL}
+	if read.Backfill {
+		job.statement = backfillInsertSQL
 	}
-	retrieved := w.clock().UTC()
+	if read.Revise && bars[0].Venue == VenueKRX {
+		job.window, job.revise = AuctionWindowAt(read.ObservedBefore, w.calendar)
+	}
+	job.retrieved = w.clock().UTC()
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
+	result, rowRefused, err := w.attempt(ctx, parent, job, false)
+	if rowRefused {
+		result, _, err = w.attempt(ctx, parent, job, true)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	result.refuse(guarded...)
+	return result, nil
+}
+
+const (
+	savepointSQL = "SAVEPOINT fillwire_bar"
+	rollbackSQL  = "ROLLBACK TO SAVEPOINT fillwire_bar"
+	releaseSQL   = "RELEASE SAVEPOINT fillwire_bar"
+)
+
+// attempt runs one transaction. Without byRow it stops at the first failure
+// and says whether that failure was a statement refusing a row; a commit
+// failure never is one. With byRow a row refusal drops its bar (the insert and
+// its revision) and the rest go on. An error leaves nothing stored and an
+// empty result.
+func (w *PGWriter) attempt(ctx, parent context.Context, job readWrite, byRow bool) (result Result, rowRefused bool, err error) {
 	tx, err := w.db.Begin(ctx)
 	if err != nil {
-		return Result{}, fmt.Errorf("krcandles: begin: %w", err)
+		return Result{}, false, fmt.Errorf("krcandles: begin: %w", err)
 	}
 	defer func() {
 		if err != nil {
+			result = Result{}
 			cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(parent), CleanupTimeout)
 			_ = tx.Rollback(cleanup)
 			cancelCleanup()
 		}
 	}()
-	statement := insertSQL
-	if read.Backfill {
-		statement = backfillInsertSQL
-	}
-	for _, bar := range read.Bars {
-		receipt := retrieved
-		if read.Backfill && !bar.ReceivedAt.IsZero() {
-			receipt = bar.ReceivedAt.UTC()
+	for _, bar := range job.bars {
+		if byRow {
+			if _, err := tx.Exec(ctx, savepointSQL); err != nil {
+				return result, false, fmt.Errorf("krcandles: savepoint: %w", err)
+			}
 		}
-		created, err := tx.Exec(ctx, statement, insertArgs(bar, receipt, batchID)...)
-		if err != nil {
-			return Result{}, fmt.Errorf("krcandles: insert: %w", err)
+		one, err := writeBar(ctx, tx, job, bar)
+		class, refused := minutepg.RowRefusal(err)
+		switch {
+		case err == nil:
+			result.Add(one)
+		case refused && byRow:
+			if _, err := tx.Exec(ctx, rollbackSQL); err != nil {
+				return result, false, fmt.Errorf("krcandles: rollback to savepoint: %w", err)
+			}
+			result.refuse(refusal(bar, class))
+		default:
+			return result, refused, err
 		}
-		if created > 0 {
-			result.Inserted++
-			continue
-		}
-		result.AlreadyPresent++
-		if !revise || !revisionCandidate(bar, read.ObservedBefore, window) {
-			continue
-		}
-		added, err := tx.Exec(ctx, revisionSQL, revisionArgs(bar, read.ObservedBefore, retrieved)...)
-		if err != nil {
-			return Result{}, fmt.Errorf("krcandles: auction revision: %w", err)
-		}
-		result.RevisionsOffered++
-		if added > 0 {
-			result.RevisionsInserted++
+		if byRow {
+			if _, err := tx.Exec(ctx, releaseSQL); err != nil {
+				return result, false, fmt.Errorf("krcandles: release savepoint: %w", err)
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Result{}, fmt.Errorf("krcandles: commit: %w", err)
+		return result, false, fmt.Errorf("krcandles: commit: %w", err)
+	}
+	return result, false, nil
+}
+
+// writeBar inserts one bar and, for a stored auction key, offers its revision.
+func writeBar(ctx context.Context, tx Tx, job readWrite, bar marketminute.Bar) (Result, error) {
+	receipt := job.retrieved
+	if job.read.Backfill && !bar.ReceivedAt.IsZero() {
+		receipt = bar.ReceivedAt.UTC()
+	}
+	created, err := tx.Exec(ctx, job.statement, insertArgs(bar, receipt, job.batchID)...)
+	if err != nil {
+		return Result{}, fmt.Errorf("krcandles: insert: %w", err)
+	}
+	if created > 0 {
+		return Result{Inserted: 1}, nil
+	}
+	result := Result{AlreadyPresent: 1}
+	if !job.revise || !revisionCandidate(bar, job.read.ObservedBefore, job.window) {
+		return result, nil
+	}
+	added, err := tx.Exec(ctx, revisionSQL, revisionArgs(bar, job.read.ObservedBefore, job.retrieved)...)
+	if err != nil {
+		return Result{}, fmt.Errorf("krcandles: auction revision: %w", err)
+	}
+	result.RevisionsOffered = 1
+	if added > 0 {
+		result.RevisionsInserted = 1
 	}
 	return result, nil
 }
@@ -308,6 +413,11 @@ func (p *Pool) QueryStrings(ctx context.Context, sql string, args ...any) ([]str
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// MissingPrivileges names what the pool's role lacks of WriteNeeds.
+func (p *Pool) MissingPrivileges(ctx context.Context) ([]string, error) {
+	return minutepg.Missing(ctx, p.pool, WriteNeeds())
 }
 
 // Raw exposes the pool to the compare reader in this repository.

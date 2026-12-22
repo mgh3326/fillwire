@@ -12,6 +12,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
 // Table is the only table bars are inserted into, the operational minute store
@@ -102,9 +103,8 @@ func (r Row) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// ErrRefused wraps every bar the guard refuses. The whole read is refused,
-// the same outcome as the table CHECK failing inside auto_trader's one
-// transaction per symbol x venue.
+// ErrRefused wraps every guard defect. A read-level defect refuses the whole
+// read; a defect of one bar refuses that bar alone.
 var ErrRefused = errors.New("krcandles: bar refused")
 
 // segmentsByVenue is each venue's own label set (session_segment_of). A KRX
@@ -115,48 +115,82 @@ var segmentsByVenue = map[string]map[string]bool{
 	VenueNTX: {marketminute.SegmentNXTPre: true, marketminute.SegmentNXTOverlap: true, marketminute.SegmentNXTPost: true, marketminute.SegmentUnknown: true},
 }
 
-// ValidateRead checks one symbol x venue read: every bar has the same symbol
-// and venue, the venue is KRX or NTX, the label is one of that venue's own
-// labels, the source is KIS, the start is minute-aligned, the session date is
-// the bar's KST date and the prices are positive decimals.
+// ValidateRead reports the first defect of one symbol x venue read, at the
+// read level or in any bar.
 func ValidateRead(bars []marketminute.Bar) error {
-	if len(bars) == 0 {
-		return nil
-	}
-	symbol, venue := bars[0].Symbol, bars[0].Venue
-	if !validSymbol(symbol) {
-		return fmt.Errorf("%w: symbol %q", ErrRefused, symbol)
-	}
-	labels, ok := segmentsByVenue[venue]
-	if !ok {
-		return fmt.Errorf("%w: venue %q is not KRX or NTX", ErrRefused, venue)
+	_, _, err := screenRead(bars)
+	if err != nil {
+		return err
 	}
 	for _, bar := range bars {
-		switch {
-		case bar.Symbol != symbol || bar.Venue != venue:
-			return fmt.Errorf("%w: one read mixes %s/%s with %s/%s", ErrRefused, symbol, venue, bar.Symbol, bar.Venue)
-		case !labels[bar.SessionSegment]:
-			return fmt.Errorf("%w: %s bar labelled %s", ErrRefused, venue, bar.SessionSegment)
-		case bar.Source != SourceKIS:
-			return fmt.Errorf("%w: source %q", ErrRefused, bar.Source)
-		case bar.TimeUTC.IsZero() || !bar.TimeUTC.Equal(bar.TimeUTC.Truncate(time.Minute)):
-			return fmt.Errorf("%w: bar start %s is not a minute", ErrRefused, bar.TimeUTC.UTC().Format(time.RFC3339Nano))
-		case bar.SessionDate.Format("2006-01-02") != bar.TimeUTC.In(kst.Zone).Format("2006-01-02"):
-			return fmt.Errorf("%w: session date %s is not the KST date of %s", ErrRefused, bar.SessionDate.Format("2006-01-02"), bar.TimeUTC.UTC().Format(time.RFC3339))
-		}
-		for _, field := range []string{bar.Open, bar.High, bar.Low, bar.Close} {
-			if sign(field) <= 0 {
-				return fmt.Errorf("%w: price %q", ErrRefused, field)
-			}
-		}
-		if sign(bar.Volume) < 0 {
-			return fmt.Errorf("%w: volume %q", ErrRefused, bar.Volume)
-		}
-		if bar.Value != nil && sign(*bar.Value) < 0 {
-			return fmt.Errorf("%w: value %q", ErrRefused, *bar.Value)
+		if err := barDefect(bar); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// screenRead splits one symbol x venue read into the bars to write and the
+// bars the guard refuses alone. A read-level defect (bad symbol, a venue other
+// than KRX or NTX, more than one symbol or venue) refuses the whole read with
+// ErrRefused.
+func screenRead(bars []marketminute.Bar) (kept []marketminute.Bar, refused []minutepg.Refusal, err error) {
+	if len(bars) == 0 {
+		return nil, nil, nil
+	}
+	symbol, venue := bars[0].Symbol, bars[0].Venue
+	if !validSymbol(symbol) {
+		return nil, nil, fmt.Errorf("%w: symbol %q", ErrRefused, symbol)
+	}
+	if _, ok := segmentsByVenue[venue]; !ok {
+		return nil, nil, fmt.Errorf("%w: venue %q is not KRX or NTX", ErrRefused, venue)
+	}
+	for _, bar := range bars {
+		if bar.Symbol != symbol || bar.Venue != venue {
+			return nil, nil, fmt.Errorf("%w: one read mixes %s/%s with %s/%s", ErrRefused, symbol, venue, bar.Symbol, bar.Venue)
+		}
+	}
+	kept = make([]marketminute.Bar, 0, len(bars))
+	for _, bar := range bars {
+		if barDefect(bar) != nil {
+			refused = append(refused, refusal(bar, minutepg.ClassGuard))
+			continue
+		}
+		kept = append(kept, bar)
+	}
+	return kept, refused, nil
+}
+
+// barDefect checks one bar of a read whose venue is known: the label is one of
+// that venue's own labels, the source is KIS, the start is minute-aligned, the
+// session date is the bar's KST date and the prices are positive decimals.
+func barDefect(bar marketminute.Bar) error {
+	switch {
+	case !segmentsByVenue[bar.Venue][bar.SessionSegment]:
+		return fmt.Errorf("%w: %s bar labelled %s", ErrRefused, bar.Venue, bar.SessionSegment)
+	case bar.Source != SourceKIS:
+		return fmt.Errorf("%w: source %q", ErrRefused, bar.Source)
+	case bar.TimeUTC.IsZero() || !bar.TimeUTC.Equal(bar.TimeUTC.Truncate(time.Minute)):
+		return fmt.Errorf("%w: bar start %s is not a minute", ErrRefused, bar.TimeUTC.UTC().Format(time.RFC3339Nano))
+	case bar.SessionDate.Format("2006-01-02") != bar.TimeUTC.In(kst.Zone).Format("2006-01-02"):
+		return fmt.Errorf("%w: session date %s is not the KST date of %s", ErrRefused, bar.SessionDate.Format("2006-01-02"), bar.TimeUTC.UTC().Format(time.RFC3339))
+	}
+	for _, field := range []string{bar.Open, bar.High, bar.Low, bar.Close} {
+		if sign(field) <= 0 {
+			return fmt.Errorf("%w: price %q", ErrRefused, field)
+		}
+	}
+	if sign(bar.Volume) < 0 {
+		return fmt.Errorf("%w: volume %q", ErrRefused, bar.Volume)
+	}
+	if bar.Value != nil && sign(*bar.Value) < 0 {
+		return fmt.Errorf("%w: value %q", ErrRefused, *bar.Value)
+	}
+	return nil
+}
+
+func refusal(bar marketminute.Bar, class string) minutepg.Refusal {
+	return minutepg.Refusal{Symbol: bar.Symbol, Venue: bar.Venue, Minute: bar.TimeUTC.UTC(), Class: class}
 }
 
 // validSymbol is normalize_symbol("kr", ...) on an already normal symbol: six

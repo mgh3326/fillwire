@@ -32,8 +32,9 @@ auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Pytho
   건너뛰는 `backfill`·`promote-` 를 포함하지 않습니다.
 - **거래소·세션을 섞지 않습니다.** 쓰기 전에 읽기 하나의 모든 봉이 같은 종목·venue 인지, venue 가
   KRX/NTX 인지, 라벨이 그 venue 의 라벨(KRX: `KRX_REGULAR`/`KRX_AFTER`/`UNKNOWN`, NTX:
-  `NXT_PRE`/`NXT_OVERLAP`/`NXT_POST`/`UNKNOWN`)인지, 세션 날짜가 봉의 KST 날짜인지 검사하고, 하나라도
-  어긋나면 그 읽기 전체를 거절합니다(`refused`).
+  `NXT_PRE`/`NXT_OVERLAP`/`NXT_POST`/`UNKNOWN`)인지, 세션 날짜가 봉의 KST 날짜인지 검사합니다. 종목·
+  venue 가 섞이면 그 읽기 전체를 거절하고, 라벨 등 봉 하나의 결함은 그 봉만 거부합니다
+  ([market-tap.md](market-tap.md#분봉-db-writer-거부된-봉과-권한-hk-9721)).
 - **경매 정정(hk 6757).** REST KRX 읽기가 KST 09:05–09:30 에 관측되면 08:59–09:00 봉, 15:35–16:00 이면
   15:19–15:30 봉 중 이미 저장된(충돌한) 거래량 > 0 인 봉을 `public.kr_auction_minute_revisions` 에 한 번
   넣습니다. 저장 행의 `retrieved_at` 이 관측 시각보다 앞서고 `batch_id` 가 backfill·promote 가 아닐 때만이며,
@@ -85,10 +86,11 @@ market-tap -enabled -kr-writer write \
   파일에 NTX 대상이 있는데 `-kr-writer-dsn-env` 가 없으면 기동을 거부합니다.
 - 각 읽기는 응답이 오는 즉시 그 워커에서 기록하므로 `retrieved_at` 은 그 읽기의 수신 시각입니다(Python 과 같음).
 - 폴 하나가 batch 하나입니다. 결과는 `market-tap kr writer` 로그 줄의 `result`(`inserted`,
-  `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`)와 `targets` 입니다.
+  `already_present`, `would_write`, `revisions_offered`, `revisions_inserted`, `refused`, `refusals`)와
+  `targets`, 권한이 모자랄 때의 `missing_privileges` 입니다.
 - 대상 GET 이 실패하면 그 폴을 건너뜁니다(`-once` 면 exit 1). 쓰기 실패는 해당 종목×venue 의 오류로만
   남고 폴은 계속되며, JSONL/Redis 출력은 그대로 나갑니다. `-once` 실행에서 쓰지 못한 읽기가 하나라도 있으면
-  exit 1 입니다(로그의 `failed_reads`).
+  exit 1 입니다(로그의 `failed_reads`). 봉이 하나라도 거부돼도 exit 1 입니다(`result.refused`).
 
 ## 웹소켓: `[kis_book_tape] minute_bars`
 
