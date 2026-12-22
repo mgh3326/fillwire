@@ -359,23 +359,24 @@ type v3PlanLeg struct {
 }
 
 type levelPlanRunner struct {
-	at         *levelPlanAT
-	now        func() time.Time
-	maxAge     time.Duration
-	journal    string
-	log        *json.Encoder
-	warn       io.Writer
-	day        string
-	handled    map[v3PlanLeg]bool
-	issued     map[v3PlanLeg]levelIssuedIntent
-	retryAt    map[v3PlanLeg]time.Time
-	superseded map[string]int64
-	gate       *registryGate
-	refused    map[v3PlanLeg]string // last reason written for a leg's no-send
-	unapproved map[v3PlanLeg]string // the same for registry refusals
-	quoteSeen  map[v3PlanLeg]time.Time
-	quoteGone  map[v3PlanLeg]bool
-	status     *levelStatus // Upbit dry and shadow runs: why a symbol did not trade
+	at           *levelPlanAT
+	now          func() time.Time
+	maxAge       time.Duration
+	journal      string
+	log          *json.Encoder
+	warn         io.Writer
+	day          string
+	handled      map[v3PlanLeg]bool
+	issued       map[v3PlanLeg]levelIssuedIntent
+	retryAt      map[v3PlanLeg]time.Time
+	superseded   map[string]int64
+	gate         *registryGate
+	refused      map[v3PlanLeg]string // last reason written for a leg's no-send
+	unapproved   map[v3PlanLeg]string // the same for registry refusals
+	quoteSeen    map[v3PlanLeg]time.Time
+	quoteGone    map[v3PlanLeg]bool
+	notWholeCent map[v3PlanLeg]bool // US stop bid_not_whole_cent diagnosis written
+	status       *levelStatus       // Upbit dry and shadow runs: why a symbol did not trade
 }
 
 // registryRetry spaces the re-reads of a refusing registry for one leg.
@@ -519,6 +520,7 @@ func (r *levelPlanRunner) startDay(day string) {
 		r.unapproved = make(map[v3PlanLeg]string)
 		r.quoteSeen = make(map[v3PlanLeg]time.Time)
 		r.quoteGone = make(map[v3PlanLeg]bool)
+		r.notWholeCent = make(map[v3PlanLeg]bool)
 	}
 }
 
@@ -541,8 +543,16 @@ func (r *levelPlanRunner) handle(ctx context.Context, p v3LevelPlan, event feedE
 	if err := r.watchQuote(p, event, now); err != nil {
 		return err
 	}
+	stopKey := v3PlanLeg{p.Symbol, p.Version, "stop"}
+	if r.notWholeCent[stopKey] && p.usStopNotWholeCentRearms(event, now, r.maxAge) {
+		delete(r.notWholeCent, stopKey)
+	}
 	leg, price := p.trigger(event, now, r.maxAge)
 	if leg == "" {
+		if p.usStopNotWholeCent(event, now, r.maxAge) && !r.handled[stopKey] && !r.notWholeCent[stopKey] {
+			r.notWholeCent[stopKey] = true
+			return r.record(p, "stop", 0, "not_sent", "bid_not_whole_cent")
+		}
 		return nil
 	}
 	key.leg = leg
@@ -947,7 +957,7 @@ func runLevelPlan(ctx context.Context, opts options, input io.Reader, output, st
 		if err := refresh(); err != nil {
 			return err
 		}
-		return readJSONL(ctx, input, func(event feedEvent) error {
+		return readJSONL(ctx, opts.planMarket(), input, func(event feedEvent) error {
 			received := event.bookReceived
 			if upbit {
 				received = event.recordedAt

@@ -254,7 +254,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	if opts.redisURL != "" {
 		err = readRedis(ctx, opts.redisURL, watch, r.handle)
 	} else {
-		err = readJSONL(ctx, input, r.handle)
+		err = readJSONL(ctx, opts.planMarket(), input, r.handle)
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return fail(err)
@@ -340,7 +340,7 @@ func (r *runner) handle(event feedEvent) error {
 	return nil
 }
 
-func readJSONL(ctx context.Context, input io.Reader, handle func(feedEvent) error) error {
+func readJSONL(ctx context.Context, market string, input io.Reader, handle func(feedEvent) error) error {
 	scan := bufio.NewScanner(input)
 	scan.Buffer(make([]byte, 64<<10), 1<<20)
 	for line := 1; scan.Scan(); line++ {
@@ -350,7 +350,7 @@ func readJSONL(ctx context.Context, input io.Reader, handle func(feedEvent) erro
 		if len(strings.TrimSpace(scan.Text())) == 0 {
 			continue
 		}
-		event, err := decodeLine(scan.Bytes())
+		event, err := decodeLineForMarket(scan.Bytes(), market)
 		if err != nil {
 			return fmt.Errorf("feed line %d: %w", line, err)
 		}

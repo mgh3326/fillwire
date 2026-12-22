@@ -321,8 +321,9 @@ whole cents.
 
 Dry reads recorder `market_data` quote JSONL from stdin when the data flags
 are omitted, and uses each record's receipt time as the replay clock.
-Replay accepts share-size recordings dated November 3, 2025 or later and
-explicitly rejects earlier round-lot recordings. With the data flags, dry
+A US replay accepts share-size recordings dated November 3, 2025 or later and
+explicitly rejects earlier round-lot recordings; other runs skip those old
+Alpaca rows. With the data flags, dry
 polls IEX. Shadow polls IEX and emits decisions
 without issuing intents or children. US decisions use
 `limit_price_usd_cents`. Confirmed mock additionally requires `-confirm`,
@@ -368,9 +369,10 @@ response or restart. Each leg is sent at most once per plan version and session
 day. For KRX, the strategy registry gates new entries. For US, it also gates reduce legs. Live runs still report `sellable_unproven` for reduce triggers and send
 nothing (see [KR live entries](#kr-live-entries)). Shadow shows them.
 
-The decision log of a confirmed mock run separates three cases:
+The decision log of a confirmed mock run separates four cases:
 
-- A usable quote that fires no leg writes no row.
+- A usable quote that fires no leg writes no row, except the `not_sent` US stop
+  diagnosis below.
 - `quote_unavailable` means the row cannot be judged: the quote is older than
   its maximum age (`reason: "stale"`), or it has no size at the best bid or the
   feed has delivered no usable quote for longer than that age (`"missing"`). It
@@ -380,6 +382,11 @@ The decision log of a confirmed mock run separates three cases:
   refused issue sent no order, so the next quote that fires the leg asks again,
   at least one second later; the same reason is written once in a row.
   `plan_version_stale` ends the version.
+- `not_sent` carries `reason: "bid_not_whole_cent"` for a US reduce stop whose
+  best bid is at or below the stop, above the lower bound and not a whole cent.
+  It is written once per plan version and session with `limit_price_usd_cents: 0`
+  as a diagnosis only: no AT request, no marker, no consumed stop. It writes
+  again only after a usable bid above the stop or a whole-cent bid.
 
 A stop after a working target follows AT's cancel-then-retry order. AT cancels
 the target and answers `prior_order_working`, then `prior_intent_unsettled`

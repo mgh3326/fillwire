@@ -103,6 +103,45 @@ func usdCents(text *string) (int64, bool) {
 	return value.Num().Int64(), true
 }
 
+// usSizedBid returns the sized bid of a US reduce quote that meets the
+// trigger's expiry, session, freshness and size preconditions. It does not
+// judge whether the bid fires a leg.
+func (p v3LevelPlan) usSizedBid(event feedEvent, now time.Time, maxAge time.Duration) (*big.Rat, bool) {
+	if p.Market != usMarket || p.row.Side != "reduce" || event.book == nil ||
+		!now.Before(p.Expires) || !p.inSession(now) || !p.quoteUsable(event.book, now, maxAge) ||
+		event.bookBidDepth == 0 {
+		return nil, false
+	}
+	bid := positive(event.book.Bid)
+	return bid, bid != nil
+}
+
+// usStopNotWholeCent reports a US reduce stop whose bid is at or below the
+// stop, above the lower bound and not a whole cent: a stop that usdCents
+// cannot price, so it fires nothing.
+func (p v3LevelPlan) usStopNotWholeCent(event feedEvent, now time.Time, maxAge time.Duration) bool {
+	bid, ok := p.usSizedBid(event, now, maxAge)
+	if !ok || bid.Cmp(big.NewRat(p.Stop, 100)) > 0 || bid.Cmp(big.NewRat(p.Buy, 100)) <= 0 {
+		return false
+	}
+	_, whole := usdCents(&event.book.Bid)
+	return !whole
+}
+
+// usStopNotWholeCentRearms reports a quote that clears a prior diagnosis: a
+// sized usable bid above the stop, or a whole-cent bid.
+func (p v3LevelPlan) usStopNotWholeCentRearms(event feedEvent, now time.Time, maxAge time.Duration) bool {
+	bid, ok := p.usSizedBid(event, now, maxAge)
+	if !ok {
+		return false
+	}
+	if bid.Cmp(big.NewRat(p.Stop, 100)) > 0 {
+		return true
+	}
+	_, whole := usdCents(&event.book.Bid)
+	return whole
+}
+
 type alpacaQuote struct {
 	At      time.Time   `json:"t"`
 	Bid     json.Number `json:"bp"`
@@ -137,7 +176,7 @@ func (q alpacaQuote) event(symbol string) (feedEvent, error) {
 
 var alpacaShareSizeSince = time.Date(2025, 11, 3, 0, 0, 0, 0, quote.Eastern)
 
-func decodeAlpacaRecord(data []byte) (feedEvent, error) {
+func decodeAlpacaRecord(data []byte, us bool) (feedEvent, error) {
 	var rec alpaca.Record
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return feedEvent{}, err
@@ -154,6 +193,9 @@ func decodeAlpacaRecord(data []byte) (feedEvent, error) {
 		return feedEvent{}, errors.New("invalid Alpaca quote record")
 	}
 	if !frame.At.IsZero() && frame.At.Before(alpacaShareSizeSince) {
+		if !us {
+			return feedEvent{}, nil
+		}
 		return feedEvent{}, errors.New("Alpaca quote recordings before 2025-11-03 report round lots and are unsupported")
 	}
 	event, err := frame.event(frame.Symbol)

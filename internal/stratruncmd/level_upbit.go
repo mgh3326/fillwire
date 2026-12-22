@@ -71,7 +71,7 @@ func runLevelRecorder(ctx context.Context, input io.Reader, handle func(feedEven
 	events := make(chan feedEvent, maxLevelBatch)
 	ended := make(chan error, 1)
 	go func() {
-		ended <- readJSONL(ctx, input, func(event feedEvent) error {
+		ended <- readJSONL(ctx, upbitMarket, input, func(event feedEvent) error {
 			select {
 			case events <- event:
 				return nil
