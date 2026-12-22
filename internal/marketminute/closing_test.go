@@ -343,9 +343,9 @@ func TestClosingReadIsOnlyForListedKRXOnTradingDaysInWindow(t *testing.T) {
 		clock := &testClock{now: closingTestAt(t, "2026-12-22 16:05:00")}
 		fake := &closingFake{closing: zeroPage}
 		poller := closingPoller(t, fake, &readRecorder{}, clock, tradingCalendar(t), []Target{ntx})
-		runCycle(t, poller)
-		if n := len(fake.closingCalls()); n != 0 {
-			t.Fatalf("NTX closing reads = %d, want 0", n)
+		report := runCycle(t, poller)
+		if n := len(fake.closingCalls()); n != 0 || report.Closing != nil {
+			t.Fatalf("NTX closing reads = %d, report %+v; want none and no closing block", n, report.Closing)
 		}
 	})
 

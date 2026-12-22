@@ -86,9 +86,8 @@ func closingBarStart(day time.Time) time.Time {
 
 // closingPass runs the closing read for the KRX targets of this poll. It runs
 // after the live reads and their flush, so a closing failure cannot delay or
-// fail them. Its writes go through the same ReadSink and Sink as the live
-// reads. It returns an error only when the Sink cannot write or flush, which
-// the live pass also treats as fatal.
+// fail them. Its 15:30 bar goes to the ReadSink only: the Sink (JSONL, Redis)
+// keeps the live rows. It returns an error only for a context that ended.
 func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 	reader, ok := p.config.Reader.(closingReader)
 	if !ok || p.config.Reads == nil {
@@ -112,7 +111,7 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 			delete(p.closing, key)
 		}
 	}
-	if !p.config.Calendar.krTradingDay(today) || clock < closingFirstClock {
+	if len(listed) == 0 || !p.config.Calendar.krTradingDay(today) || clock < closingFirstClock {
 		return nil
 	}
 	if clock >= closingStopClock {
@@ -161,6 +160,9 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 	for index, target := range reads {
 		result := results[index]
 		key := closingKey{target: target, day: today}
+		for _, code := range result.refusals {
+			report.Refusals[code]++
+		}
 		if result.made {
 			report.Closing.Reads++
 		}
@@ -177,18 +179,14 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 			}
 			report.Closing.Failed++
 			report.Errors = append(report.Errors, TargetError{Market: target.Market, Symbol: target.Symbol, Venue: target.Venue, Class: readSinkClass(result.readErr)})
+			continue
 		}
-		fresh := p.unemittedBars(target, result.bars)
-		if err := p.write(ctx, fresh); err != nil {
-			return err
-		}
-		p.markEmitted(target, fresh)
-		if result.readErr == nil && len(result.bars) == 1 && positiveVolume(result.bars[0].Volume) {
+		if len(result.bars) == 1 && positiveVolume(result.bars[0].Volume) {
 			report.Closing.Revised++
 			p.closing[key] = true
 		}
 	}
-	return p.flushSink()
+	return nil
 }
 
 // positiveVolume reports whether a volume string is a positive number.
