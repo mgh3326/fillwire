@@ -17,6 +17,13 @@ const (
 	backfillBudget  = 30 * time.Second
 )
 
+// The wait after a held-minute recovery read that cleared nothing doubles
+// from the first to the cap.
+const (
+	heldRetryFirst = time.Minute
+	heldRetryCap   = 8 * time.Minute
+)
+
 // ClassBackfillWriteFailed is the Report.Errors class of a backfill sink
 // write failure, separate from a read failure.
 const ClassBackfillWriteFailed = "backfill_write_failed"
@@ -24,6 +31,16 @@ const ClassBackfillWriteFailed = "backfill_write_failed"
 type backfillReader interface {
 	FetchDomesticMinutePage(context.Context, Target, time.Time, func(context.Context) error) FetchResult
 	FetchOverseasPage(context.Context, Target, string, func(context.Context) error) FetchResult
+}
+
+// heldRetry paces the recovery reads of one target that has held minutes.
+type heldRetry struct {
+	// cursor is the minute of the last recovery read. The next read takes the
+	// newest mature minute older than it, or the newest one when there is none,
+	// so a minute the provider never returns cannot starve the others.
+	cursor time.Time
+	wait   time.Duration
+	until  time.Time
 }
 
 type backfillEntry struct {
@@ -341,7 +358,7 @@ func (p *Poller) writeBackfill(ctx context.Context, target Target, observed time
 				}
 			}
 			for _, bar := range bars {
-				delete(p.heldEmpty[target], bar.TimeUTC)
+				p.clearHeld(target, bar.TimeUTC)
 			}
 		}
 	}
@@ -361,25 +378,55 @@ func (p *Poller) recordHeldEmpties(target Target, held []time.Time, report *Repo
 	}
 }
 
-// Recover only tracked, mature holes. A cursor at the missing minute works
-// even when the live page has jumped past it or promotion recovery completed.
+// clearHeld forgets a written minute. Progress on a target ends its wait.
+func (p *Poller) clearHeld(target Target, minute time.Time) {
+	if !p.heldEmpty[target][minute] {
+		return
+	}
+	delete(p.heldEmpty[target], minute)
+	retry := p.heldRetry[target]
+	retry.wait, retry.until = 0, time.Time{}
+	p.heldRetry[target] = retry
+}
+
+// Recover only tracked, mature holes, also of targets that have left the plan.
+// Each target gets at most one page per poll, with a cursor at a missing
+// minute: that works even when the live page has jumped past it or promotion
+// recovery completed.
 func (p *Poller) recoverHeldEmpties(ctx context.Context, report *Report) {
 	type gap struct {
 		target Target
 		minute time.Time
 	}
 	now := p.config.Clock()
+	day := kstMidnight(now)
 	var gaps []gap
 	for target, minutes := range p.heldEmpty {
-		day := kstMidnight(now)
+		retry := p.heldRetry[target]
+		var newest, older time.Time
 		for minute := range minutes {
 			if minute.Before(day) {
 				delete(minutes, minute)
 				report.HeldEmptyExpired++
-			} else if !now.Before(krEmptyMaturity(minute)) && slices.Contains(p.config.Targets, target) {
-				gaps = append(gaps, gap{target, minute})
+				continue
+			}
+			if now.Before(krEmptyMaturity(minute)) {
+				continue
+			}
+			if minute.After(newest) {
+				newest = minute
+			}
+			if minute.Before(retry.cursor) && minute.After(older) {
+				older = minute
 			}
 		}
+		if newest.IsZero() || now.Before(retry.until) {
+			continue
+		}
+		if !older.IsZero() {
+			newest = older
+		}
+		gaps = append(gaps, gap{target, newest})
 	}
 	slices.SortFunc(gaps, func(a, b gap) int {
 		if order := b.minute.Compare(a.minute); order != 0 {
@@ -394,8 +441,10 @@ func (p *Poller) recoverHeldEmpties(ctx context.Context, report *Report) {
 			if pages.Err() != nil {
 				break
 			}
-			if p.heldEmpty[gap.target][gap.minute] {
-				p.recoverHeldPage(pages, reader, gap.target, gap.minute, report)
+			if err := p.recoverHeldPage(pages, reader, gap.target, gap.minute, now, report); err != nil {
+				report.BackfillWriteFailed++
+				report.Errors = append(report.Errors, TargetError{gap.target.Market, gap.target.Symbol, gap.target.Venue, ClassBackfillWriteFailed})
+				break
 			}
 		}
 	}
@@ -403,18 +452,46 @@ func (p *Poller) recoverHeldEmpties(ctx context.Context, report *Report) {
 		report.HeldEmptyPending += len(minutes)
 		if len(minutes) == 0 {
 			delete(p.heldEmpty, target)
+			delete(p.heldRetry, target)
 		}
 	}
 }
 
-func (p *Poller) recoverHeldPage(ctx context.Context, reader closingReader, target Target, minute time.Time, report *Report) {
+// recoverHeldPage reads the page that ends at minute and writes the held
+// minutes it proves. A sent read that clears none of the target's held minutes,
+// or fails to write, delays the target's next one. The error is a write failure.
+func (p *Poller) recoverHeldPage(ctx context.Context, reader closingReader, target Target, minute, now time.Time, report *Report) error {
 	page := p.readDomesticBackfillPage(ctx, reader, target, minute, report)
-	if page.response.Err != nil {
-		return
+	if page.observed.IsZero() {
+		return nil // Never admitted, so nothing was spent.
 	}
+	pending := len(p.heldEmpty[target])
+	var err error
+	if page.response.Err == nil {
+		err = p.writeHeldPage(ctx, target, minute, page, report)
+	}
+	retry := p.heldRetry[target]
+	retry.cursor = minute
+	if len(p.heldEmpty[target]) == pending {
+		retry.wait = min(max(2*retry.wait, heldRetryFirst), heldRetryCap)
+		retry.until = now.Add(retry.wait)
+	}
+	p.heldRetry[target] = retry
+	return err
+}
+
+func (p *Poller) writeHeldPage(ctx context.Context, target Target, minute time.Time, page livePage, report *Report) error {
 	frame := barsFromFrame(page.response.Rows, target.Market, target.Symbol, target.Venue, page.observed, p.config.Calendar, true)
-	bars := frame.Bars[:0]
-	for _, bar := range frame.Bars {
+	day := kstMidnight(minute)
+	oldest := slices.IndexFunc(frame.Bars, func(bar Bar) bool { return !bar.TimeUTC.Before(day) })
+	var bars []Bar
+	for index, bar := range frame.Bars {
+		// The page's oldest row of the day has no predecessor. Unless it is
+		// the first session minute, which has a value by itself, it stays
+		// held for the page that ends at it.
+		if index == oldest && bar.Value == nil {
+			continue
+		}
 		if !bar.TimeUTC.After(minute) && p.heldEmpty[target][bar.TimeUTC] {
 			bar.ReceivedAt = page.received
 			bars = append(bars, bar)
@@ -423,27 +500,24 @@ func (p *Poller) recoverHeldPage(ctx context.Context, reader closingReader, targ
 	bars, held := holdEmptyBars(bars, func(Bar) time.Time { return page.observed })
 	p.recordHeldEmpties(target, held, report)
 	if len(bars) == 0 {
-		return
+		return nil
 	}
 	// These are first receipts for held minutes, not provisional promotion
 	// rows. Use the same writer and deduplication as a regular read.
-	var err error
 	if p.config.Reads != nil {
-		err = p.config.Reads.WriteRead(ctx, target, page.observed, bars)
+		if err := p.config.Reads.WriteRead(ctx, target, page.observed, bars); err != nil {
+			return err
+		}
 	}
 	fresh := p.unemittedBars(target, bars)
-	if err == nil {
-		err = writeBackfillSink(ctx, p.config.Sink, bars, fresh)
-	}
-	if err != nil {
-		report.BackfillWriteFailed++
-		report.Errors = append(report.Errors, TargetError{target.Market, target.Symbol, target.Venue, ClassBackfillWriteFailed})
-		return
+	if err := writeBackfillSink(ctx, p.config.Sink, bars, fresh); err != nil {
+		return err
 	}
 	report.Duplicates += len(bars) - len(fresh)
 	report.Rows += len(fresh)
 	p.markEmitted(target, fresh)
 	for _, bar := range bars {
-		delete(p.heldEmpty[target], bar.TimeUTC)
+		p.clearHeld(target, bar.TimeUTC)
 	}
+	return nil
 }

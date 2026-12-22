@@ -196,7 +196,7 @@ func (p *Poller) closingPass(ctx context.Context, report *Report) error {
 			continue
 		}
 		if !result.refused && len(result.bars) == 1 && p.config.Sink == nil {
-			delete(p.heldEmpty[target], result.bars[0].TimeUTC)
+			p.clearHeld(target, result.bars[0].TimeUTC)
 		}
 		// The completed read decides the state: a refusal counts at close,
 		// a positive 15:30 bar finishes the target, and any other accepted
