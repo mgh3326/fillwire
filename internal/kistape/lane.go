@@ -811,6 +811,9 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 			removeFailed++
 		}
 	}
+	// A failed NXT release means the session is not answering: further
+	// releases in this refresh would only add more stale slots.
+	nxtReleaseStopped := false
 	for _, sub := range append(regular, nxt...) {
 		if ctx.Err() != nil {
 			break
@@ -824,13 +827,14 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 		}
 		err := l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
 		var refusal *ratebudget.Refusal
-		if sub.tr != TRNXTBook && errors.As(err, &refusal) && ctx.Err() == nil {
+		if sub.tr != TRNXTBook && errors.As(err, &refusal) && ctx.Err() == nil && !nxtReleaseStopped {
 			if victim := l.lowestNXT(); victim != nil {
 				if l.removeSubscription(ctx, session, victim) {
 					removed++
 					err = l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
 				} else {
 					removeFailed++
+					nxtReleaseStopped = true
 				}
 			}
 		}
