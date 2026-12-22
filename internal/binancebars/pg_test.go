@@ -191,3 +191,33 @@ func TestInstruments(t *testing.T) {
 		t.Fatalf("ids %v missing %v err %v", ids, missing, err)
 	}
 }
+
+// The window end reaches the query rounded up to the microsecond: a
+// nanosecond end must not cut below its own row, and a whole-microsecond end
+// is sent unchanged.
+func TestRefRowsRoundsTheEndUpToAMicrosecond(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		to   time.Time
+		want time.Time
+	}{
+		{"nanosecond end rounds up", time.Date(2026, 1, 2, 12, 1, 0, 1, time.UTC), time.Date(2026, 1, 2, 12, 1, 0, 1000, time.UTC)},
+		{"whole microsecond unchanged", time.Date(2026, 1, 2, 12, 1, 0, 1000, time.UTC), time.Date(2026, 1, 2, 12, 1, 0, 1000, time.UTC)},
+		{"whole second unchanged", time.Date(2026, 1, 2, 12, 1, 0, 0, time.UTC), time.Date(2026, 1, 2, 12, 1, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakeDB{}
+			from := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+			if _, err := RefRows(context.Background(), db, 7, from, tc.to, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(db.calls) != 1 {
+				t.Fatalf("calls %d", len(db.calls))
+			}
+			got, ok := db.calls[0].args[2].(time.Time)
+			if !ok || !got.Equal(tc.want) {
+				t.Fatalf("end arg %v, want %v", db.calls[0].args[2], tc.want)
+			}
+		})
+	}
+}

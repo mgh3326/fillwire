@@ -29,7 +29,7 @@ func RefRows(ctx context.Context, q Querier, instrumentID int64, from, to time.T
 		sources = []string{}
 	}
 	var out []RefRow
-	err := q.Query(ctx, sqlRefRows, []any{instrumentID, from.UTC(), to.UTC(), sources}, func(scan func(...any) error) error {
+	err := q.Query(ctx, sqlRefRows, []any{instrumentID, from.UTC(), queryEnd(to), sources}, func(scan func(...any) error) error {
 		var r RefRow
 		if err := scan(&r.Time, &r.Open, &r.High, &r.Low, &r.Close, &r.BaseVolume, &r.QuoteVolume, &r.TradeCount, &r.Source, &r.IngestedAt); err != nil {
 			return err
@@ -39,6 +39,17 @@ func RefRows(ctx context.Context, q Querier, instrumentID int64, from, to time.T
 		return nil
 	})
 	return out, err
+}
+
+// queryEnd rounds the exclusive window end up to the next microsecond, the
+// precision the driver sends. Cutting it down would drop a row at the boundary
+// (time < end) that CompareSeries keeps on the fillwire side.
+func queryEnd(t time.Time) time.Time {
+	t = t.UTC()
+	if r := t.Nanosecond() % 1000; r != 0 {
+		t = t.Add(time.Duration(1000 - r))
+	}
+	return t
 }
 
 // RefFromBar turns a bar into a reference row (for a shadow-vs-shadow run or a

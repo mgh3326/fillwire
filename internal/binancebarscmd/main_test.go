@@ -305,3 +305,34 @@ func TestShadowRefusesAForeignOutputFile(t *testing.T) {
 		}
 	}
 }
+
+// The report prints the window with its nanoseconds; a whole-second window
+// keeps the RFC3339 form.
+func TestCompareReportPrintsTheWindowWithNanoseconds(t *testing.T) {
+	bars := recorded(t)
+	fill := writeShadow(t, "fill.jsonl", bars)
+	refPath := writeShadow(t, "ref.jsonl", nil)
+	start := bars[0].OpenTime
+	from := start.Format(time.RFC3339)
+	to := start.Add(time.Minute + time.Nanosecond).Format(time.RFC3339Nano)
+	scope := []string{"-venues", "spot", "-symbols", "BTCUSDT"}
+	var stdout, stderr bytes.Buffer
+	run(append([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", to}, scope...), &stdout, &stderr, noEnv)
+	var rep compareReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("%v: %s%s", err, stdout.String(), stderr.String())
+	}
+	if rep.To != to || rep.From != from {
+		t.Fatalf("report window %q..%q, want %q..%q", rep.From, rep.To, from, to)
+	}
+
+	stdout.Reset()
+	whole := start.Add(time.Minute).Format(time.RFC3339)
+	run(append([]string{"compare", "-shadow", fill, "-ref", refPath, "-from", from, "-to", whole}, scope...), &stdout, &stderr, noEnv)
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.To != whole || rep.From != from {
+		t.Fatalf("whole-second report window %q..%q", rep.From, rep.To)
+	}
+}
