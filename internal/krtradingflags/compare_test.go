@@ -125,6 +125,53 @@ func TestCompareRowsIgnoresObservedAtValueButFiltersWindow(t *testing.T) {
 	}
 }
 
+// TestCompareRowsWindowEdgesAreHalfOpen pins the [From, To) contract at both
+// edges without PostgreSQL: a row exactly at From is in, a row exactly at To is
+// out, and a row one nanosecond either side of an edge follows the same rule.
+// Rows outside the window are counted as outside_window on their own side and
+// are neither matched nor missing, so they never change parity.
+func TestCompareRowsWindowEdgesAreHalfOpen(t *testing.T) {
+	before := sampleRow("000001", CategoryManagement, "none", SourceNaverIntraday, windowFrom.Add(-time.Nanosecond))
+	atFrom := sampleRow("000002", CategoryMarketAlert, "caution", SourceNaverIntraday, windowFrom)
+	justBeforeTo := sampleRow("000003", CategoryTradingHalt, "halted", SourceNaverIntraday, windowTo.Add(-time.Nanosecond))
+	atTo := sampleRow("000004", CategoryTradingHalt, "halted", SourceNaverIntraday, windowTo)
+	after := sampleRow("000005", CategoryTradingHalt, "halted", SourceNaverIntraday, windowTo.Add(time.Nanosecond))
+	all := []Row{before, atFrom, justBeforeTo, atTo, after}
+	inOnly := []Row{atFrom, justBeforeTo}
+	sources := []string{SourceNaverIntraday}
+
+	// Identical sides: the two in-window rows match; the three outside rows
+	// are counted on their side only.
+	report := CompareRows(all, all, window, sources)
+	if !report.Parity || report.Inconclusive || !report.CoverageComplete {
+		t.Fatalf("identical edge rows not parity: %+v", report)
+	}
+	if report.ReferenceRows != 2 || report.ReferenceOutsideWindow != 3 || report.CandidateRows != 2 || report.CandidateOutsideWindow != 3 {
+		t.Fatalf("edge counters %+v", report)
+	}
+
+	// Outside rows present on one side only are neither missing nor extra.
+	if report := CompareRows(all, inOnly, window, sources); !report.Parity || len(report.PythonOnly) != 0 || report.ReferenceOutsideWindow != 3 || report.CandidateOutsideWindow != 0 {
+		t.Fatalf("outside reference rows counted as missing: %+v", report)
+	}
+	if report := CompareRows(inOnly, all, window, sources); !report.Parity || len(report.GoOnly) != 0 || report.CandidateOutsideWindow != 3 {
+		t.Fatalf("outside candidate rows counted as extra: %+v", report)
+	}
+
+	// One nanosecond across each edge moves both rows out of the window, so
+	// the in-window reference rows become python_only and nothing is counted
+	// as go_only.
+	shifted := []Row{
+		sampleRow("000002", CategoryMarketAlert, "caution", SourceNaverIntraday, windowFrom.Add(-time.Nanosecond)),
+		sampleRow("000003", CategoryTradingHalt, "halted", SourceNaverIntraday, windowTo),
+	}
+	report = CompareRows(inOnly, shifted, window, sources)
+	wantMissing := []RowKey{{Symbol: "000002", Category: CategoryMarketAlert}, {Symbol: "000003", Category: CategoryTradingHalt}}
+	if report.Parity || !reflect.DeepEqual(report.PythonOnly, wantMissing) || len(report.GoOnly) != 0 || report.CandidateRows != 0 || report.CandidateOutsideWindow != 2 {
+		t.Fatalf("edge-shifted rows %+v", report)
+	}
+}
+
 func TestCompareRowsScopesKeysAndCountsToRequestedSources(t *testing.T) {
 	at := windowFrom.Add(time.Minute)
 	naverRows := []Row{
