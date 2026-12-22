@@ -9,12 +9,18 @@ import (
 
 // AuctionWindow is the bar-start range (KST clock, both ends inclusive) whose
 // stored first receipts may get one revision, chosen by when the read was
-// observed. It mirrors auto_trader _auction_window:
+// observed. The first two windows mirror auto_trader _auction_window:
 //
 //	observed 09:05 <= t < 09:30 KST -> bars 08:59..09:00 (opening auction)
 //	observed 15:35 <= t < 16:00 KST -> bars 15:19..15:30 (closing auction)
 //
-// and only on a KRX trading day. ok is false outside both.
+// The third one differs from auto_trader on purpose (hk 9770). KIS fills the
+// 15:30 closing trade late, so a read observed 16:05 <= t < 16:35 KST may
+// revise only the 15:30 bar. That is the closing read of the poller, which
+// pages the KRX chart up to 15:30:00 KST. auto_trader has no such read, so
+// its window ends at 16:00.
+//
+// All windows apply only on a KRX trading day. ok is false outside them.
 type AuctionWindow struct {
 	From, To int // minutes after KST midnight, inclusive
 }
@@ -30,6 +36,9 @@ func AuctionWindowAt(observedBefore time.Time, calendar *marketminute.Calendar) 
 		window = AuctionWindow{From: 8*60 + 59, To: 9 * 60}
 	case 15*60+35 <= clock && clock < 16*60:
 		window = AuctionWindow{From: 15*60 + 19, To: 15*60 + 30}
+	case 16*60+5 <= clock && clock < 16*60+35:
+		// The closing read of hk 9770: only the 15:30 bar, see the comment above.
+		window = AuctionWindow{From: 15*60 + 30, To: 15*60 + 30}
 	default:
 		return AuctionWindow{}, false
 	}
