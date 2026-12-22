@@ -96,7 +96,8 @@ func insertArgs(rows []Row) []any {
 // columns, for which the INSERT documentation requires SELECT too.
 var (
 	upsertUpdateColumns = []string{"session_date", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"}
-	upsertSelectColumns = []string{"time", "symbol", "exchange", "open", "high", "low", "close", "volume", "value", "batch_id"}
+	upsertSelectColumns = []string{"time", "symbol", "exchange", "session_date", "session_segment", "source",
+		"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
 )
 
 // WriteNeeds is what the writer's role must hold.

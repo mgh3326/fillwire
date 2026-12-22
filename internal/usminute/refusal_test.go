@@ -332,6 +332,12 @@ func TestWriteNeedsFollowTheStatement(t *testing.T) {
 			t.Fatalf("the conflict clause reads %s, which is not checked", match[1])
 		}
 	}
+	// PostgreSQL requires SELECT on every column read through EXCLUDED.
+	for _, match := range regexp.MustCompile(`EXCLUDED\.(\w+)`).FindAllStringSubmatch(insertSQL, -1) {
+		if !slices.Contains(upsertSelectColumns, match[1]) {
+			t.Fatalf("the statement reads EXCLUDED.%s, which is not checked", match[1])
+		}
+	}
 	for _, column := range ConflictKey {
 		if !slices.Contains(upsertSelectColumns, column) {
 			t.Fatalf("conflict target %s is not checked", column)

@@ -81,7 +81,8 @@ ON CONFLICT (time_utc, symbol, venue) DO NOTHING`
 // for which the INSERT documentation requires SELECT too.
 var (
 	upsertUpdateColumns = []string{"session_date_kst", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"}
-	upsertSelectColumns = []string{"time", "symbol", "venue", "open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
+	upsertSelectColumns = []string{"time", "symbol", "venue", "session_date_kst", "session_segment", "source",
+		"open", "high", "low", "close", "volume", "value", "retrieved_at", "batch_id"}
 	// revisionSQL reads these of Table; its own conflict target is
 	// revisionKeyColumns of RevisionTable.
 	revisionReadColumns = []string{"time", "symbol", "venue", "retrieved_at", "batch_id"}

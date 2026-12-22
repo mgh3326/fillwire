@@ -418,6 +418,8 @@ func TestBackfillReadWithARefusedBarIsAcknowledged(t *testing.T) {
 var (
 	assignment  = regexp.MustCompile(`(?:^|,)\s*(\w+) = `)
 	tableColumn = regexp.MustCompile(`kr_candles_1m\.(\w+)`)
+	// excludedColumn matches a column of the proposed row.
+	excludedColumn = regexp.MustCompile(`EXCLUDED\.(\w+)`)
 )
 
 // Keep the column lists of the privilege check in step with the SQL.
@@ -439,7 +441,13 @@ func TestWriteNeedsFollowTheStatements(t *testing.T) {
 			t.Fatalf("backfillInsertSQL sets %s, which is not checked", column)
 		}
 	}
+	// PostgreSQL requires SELECT on every column read through EXCLUDED.
 	for _, sql := range []string{insertSQL, backfillInsertSQL} {
+		for _, match := range excludedColumn.FindAllStringSubmatch(sql, -1) {
+			if !slices.Contains(upsertSelectColumns, match[1]) {
+				t.Fatalf("the statement reads EXCLUDED.%s, which is not checked", match[1])
+			}
+		}
 		_, where, _ := strings.Cut(sql, "\nWHERE ")
 		for _, match := range tableColumn.FindAllStringSubmatch(where, -1) {
 			if !slices.Contains(upsertSelectColumns, match[1]) {
