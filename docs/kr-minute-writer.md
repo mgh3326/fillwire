@@ -35,6 +35,12 @@ auto_trader@e6f8cd27b)와 hk 7488 계약을 따르지만, 수집 결과가 Pytho
   `NXT_PRE`/`NXT_OVERLAP`/`NXT_POST`/`UNKNOWN`)인지, 세션 날짜가 봉의 KST 날짜인지 검사합니다. 종목·
   venue 가 섞이면 그 읽기 전체를 거절하고, 라벨 등 봉 하나의 결함은 그 봉만 거부합니다
   ([market-tap.md](market-tap.md#분봉-db-writer-거부된-봉과-권한-hk-9721)).
+- **REST 빈 봉 보류(hk 9790).** KRX·NTX의 거래량이 0인 봉은 봉 종료 후 600초가 지난 시점에
+  요청한 페이지에서만 기록합니다. 거래량이 양수로 채워지면 다음 조회에서 바로 기록하고 그 페이지의 실제 수신 시각을
+  `retrieved_at`으로 사용합니다. 보류한 봉의 누적 거래대금은 다음 봉의 `value` 계산에 그대로 사용합니다.
+  정규 폴은 15:30, 20:00 KST 이후에도 계속됩니다. 보류한 봉이 최신 페이지에서 빠지면 해당 분을
+  끝으로 하는 백필 페이지를 다시 읽습니다. 폴 보고에서 `held_empty`는 보류한 관측 수,
+  `held_empty_pending`은 아직 남은 분 수, `held_empty_expired`는 KST 날짜가 바뀌어 미해결로 만료된 분 수입니다.
 - **경매 정정(hk 6757).** REST KRX 읽기가 KST 09:05–09:30 에 관측되면 08:59–09:00 봉, 15:35–16:00 이면
   15:19–15:30 봉 중 이미 저장된(충돌한) 거래량 > 0 인 봉을 `public.kr_auction_minute_revisions` 에 한 번
   넣습니다. 저장 행의 `retrieved_at` 이 관측 시각보다 앞서고 `batch_id` 가 backfill·promote 가 아닐 때만이며,

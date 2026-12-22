@@ -141,7 +141,7 @@ func (s *ShadowWriter) WriteRead(_ context.Context, read Read, batchID string) (
 	}
 	for _, bar := range bars {
 		receipt := retrieved
-		if read.Backfill && !bar.ReceivedAt.IsZero() {
+		if !bar.ReceivedAt.IsZero() {
 			receipt = bar.ReceivedAt.UTC()
 		}
 		line, err := json.Marshal(Row{Bar: bar, RetrievedAt: receipt, BatchID: batchID})

@@ -1,6 +1,7 @@
 package marketminute
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -468,5 +469,89 @@ func TestTargetSnapshotIsReportedAndFallsBackToAHash(t *testing.T) {
 	if fallbackReport.TargetSnapshot == nil || fallbackReport.TargetSnapshot.SymbolsSHA256 != fallback.SymbolsSHA256 ||
 		fallbackReport.TargetSnapshot.FetchedAt == nil || !fallbackReport.TargetSnapshot.FetchedAt.Equal(fetched) {
 		t.Fatalf("report fallback target snapshot = %+v", fallbackReport.TargetSnapshot)
+	}
+}
+
+func TestKRFirstReceiptAfterEmptyHold(t *testing.T) {
+	end := closingTestAt(t, "2026-12-22 15:20:00")
+	clock := &testClock{now: end.Add(48 * time.Second)}
+	target := Target{"kr", "005930", "KRX"}
+	row := krRow("2026-12-22 15:19", "0")
+	reader := &scriptedReader{results: map[string]FetchResult{target.Symbol: {Rows: []FrameRow{row}}}}
+	output := &recordSink{}
+	reads := &readRecorder{}
+	p := newTestPoller(t, reader, output, clock, []Target{target}, 1)
+	p.config.Reads = reads
+
+	runCycle(t, p)
+	row.Volume = new("9")
+	reader.results[target.Symbol] = FetchResult{Rows: []FrameRow{row}}
+	clock.now = end.Add(350 * time.Second)
+	runCycle(t, p)
+
+	calls := reads.take()
+	if len(calls) != 1 || len(calls[0].bars) != 1 || len(output.bars) != 1 {
+		t.Fatalf("want one first receipt at both sinks, got reads=%+v output=%+v", calls, output.bars)
+	}
+	for _, bar := range []Bar{calls[0].bars[0], output.bars[0]} {
+		if bar.Volume != "9" || !bar.ReceivedAt.Equal(clock.now) {
+			t.Fatalf("want filled bar with second receipt, got %+v", bar)
+		}
+	}
+}
+
+func TestKREmptyHoldKeepsTurnoverProof(t *testing.T) {
+	clock := &testClock{now: closingTestAt(t, "2026-12-22 10:03:10")}
+	target := Target{"kr", "005930", "KRX"}
+	rows := []FrameRow{krRow("2026-12-22 10:01", "0.00"), krRow("2026-12-22 10:02", "9")}
+	rows[0].Value, rows[1].Value = new("1000"), new("1200")
+	reader := &scriptedReader{results: map[string]FetchResult{target.Symbol: {Rows: rows}}}
+	output := &recordSink{}
+	p := newTestPoller(t, reader, output, clock, []Target{target}, 1)
+	report := runCycle(t, p)
+	if report.HeldEmpty != 1 || report.Rows != 1 || len(output.bars) != 1 {
+		t.Fatalf("first closed positive bar should pass while predecessor is held: %+v", report)
+	}
+	bar := output.bars[0]
+	if bar.Volume != "9" || bar.Value == nil || *bar.Value != "200" {
+		t.Fatalf("positive bar lost turnover proof from held predecessor: %+v", bar)
+	}
+}
+
+func TestKREmptySessionTailsReachMaturityOnRegularPolls(t *testing.T) {
+	for _, test := range []struct {
+		venue, start, end, segment string
+	}{
+		{"KRX", "15:19", "15:20", SegmentKRXRegular},
+		{"KRX", "15:29", "15:30", SegmentKRXRegular},
+		{"KRX", "19:59", "20:00", SegmentKRXAfter},
+		{"NTX", "19:59", "20:00", SegmentNXTPost},
+	} {
+		t.Run(test.segment+"/"+test.start, func(t *testing.T) {
+			end := closingTestAt(t, "2026-12-22 "+test.end+":00")
+			clock := &testClock{}
+			target := Target{"kr", "005930", test.venue}
+			reader := &scriptedReader{results: map[string]FetchResult{target.Symbol: {
+				Rows: []FrameRow{krRow("2026-12-22 "+test.start, "0")},
+			}}}
+			var jsonl bytes.Buffer
+			p := newTestPoller(t, reader, NewJSONLSink(&jsonl), clock, []Target{target}, 1)
+			clock.now = end.Add(599 * time.Second)
+			if report := runCycle(t, p); report.HeldEmpty != 1 || jsonl.Len() != 0 {
+				t.Fatalf("599 s = %+v, JSONL %s", report, jsonl.String())
+			}
+			clock.now = end.Add(600 * time.Second)
+			if report := runCycle(t, p); report.HeldEmpty != 0 || report.Rows != 1 {
+				t.Fatalf("600 s = %+v", report)
+			}
+			clock.advance(time.Minute)
+			if report := runCycle(t, p); report.Rows != 0 || report.Duplicates != 1 {
+				t.Fatalf("repeat = %+v", report)
+			}
+			if body := jsonl.String(); strings.Count(body, "\n") != 1 ||
+				!strings.Contains(body, `"session_segment":"`+test.segment+`"`) || !strings.Contains(body, `"volume":"0"`) {
+				t.Fatalf("want one mature empty JSONL bar, got %s", body)
+			}
+		})
 	}
 }

@@ -272,7 +272,7 @@ func (w *PGWriter) attempt(ctx, parent context.Context, job readWrite, byRow boo
 // writeBar inserts one bar and, for a stored auction key, offers its revision.
 func writeBar(ctx context.Context, tx Tx, job readWrite, bar marketminute.Bar) (Result, error) {
 	receipt := job.retrieved
-	if job.read.Backfill && !bar.ReceivedAt.IsZero() {
+	if !bar.ReceivedAt.IsZero() {
 		receipt = bar.ReceivedAt.UTC()
 	}
 	created, err := tx.Exec(ctx, job.statement, insertArgs(bar, receipt, job.batchID)...)

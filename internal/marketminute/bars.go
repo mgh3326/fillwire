@@ -324,3 +324,27 @@ func KRValueProvenFrom(rows []FrameRow, venue string) time.Time {
 	}
 	return time.Time{}
 }
+
+// krEmptyHold is measured from the end of a minute. On 2026-12-22 the
+// last empty read of later-filled bars was at median 48 s, p99 292 s,
+// and maximum 647 s (hk 8619).
+const krEmptyHold = 600 * time.Second
+
+func krEmptyMaturity(start time.Time) time.Time {
+	return start.Add(time.Minute + krEmptyHold)
+}
+
+// Filter only after deriving turnover, so a held row still proves the next
+// row's value. The observation belongs to the page that supplied each bar.
+func holdEmptyBars(bars []Bar, observed func(Bar) time.Time) ([]Bar, []time.Time) {
+	var held []time.Time
+	kept := bars[:0]
+	for _, bar := range bars {
+		if observed(bar).Before(krEmptyMaturity(bar.TimeUTC)) && strings.Trim(bar.Volume, "0.") == "" {
+			held = append(held, bar.TimeUTC)
+			continue
+		}
+		kept = append(kept, bar)
+	}
+	return kept, held
+}

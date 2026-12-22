@@ -79,9 +79,8 @@ func TestClosingReadRevisesThroughThePollCycle(t *testing.T) {
 		case "153000":
 			closingQueries = append(closingQueries, query.Get("FID_INPUT_DATE_1")+" "+query.Get("FID_INPUT_HOUR_1"))
 			fmt.Fprintf(w, `{"rt_cd":"0","output2":[%s]}`, closingRows)
-		case "153200":
-			// The live page at 15:32: the 15:30 bar is still forming on KIS
-			// and carries volume 0.
+		case "153200", "154100":
+			// The 15:30 bar is empty on both regular reads.
 			fmt.Fprint(w, `{"rt_cd":"0","output2":[`+kisMinuteRow("153000", "0", "2000")+`]}`)
 		default:
 			fmt.Fprint(w, `{"rt_cd":"0","output2":[]}`)
@@ -119,9 +118,17 @@ func TestClosingReadRevisesThroughThePollCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	rowKey := key(kstAt(t, "2026-12-22 15:30:00"), target.Symbol, target.Venue)
+	if _, exists := db.rows[rowKey]; exists {
+		t.Fatal("15:32 read stored the held empty bar")
+	}
+	now = kstAt(t, "2026-12-22 15:41:00")
+	sink.StartBatch(now)
+	if _, err := poller.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
 	first := db.rows[rowKey]
 	if first.args == nil || first.args[10] != "0" || !first.retrieved.Equal(now) {
-		t.Fatalf("15:32 live read must store the 15:30 bar with volume 0 and its receipt: %+v", first)
+		t.Fatalf("15:41 live read must store the 15:30 bar with volume 0 and its receipt: %+v", first)
 	}
 
 	now = kstAt(t, "2026-12-22 16:05:00")
