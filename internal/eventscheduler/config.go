@@ -99,7 +99,7 @@ type KRTradingFlagsNaverIntradayConfig struct {
 	PageSize *int   `toml:"page_size"`
 }
 
-// EventSourceConfig configures a Korean Naver news source.
+// EventSourceConfig configures an interval-based Naver source.
 type EventSourceConfig struct {
 	Enabled  bool   `toml:"enabled"`
 	Interval string `toml:"interval"`

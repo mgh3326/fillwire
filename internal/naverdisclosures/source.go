@@ -134,6 +134,9 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 	summary := Summary{}
 	var deferred []string
 	for i, symbol := range order {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 		if summary.Pages == pageBudget {
 			deferred = order[i:]
 			break

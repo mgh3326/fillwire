@@ -253,3 +253,13 @@ func TestParseConfigRejectsNaverResearchIntervalOverride(t *testing.T) {
 		t.Fatal("unsupported Naver research cadence accepted")
 	}
 }
+
+func TestNaverDisclosuresSettings(t *testing.T) {
+	cfg, err := ParseConfig([]byte("[sources.naver_disclosures]\nenabled = true\ninterval = \"5m\"\n"))
+	if err != nil || !cfg.NaverDisclosures.Enabled || cfg.NaverDisclosures.Interval != 5*time.Minute {
+		t.Fatalf("config=%+v err=%v", cfg.NaverDisclosures, err)
+	}
+	if _, err := ParseConfig([]byte("[sources.naver_disclosures]\ninterval = \"10m\"\n")); err == nil {
+		t.Fatal("accepted a cadence other than 5m")
+	}
+}
