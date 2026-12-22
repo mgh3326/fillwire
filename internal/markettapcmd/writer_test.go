@@ -178,6 +178,31 @@ func TestCompareAllowsEmptyDBRole(t *testing.T) {
 	}
 }
 
+func TestCompareCommandReportsInconclusiveWindows(t *testing.T) {
+	python := filepath.Join("..", "usminute", "testdata", "python_rows.jsonl")
+	data, err := os.ReadFile(python)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	shadow := filepath.Join(dir, "shadow.jsonl")
+	empty := filepath.Join(dir, "empty.jsonl")
+	writeFile(t, shadow, strings.ReplaceAll(string(data), "session-minutes-us-", "fillwire-minutes-us-"))
+	writeFile(t, empty, "")
+	for name, args := range map[string][]string{
+		"window without rows": {"-shadow", shadow, "-python", python, "-from", "2030-01-01T00:00:00Z", "-to", "2030-01-02T00:00:00Z"},
+		"one side only":       {"-shadow", shadow, "-python", empty},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Run(append([]string{"compare"}, args...), &stdout, &stderr)
+			if code != 3 || !strings.Contains(stdout.String(), `"ok": false`) || !strings.Contains(stdout.String(), `"inconclusive": true`) {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
 func TestOneShotUSFailureReasonsCarryCounts(t *testing.T) {
 	report := marketminute.Report{Errors: []marketminute.TargetError{
 		{Market: "us", Symbol: "AAPL"},

@@ -84,8 +84,9 @@ func TestCompareReportsDayMarketAcrossSources(t *testing.T) {
 		cross.OnlyKISDay != 1 || cross.OnlyToss != 1 || cross.MaxCloseDiff != "0.050000" {
 		t.Fatalf("cross = %+v", cross)
 	}
-	// Different feeds never fail the same-key check, and Toss is never a venue row of its own.
-	if !report.OK || len(report.Venues) != 1 || report.Venues[0].Venue != VenueKISDay || report.Venues[0].OnlyFillwire != 3 {
+	// Different feeds are not compared for equality. With no regular venue
+	// overlap, the overall report is inconclusive; Toss is not a venue row.
+	if report.OK || !report.Inconclusive || len(report.Venues) != 1 || report.Venues[0].Venue != VenueKISDay || report.Venues[0].OnlyFillwire != 3 {
 		t.Fatalf("venues = %+v", report.Venues)
 	}
 }
