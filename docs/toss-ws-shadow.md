@@ -80,6 +80,10 @@ ORDER BY created_at, id;
 
 결과 JSON에는 주문마다 범위 내 최초 양수 체결 관측 시각과 각 경로의 마지막 누적 수량이 들어갑니다. 일치 여부는 십진 값으로 비교하므로 `2.00`과 `2`는 같습니다. 요약에는 일치·불일치·한쪽에만 보인 주문 수와 양쪽 관측이 존재하는 주문의 중앙값 및 최근접 순위 p95가 들어갑니다. `ws_lead_ms`는 REST에서 WS를 뺀 값입니다. 양수는 WS가 먼저 관측했다는 뜻입니다. 폴러가 여러 부분 체결을 한 번에 보거나 범위에 마지막 체결이 포함되지 않으면 누적 수량이 다를 수 있습니다.
 
+WS 수신 여부는 해당 계좌의 `order` 레코드로만 판정합니다. 같은 `session_id`의 첫 번째와 마지막 `order` 레코드 사이(양 끝 포함, 주문 상태 무관, 범위 밖 레코드 제외)를 검증된 구간으로 봅니다. REST에만 보인 주문의 최초 관측 시각이 어느 세션의 검증된 구간 안에 있으면 `rest_only`, 아니면 `ws_unverified`로 분류하고 `summary.ws_unverified`에 셉니다. `resync_needed`만 있는 범위도 보고서를 만들지만 검증된 구간은 생기지 않으므로 REST에만 보인 주문은 모두 `ws_unverified`입니다. 해당 범위에 레코드가 없으면 오류로 종료합니다.
+
+압축하지 않은 WS `.jsonl` 파일의 마지막 줄에 줄바꿈이 없고 유효한 JSON이 아니면, 기록 중인 파일의 미완성 줄로 보고 건너뜁니다. 이때 보고서의 `ws_notice`에 해당 파일 경로와 기록 범위가 불완전할 수 있다는 안내가 들어갑니다. 줄바꿈이 없는 마지막 줄이라도 유효한 JSON이면 그대로 사용합니다. 줄바꿈으로 끝나는 잘못된 줄, `.jsonl.gz` 파일의 잘못된 줄, REST 내보내기 파일의 잘못된 줄은 모두 오류입니다.
+
 `session_id`와 `resync_needed`는 재접속 구간을 확인하는 데 쓸 수 있습니다. 직전 연결의 정확한 종료 시각은 로그에서 확인합니다. 연결 종료 중 이벤트는 재전송되지 않습니다.
 
 [Toss Open API 개요](https://openapi.tossinvest.com/openapi-docs/overview.md#웹소켓-연동) · [AsyncAPI Connection / Order Event](https://openapi.tossinvest.com/openapi-docs/latest/asyncapi.json)
