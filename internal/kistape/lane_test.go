@@ -802,6 +802,107 @@ func TestRefreshRegularSubscriptionsReclaimOwnNXTSlots(t *testing.T) {
 	})
 }
 
+// unsubscribeOutageSession fails every unsubscribe while outage is set and
+// records each attempt, so a test can count releases that were tried.
+type unsubscribeOutageSession struct {
+	fakeSession
+	outage   bool
+	attempts []string
+}
+
+func (s *unsubscribeOutageSession) Unsubscribe(ctx context.Context, tr, key string) error {
+	s.mu.Lock()
+	s.attempts = append(s.attempts, tr+":"+key)
+	down := s.outage
+	s.mu.Unlock()
+	if down {
+		return errors.New("connection closed")
+	}
+	return s.fakeSession.Unsubscribe(ctx, tr, key)
+}
+
+func (s *unsubscribeOutageSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	return s.Unsubscribe(ctx, tr, key)
+}
+
+func (s *unsubscribeOutageSession) setOutage(down bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.outage = down
+}
+
+func (s *unsubscribeOutageSession) attemptLog() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.attempts...)
+}
+
+// A failed NXT release for room ends the NXT releases for that refresh: the
+// other NXT books stay registered, and the next refresh gives the slot back.
+func TestRefreshStopsNXTReleasesAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initial := []Target{
+			{Market: MarketKR, Venue: "KRX", Symbol: "005930", NXTEligible: true},
+			{Market: MarketKR, Venue: "KRX", Symbol: "000660", NXTEligible: true},
+		}
+		grown := append(slices.Clone(initial),
+			Target{Market: MarketKR, Venue: "KRX", Symbol: "041510"},
+			Target{Market: MarketKR, Venue: "KRX", Symbol: "035420"},
+		)
+		// 3 reserved for the session, plus two regular pairs and two NXT books.
+		slots := sharedBudget(t, 9, "fills")
+		lane, _, _ := newLane(t, initial, slots, func() time.Time { return nxtAt(8, 10) })
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return grown, nil }
+		lane.cfg.RefreshInterval = time.Minute
+		session := &unsubscribeOutageSession{}
+		defer lane.Close()
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		if got := len(slots.Held()); got != 9 {
+			t.Fatalf("before refresh held slots = %d, want 9", got)
+		}
+		initialCalls := len(session.calls())
+
+		session.setOutage(true)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		// Exactly one NXT release is tried: the first victim, 005930, fails.
+		if got, want := session.attemptLog(), []string{TRNXTBook + ":005930"}; !slices.Equal(got, want) {
+			t.Errorf("unsubscribe attempts during outage = %v, want %v", got, want)
+		}
+		if got := len(session.calls()); got != initialCalls {
+			t.Errorf("subscribe calls during outage = %d, want %d (no new regular subscription admitted)", got, initialCalls)
+		}
+		held := slots.Held()
+		if !slices.ContainsFunc(held, func(h ratebudget.Held) bool { return h.ID == slotID(TRNXTBook, "000660") }) {
+			t.Errorf("NXT 000660 released after a failed release; held = %+v", held)
+		}
+		if got := len(held); got != 9 {
+			t.Errorf("during outage held slots = %d, want 9", got)
+		}
+
+		session.setOutage(false)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		// The next refresh's sweep confirms 005930's removal and gives its slot
+		// back; the regular C trade then releases 000660 for room, and C's book
+		// takes the freed slot.
+		wantAttempts := []string{TRNXTBook + ":005930", TRNXTBook + ":005930", TRNXTBook + ":000660"}
+		if got := session.attemptLog(); !slices.Equal(got, wantAttempts) {
+			t.Errorf("unsubscribe attempts after recovery = %v, want %v", got, wantAttempts)
+		}
+		want := []string{TRKRBook + ":041510", TRKRTrade + ":041510"}
+		if got := session.calls()[initialCalls:]; !slices.Equal(got, want) {
+			t.Errorf("subscriptions after recovery = %v, want %v", got, want)
+		}
+		if got := len(slots.Held()); got != 9 {
+			t.Errorf("after recovery held slots = %d, want 9", got)
+		}
+	})
+}
+
 // Only a domestic book that stratrun's reader can decode reaches
 // book:kis:<symbol>, bounded by the mirror's MAXLEN; the tape keeps every line.
 func TestMirrorPublishesBooksBounded(t *testing.T) {
