@@ -221,3 +221,19 @@ RETURNING stored.last_attempt_at = $3::timestamptz`,
 	}
 	return written, nil
 }
+
+// SaveBaseline records a source's bootstrap cursor without marking a poll completed.
+func (s *PGStore) SaveBaseline(ctx context.Context, source string, cursor json.RawMessage) error {
+	encoded, err := normalizeCursor(cursor)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+INSERT INTO fillwire_scheduler.checkpoints (source, cursor)
+VALUES ($1, $2::jsonb)
+ON CONFLICT (source) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = now()`, source, encoded)
+	if err != nil {
+		return errors.New("event-scheduler: bootstrap checkpoint write failed")
+	}
+	return nil
+}

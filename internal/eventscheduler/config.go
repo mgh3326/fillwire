@@ -35,6 +35,7 @@ type SourcesConfig struct {
 	FinnhubEarnings             DailyMarketEventConfig            `toml:"finnhub_earnings"`
 	CryptoNotices               CryptoNoticesConfig               `toml:"crypto_notices"`
 	USMovers                    USMoversConfig                    `toml:"us_movers"`
+	NaverDisclosures            EventSourceConfig                 `toml:"naver_disclosures"`
 	KRNews                      EventSourceConfig                 `toml:"kr_news"`
 	NaverResearch               EventSourceConfig                 `toml:"naver_research"`
 	KRXOfficialDaily            KRXOfficialDailyConfig            `toml:"krx_official_daily"`
@@ -145,6 +146,7 @@ type RuntimeConfig struct {
 	KRTargetsTokenHeader        string
 	CryptoNotices               CryptoNoticesRuntime
 	USMovers                    USMoversRuntime
+	NaverDisclosures            EventSourceRuntime
 	KRNews                      EventSourceRuntime
 	NaverResearch               EventSourceRuntime
 	KRXOfficialDaily            KRXOfficialDailyRuntime
@@ -274,6 +276,7 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		USUniverse:       cfg.Sources.USUniverse,
 		UpbitUniverse:    cfg.Sources.UpbitUniverse,
 		USMovers:         USMoversRuntime{Enabled: cfg.Sources.USMovers.Enabled, Interval: DefaultUSMoversInterval, CalendarFile: strings.TrimSpace(cfg.Sources.USMovers.CalendarFile)},
+		NaverDisclosures: EventSourceRuntime{Enabled: cfg.Sources.NaverDisclosures.Enabled, Interval: DefaultCryptoInterval},
 		KRNews:           EventSourceRuntime{Enabled: cfg.Sources.KRNews.Enabled, Interval: DefaultCryptoInterval},
 		NaverResearch:    EventSourceRuntime{Enabled: cfg.Sources.NaverResearch.Enabled, Interval: 30 * time.Minute},
 		KRXOfficialDaily: KRXOfficialDailyRuntime{Enabled: cfg.Sources.KRXOfficialDaily.Enabled, Write: cfg.Sources.KRXOfficialDaily.Write},
@@ -345,8 +348,9 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		raw string
 		out *EventSourceRuntime
 	}{
-		"kr_news":        {cfg.Sources.KRNews.Interval, &out.KRNews},
-		"naver_research": {cfg.Sources.NaverResearch.Interval, &out.NaverResearch},
+		"kr_news":           {cfg.Sources.KRNews.Interval, &out.KRNews},
+		"naver_disclosures": {cfg.Sources.NaverDisclosures.Interval, &out.NaverDisclosures},
+		"naver_research":    {cfg.Sources.NaverResearch.Interval, &out.NaverResearch},
 	} {
 		if strings.TrimSpace(pair.raw) == "" {
 			continue
@@ -357,6 +361,9 @@ func ParseConfig(contents []byte) (RuntimeConfig, error) {
 		}
 		if name == "naver_research" && d != 30*time.Minute {
 			return RuntimeConfig{}, errors.New("event-scheduler: sources.naver_research.interval must be 30m")
+		}
+		if name == "naver_disclosures" && d != DefaultCryptoInterval {
+			return RuntimeConfig{}, errors.New("event-scheduler: sources.naver_disclosures.interval must be 5m")
 		}
 		pair.out.Interval = d
 	}

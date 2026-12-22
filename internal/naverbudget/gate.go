@@ -13,6 +13,7 @@ type Gate struct {
 	sem      chan struct{}
 	mu       sync.Mutex
 	next     time.Time
+	last     time.Time
 }
 
 var defaultGate = New(2 * time.Second)
@@ -30,22 +31,28 @@ func New(interval time.Duration) *Gate {
 // Acquire waits for the shared host slot and request interval. The caller must
 // call the returned release function after the HTTP request completes.
 func (g *Gate) Acquire(ctx context.Context) (func(), error) {
+	return g.AcquireAtInterval(ctx, g.interval)
+}
+
+// AcquireAtInterval shares the same request slot with callers using the default interval.
+// The stricter of the previous and current request intervals governs their spacing.
+func (g *Gate) AcquireAtInterval(ctx context.Context, interval time.Duration) (func(), error) {
 	select {
 	case g.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if err := g.wait(ctx); err != nil {
+	if err := g.wait(ctx, interval); err != nil {
 		<-g.sem
 		return nil, err
 	}
 	return func() { <-g.sem }, nil
 }
 
-func (g *Gate) wait(ctx context.Context) error {
+func (g *Gate) wait(ctx context.Context, interval time.Duration) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if wait := time.Until(g.next); wait > 0 {
+	if wait := max(time.Until(g.next), time.Until(g.last.Add(interval))); wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
@@ -54,6 +61,7 @@ func (g *Gate) wait(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
-	g.next = time.Now().Add(g.interval)
+	g.last = time.Now()
+	g.next = g.last.Add(interval)
 	return nil
 }

@@ -1,0 +1,68 @@
+[
+  {
+    "category": "disclosure",
+    "market": "kr",
+    "country": "KR",
+    "symbol": "005930",
+    "company_name": null,
+    "title": "분기보고서　(A)",
+    "event_date": "2026-12-21",
+    "release_time_utc": null,
+    "release_time_local": null,
+    "source_timezone": "Asia/Seoul",
+    "time_hint": "unknown",
+    "importance": null,
+    "status": "released",
+    "source": "naver_disclosure",
+    "source_event_id": "naver-20261221-1",
+    "source_url": null,
+    "fiscal_year": null,
+    "fiscal_quarter": null,
+    "provider_created_at": "2026-12-20T15:10:00.123456Z",
+    "provider_created_raw": "2026-12-21T00:10:00.123456",
+    "first_received_at": "2026-12-21T01:02:03Z",
+    "fetched_at": "2026-12-21T01:02:03Z",
+    "raw_payload_json": {
+      "disclosureId": "naver-20261221-1",
+      "title": "  분기보고서　(A)  ",
+      "datetime": "2026-12-21T00:10:00.123456",
+      "extra": {
+        "items": [
+          2,
+          null,
+          "원문"
+        ]
+      },
+      "dart_rcept_no": "20261221000123"
+    }
+  },
+  {
+    "category": "disclosure",
+    "market": "kr",
+    "country": "KR",
+    "symbol": "005930",
+    "company_name": null,
+    "title": "주요사항보고서",
+    "event_date": "2026-12-21",
+    "release_time_utc": null,
+    "release_time_local": null,
+    "source_timezone": "Asia/Seoul",
+    "time_hint": "unknown",
+    "importance": null,
+    "status": "released",
+    "source": "naver_disclosure",
+    "source_event_id": "202612210002",
+    "source_url": null,
+    "fiscal_year": null,
+    "fiscal_quarter": null,
+    "provider_created_at": "2026-12-21T01:00:00Z",
+    "provider_created_raw": "2026-12-21T10:00:00+09:00",
+    "first_received_at": "2026-12-21T01:02:03Z",
+    "fetched_at": "2026-12-21T01:02:03Z",
+    "raw_payload_json": {
+      "disclosureId": 202612210002,
+      "title": "주요사항보고서",
+      "datetime": "2026-12-21T10:00:00+09:00"
+    }
+  }
+]
