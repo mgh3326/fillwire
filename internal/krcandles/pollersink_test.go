@@ -16,13 +16,18 @@ type closingTestClock struct{ now time.Time }
 
 func (c *closingTestClock) Now() time.Time { return c.now }
 
-type closingTestReader struct{ rows []marketminute.FrameRow }
+type closingTestReader struct {
+	rows []marketminute.FrameRow
+	// closingCalls counts every closing page fetch that starts, admitted or not.
+	closingCalls int
+}
 
 func (r *closingTestReader) Fetch(context.Context, marketminute.Target) marketminute.FetchResult {
 	return marketminute.FetchResult{}
 }
 
 func (r *closingTestReader) FetchDomesticMinutePage(_ context.Context, _ marketminute.Target, _ time.Time, admit func(context.Context) error) marketminute.FetchResult {
+	r.closingCalls++
 	if err := admit(context.Background()); err != nil {
 		return marketminute.FetchResult{Err: err}
 	}
@@ -81,23 +86,32 @@ func TestPollerRetriesClosingBarRefusedByWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Closing == nil || first.Closing.Refused != 1 || first.Closing.Revised != 0 || writer.writes != 1 {
-		t.Fatalf("16:05 report %+v writes %d, want refused 1 and revised 0", first.Closing, writer.writes)
+	if first.Closing == nil || first.Closing.Reads != 1 || first.Closing.Refused != 1 || first.Closing.Revised != 0 || writer.writes != 1 || reader.closingCalls != 1 {
+		t.Fatalf("16:05 report %+v writes %d reads %d, want one closing read, refused 1 and revised 0", first.Closing, writer.writes, reader.closingCalls)
 	}
 	clock.now = closingTestTime(t, 16, 10)
 	second, err := poller.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Closing == nil || second.Closing.Refused != 0 || second.Closing.Revised != 1 || writer.writes != 2 {
-		t.Fatalf("16:10 report %+v writes %d, want revised 1 after retry", second.Closing, writer.writes)
+	if second.Closing == nil || second.Closing.Reads != 1 || second.Closing.Refused != 0 || second.Closing.Revised != 1 || writer.writes != 2 || reader.closingCalls != 2 {
+		t.Fatalf("16:10 report %+v writes %d reads %d, want one closing read and revised 1 after retry", second.Closing, writer.writes, reader.closingCalls)
 	}
 	clock.now = closingTestTime(t, 16, 15)
-	if _, err := poller.Run(context.Background()); err != nil {
+	third, err := poller.Run(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if writer.writes != 2 {
-		t.Fatalf("writes after success = %d, want 2", writer.writes)
+	if third.Closing == nil || third.Closing.Reads != 0 || writer.writes != 2 || reader.closingCalls != 2 {
+		t.Fatalf("16:15 report %+v writes %d reads %d, want no closing read after success", third.Closing, writer.writes, reader.closingCalls)
+	}
+	clock.now = closingTestTime(t, 16, 30)
+	windowEnd, err := poller.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if windowEnd.Closing == nil || windowEnd.Closing.Reads != 0 || windowEnd.Closing.StillEmpty != 0 || windowEnd.Closing.RefusedAtClose != 0 || reader.closingCalls != 2 {
+		t.Fatalf("16:30 report %+v reads %d, want no closing read at or after 16:30 and nothing counted", windowEnd.Closing, reader.closingCalls)
 	}
 }
 

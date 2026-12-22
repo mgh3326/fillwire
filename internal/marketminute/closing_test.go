@@ -406,3 +406,104 @@ func TestClosingPageHandsOnlyTheClosingBarToTheWriter(t *testing.T) {
 		t.Fatalf("writer got %v, want only the 15:30 bar", calls[0].bars[0].TimeUTC)
 	}
 }
+
+// closingOutcome is what the closing sink does with one closing write: refuse
+// the 15:30 bar, or fail. The zero value accepts it.
+type closingOutcome struct {
+	refused bool
+	err     error
+}
+
+// closingSink is a ReadSink that also reports a refused 15:30 bar. Each
+// closing write takes the outcome set for its step; live writes always pass.
+type closingSink struct {
+	mu      sync.Mutex
+	outcome closingOutcome
+}
+
+func (s *closingSink) WriteRead(context.Context, Target, time.Time, []Bar) error { return nil }
+
+func (s *closingSink) WriteClosingRead(context.Context, Target, time.Time, Bar) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outcome.refused, s.outcome.err
+}
+
+// closingStep is one poll in the window: the page the provider returns and
+// the outcome of the closing write, if the read reaches the sink.
+type closingStep struct {
+	at      string
+	page    FetchResult
+	outcome closingOutcome
+}
+
+// closingWindowEnd runs the steps as 16:05-to-16:25 polls, then the 16:30
+// poll, and returns the 16:30 report.
+func closingWindowEnd(t *testing.T, steps []closingStep) Report {
+	t.Helper()
+	clock := &testClock{now: closingTestAt(t, steps[0].at)}
+	fake := &closingFake{closing: map[string]FetchResult{}}
+	sink := &closingSink{}
+	poller := closingPoller(t, fake, sink, clock, tradingCalendar(t), []Target{samsung})
+	for _, step := range steps {
+		clock.now = closingTestAt(t, step.at)
+		fake.closing = map[string]FetchResult{"005930": step.page}
+		sink.mu.Lock()
+		sink.outcome = step.outcome
+		sink.mu.Unlock()
+		runCycle(t, poller)
+	}
+	clock.now = closingTestAt(t, "2026-12-22 16:30:00")
+	return runCycle(t, poller)
+}
+
+func TestClosingLastCompletedReadDecidesTheStateAt1630(t *testing.T) {
+	refused := closingOutcome{refused: true}
+	providerError := FetchResult{Err: ErrResponseRefused}
+	sinkError := closingOutcome{err: errors.New("writer down")}
+	cases := []struct {
+		name          string
+		steps         []closingStep
+		wantEmpty     int
+		wantRefusedAt int
+	}{
+		{
+			name:          "refused then accepted with volume 0 counts still_empty",
+			steps:         []closingStep{{at: "2026-12-22 16:05:00", page: closingPage("7"), outcome: refused}, {at: "2026-12-22 16:10:00", page: closingPage("0")}},
+			wantEmpty:     1,
+			wantRefusedAt: 0,
+		},
+		{
+			name:          "accepted with volume 0 then refused counts refused_at_close",
+			steps:         []closingStep{{at: "2026-12-22 16:05:00", page: closingPage("0")}, {at: "2026-12-22 16:10:00", page: closingPage("0"), outcome: refused}},
+			wantEmpty:     0,
+			wantRefusedAt: 1,
+		},
+		{
+			name:          "refused then a provider error keeps refused_at_close",
+			steps:         []closingStep{{at: "2026-12-22 16:05:00", page: closingPage("7"), outcome: refused}, {at: "2026-12-22 16:10:00", page: providerError}},
+			wantEmpty:     0,
+			wantRefusedAt: 1,
+		},
+		{
+			name:          "refused then a sink error keeps refused_at_close",
+			steps:         []closingStep{{at: "2026-12-22 16:05:00", page: closingPage("7"), outcome: refused}, {at: "2026-12-22 16:10:00", page: closingPage("7"), outcome: sinkError}},
+			wantEmpty:     0,
+			wantRefusedAt: 1,
+		},
+		{
+			name:          "refused then a page without the 15:30 bar counts still_empty",
+			steps:         []closingStep{{at: "2026-12-22 16:05:00", page: closingPage("7"), outcome: refused}, {at: "2026-12-22 16:10:00", page: FetchResult{Rows: []FrameRow{krRow("2026-12-22 15:19", "4")}}}},
+			wantEmpty:     1,
+			wantRefusedAt: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := closingWindowEnd(t, tc.steps)
+			if report.Closing == nil || report.Closing.StillEmpty != tc.wantEmpty || report.Closing.RefusedAtClose != tc.wantRefusedAt {
+				t.Fatalf("16:30 closing report = %+v, want still_empty %d and refused_at_close %d", report.Closing, tc.wantEmpty, tc.wantRefusedAt)
+			}
+		})
+	}
+}
