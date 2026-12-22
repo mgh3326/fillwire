@@ -333,7 +333,8 @@ func mustLimiter(t *testing.T) *ratebudget.Limiter {
 
 // A one-shot run whose bars were all refused must not exit 0.
 func TestKRWriterOnceFailsWhenReadsWereNotWritten(t *testing.T) {
-	f := newKRFixture(t, `{}`)
+	minute := time.Date(2026, 12, 10, 9, 3, 0, 0, kst.Zone)
+	f := newKRFixture(t, `{}`, minute, minute.Add(-time.Minute))
 	targets := filepath.Join(f.dir, "targets.json")
 	writeFile(t, targets, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
 	f.mu.Lock()
