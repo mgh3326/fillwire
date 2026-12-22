@@ -27,13 +27,82 @@ func TestJournalMigrationAgainstPostgres(t *testing.T) {
 		t.Fatal("could not connect to CI Postgres")
 	}
 	defer db.Close(ctx)
+	up, down := journalMigration(t)
+
+	cycle, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cycle.Exec(ctx, up); err != nil {
+		t.Fatal(err)
+	}
+	reportColumns := func(tx pgx.Tx) [][2]string {
+		t.Helper()
+		rows, err := tx.Query(ctx, `
+SELECT attname, format_type(atttypid, atttypmod)
+FROM pg_attribute
+WHERE attrelid = 'fillwire_exec.plan_execution_report'::regclass
+  AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var columns [][2]string
+		for rows.Next() {
+			var name, typ string
+			if err := rows.Scan(&name, &typ); err != nil {
+				t.Fatal(err)
+			}
+			columns = append(columns, [2]string{name, typ})
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return columns
+	}
+	selects := func(tx pgx.Tx) {
+		t.Helper()
+		for _, relation := range []string{"fillwire_exec.plan_order_report", "fillwire_exec.plan_execution_report"} {
+			rows, err := tx.Query(ctx, "SELECT * FROM "+relation+" LIMIT 0")
+			if err != nil {
+				t.Fatalf("%s select: %v", relation, err)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				t.Fatalf("%s select: %v", relation, err)
+			}
+		}
+	}
+	before := reportColumns(cycle)
+	raw, err := os.ReadFile(filepath.Join("migrations", "20261223000100_bracket_report_cancel_evidence.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newUp, newDown, ok := strings.Cut(string(raw), "-- +goose Down")
+	if !ok || !strings.HasPrefix(newUp, "-- +goose Up") {
+		t.Fatal("new migration missing goose sections")
+	}
+	if _, err := cycle.Exec(ctx, newDown); err != nil {
+		t.Fatalf("new migration down failed: %v", err)
+	}
+	selects(cycle)
+	if _, err := cycle.Exec(ctx, newUp); err != nil {
+		t.Fatalf("new migration re-up failed: %v", err)
+	}
+	selects(cycle)
+	if after := reportColumns(cycle); !slices.Equal(before, after) {
+		t.Fatalf("plan_execution_report columns changed: before %v, after %v", before, after)
+	}
+	if err := cycle.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-
-	up, down := journalMigration(t)
 	if _, err := tx.Exec(ctx, up); err != nil {
 		t.Fatal(err)
 	}
@@ -381,6 +450,204 @@ FROM fillwire_exec.dry_run_decisions WHERE plan_id = $1`, armed.ID).Scan(&claime
 			t.Fatal(err)
 		}
 		assertReport(t, tx, plan, "exits_armed", "2", &price)
+	})
+
+	recordPlan := func(t *testing.T, version int64) PlanKey {
+		t.Helper()
+		plan := PlanKey{ID: uuid.New(), Version: version}
+		if err := store.RecordPlan(t.Context(), plan, hash, testDeadline); err != nil {
+			t.Fatal(err)
+		}
+		return plan
+	}
+
+	t.Run("UncountedCancelConfirmationLeavesTarget", func(t *testing.T) {
+		ctx := t.Context()
+		check := func(t *testing.T, broker *string, evidence json.RawMessage, qty, avg *string) {
+			plan := recordPlan(t, 1)
+			entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendOutcome(ctx, Outcome{ClaimID: entry.ID, Kind: Accepted, BrokerOrderID: &order,
+				Evidence: json.RawMessage(`{}`), ObservedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			cancel, err := store.InsertCancelClaim(ctx, plan, 0, entry.ID, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendOutcome(ctx, Outcome{ClaimID: cancel.ID, Kind: Cancelled, BrokerOrderID: broker,
+				FilledQty: qty, AvgPrice: avg, Evidence: evidence, ObservedAt: now.Add(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			assertReport(t, tx, plan, "entry_working", "0", nil)
+		}
+		other := "broker-9"
+		check(t, &other, json.RawMessage(`{"receipt":"confirmed"}`), &qty, &price)
+		check(t, nil, json.RawMessage(`{"receipt":"confirmed"}`), nil, nil)
+		check(t, &order, json.RawMessage(`{}`), nil, nil)
+	})
+
+	t.Run("CountedCancelConfirmationClosesAndFills", func(t *testing.T) {
+		ctx := t.Context()
+		counted := func(t *testing.T, ownID, confirmationID string) {
+			plan := recordPlan(t, 1)
+			entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendOutcome(ctx, Outcome{ClaimID: entry.ID, Kind: Accepted, BrokerOrderID: &ownID,
+				Evidence: json.RawMessage(`{}`), ObservedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			cancel, err := store.InsertCancelClaim(ctx, plan, 0, entry.ID, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendOutcome(ctx, Outcome{ClaimID: cancel.ID, Kind: Cancelled,
+				BrokerOrderID: &confirmationID, FilledQty: &qty, AvgPrice: &price,
+				Evidence: json.RawMessage(`{"receipt":"confirmed"}`), ObservedAt: now.Add(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			assertReport(t, tx, plan, "cancelled", "2", &price)
+		}
+		counted(t, "broker-1", "broker-1")
+		counted(t, "1234", "0001234")
+	})
+
+	t.Run("ExpiredTargetStaysExpiredAfterCountedCancel", func(t *testing.T) {
+		ctx := t.Context()
+		plan := recordPlan(t, 1)
+		entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: entry.ID, Kind: Expired, BrokerOrderID: &order,
+			Evidence: json.RawMessage(`{"reason":"expired"}`), ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		cancel, err := store.InsertCancelClaim(ctx, plan, 0, entry.ID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: cancel.ID, Kind: Cancelled, BrokerOrderID: &order,
+			Evidence: json.RawMessage(`{"receipt":"confirmed"}`), ObservedAt: now.Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		assertReport(t, tx, plan, "expired", "0", nil)
+	})
+
+	t.Run("ZeroQuantityIsRejectedAndFillSurvivesCancel", func(t *testing.T) {
+		ctx := t.Context()
+		plan := recordPlan(t, 1)
+		entry, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Entry}, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: entry.ID, Kind: Filled, BrokerOrderID: &order,
+			FilledQty: &qty, AvgPrice: &price, Evidence: json.RawMessage(`{"receipt":"filled"}`),
+			ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		cancel, err := store.InsertCancelClaim(ctx, plan, 0, entry.ID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: cancel.ID, Kind: Cancelled, BrokerOrderID: &order,
+			Evidence: json.RawMessage(`{"receipt":"confirmed"}`), ObservedAt: now.Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		assertReport(t, tx, plan, "entry_filled", "2", &price)
+
+		zero := "0"
+		expectPostgresError(t, tx, "23514", func(sp pgx.Tx) error {
+			return NewStore(sp).AppendOutcome(ctx, Outcome{ClaimID: entry.ID, Kind: Cancelled,
+				BrokerOrderID: &order, FilledQty: &zero, AvgPrice: &price,
+				Evidence: json.RawMessage(`{"receipt":"bad"}`), ObservedAt: now.Add(2 * time.Second)})
+		})
+		expectPostgresError(t, tx, "23514", func(sp pgx.Tx) error {
+			return NewStore(sp).AppendOutcome(ctx, Outcome{ClaimID: entry.ID, Kind: Cancelled,
+				BrokerOrderID: &order, FilledQty: &zero, AvgPrice: nil,
+				Evidence: json.RawMessage(`{"receipt":"bad"}`), ObservedAt: now.Add(2 * time.Second)})
+		})
+		assertReport(t, tx, plan, "entry_filled", "2", &price)
+	})
+
+	t.Run("ExitOrdersShowConfirmationIDOnlyWithoutOwnID", func(t *testing.T) {
+		ctx := t.Context()
+		type exitOrder struct {
+			Leg           string  `json:"leg"`
+			BrokerOrderID *string `json:"broker_order_id"`
+			Outcome       string  `json:"outcome"`
+			FilledQty     *string `json:"filled_qty"`
+			AvgPrice      *string `json:"avg_price"`
+		}
+		readExit := func(t *testing.T, plan PlanKey) []exitOrder {
+			t.Helper()
+			var raw []byte
+			if err := tx.QueryRow(ctx, `
+SELECT exit_orders FROM fillwire_exec.plan_order_report WHERE plan_id = $1 AND version = $2`,
+				plan.ID, plan.Version).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var exits []exitOrder
+			if err := json.Unmarshal(raw, &exits); err != nil {
+				t.Fatal(err)
+			}
+			return exits
+		}
+
+		plan := recordPlan(t, 1)
+		target, err := store.InsertClaim(ctx, ClaimKey{Plan: plan, Leg: Target}, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: target.ID, Kind: Accepted,
+			Evidence: json.RawMessage(`{"reason":"accepted without id"}`), ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		confirmID, confirmQty, confirmPrice := "broker-7", "1", "72000.01"
+		cancel, err := store.InsertCancelClaim(ctx, plan, 0, target.ID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: cancel.ID, Kind: Cancelled,
+			BrokerOrderID: &confirmID, FilledQty: &confirmQty, AvgPrice: &confirmPrice,
+			Evidence: json.RawMessage(`{"receipt":"confirmed"}`), ObservedAt: now.Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		exits := readExit(t, plan)
+		if len(exits) != 1 || exits[0].BrokerOrderID == nil || *exits[0].BrokerOrderID != confirmID ||
+			exits[0].FilledQty == nil || *exits[0].FilledQty != confirmQty ||
+			exits[0].AvgPrice == nil || *exits[0].AvgPrice != confirmPrice || exits[0].Outcome != "cancelled" {
+			t.Fatalf("exit orders without own ID: %+v", exits)
+		}
+
+		planWithOwnID := recordPlan(t, 1)
+		ownTarget, err := store.InsertClaim(ctx, ClaimKey{Plan: planWithOwnID, Leg: Target}, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownID, otherID := "broker-own", "broker-other"
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: ownTarget.ID, Kind: Accepted, BrokerOrderID: &ownID,
+			Evidence: json.RawMessage(`{"reason":"accepted with id"}`), ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		otherCancel, err := store.InsertCancelClaim(ctx, planWithOwnID, 0, ownTarget.ID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendOutcome(ctx, Outcome{ClaimID: otherCancel.ID, Kind: Cancelled,
+			BrokerOrderID: &otherID, FilledQty: &confirmQty, AvgPrice: &confirmPrice,
+			Evidence: json.RawMessage(`{"receipt":"other"}`), ObservedAt: now.Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		exits = readExit(t, planWithOwnID)
+		if len(exits) != 1 || exits[0].BrokerOrderID == nil || *exits[0].BrokerOrderID != ownID ||
+			exits[0].FilledQty != nil || exits[0].AvgPrice != nil || exits[0].Outcome != "accepted" {
+			t.Fatalf("exit orders with own ID: %+v", exits)
+		}
 	})
 }
 
