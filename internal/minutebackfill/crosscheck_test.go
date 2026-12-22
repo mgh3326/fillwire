@@ -255,6 +255,39 @@ func TestRecheckKeepsExclusion(t *testing.T) {
 	}
 }
 
+// replayStore is a memoryStore whose cross-checks come from stored rows
+// through the Postgres replay.
+type replayStore struct {
+	*memoryStore
+	records *Postgres
+}
+
+func (s replayStore) CrossChecks(ctx context.Context) (map[SourceVenue]bool, error) {
+	return s.records.CrossChecks(ctx)
+}
+
+func TestLegacyPassDoesNotReadmitMismatchedSource(t *testing.T) {
+	var query string
+	store := replayStore{&memoryStore{}, &Postgres{recordDB{query: &query, records: [][5]any{
+		{"KIWOOM", "kr", "KRX", false, ""},
+		{"KIWOOM", "kr", "KRX", true, ""},
+	}}}}
+	p := incidentPair(t)
+	e := Environment{Calendar: testCalendar(t), Clock: &fakeClock{at: time.Date(2026, 12, 13, 13, 0, 0, 0, kst.Zone)}}
+	out, err := e.Run(t.Context(), store, RunOptions{Jobs: []Job{retained, expired},
+		Sources: []Source{p.kis, p.kiwoom}, Batch: "fixture-backfill", CrossCheck: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Excluded[kiwoomKRX] != "recorded OHLCV mismatch" || written(t, store.memoryStore, retained).Source != "KIS" ||
+		written(t, store.memoryStore, expired).Reason != "no_admitted_source" {
+		t.Fatalf("run: %+v", out)
+	}
+	if slices.ContainsFunc(store.attempts, func(m Manifest) bool { return m.Source == "KIWOOM" }) {
+		t.Fatalf("Kiwoom was compared or stored without --recheck: %+v", store.attempts)
+	}
+}
+
 func TestExpiredDayNeedsAPassedCrossCheck(t *testing.T) {
 	// Never compared: the error stays.
 	p, store := incidentPair(t), &memoryStore{}
