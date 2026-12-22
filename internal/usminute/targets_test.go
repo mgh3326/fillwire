@@ -122,13 +122,18 @@ func TestLoadStaticVenuesRejectsConflictingNormalizedSymbols(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		venues, err := LoadStaticVenues(path)
 		if strings.Contains(body, `"NASD"`) {
-			if err == nil || !strings.Contains(err.Error(), "BRK.B") {
-				t.Fatalf("conflicting normalized symbol accepted: venues=%v err=%v", venues, err)
+			for range 5 {
+				venues, err := LoadStaticVenues(path)
+				if err == nil || !strings.Contains(err.Error(), "BRK.B") {
+					t.Fatalf("conflicting normalized symbol accepted: venues=%v err=%v", venues, err)
+				}
 			}
-		} else if err != nil || venues["BRK.B"] != "NYSE" {
-			t.Fatalf("equal normalized exchanges: venues=%v err=%v", venues, err)
+		} else {
+			venues, err := LoadStaticVenues(path)
+			if err != nil || venues["BRK.B"] != "NYSE" {
+				t.Fatalf("equal normalized exchanges: venues=%v err=%v", venues, err)
+			}
 		}
 	}
 }
