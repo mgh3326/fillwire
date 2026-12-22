@@ -77,6 +77,10 @@ func TestTossWSModuleStop(t *testing.T) {
 		{"rejected", tossws.ErrRejected, true},
 		{"ack", tossws.ErrAck, true},
 		{"auth-revoked-stop", tossws.ErrAuthRevokedStop, true},
+		{"auth-handshake-cause-stop", tossAuthStopError(t, "handshake", false), true},
+		{"auth-revoked-frame-cause-stop", tossAuthStopError(t, "frame", false), true},
+		{"auth-handshake-cause-stop-with-record", tossAuthStopError(t, "handshake", true), true},
+		{"auth-revoked-frame-cause-stop-with-record", tossAuthStopError(t, "frame", true), true},
 		{"forbidden-with-record", errors.Join(tossws.ErrForbidden, tossws.ErrRecord), true},
 		{"account-not-found-with-record", errors.Join(tossws.ErrAccountNotFound, tossws.ErrRecord), true},
 		{"rejected-with-record", errors.Join(tossws.ErrRejected, tossws.ErrRecord), true},
@@ -91,6 +95,79 @@ func TestTossWSModuleStop(t *testing.T) {
 			}
 		})
 	}
+}
+
+type tossRecoveryTokens struct{}
+
+func (tossRecoveryTokens) Current(context.Context) (tokenfetch.Token, bool, error) {
+	return tokenfetch.NewToken("toss-module-stop-first", time.Now().Add(time.Hour), "test"), false, nil
+}
+
+func (tossRecoveryTokens) Refresh(context.Context) (tokenfetch.Token, error) {
+	return tokenfetch.NewToken("toss-module-stop-second", time.Now().Add(time.Hour), "test"), nil
+}
+
+func (tossRecoveryTokens) Reissue(context.Context, string) (tokenfetch.Token, error) {
+	return tokenfetch.Token{}, errors.New("unexpected token replacement")
+}
+
+type tossImmediateClock struct{}
+
+func (tossImmediateClock) Now() time.Time { return time.Now() }
+func (tossImmediateClock) After(time.Duration) <-chan time.Time {
+	ready := make(chan time.Time)
+	close(ready)
+	return ready
+}
+
+// tossAuthStopError returns the stop error from Reader.Run for one of the two
+// second-rejection causes, with or without a failed stop record append.
+func tossAuthStopError(t *testing.T, cause string, appendFails bool) error {
+	t.Helper()
+	var dials int
+	reader, err := tossws.New(tossws.Config{
+		AccountSeq: "3", Tokens: tossRecoveryTokens{},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Clock:  tossImmediateClock{},
+		Append: func(r tossws.Record) error {
+			if appendFails && r.Kind == "auth_revoked_stop" {
+				return errors.New("append failed")
+			}
+			return nil
+		},
+		Dial: func(context.Context, string, http.Header) (tossws.Socket, int, error) {
+			dials++
+			if dials > 2 {
+				t.Fatalf("unexpected dial %d", dials)
+			}
+			if dials == 1 || cause == "handshake" {
+				return nil, http.StatusUnauthorized, errors.New("rejected")
+			}
+			var id string
+			firstRead := true
+			return tossTestSocket{
+				write: func(raw []byte) error {
+					if string(raw) != "PING" {
+						id = tossTestDeclarationID(t, raw)
+					}
+					return nil
+				},
+				read: func(context.Context) ([]byte, error) {
+					if firstRead {
+						firstRead = false
+						return fmt.Appendf(nil, `{"type":"subscriptions","id":%q,"subscribed":["personal:order:3"],"rejected":[]}`, id), nil
+					}
+					return []byte(`{"type":"error","error":{"code":"auth-revoked","message":"rejected"}}`), nil
+				},
+			}, http.StatusSwitchingProtocols, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return reader.Run(ctx)
 }
 
 type tossTestTokens struct{}
