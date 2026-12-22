@@ -66,16 +66,36 @@ type HTTPDoer interface {
 
 // Client only sends requests to the exact KRX debug host over HTTPS.
 type Client struct {
-	HTTP HTTPDoer
-	key  string
+	HTTP  HTTPDoer
+	key   string
+	pacer *requestPacer
+}
 
-	paceMu      sync.Mutex
+const requestInterval = time.Second
+
+type requestPacer struct {
+	gate        chan struct{}
 	lastRequest time.Time
 	now         func() time.Time
 	wait        func(context.Context, time.Duration) error
 }
 
-const requestInterval = time.Second
+var requestPacers = struct {
+	sync.Mutex
+	byKey map[string]*requestPacer
+}{byKey: make(map[string]*requestPacer)}
+
+func pacerForKey(key string) *requestPacer {
+	requestPacers.Lock()
+	defer requestPacers.Unlock()
+	if pacer := requestPacers.byKey[key]; pacer != nil {
+		return pacer
+	}
+	pacer := &requestPacer{gate: make(chan struct{}, 1)}
+	pacer.gate <- struct{}{}
+	requestPacers.byKey[key] = pacer
+	return pacer
+}
 
 func waitForRequestInterval(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
@@ -91,25 +111,47 @@ func waitForRequestInterval(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (c *Client) pace(ctx context.Context) error {
-	c.paceMu.Lock()
-	defer c.paceMu.Unlock()
-	now := time.Now
-	if c.now != nil {
-		now = c.now
+func (p *requestPacer) acquire(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.gate:
 	}
-	if !c.lastRequest.IsZero() {
-		delay := c.lastRequest.Add(requestInterval).Sub(now())
+	if err := ctx.Err(); err != nil {
+		p.release()
+		return err
+	}
+	now := time.Now
+	if p.now != nil {
+		now = p.now
+	}
+	if !p.lastRequest.IsZero() {
+		delay := p.lastRequest.Add(requestInterval).Sub(now())
 		wait := waitForRequestInterval
-		if c.wait != nil {
-			wait = c.wait
+		if p.wait != nil {
+			wait = p.wait
 		}
 		if err := wait(ctx, delay); err != nil {
+			p.release()
 			return err
 		}
 	}
-	c.lastRequest = now()
+	if err := ctx.Err(); err != nil {
+		p.release()
+		return err
+	}
 	return nil
+}
+
+func (p *requestPacer) release() { p.gate <- struct{}{} }
+
+func (p *requestPacer) attemptReturned() {
+	now := time.Now
+	if p.now != nil {
+		now = p.now
+	}
+	p.lastRequest = now()
+	p.release()
 }
 
 func (*Client) String() string   { return "Client(auth_key=<redacted>)" }
@@ -123,7 +165,8 @@ func NewClient(key string) (*Client, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, coded("missing_auth_key")
 	}
-	return &Client{key: strings.TrimSpace(key), HTTP: &http.Client{
+	normalizedKey := strings.TrimSpace(key)
+	return &Client{key: normalizedKey, pacer: pacerForKey(normalizedKey), HTTP: &http.Client{
 		Timeout:       15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -152,10 +195,11 @@ func (c *Client) Fetch(ctx context.Context, market string, day time.Time) (json.
 	if client == nil {
 		return nil, coded("client_unconfigured")
 	}
-	if err := c.pace(ctx); err != nil {
+	if err := c.pacer.acquire(ctx); err != nil {
 		return nil, coded("request_failed")
 	}
 	resp, err := client.Do(req)
+	c.pacer.attemptReturned()
 	if err != nil {
 		return nil, coded("transport")
 	}

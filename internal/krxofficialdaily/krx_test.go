@@ -350,31 +350,82 @@ func TestClientPacesRequestsForSharedAuthKey(t *testing.T) {
 	now := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 	var waits []time.Duration
 	var requestTimes []time.Time
-	client, err := NewClient("test-secret")
+	client, err := NewClient(" shared-pacer-test-key ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.now = func() time.Time { return now }
-	client.wait = func(_ context.Context, delay time.Duration) error {
+	otherClient, err := NewClient("shared-pacer-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.pacer != otherClient.pacer {
+		t.Fatal("clients with the same normalized auth key do not share pacing state")
+	}
+	client.pacer.now = func() time.Time { return now }
+	client.pacer.wait = func(_ context.Context, delay time.Duration) error {
 		waits = append(waits, delay)
 		now = now.Add(delay)
 		return nil
 	}
 	client.HTTP = httpDoerFunc(func(req *http.Request) (*http.Response, error) {
 		requestTimes = append(requestTimes, now)
+		now = now.Add(300 * time.Millisecond) // simulate a cold connection before the attempt returns
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"OutBlock_1":[]}`)), Request: req}, nil
+	})
+	otherClient.HTTP = httpDoerFunc(func(req *http.Request) (*http.Response, error) {
+		requestTimes = append(requestTimes, now)
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"OutBlock_1":[]}`)), Request: req}, nil
 	})
 	day := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
-	for _, market := range []string{"kospi", "kosdaq"} {
-		if _, err := client.Fetch(context.Background(), market, day); err != nil {
-			t.Fatalf("fetch %s: %v", market, err)
-		}
+	if _, err := client.Fetch(context.Background(), "kospi", day); err != nil {
+		t.Fatalf("fetch kospi: %v", err)
+	}
+	if _, err := otherClient.Fetch(context.Background(), "kosdaq", day); err != nil {
+		t.Fatalf("fetch kosdaq: %v", err)
 	}
 	if len(waits) != 1 || waits[0] != time.Second {
 		t.Fatalf("waits=%v, want one one-second wait", waits)
 	}
 	if len(requestTimes) != 2 || requestTimes[1].Sub(requestTimes[0]) < time.Second {
 		t.Fatalf("request times=%v, want at least one second apart", requestTimes)
+	}
+	if gap := requestTimes[1].Sub(requestTimes[0]); gap != 1300*time.Millisecond {
+		t.Fatalf("request gap=%s, want 1.3s (300ms attempt plus 1s cooldown)", gap)
+	}
+}
+
+func TestClientPacingAdmissionObservesContextCancellation(t *testing.T) {
+	client, err := NewClient("queued-cancel-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls int
+	client.HTTP = httpDoerFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		close(started)
+		<-release
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"OutBlock_1":[]}`)), Request: req}, nil
+	})
+	day := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, fetchErr := client.Fetch(context.Background(), "kospi", day)
+		firstDone <- fetchErr
+	}()
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.Fetch(ctx, "kosdaq", day); code(err) != "request_failed" {
+		t.Fatalf("canceled queued Fetch error=%v, want request_failed", err)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Fetch: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("HTTP.Do calls=%d, want only first request", calls)
 	}
 }
 
