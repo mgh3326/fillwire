@@ -162,13 +162,19 @@ relation_evidence, created_at`
 
 종목별 체크포인트의 `head`는 완료한 스캔의 최신 접수 시각입니다.
 첫 조회 전에만 DB의 최신 접수 시각을 기준으로 삼습니다. 최초 삽입 전에는
-이 기준 시각을 먼저 기록해, 삽입 직후 재시작해도 같은 범위를 읽을 수 있게 합니다.
+이 기준 시각을 먼저 기록합니다. 기존 행이 없는 종목에는 최초 조회의 가장
+오래된 접수 시각을 복구 기준으로 기록합니다. 삽입 직후 체크포인트 저장이
+실패해도 재시작 후 새 행과 최초 조회 범위를 함께 읽습니다.
+체크포인트 DB의 세션 단위 잠금으로 같은 소스가 동시에 실행되는 것을 막습니다.
+체크포인트 DSN은 PostgreSQL에 직접 연결하거나 세션 단위 풀을 사용해야 합니다.
+
 평상시에는 `head`보다 엄격히 오래된 행이나 20행 미만 페이지까지 최대 5페이지를
 읽습니다. 상한에 닿으면 이전 `head`를 공백의 시작점으로 보존합니다.
 기존 행이 없는 종목에서 5페이지를 채우면 `history_truncated`를 기록합니다.
 
 공백은 마지막 시도로부터 60분을 초과하면 첫 페이지부터 최대 25페이지로
-재시도합니다. 한 주기에는 총 400페이지를 요청하고, 남은 종목을 다음 주기
+재시도합니다. 깊은 스캔이 실패하면 기존 공백을 유지하며, 60분 동안
+평상시 스캔을 계속합니다. 한 주기에는 총 400페이지를 요청하고, 남은 종목을 다음 주기
 맨 앞에 배치합니다. 대상에서 빠진 종목의 체크포인트는 30일간 보관하며 열린
 공백이 있으면 계속 보관합니다. 실패한 종목의 스캔은 롤백하고 다음 종목을
 처리합니다. 성공한 종목의 행을 먼저 커밋한 뒤 체크포인트를 갱신합니다.
@@ -370,7 +376,7 @@ Python 기준과 Go 후보의 live compare는 아직 검증되지 않았습니�
 * `last_error`는 닫힌 코드(`http_5xx`, `http_4xx`, `quota`, `redirect_refused`,
   `timeout`, `transport`, `not_json`, `invalid_json`, `bad_response`,
   `host_allowlist`, `rate_limited`, `store`, `revision_conflict`,
-  `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `baseline_missed`,
+  `checkpoint_lease`, `checkpoint_load`, `checkpoint_save`, `mostly_unmapped`, `baseline_missed`,
   `shape`, `invalid_row`, `bad_cursor`, `bad_request`, `not_configured`, `error`).
 * 비밀·DSN·URL·키는 로그와 상태에 넣지 않습니다.
 

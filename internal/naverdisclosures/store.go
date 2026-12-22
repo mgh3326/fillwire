@@ -48,12 +48,13 @@ AND market='kr' AND symbol=$1 AND event_date=ANY($2::date[])`, symbol, days)
 		if err := rows.Scan(&day, &id, &title); err != nil {
 			return nil, err
 		}
+		if id == nil {
+			continue
+		}
 		key := dartKey{day.Format(time.DateOnly), normTitle(title)}
 		match := matches[key]
 		match.count++
-		if id != nil {
-			match.id = *id
-		}
+		match.id = *id
 		matches[key] = match
 	}
 	return matches, rows.Err()

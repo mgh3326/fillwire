@@ -206,6 +206,26 @@ func (s *Scheduler) cycle(ctx context.Context, spec Spec) {
 func (s *Scheduler) runCycle(serviceCtx context.Context, spec Spec, daily *dailyState) {
 	ctx := serviceCtx
 	attemptAt := s.clock().UTC()
+	if _, exclusive := spec.Source.(interface{ ExclusiveCycle() }); exclusive {
+		store, ok := s.store.(interface {
+			AcquireCycle(context.Context, string) (context.Context, func(), error)
+		})
+		if !ok {
+			s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_lease", nil)
+			return
+		}
+		leasedCtx, release, err := store.AcquireCycle(ctx, spec.Name)
+		if err != nil {
+			s.recordFailure(spec.Name, attemptAt, nil, "checkpoint_lease", nil)
+			s.logger.Error("checkpoint lease failed", "source", spec.Name, "code", "checkpoint_lease")
+			return
+		}
+		if release == nil {
+			return
+		}
+		defer release()
+		serviceCtx, ctx = leasedCtx, leasedCtx
+	}
 	if daily != nil {
 		slotCtx, cancel := s.slotContext(ctx, spec, daily.Slot)
 		defer cancel()

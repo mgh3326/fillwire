@@ -2,6 +2,7 @@ package naverdisclosures
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
@@ -101,5 +104,42 @@ func TestRejectsInvalidProviderResponses(t *testing.T) {
 				t.Fatalf("unsafe symbol: err=%v calls=%d", err, calls)
 			}
 		})
+	}
+}
+
+type dartFixtureTx struct{ pgx.Tx }
+
+func (dartFixtureTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return &dartFixtureRows{}, nil
+}
+
+type dartFixtureRows struct {
+	pgx.Rows
+	i int
+}
+
+func (r *dartFixtureRows) Close()     {}
+func (r *dartFixtureRows) Err() error { return nil }
+func (r *dartFixtureRows) Next() bool { r.i++; return r.i <= 2 }
+func (r *dartFixtureRows) Scan(dest ...any) error {
+	*dest[0].(*time.Time) = time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	if r.i == 1 {
+		*dest[1].(**string) = new("20261221000123")
+	} else {
+		*dest[1].(**string) = nil
+	}
+	*dest[2].(*string) = "분기보고서 (Ａ)"
+	return nil
+}
+
+func TestDARTLookupIgnoresUnkeyedMatch(t *testing.T) {
+	matches, err := readDART(t.Context(), dartFixtureTx{}, "005930", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := Event{Disclosure: Disclosure{Symbol: "005930", Title: "분기보고서　(A)", ProviderAt: monday}}
+	raw := eventRow(event, matches)["raw_payload_json"].(map[string]any)
+	if raw["dart_rcept_no"] != "20261221000123" {
+		t.Fatalf("payload=%+v", raw)
 	}
 }

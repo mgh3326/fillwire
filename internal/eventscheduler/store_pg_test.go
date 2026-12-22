@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func jsonbEqual(t *testing.T, ctx context.Context, conn *pgx.Conn, a, b []byte) bool {
@@ -114,6 +115,53 @@ func TestCheckpointStoreAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	t.Run("exclusive cycle across pools", func(t *testing.T) {
+		other, err := OpenCheckpointStore(ctx, scratchDSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Close()
+		const source = "exclusive_lease"
+		firstCtx, releaseFirst, err := store.AcquireCycle(ctx, source)
+		if err != nil || releaseFirst == nil {
+			t.Fatalf("first lease failed: %v", err)
+		}
+		defer func() {
+			if releaseFirst != nil {
+				releaseFirst()
+			}
+		}()
+		if err := store.SaveBaseline(firstCtx, source, json.RawMessage(`{"head":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, release, err := other.AcquireCycle(ctx, source); err != nil || release != nil {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("overlapping lease: %v", err)
+		}
+
+		// Losing the pinned session must not let the stale cycle save on a new one.
+		conn := firstCtx.Value(cycleConnKey{store}).(*pgxpool.Conn)
+		if err := conn.Conn().Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveSuccess(firstCtx, source, json.RawMessage(`{"head":99}`), time.Now()); err == nil {
+			t.Fatal("stale lease saved checkpoint")
+		}
+		releaseFirst()
+		releaseFirst = nil
+
+		nextCtx, release, err := other.AcquireCycle(ctx, source)
+		if err != nil || release == nil {
+			t.Fatalf("replacement lease failed: %v", err)
+		}
+		defer release()
+		cp, err := other.Load(nextCtx, source)
+		if err != nil || !jsonbEqual(t, ctx, scratch, cp.Cursor, []byte(`{"head":1}`)) {
+			t.Fatalf("replacement checkpoint=%s err=%v", cp.Cursor, err)
+		}
+	})
 
 	cp, err := store.Load(ctx, "crypto_notices")
 	if err != nil {

@@ -245,6 +245,7 @@ func TestSymbolErrorsRollbackAndKeepPolling(t *testing.T) {
 			next, status, err := source.Poll(t.Context(), previous)
 			cp := decodeCursor(t, next)
 			summary := status.(Summary)
+			initial.LastGapErrorAt = new(monday)
 			if err == nil || summary.Errors != 1 || !reflect.DeepEqual(summary.FailedSymbols, []string{bad}) ||
 				!reflect.DeepEqual(cp.Symbols[bad], initial) || !cp.Symbols[good].Head.Equal(monday) || len(store.rows) != 21 {
 				t.Fatalf("state=%+v summary=%+v rows=%d err=%v", cp.Symbols, summary, len(store.rows), err)
@@ -353,5 +354,65 @@ func TestOutsideWindowPreservesHealthWithoutDependencies(t *testing.T) {
 	next, status, err := source.Poll(t.Context(), previous)
 	if err != nil || next != nil || !reflect.DeepEqual(status, outsideWindow{cp.LastPoll}) {
 		t.Fatalf("outside window next=%s summary=%+v err=%v", next, status, err)
+	}
+}
+
+func TestEmptyBootstrapCrashThenSevenNewPages(t *testing.T) {
+	source, store, now, durable := fixtureSource()
+	initial := monday.Add(-140 * time.Second)
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		return disclosurePage(symbol, page, 1, initial), nil
+	})
+	_, _, _ = poll(t, source, nil)
+	*now = now.Add(5 * time.Minute)
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		rows := disclosurePage(symbol, page, 141, monday)
+		for i, row := range rows {
+			index := (page-1)*pageSize + i
+			if index < 140 {
+				row["disclosureId"] = fmt.Sprintf("new/%d", index)
+			} else {
+				row["disclosureId"] = symbol + "/0"
+			}
+		}
+		return rows, nil
+	})
+
+	_, cp, summary := poll(t, source, *durable)
+	if len(store.rows) != 141 || summary.Inserted != 140 || cp.Symbols["005930"].Gap != nil {
+		t.Fatalf("rows=%d state=%+v summary=%+v", len(store.rows), cp.Symbols["005930"], summary)
+	}
+}
+
+func TestDeepGapFailureAllowsNormalPollingBeforeRetry(t *testing.T) {
+	source, store, now, _ := fixtureSource()
+	g := &gap{From: monday.Add(-24 * time.Hour), OpenedAt: monday.Add(-2 * time.Hour), LastTryAt: monday.Add(-2 * time.Hour)}
+	head := monday.Add(-4 * time.Second)
+	previous, err := json.Marshal(cursor{Symbols: map[string]symbolState{"005930": {Head: head, Gap: g}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Client = pageFunc(func(symbol string, page int) ([]map[string]any, error) {
+		if page == 6 {
+			return nil, errors.New("deep page failed")
+		}
+		return disclosurePage(symbol, page, 160, monday), nil
+	})
+	next, summary, err := source.Poll(t.Context(), previous)
+	failed := decodeCursor(t, next).Symbols["005930"]
+	if err == nil || summary.(Summary).Errors != 1 || len(store.rows) != 0 ||
+		!failed.Head.Equal(head) || !reflect.DeepEqual(failed.Gap, g) {
+		t.Fatalf("failed scan state=%+v rows=%d summary=%+v err=%v", failed, len(store.rows), summary, err)
+	}
+	*now = now.Add(5 * time.Minute)
+	next, cp, successful := poll(t, source, next)
+	if successful.Pages != 1 || successful.Inserted != 20 || !cp.Symbols["005930"].Head.Equal(monday) ||
+		!reflect.DeepEqual(cp.Symbols["005930"].Gap, g) {
+		t.Fatalf("normal pass state=%+v summary=%+v", cp.Symbols["005930"], successful)
+	}
+	*now = now.Add(time.Hour)
+	_, status, err := source.Poll(t.Context(), next)
+	if err == nil || status.(Summary).Pages != 6 {
+		t.Fatalf("gap did not retry after cooldown: status=%+v err=%v", status, err)
 	}
 }

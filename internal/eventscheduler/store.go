@@ -75,7 +75,7 @@ func (s *PGStore) Load(ctx context.Context, source string) (Checkpoint, error) {
 	var cursorText, lastError string
 	var attempt, success pgtype.Timestamptz
 	var failures int
-	err := s.pool.QueryRow(ctx, `
+	err := s.cycleDB(ctx).QueryRow(ctx, `
 SELECT cursor::text, last_attempt_at, last_success_at, COALESCE(last_error, ''), consecutive_failures
 FROM fillwire_scheduler.checkpoints WHERE source = $1`, source).
 		Scan(&cursorText, &attempt, &success, &lastError, &failures)
@@ -110,7 +110,7 @@ func (s *PGStore) SaveSuccess(ctx context.Context, source string, cursor json.Ra
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
+	_, err = s.cycleDB(ctx).Exec(ctx, `
 INSERT INTO fillwire_scheduler.checkpoints
   (source, cursor, last_attempt_at, last_success_at, last_error, consecutive_failures, updated_at)
 VALUES ($1, $2::jsonb, $3::timestamptz, $3::timestamptz, '', 0, now())
@@ -139,7 +139,7 @@ func (s *PGStore) SaveFailure(ctx context.Context, source string, cursor json.Ra
 	if len(code) > 200 {
 		code = code[:200]
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.cycleDB(ctx).Exec(ctx, `
 INSERT INTO fillwire_scheduler.checkpoints
   (source, cursor, last_attempt_at, last_error, consecutive_failures, updated_at)
 VALUES ($1, COALESCE($2::jsonb, '{}'::jsonb), $3::timestamptz, $4, 1, now())
@@ -190,7 +190,7 @@ func (s *PGStore) SaveDaily(ctx context.Context, source string, cursor json.RawM
 		code = code[:200]
 	}
 	var written bool
-	err = s.pool.QueryRow(ctx, `
+	err = s.cycleDB(ctx).QueryRow(ctx, `
 INSERT INTO fillwire_scheduler.checkpoints AS stored
   (source, cursor, last_attempt_at, last_success_at, last_error, consecutive_failures, updated_at)
 VALUES ($1, $2::jsonb, $3::timestamptz,
@@ -224,11 +224,15 @@ RETURNING stored.last_attempt_at = $3::timestamptz`,
 
 // SaveBaseline records a source's bootstrap cursor without marking a poll completed.
 func (s *PGStore) SaveBaseline(ctx context.Context, source string, cursor json.RawMessage) error {
+	conn, ok := ctx.Value(cycleConnKey{s}).(*pgxpool.Conn)
+	if !ok {
+		return errors.New("event-scheduler: bootstrap checkpoint requires a cycle lease")
+	}
 	encoded, err := normalizeCursor(cursor)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
+	_, err = conn.Exec(ctx, `
 INSERT INTO fillwire_scheduler.checkpoints (source, cursor)
 VALUES ($1, $2::jsonb)
 ON CONFLICT (source) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = now()`, source, encoded)
@@ -236,4 +240,55 @@ ON CONFLICT (source) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = now()`
 		return errors.New("event-scheduler: bootstrap checkpoint write failed")
 	}
 	return nil
+}
+
+type cycleConnKey struct{ store *PGStore }
+
+type cycleDB interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func (s *PGStore) cycleDB(ctx context.Context) cycleDB {
+	if conn, ok := ctx.Value(cycleConnKey{s}).(*pgxpool.Conn); ok {
+		return conn
+	}
+	return s.pool
+}
+
+// AcquireCycle pins the advisory lease and all checkpoint operations to one
+// session. If that session is lost, a stale cycle cannot save on a new one.
+func (s *PGStore) AcquireCycle(ctx context.Context, source string) (context.Context, func(), error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return ctx, nil, err
+	}
+	key := "fillwire_scheduler.checkpoints/" + source
+	var leased bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&leased); err != nil {
+		// A cancelled or lost response may have acquired the lock.
+		closeCycleConn(conn)
+		return ctx, nil, err
+	}
+	if !leased {
+		conn.Release()
+		return ctx, nil, nil
+	}
+	return context.WithValue(ctx, cycleConnKey{s}, conn), func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var unlocked bool
+		err := conn.QueryRow(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key).Scan(&unlocked)
+		if err != nil || !unlocked {
+			closeCycleConn(conn)
+			return
+		}
+		conn.Release()
+	}, nil
+}
+
+func closeCycleConn(conn *pgxpool.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = conn.Hijack().Close(ctx)
 }

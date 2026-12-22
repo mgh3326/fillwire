@@ -59,9 +59,15 @@ type gap struct {
 }
 
 type symbolState struct {
-	Head        time.Time  `json:"head"`
-	Gap         *gap       `json:"gap"`
-	AbsentSince *time.Time `json:"absent_since,omitempty"`
+	LastGapErrorAt *time.Time `json:"last_gap_error_at,omitempty"`
+	Head           time.Time  `json:"head"`
+	Gap            *gap       `json:"gap"`
+	AbsentSince    *time.Time `json:"absent_since,omitempty"`
+}
+
+func (state symbolState) gapDue(now time.Time) bool {
+	return state.Gap != nil && now.Sub(state.Gap.LastTryAt) > gapRetry &&
+		(state.LastGapErrorAt == nil || now.Sub(*state.LastGapErrorAt) > gapRetry)
 }
 
 type cursor struct {
@@ -158,7 +164,13 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 		}
 		if err == nil && len(result.events) > 0 {
 			if !known {
-				err = s.journalBaseline(ctx, &cp, symbol, state)
+				bootstrap := state
+				if bootstrap.Head.IsZero() {
+					// On replay, recover through the oldest row of the unacknowledged
+					// first scan, even if newer pages have arrived since it committed.
+					bootstrap.Gap = &gap{From: result.oldest, OpenedAt: now}
+				}
+				err = s.journalBaseline(ctx, &cp, symbol, bootstrap)
 			}
 			if err == nil {
 				var added int
@@ -169,6 +181,11 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (json.RawMe
 			}
 		}
 		if err != nil {
+			if state.gapDue(now) {
+				// Preserve the event frontier; allow normal scans until the next retry.
+				state.LastGapErrorAt = new(s.now())
+				cp.Symbols[symbol] = state
+			}
 			summary.FailedSymbols = append(summary.FailedSymbols, symbol)
 			continue
 		}
@@ -244,13 +261,14 @@ var errBudget = errors.New("naver_disclosures: page budget exhausted")
 
 type scanResult struct {
 	state                 symbolState
+	oldest                time.Time
 	events                []Event
 	truncated, unresolved bool
 }
 
 func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now time.Time, pages *int) (scanResult, error) {
 	frontier, limit := state.Head, normalPages
-	retry := state.Gap != nil && now.Sub(state.Gap.LastTryAt) > gapRetry
+	retry := state.gapDue(now)
 	if retry {
 		frontier, limit = state.Gap.From, gapPages
 	}
@@ -276,8 +294,14 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 			if d.ProviderAt.After(result.state.Head) {
 				result.state.Head = d.ProviderAt
 			}
+			if result.oldest.IsZero() || d.ProviderAt.Before(result.oldest) {
+				result.oldest = d.ProviderAt
+			}
 			result.events = append(result.events, Event{Disclosure: d, ReceivedAt: received, Raw: row})
 		}
+	}
+	if retry {
+		result.state.LastGapErrorAt = nil
 	}
 	switch {
 	case retry && stopped:
@@ -293,5 +317,8 @@ func (s *Source) scan(ctx context.Context, symbol string, state symbolState, now
 	}
 	return result, nil
 }
+
+// ExclusiveCycle requires a scheduler lease from checkpoint load through save.
+func (*Source) ExclusiveCycle() {}
 
 var _ eventscheduler.Source = (*Source)(nil)

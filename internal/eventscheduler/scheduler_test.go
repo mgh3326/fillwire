@@ -678,3 +678,55 @@ func (m *memStore) SaveDaily(_ context.Context, source string, cursor json.RawMe
 	m.cps[source] = cp
 	return !superseded, nil
 }
+
+type exclusiveTestSource struct{ *scriptedSource }
+
+func (exclusiveTestSource) ExclusiveCycle() {}
+
+type exclusiveTestStore struct {
+	*memStore
+	held bool
+}
+
+func (m *exclusiveTestStore) AcquireCycle(ctx context.Context, _ string) (context.Context, func(), error) {
+	if m.held {
+		return ctx, nil, nil
+	}
+	m.held = true
+	return ctx, func() { m.held = false }, nil
+}
+
+func (m *exclusiveTestStore) Load(ctx context.Context, source string) (Checkpoint, error) {
+	if !m.held {
+		return Checkpoint{}, errors.New("load without lease")
+	}
+	return m.memStore.Load(ctx, source)
+}
+
+func (m *exclusiveTestStore) SaveSuccess(ctx context.Context, source string, cursor json.RawMessage, attempted time.Time) error {
+	if !m.held {
+		return errors.New("save without lease")
+	}
+	return m.memStore.SaveSuccess(ctx, source, cursor, attempted)
+}
+
+func TestExclusiveCycleHoldsLeaseFromLoadThroughSave(t *testing.T) {
+	store := &exclusiveTestStore{memStore: newMemStore()}
+	first, second := NewScheduler(store, nil, nil), NewScheduler(store, nil, nil)
+	rival := &scriptedSource{cursor: json.RawMessage(`{"stale":true}`)}
+	first.cycle(t.Context(), Spec{Name: "exclusive", Source: exclusiveTestSource{&scriptedSource{
+		cursor: json.RawMessage(`{"head":1}`), onPoll: func(int) {
+			if !store.held {
+				t.Fatal("poll without lease")
+			}
+			second.cycle(t.Context(), Spec{Name: "exclusive", Source: exclusiveTestSource{rival}})
+		},
+	}}})
+	if store.held || rival.polls != 0 || store.successes != 1 || string(store.cps["exclusive"].Cursor) != `{"head":1}` {
+		t.Fatalf("held=%v rival polls=%d saves=%d checkpoint=%s", store.held, rival.polls, store.successes, store.cps["exclusive"].Cursor)
+	}
+	second.cycle(t.Context(), Spec{Name: "exclusive", Source: exclusiveTestSource{rival}})
+	if rival.polls != 1 || string(rival.input) != `{"head":1}` {
+		t.Fatalf("rival polls=%d input=%s", rival.polls, rival.input)
+	}
+}
