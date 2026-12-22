@@ -28,15 +28,30 @@ type roundTripper func(*http.Request) (*http.Response, error)
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
+	t.Run("prompt spot subscription", func(t *testing.T) { captureReconnects(t, false) })
+	t.Run("delayed spot subscription", func(t *testing.T) { captureReconnects(t, true) })
+}
+
+// captureReconnects drops each stream once. delaySpot holds the first Spot
+// subscription until the USD-M fill sent after its reconnect has reached AT.
+func captureReconnects(t *testing.T, delaySpot bool) {
 	const key = "fixture-listen-key"
 	spotTrade := fixture(t, "spot-trade")
 	usdmTrade := bytes.ReplaceAll(fixture(t, "usdm-trade"), []byte("1568879465649"), []byte("1797220002123"))
 	usdmNext := bytes.ReplaceAll(usdmTrade, []byte("1797220002123"), []byte("1797220004123"))
+	usdmNext = bytes.Replace(usdmNext, []byte(`"t":123456`), []byte(`"t":123457`), 1)
+	type trade struct {
+		product product
+		id      int64
+	}
+	spotFirst := trade{spot, 9007199254740993}
+	usdmFirst, usdmSecond := trade{usdm, 123456}, trade{usdm, 123457}
 	var spotSessions atomic.Int32
 	var usdmSessions atomic.Int32
 	var keepalives atomic.Int32
+	usdmReconnected := make(chan struct{})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	binance := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -71,6 +86,13 @@ func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
 				msg.Params.Signature != "73f8382277a288ece9be3ed935403bb29c3f1cd2407fe2533b99948e6e82ef33" {
 				t.Error("unexpected Spot subscription")
 				return
+			}
+			if delaySpot && spotSessions.Load() == 0 {
+				select {
+				case <-usdmReconnected:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if wsjson.Write(ctx, conn, map[string]any{"id": msg.ID, "status": 200,
 				"result": map[string]int{"subscriptionId": 0}}) != nil {
@@ -151,27 +173,24 @@ func TestBinanceCaptureReconnectsAndUsesOnlyReadOnlyRoutes(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	got := make(map[product]bool)
-	for range 2 {
+	// The streams are independent, so fills can reach AT in any order.
+	got := make(map[trade]bool)
+	for !got[spotFirst] || !got[usdmFirst] || !got[usdmSecond] {
 		select {
 		case item := <-received:
-			got[item.Product] = true
+			id := trade{item.Product, item.TradeID}
+			if id == usdmSecond && !got[id] {
+				close(usdmReconnected)
+			}
+			got[id] = true
 		case <-ctx.Done():
-			t.Fatal("fills did not arrive from both fake streams")
+			t.Fatalf("missing fills from the fake streams; received %v", got)
 		}
-	}
-	if !got[spot] || !got[usdm] {
-		t.Fatalf("received products = %v", got)
 	}
 	accountDir := filepath.Join(dir, recorder.fingerprint)
 	eventually(t, ctx, func() bool {
 		return recorder.Healthy() && spotSessions.Load() >= 2 && usdmSessions.Load() >= 2
 	})
-	select {
-	case <-received:
-	case <-ctx.Done():
-		t.Fatal("missing first post-reconnect fill")
-	}
 	eventually(t, ctx, func() bool {
 		raw, _ := os.ReadFile(filepath.Join(accountDir, "gaps.jsonl"))
 		return strings.Contains(string(raw), `"from":"2026-12-14T03:46:42.123Z","to":null,"reason":"stream_gap_open"`) &&

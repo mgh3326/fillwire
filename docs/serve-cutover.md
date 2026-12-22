@@ -371,6 +371,15 @@ USD-M 무수수료 체결에서 자산이 생략되면 `commission_asset`은 `NO
 8924)가 누락의 최종 보정 경로입니다. fillwire는 AT REST 실행을 시작하지
 않습니다.
 
+`retry/`의 파일이 JSON이 아니거나, `source_run_id`가 없거나, 체결이 0건이거나
+200건을 넘으면 수집기는 그 파일을 내용 그대로 같은 지문 디렉터리의
+`retry-corrupt/`로 옮기고(같은 이름이 있으면 숫자 접미사를 붙입니다) 오류
+로그를 남긴 뒤 나머지 전송과 수집을 계속합니다. `gaps.jsonl`에는 `reason`이
+`retry_corrupt`, `from`이 `null`(시작 시각 알 수 없음), `to`가 그 파일의 수정
+시각인 줄이 추가됩니다. 중간에 중단되면 같은 줄이 반복될 수 있습니다.
+`product`가 없으므로 `to`까지의 해당 기간은 AT REST collector(hk 8924)로 두
+상품을 대조합니다.
+
 ### 계정 지문 불일치 복구
 
 `account_fingerprint_mismatch`가 발생하면 모듈이 실패 상태로 멈추고 기존
