@@ -72,7 +72,13 @@ type trade struct {
 	price, qty string
 }
 
+// decodeLine decodes one feed line with a US run's recording rules. readJSONL
+// passes the run's market so other runs skip old round-lot Alpaca rows.
 func decodeLine(data []byte) (feedEvent, error) {
+	return decodeLineForMarket(data, usMarket)
+}
+
+func decodeLineForMarket(data []byte, market string) (feedEvent, error) {
 	var shape struct {
 		TimeUTC string         `json:"time_utc"`
 		Stream  string         `json:"stream"`
@@ -95,7 +101,7 @@ func decodeLine(data []byte) (feedEvent, error) {
 	case shape.Market != "":
 		return decodeUpbit(data)
 	case shape.Stream == "market_data":
-		return decodeAlpacaRecord(data)
+		return decodeAlpacaRecord(data, market == usMarket)
 	case shape.Kind != "":
 		return decodeBinance(data)
 	default:

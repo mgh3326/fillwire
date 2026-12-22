@@ -78,7 +78,7 @@ func levelFixtures(t *testing.T) (levelPlan, []Book) {
 	}
 	defer f.Close()
 	var book []Book
-	if err := readJSONL(context.Background(), f, func(ev feedEvent) error {
+	if err := readJSONL(context.Background(), levelPlansMarket, f, func(ev feedEvent) error {
 		book = append(book, *ev.book)
 		return nil
 	}); err != nil {

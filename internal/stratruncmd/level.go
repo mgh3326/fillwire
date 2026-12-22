@@ -475,7 +475,7 @@ func runLevel(ctx context.Context, opts options, input io.Reader, output, stderr
 		return e.redisBook(ctx, event, time.Now())
 	}
 	if opts.redisURL == "" {
-		if err := readJSONL(ctx, input, handle); err != nil {
+		if err := readJSONL(ctx, opts.planMarket(), input, handle); err != nil {
 			return err
 		}
 		return ranker.admit(ctx, groupAt)
