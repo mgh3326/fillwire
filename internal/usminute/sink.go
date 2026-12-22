@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/minutepg"
 )
 
 // Mode selects what the writer does with the rows it builds.
@@ -41,29 +43,35 @@ func ParseMode(raw string) (Mode, error) {
 // Store inserts one group of rows of a single symbol and venue in one
 // transaction and returns how many rows it wrote: new keys, and stored rows
 // that had no genuine receipt and took this one. A genuine first receipt is
-// left as it is.
+// left as it is. A *RefusedError means the transaction committed without the
+// rows it names; any other error means nothing was stored.
 type Store interface {
 	Insert(ctx context.Context, rows []Row) (int, error)
 }
 
 // Report is the writer's per-flush summary, added to the poll report.
 type Report struct {
-	Mode           Mode           `json:"mode"`
-	BatchID        string         `json:"batch_id,omitempty"`
-	Rows           int            `json:"rows"`
-	WouldWrite     int            `json:"would_write,omitempty"`
-	Shadowed       int            `json:"shadowed,omitempty"`
-	Inserted       int            `json:"inserted,omitempty"`
-	AlreadyPresent int            `json:"already_present,omitempty"`
-	Refused        int            `json:"refused,omitempty"`
-	OtherMarket    int            `json:"other_market,omitempty"`
-	ByVenue        map[string]int `json:"by_venue,omitempty"`
-	WriteErrors    []WriteError   `json:"write_errors,omitempty"`
+	Mode           Mode   `json:"mode"`
+	BatchID        string `json:"batch_id,omitempty"`
+	Rows           int    `json:"rows"`
+	WouldWrite     int    `json:"would_write,omitempty"`
+	Shadowed       int    `json:"shadowed,omitempty"`
+	Inserted       int    `json:"inserted,omitempty"`
+	AlreadyPresent int    `json:"already_present,omitempty"`
+	Refused        int    `json:"refused,omitempty"`
+	// Refusals names at most minutepg.MaxRefusals of the Refused bars.
+	Refusals    []minutepg.Refusal `json:"refusals,omitempty"`
+	OtherMarket int                `json:"other_market,omitempty"`
+	ByVenue     map[string]int     `json:"by_venue,omitempty"`
+	WriteErrors []WriteError       `json:"write_errors,omitempty"`
 	// RetryPending is the number of rows of failed groups kept for the next
 	// flush; RetryDropped counts rows dropped because the retry queue was
 	// full (oldest first).
 	RetryPending int `json:"retry_pending,omitempty"`
 	RetryDropped int `json:"retry_dropped,omitempty"`
+	// MissingPrivileges is what the writer's role lacked at this poll's
+	// check. The command fills it in.
+	MissingPrivileges []string `json:"missing_privileges,omitempty"`
 }
 
 // WriteError reports one symbol x venue group the store refused. Class is a
@@ -90,7 +98,8 @@ type Config struct {
 	// a background context so rows received before a shutdown are still
 	// written.
 	FlushTimeout time.Duration
-	// Logf receives one line per refused bar or failed group. Optional.
+	// Logf receives one line per refused bar (at most minutepg.MaxRefusals
+	// per batch) or failed group. Optional.
 	Logf func(format string, args ...any)
 }
 
@@ -178,6 +187,7 @@ func (s *Sink) Snapshot() Report {
 		copied.ByVenue[venue] = count
 	}
 	copied.WriteErrors = append([]WriteError(nil), s.report.WriteErrors...)
+	copied.Refusals = slices.Clone(s.report.Refusals)
 	return copied
 }
 
@@ -196,14 +206,26 @@ func (s *Sink) Write(_ context.Context, bar marketminute.Bar) error {
 		s.report.OtherMarket++
 		return nil
 	case err != nil:
-		s.report.Refused++
-		s.logf("usminute: %v", err)
+		venue, ok := TableVenue(bar.Venue)
+		if !ok {
+			venue = bar.Venue
+		}
+		if s.refuse(minutepg.Refusal{Symbol: bar.Symbol, Venue: venue, Minute: bar.TimeUTC.UTC(), Class: minutepg.ClassGuard}) {
+			s.logf("usminute: %v", err)
+		}
 		return nil
 	}
 	s.pending = append(s.pending, row)
 	s.report.Rows++
 	s.report.ByVenue[row.Venue]++
 	return nil
+}
+
+// refuse counts one refused bar and says whether it gets a log line.
+func (s *Sink) refuse(refused minutepg.Refusal) bool {
+	s.report.Refused++
+	s.report.Refusals = minutepg.Append(s.report.Refusals, refused)
+	return s.report.Refused <= minutepg.MaxRefusals
 }
 
 func (s *Sink) logf(format string, args ...any) {
@@ -332,14 +354,35 @@ func (s *Sink) insertGroup(ctx context.Context, group []Row, backfill bool) erro
 		insert = store.InsertBackfill
 	}
 	inserted, err := insert(ctx, group)
+	var refused *RefusedError
+	if errors.As(err, &refused) {
+		err = nil
+	}
 	if err != nil {
 		class := ErrorClass(err)
 		s.report.WriteErrors = append(s.report.WriteErrors, WriteError{Symbol: group[0].Symbol, Venue: group[0].Venue, Rows: len(group), Class: class})
 		s.logf("usminute: insert failed symbol=%s venue=%s rows=%d class=%s", group[0].Symbol, group[0].Venue, len(group), class)
 		return err
 	}
+	// A refused row is neither retried nor counted as already present, and
+	// neither is another copy of its key in this group.
+	stored := len(group)
+	if refused != nil {
+		keys := make(map[Key]bool, len(refused.Rows))
+		for _, one := range refused.Rows {
+			keys[Key{TimeUTC: one.Minute.UTC(), Symbol: one.Symbol, Venue: one.Venue}] = true
+			if s.refuse(one) {
+				s.logf("usminute: 분봉 행 거부 symbol=%s venue=%s minute=%s class=%s", one.Symbol, one.Venue, one.Minute.UTC().Format(time.RFC3339), one.Class)
+			}
+		}
+		for _, row := range group {
+			if keys[row.Key()] {
+				stored--
+			}
+		}
+	}
 	s.report.Inserted += inserted
-	s.report.AlreadyPresent += len(group) - inserted
+	s.report.AlreadyPresent += stored - inserted
 	return nil
 }
 

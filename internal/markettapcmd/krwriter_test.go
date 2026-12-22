@@ -331,7 +331,7 @@ func mustLimiter(t *testing.T) *ratebudget.Limiter {
 	return limiter
 }
 
-// A one-shot run whose reads were all refused (or rolled back) must not exit 0.
+// A one-shot run whose bars were all refused must not exit 0.
 func TestKRWriterOnceFailsWhenReadsWereNotWritten(t *testing.T) {
 	f := newKRFixture(t, `{}`)
 	targets := filepath.Join(f.dir, "targets.json")
@@ -340,7 +340,9 @@ func TestKRWriterOnceFailsWhenReadsWereNotWritten(t *testing.T) {
 	f.open = "0"
 	f.mu.Unlock()
 	code, _, stderr := f.run(t, "-kr-writer", "dry", "-targets", targets)
-	if code != 1 || !strings.Contains(stderr, "1 KR reads were not written") || !strings.Contains(stderr, `\"failed_reads\":1`) {
+	// The guard refuses bar by bar, so the read itself is written (no failed
+	// read) and the refused count is what fails the run.
+	if code != 1 || !strings.Contains(stderr, "분봉 2건이 거부되어") || !strings.Contains(stderr, `\"refused\":2`) || !strings.Contains(stderr, `\"failed_reads\":0`) {
 		t.Fatalf("exit %d stderr %q", code, stderr)
 	}
 	f.mu.Lock()
@@ -360,12 +362,12 @@ func TestOnceBackfillExitAndLiveTail(t *testing.T) {
 	}{
 		{"completed", `"005930"`, 0},
 		{"pending", `"005930","000660"`, 1},
-		{"write refused", `"005930"`, 1},
+		{"bars refused", `"005930"`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := fmt.Sprintf(`{"market":"kr","targeted_symbols":[%s],"backfill":[%s]}`, tc.symbols, tc.symbols)
 			f := newKRFixture(t, payload, now.Add(-2*time.Minute), now.Add(-time.Hour))
-			if tc.name == "write refused" {
+			if tc.name == "bars refused" {
 				f.mu.Lock()
 				f.open = "0"
 				f.mu.Unlock()
@@ -386,8 +388,11 @@ func TestOnceBackfillExitAndLiveTail(t *testing.T) {
 			if code != tc.wantExit {
 				t.Fatalf("exit=%d, want=%d: %s", code, tc.wantExit, &stderr)
 			}
-			if tc.name == "write refused" && !strings.Contains(stderr.String(), "backfill_write_failed") {
-				t.Fatalf("missing backfill write failure: %s", &stderr)
+			// A backfill read with a refused bar is acknowledged; the refusal
+			// is reported and fails the one-shot run.
+			if tc.name == "bars refused" && (strings.Contains(stderr.String(), "backfill_write_failed") ||
+				!strings.Contains(stderr.String(), `\"backfill_completed\":1`) || !strings.Contains(stderr.String(), "건이 거부되어")) {
+				t.Fatalf("refused backfill bars: %s", &stderr)
 			}
 			if tc.name == "pending" {
 				data, err := os.ReadFile(output)

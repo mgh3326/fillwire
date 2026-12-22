@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mgh3326/fillwire/internal/minutepg"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 )
 
@@ -89,6 +90,29 @@ func insertArgs(rows []Row) []any {
 		text[5], text[6], text[7], text[8], text[9], values, retrieved, text[10]}
 }
 
+// The privileges the statements above need (keep in step with them). UPDATE is
+// the SET list of insertSQL. SELECT is every column PostgreSQL reads: the
+// conflict WHERE (batch_id), and also the conflict target and the EXCLUDED
+// columns, for which the INSERT documentation requires SELECT too.
+var (
+	upsertUpdateColumns = []string{"session_date", "session_segment", "source", "retrieved_at", "batch_id", "receipt_ohlcv"}
+	upsertSelectColumns = []string{"time", "symbol", "exchange", "open", "high", "low", "close", "volume", "value", "batch_id"}
+)
+
+// WriteNeeds is what the writer's role must hold.
+func WriteNeeds() []minutepg.Need {
+	return []minutepg.Need{
+		{Table: Table, Privilege: "INSERT"},
+		{Table: Table, Privilege: "UPDATE", Columns: upsertUpdateColumns},
+		{Table: Table, Privilege: "SELECT", Columns: upsertSelectColumns},
+	}
+}
+
+// MissingPrivileges names what db's role lacks of WriteNeeds.
+func MissingPrivileges(ctx context.Context, db minutepg.Querier) ([]string, error) {
+	return minutepg.Missing(ctx, db, WriteNeeds())
+}
+
 // execer is the part of a pgx transaction the store uses.
 type execer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
@@ -104,8 +128,20 @@ type PGStore struct {
 	db beginner
 }
 
-// Insert implements Store: one transaction per group, committed or rolled
-// back as a whole, like SqlMinuteWriter.insert.
+// RefusedError reports rows the table refused alone. The transaction
+// committed: every other row of the group is stored, the named rows are not,
+// and offering them again would be refused again.
+type RefusedError struct{ Rows []minutepg.Refusal }
+
+func (e *RefusedError) Error() string {
+	return fmt.Sprintf("usminute: the table refused %d rows", len(e.Rows))
+}
+
+// Insert implements Store: one transaction per group, like
+// SqlMinuteWriter.insert. The group goes as one statement; only when the table
+// refuses a row (minutepg.RowRefusal) is it run again one row per statement,
+// each in its own savepoint, and the refused rows come back in a
+// *RefusedError. Any other failure stores nothing.
 func (s *PGStore) Insert(ctx context.Context, rows []Row) (int, error) {
 	return s.insert(ctx, rows, insertSQL)
 }
@@ -126,10 +162,63 @@ func (s *PGStore) insert(ctx context.Context, rows []Row, statement string) (int
 	inserted, err := execInsert(ctx, tx, rows, statement)
 	if err != nil {
 		_ = tx.Rollback(ctx)
+		if _, refused := minutepg.RowRefusal(err); refused {
+			return s.insertByRow(ctx, rows, statement)
+		}
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
+	}
+	return inserted, nil
+}
+
+const (
+	savepointSQL = "SAVEPOINT fillwire_row"
+	rollbackSQL  = "ROLLBACK TO SAVEPOINT fillwire_row"
+	releaseSQL   = "RELEASE SAVEPOINT fillwire_row"
+)
+
+// insertByRow is the second attempt at a group with a refused row. A failure
+// that is not about one row rolls all of it back.
+func (s *PGStore) insertByRow(ctx context.Context, rows []Row, statement string) (_ int, err error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	inserted := 0
+	var refused []minutepg.Refusal
+	for _, row := range onePerKey(rows) {
+		if _, err := tx.Exec(ctx, savepointSQL); err != nil {
+			return 0, err
+		}
+		added, err := execInsert(ctx, tx, []Row{row}, statement)
+		class, rowRefused := minutepg.RowRefusal(err)
+		switch {
+		case err == nil:
+			inserted += added
+		case rowRefused:
+			if _, err := tx.Exec(ctx, rollbackSQL); err != nil {
+				return 0, err
+			}
+			refused = append(refused, minutepg.Refusal{Symbol: row.Symbol, Venue: row.Venue, Minute: row.TimeUTC.UTC(), Class: class})
+		default:
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, releaseSQL); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	if len(refused) != 0 {
+		return inserted, &RefusedError{Rows: refused}
 	}
 	return inserted, nil
 }
