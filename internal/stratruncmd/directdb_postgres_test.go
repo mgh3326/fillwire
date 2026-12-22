@@ -164,6 +164,85 @@ func argJSON(raw json.RawMessage) any {
 	return trim
 }
 
+// connectTestAdmin opens the admin connection used to create and drop the
+// scratch database. Connection errors can carry the DSN password, so failures
+// return fixed text that names only the step.
+func connectTestAdmin(ctx context.Context, dsn string) (*pgx.Conn, string) {
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return nil, "postgres test: connect failed"
+	}
+	return conn, ""
+}
+
+// openTestPool parses the DSN, creates the pool, pings it and checks that a
+// connection can be acquired. Each failure names its step and never formats
+// the underlying error value.
+func openTestPool(ctx context.Context, dsn string) (*pgxpool.Pool, string) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, "postgres test: DSN parse failed"
+	}
+	// Go formats the typed date columns; DateStyle must not change the answer.
+	cfg.ConnConfig.RuntimeParams["DateStyle"] = "SQL, DMY"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, "postgres test: pool creation failed"
+	}
+	pingCtx, cancelPing := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelPing()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, "postgres test: ping failed"
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		pool.Close()
+		return nil, "postgres test: connection acquisition failed"
+	}
+	conn.Release()
+	return pool, ""
+}
+
+func TestDirectConnectionHelpersHideDSN(t *testing.T) {
+	const marker = "marker-password-9615"
+	malformed := "postgres://user:" + marker + "@127.0.0.1:notaport/db"
+	unreachable := "postgres://user:" + marker + "@127.0.0.1:1/db?sslmode=disable&connect_timeout=1"
+	cases := []struct {
+		name string
+		dsn  string
+		step string
+	}{
+		{name: "malformed", dsn: malformed, step: "DSN parse"},
+		{name: "unreachable", dsn: unreachable, step: "ping"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, fail := openTestPool(ctx, tc.dsn)
+			if fail == "" {
+				t.Fatal("expected the connection helper to fail")
+			}
+			if !strings.Contains(fail, tc.step) {
+				t.Fatalf("failure %q does not name the step %q", fail, tc.step)
+			}
+			if strings.Contains(fail, marker) || strings.Contains(fail, tc.dsn) {
+				t.Fatalf("failure %q leaks the DSN", fail)
+			}
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, fail := connectTestAdmin(ctx, malformed)
+	if fail == "" {
+		t.Fatal("expected admin connect to fail")
+	}
+	if !strings.Contains(fail, "connect") || strings.Contains(fail, marker) || strings.Contains(fail, malformed) {
+		t.Fatalf("admin connect failure %q leaks the DSN or omits the step", fail)
+	}
+}
+
 // TestDirectReadsAgainstPostgres exercises the real queries over an
 // independently seeded Auto Trader-shaped snapshot. It runs only when
 // STRATRUN_CI_DSN points at the CI PostgreSQL service; local runs skip it.
@@ -177,9 +256,9 @@ func TestDirectReadsAgainstPostgres(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	server, err := pgx.Connect(ctx, adminDSN)
-	if err != nil {
-		t.Fatal(err)
+	server, fail := connectTestAdmin(ctx, adminDSN)
+	if fail != "" {
+		t.Fatal(fail)
 	}
 	defer server.Close(context.Background())
 	database := fmt.Sprintf("stratrun_ci_%d", time.Now().UnixNano())
@@ -190,22 +269,11 @@ func TestDirectReadsAgainstPostgres(t *testing.T) {
 		_, _ = server.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{database}.Sanitize()+" WITH (FORCE)")
 	}()
 	dsn := dsnInDatabase(t, adminDSN, database)
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Go formats the typed date columns; DateStyle must not change the answer.
-	cfg.ConnConfig.RuntimeParams["DateStyle"] = "SQL, DMY"
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
+	pool, fail := openTestPool(ctx, dsn)
+	if fail != "" {
+		t.Fatal(fail)
 	}
 	defer pool.Close()
-	pingCtx, cancelPing := context.WithTimeout(ctx, 15*time.Second)
-	defer cancelPing()
-	if err := pool.Ping(pingCtx); err != nil {
-		t.Fatal(err)
-	}
 	onlyIn(ctx, t, pool, database)
 	var existing int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM (VALUES
@@ -320,4 +388,5 @@ func TestDirectReadsAgainstPostgres(t *testing.T) {
 	if !reflect.DeepEqual(wantRegistry, gotRegistry) {
 		t.Fatalf("registry config differs from the recorded HTTP fixture\nwant=%+v\ngot=%+v", wantRegistry, gotRegistry)
 	}
+	assertStrategiesAbsent(t, gotRegistry, "live_then_paused", "retired_one")
 }

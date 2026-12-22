@@ -110,8 +110,10 @@ With `-plans-source db`:
 - `-dsn-env` names the environment variable holding the Postgres DSN; it
   defaults to `FILLWIRE_MARKETDATA_DSN`. The login is
   `fillwire_marketdata_login` (inherits `at_marketdata_writer`, hk 9590; the
-  view grant for `public.operator_watchlist_current` is hk 7488). The DSN
-  value is never printed.
+  view grant for `public.operator_watchlist_current` is hk 7488). The
+  read-only guarantee comes from the pool and transaction settings, not from
+  the login's grants; a SELECT-only login on the four relations is the
+  stricter option. The DSN value is never printed.
 - `-level-plans-url`, `-level-plans-fixture`, `-strategy-registry-url` and
   `-strategy-registry-token-env` are refused. Use `-strategy-id` to enable the
   registry gate; `-mode live` still requires the gate.
@@ -132,10 +134,11 @@ With `-plans-source db`:
   rows as `strategy_registry_current`) filtered to
   `market = ANY(markets)` and `stage IN ('live', 'mock_running')`, ordered by
   `strategy_id`.
-- Every read runs in one `REPEATABLE READ READ ONLY` transaction with
-  `statement_timeout` set to 5 seconds (and the pool defaults to read-only
-  with a 5 second statement timeout), so the batch, its plans and the registry
-  parts come from one snapshot.
+- Plans and registry config are two separate snapshots. Each runs in its own
+  `REPEATABLE READ READ ONLY` transaction with `statement_timeout` set to 5
+  seconds (and the pool defaults to read-only with a 5 second statement
+  timeout); the batch and its plans are one snapshot, and the registry parts
+  are another.
 - Row checks replace the strict JSON schema checks and fail closed: response
   schema fields, plan count, row identity and batch consistency, closed
   vocabularies, decimal/JSON types and v2 group/trigger/order/long-horizon
@@ -146,10 +149,12 @@ With `-plans-source db`:
 The default remains `http`. To flip on deploy, after confirming the hk 9590
 grants and the read-only login DSN are provisioned, add
 `-plans-source db -dsn-env FILLWIRE_MARKETDATA_DSN` (with the DSN in that
-environment variable) to the stratrun invocations and drop the AT URL/token
-flags. To roll back, set `-plans-source http` (or remove the flag) and restore
-the `-level-plans-url`, `-registry-token-env`, `-strategy-registry-url` and
-`-strategy-registry-token-env` flags. No rebuild is needed for either flip.
+environment variable) to the stratrun invocations and drop the four AT
+URL/token flags: `-level-plans-url`, `-registry-token-env`,
+`-strategy-registry-url`, `-strategy-registry-token-env`. Keep `-gateway-url`
+and `-gateway-token-env` for runners that send. To roll back, set
+`-plans-source http` (or remove the flag) and restore those four flags. No
+rebuild is needed for either flip.
 
 ## Level plans
 

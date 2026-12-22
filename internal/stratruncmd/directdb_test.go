@@ -451,6 +451,17 @@ func TestLevelPlansDBAndHTTPYieldIdenticalStructures(t *testing.T) {
 	}
 }
 
+func assertStrategiesAbsent(t *testing.T, snap registrySnapshot, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		for _, s := range snap.Strategies {
+			if s.ID == id {
+				t.Fatalf("registry snapshot contains revoked strategy %q: %+v", id, s)
+			}
+		}
+	}
+}
+
 func TestStrategyRegistryDBAndHTTPYieldIdenticalStructures(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/strategy-registry-config.json")
 	if err != nil {
@@ -499,6 +510,8 @@ func TestStrategyRegistryDBAndHTTPYieldIdenticalStructures(t *testing.T) {
 	if !reflect.DeepEqual(httpSnap, dbSnap) {
 		t.Fatalf("registry snapshots differ\nhttp=%+v\ndb=%+v", httpSnap, dbSnap)
 	}
+	assertStrategiesAbsent(t, httpSnap, "live_then_paused", "retired_one")
+	assertStrategiesAbsent(t, dbSnap, "live_then_paused", "retired_one")
 	if got := dbGate.check(ctx); got != "" {
 		t.Fatalf("db registry gate check = %q", got)
 	}
