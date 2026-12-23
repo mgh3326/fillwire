@@ -312,7 +312,9 @@ func (e Entered) halfMark(now time.Time, usable bool) (Step, error) {
 	if !enough {
 		half = e.Held.Rat()
 	}
-	quantity, err := decimal(half)
+	// Half of a decimal is a decimal, so the mark keeps every place of it.
+	places, _ := half.FloatPrec()
+	quantity, err := binancespotdemo.ParseDecimal(half.FloatString(places))
 	if err != nil {
 		return Step{}, fmt.Errorf("zoneplan: half quantity: %w", err)
 	}

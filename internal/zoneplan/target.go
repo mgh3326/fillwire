@@ -7,7 +7,8 @@ import (
 )
 
 // Target is a zone's first target price, t1. The zero value is no target. The
-// caller keeps it between readings and starts it from the admitted record.
+// caller starts it from the admitted record and stores it each time Read
+// changes it.
 type Target struct {
 	T1    binancespotdemo.Decimal `json:"t1"`
 	Final bool                    `json:"final"`

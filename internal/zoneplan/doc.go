@@ -61,9 +61,11 @@
 //
 // # What the caller stores
 //
-// Its zone facts and three buys from the admission, its orders and fills, and
-// the marks. The t1 mark keeps the t1 it reached. The caller also stores a
-// final Target: a restarted caller rebuilds a target that is not final from the
-// newest record, but after the first fill a later record carries the fixed t1
-// only when its touch_open is H.
+// Its zone facts and three buys from the admission, its orders and fills, the
+// marks, and the Target: the one read from the admitted record, then each one
+// that Read changes, final or not. After the first fill a record carries the
+// fixed t1 only when its as_of or touch_open is H, so a restarted caller cannot
+// always rebuild a lost target from the newest record: without the stored one,
+// a later record can make it final without a t1, and then no t1 mark is made.
+// The t1 mark keeps the t1 it reached.
 package zoneplan

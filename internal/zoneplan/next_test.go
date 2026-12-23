@@ -156,6 +156,9 @@ func TestNextRows(t *testing.T) {
 			Step{Action: StepMarkHalf, Mark: Mark{Reason: ReasonHalf, At: nextNow, Bid: dec("106"), Quantity: dec("2.439")}}},
 		{"row 12 keeps the exact half", entered(t1Marked, holding("4.877", "105"), boughtAll),
 			Step{Action: StepMarkHalf, Mark: Mark{Reason: ReasonHalf, At: nextNow, Bid: dec("106"), Quantity: dec("2.4385")}}},
+		// The half of 18 places has 19.
+		{"row 12 keeps every place of the half", entered(t1Marked, holding("4.000000000000000001", "105"), boughtAll),
+			Step{Action: StepMarkHalf, Mark: Mark{Reason: ReasonHalf, At: nextNow, Bid: dec("106"), Quantity: dec("2.0000000000000000005")}}},
 		{"row 12 takes all when the half is too small", entered(t1Marked, holding("0.08", "105"), boughtAll),
 			Step{Action: StepMarkHalf, Mark: Mark{Reason: ReasonHalf, At: nextNow, Bid: dec("106"), Quantity: dec("0.08")}}},
 		{"row 12 without a quote", entered(t1Marked, held, boughtAll, staleQuote),

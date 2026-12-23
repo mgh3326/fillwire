@@ -48,19 +48,27 @@ type simFill struct {
 	At   time.Time `json:"at"`
 }
 
-// mode is how a path is played.
-type mode struct {
+// feed is how the reports differ from ones that carry the t1 fixed at the
+// first fill. H is the hour of that fill, the one after confirmation.
+type feed struct {
 	name       string
-	restart    bool // drop everything but what is stored, before every step
-	storeFinal bool // a restarted caller also stored the final Target
-	earlyTouch bool // the live market reached top an hour before the first fill
+	earlyTouch bool // the live market reached top an hour before H
+	noReport   bool // nothing is published for H, and no report has a touch
+	noT1       bool // no report from H on carries a t1
 }
 
-var modes = []mode{
-	{name: "in one process"},
-	{name: "restarted before every step", restart: true},
+// lossyFeeds cannot give a restarted caller its target back.
+var lossyFeeds = []feed{
 	{name: "live touch an hour early", earlyTouch: true},
-	{name: "live touch an hour early, restarted", earlyTouch: true, restart: true, storeFinal: true},
+	{name: "no report for the fill's hour", noReport: true},
+	{name: "no t1 from the fill's hour on", noT1: true},
+}
+
+// mode is how a path is played.
+type mode struct {
+	feed        feed
+	restart     bool // drop everything but what is stored, before every step
+	storeTarget bool // the Target is among what is stored
 }
 
 type sim struct {
@@ -81,10 +89,17 @@ type sim struct {
 // Its t1 is 108 at the zone's confirmation and 110 from the next hour on.
 func (s *sim) record() Record {
 	r := Record{AsOf: s.now.Add(-3 * time.Minute).Truncate(time.Hour), State: "waiting", Eligible: true, T1: dec("110")}
+	fillHour := s.zone.ConfirmedAt.Add(time.Hour)
+	if s.mode.feed.noReport && r.AsOf.Equal(fillHour) {
+		r.AsOf = s.zone.ConfirmedAt // the report before it is still the newest
+	}
 	if !r.AsOf.After(s.zone.ConfirmedAt) {
 		r.T1 = dec("108")
 	}
-	if !s.touched.IsZero() && r.AsOf.After(s.touched) {
+	if s.mode.feed.noT1 && !r.AsOf.Before(fillHour) {
+		r.T1 = dec("0")
+	}
+	if !s.mode.feed.noReport && !s.touched.IsZero() && r.AsOf.After(s.touched) {
 		r.State, r.TouchOpen = "open", s.touched
 	}
 	return r
@@ -94,7 +109,7 @@ func newSim(t *testing.T, m mode) *sim {
 	s := &sim{t: t, zone: testZone("105", "103", "101", "100.45"), mode: m, now: base.Add(5 * time.Minute)}
 	// Every path's first fill that can lead to a t1 mark is in the hour after
 	// confirmation.
-	if m.earlyTouch {
+	if m.feed.earlyTouch {
 		s.touched = base
 	}
 	admitted, err := Admit(Candidate{Zone: s.zone, Record: s.record()}, quoteAt("106", "106.01", s.now),
@@ -274,14 +289,15 @@ func (s *sim) restartCaller() {
 	var store stored
 	reload(s.store, &store)
 	var target Target
-	if s.mode.storeFinal && s.target.Final {
+	if s.mode.storeTarget {
 		reload(s.target, &target)
 	}
 	s.store, s.target = store, target
 }
 
 // play runs the ticks until the zone finishes and returns every step but wait.
-func (s *sim) play(ticks []tick) []string {
+// atTheLastLook also requires the finish to come at the last tick.
+func (s *sim) play(ticks []tick, atTheLastLook bool) []string {
 	for n, look := range ticks {
 		s.tick, s.bid, s.now = look, look.bid, base.Add(look.at)
 		if s.touched.IsZero() && s.quote().Ask.Cmp(s.zone.Top) <= 0 {
@@ -309,7 +325,7 @@ func (s *sim) play(ticks []tick) []string {
 			}
 			s.apply(step, facts.Held.Rat())
 			if step.Action == StepFinish {
-				if n != len(ticks)-1 {
+				if atTheLastLook && n != len(ticks)-1 {
 					s.t.Fatalf("after %v: finished at look %d of %d", s.trace, n+1, len(ticks))
 				}
 				return s.trace
@@ -389,12 +405,28 @@ func TestDrivenPaths(t *testing.T) {
 			[]tick{oneStep, {at: 70 * time.Minute, bid: "100.4", fills: []Leg{Entry1}}},
 			[]string{"buy entry1", "exit stopped", "sell 4.873 @ 100.09", "finish 0.000122"}},
 	}
+	check := func(t *testing.T, got, want []string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("steps = %q\nwant %q", got, want)
+		}
+	}
 	for _, path := range paths {
-		for _, m := range modes {
-			t.Run(path.name+", "+m.name, func(t *testing.T) {
-				if got := newSim(t, m).play(path.ticks); !slices.Equal(got, path.want) {
-					t.Errorf("steps = %q\nwant %q", got, path.want)
-				}
+		// The reports give the target back, so marks and orders are enough.
+		t.Run(path.name, func(t *testing.T) {
+			check(t, newSim(t, mode{}).play(path.ticks, true), path.want)
+		})
+		t.Run(path.name+", restarted with marks and orders only", func(t *testing.T) {
+			check(t, newSim(t, mode{restart: true}).play(path.ticks, true), path.want)
+		})
+		// The lossy feeds do not: a restarted caller does what an
+		// uninterrupted one does because it stored the Target. The t1 in force
+		// differs from the path's, so it is held against that run.
+		for _, f := range lossyFeeds {
+			t.Run(path.name+", "+f.name+", restarted", func(t *testing.T) {
+				want := newSim(t, mode{feed: f}).play(path.ticks, false)
+				got := newSim(t, mode{feed: f, restart: true, storeTarget: true}).play(path.ticks, false)
+				check(t, got, want)
 			})
 		}
 	}
