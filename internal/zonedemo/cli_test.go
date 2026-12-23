@@ -187,3 +187,28 @@ func TestASignalEndsTheRunWithTheJournalClosed(t *testing.T) {
 		t.Fatalf("exit %d, calls %v: %s", code, b.ex.calls[calls:], stdout)
 	}
 }
+
+func TestASignalDuringAFailingFilterReadExitsZero(t *testing.T) {
+	b := liveBench(t)
+	b.publish(time.Now().UTC(), symbol("SOLUSDT", liveZone()))
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	b.ex.fail = func(method, _ string) error {
+		if method == "Filters" {
+			stop()
+			return errors.New("request timeout")
+		}
+		return nil
+	}
+	code, stdout, _ := b.run(ctx, "-signal", b.signal, "-state", b.state, "-send")
+	if code != exitcode.OK {
+		t.Fatalf("exit %d: %s", code, stdout)
+	}
+	again, err := zoneorders.Open(b.state, b.ex, nil)
+	if err != nil {
+		t.Fatalf("the journal is not closed: %v", err)
+	}
+	if err := again.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

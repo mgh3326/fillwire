@@ -16,22 +16,7 @@ import (
 // and the signal file are left.
 
 func TestRestartAfterTheAdmittedNoteAndBeforeAnyOrder(t *testing.T) {
-	b := newBench(t)
-	b.publish(t0, symbol("SOLUSDT", zone()))
-	b.start()
-	// The process is told to stop while the zone is being admitted.
-	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	b.ex.onQuote = stop
-	b.clock.now = b.clock.now.Add(passEvery)
-	if err := b.runner.Pass(ctx); err != nil {
-		t.Fatal(err)
-	}
-	b.wantNote(solZone, noteAdmitted, true)
-	b.onceEach(0)
-
-	b.ex.onQuote = nil
-	b.restart()
+	b := admittedWithoutOrders(t)
 	b.passes(3)
 	b.wantOrders(solZone,
 		"entry1 4.878@105 accepted", "entry2 4.878@103 accepted", "entry3 9.756@101 accepted")
@@ -383,5 +368,75 @@ func TestAZoneAdmittedInThisPassCountsForTheNext(t *testing.T) {
 	b.wantNote("SOLUSDT/2027-03-01T12:00:00Z", noteAdmitted, false)
 	if refused := b.logged("refused"); len(refused) != 1 || refused[0]["refusal"] != "symbol_busy" {
 		t.Errorf("refusals %v", refused)
+	}
+}
+
+// While a fill of the zone is missing from the journal, a later report must not
+// be read as one from before any fill: it would replace the target for good.
+func TestAFillNotYetReadKeepsTheStoredTarget(t *testing.T) {
+	// The first fill is at 13:20. The report of 14:00 has another t1 and no
+	// touch_open, so the target of 110 stays.
+	later := func(b *bench) {
+		b.clock.now = t0.Add(2 * time.Hour)
+		b.publish(t0.Add(2*time.Hour), symbol("SOLUSDT", zone(fields{"t1": "113"})))
+	}
+	keeps := func(t *testing.T, b *bench) {
+		t.Helper()
+		if note, _ := b.note(solZone, "target/1"); !strings.Contains(note, `"t1":"110","final":true`) {
+			t.Fatalf("target/1 %s\n%s", note, b.out.String())
+		}
+		b.wantNote(solZone, "target/2", false)
+	}
+	t.Run("filled while the process was down", func(t *testing.T) {
+		b := entered(t)
+		b.clock.now = t0.Add(80 * time.Minute)
+		b.fillBuy(solZone, zoneorders.Entry1)
+		later(b)
+		b.restart()
+		b.passes(2)
+		keeps(t, b)
+	})
+	t.Run("an order of unknown outcome, filled while down", func(t *testing.T) {
+		b := newBench(t)
+		b.publish(t0, symbol("SOLUSDT", zone()))
+		b.ex.lost = true
+		b.start().pass()
+		b.wantOrders(solZone, "entry1 4.878@105 uncertain")
+		b.clock.now = t0.Add(80 * time.Minute)
+		b.fillBuy(solZone, zoneorders.Entry1)
+		later(b)
+		b.restart()
+		b.passes(2)
+		keeps(t, b)
+	})
+	t.Run("the read of the orders fails", func(t *testing.T) {
+		b := entered(t)
+		b.clock.now = t0.Add(80 * time.Minute)
+		b.fillBuy(solZone, zoneorders.Entry1)
+		later(b)
+		b.ex.fail = func(method, _ string) error {
+			if method == "Lookup" {
+				return errors.New("connection reset")
+			}
+			return nil
+		}
+		b.passes(3)
+		b.wantNote(solZone, "target/1", false)
+		b.ex.fail = nil
+		b.passes(2)
+		keeps(t, b)
+	})
+}
+
+// With its orders read, an unfilled zone takes the newest t1 after a restart
+// too.
+func TestAnUnfilledZoneTakesTheNewestTargetAfterARestart(t *testing.T) {
+	b := entered(t)
+	b.clock.now = t0.Add(2 * time.Hour)
+	b.publish(t0.Add(2*time.Hour), symbol("SOLUSDT", zone(fields{"t1": "113"})))
+	b.restart()
+	b.passes(2)
+	if note, _ := b.note(solZone, "target/1"); !strings.Contains(note, `"t1":"113","final":false`) {
+		t.Fatalf("target/1 %s\n%s", note, b.out.String())
 	}
 }

@@ -73,6 +73,7 @@ type Runner struct {
 	filters       map[string]binancespotdemo.Filters
 	filtersAt     time.Time
 	stopUntil     time.Time                   // no exchange call before it
+	refreshed     map[string]time.Time        // by client order id: its last read that succeeded
 	refusals      map[string]zoneplan.Refusal // the last one logged of each zone
 	written       []byte                      // results.json without updated_at
 	writtenAt     time.Time
@@ -83,6 +84,7 @@ func newRunner(options Options, client Exchange) *Runner {
 		signal: options.Signal, state: options.State, out: options.Out, client: client, now: options.Now,
 		log: slog.New(slog.NewJSONHandler(options.Out, nil)), symbols: slices.Clone(symbols),
 		filters: map[string]binancespotdemo.Filters{}, refusals: map[string]zoneplan.Refusal{},
+		refreshed: map[string]time.Time{},
 	}
 	if r.now == nil {
 		r.now = time.Now
@@ -94,7 +96,7 @@ func newRunner(options Options, client Exchange) *Runner {
 // read is an error, and so is a journal that is locked or cannot be read.
 func Open(ctx context.Context, options Options, client Exchange) (*Runner, error) {
 	r := newRunner(options, client)
-	manager, err := zoneorders.Open(options.State, client, r.now)
+	manager, err := zoneorders.Open(options.State, sender{client}, r.now)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +200,9 @@ func (r *Runner) firstFilters(ctx context.Context) error {
 		}
 		filters, err := r.client.Filters(context.WithoutCancel(ctx), symbol)
 		if err != nil {
+			if stopping := ctx.Err(); stopping != nil {
+				return stopping // a signal came: the failure does not matter
+			}
 			return fmt.Errorf("first read of the %s filters: %w", symbol, err)
 		}
 		r.filters[symbol] = filters
@@ -253,7 +258,7 @@ func (r *Runner) keepTargets(entered []entry) error {
 	orders := r.ordersByZone()
 	for _, e := range entered {
 		record, listed := r.report.records[e.name]
-		if !listed {
+		if !listed || !r.fillsKnown(orders[e.name], record.AsOf) {
 			continue
 		}
 		next := e.target.Read(record, firstFill(orders[e.name]), e.marks.T1 != nil)
@@ -269,6 +274,22 @@ func (r *Runner) keepTargets(entered []entry) error {
 	return nil
 }
 
+// fillsKnown reports that every fill a zone had before asOf is in the journal:
+// each order that may still fill was claimed or read at or after it. Only then
+// may a record of asOf be read. With a fill missing it would be taken as one
+// from before the first fill, and replace for good the target that fill fixed.
+func (r *Runner) fillsKnown(orders []zoneorders.Order, asOf time.Time) bool {
+	for _, o := range orders {
+		switch o.State {
+		case zoneorders.StateClaimed, zoneorders.StateUncertain, zoneorders.StateAccepted:
+			if o.ClaimedAt.Before(asOf) && r.refreshed[o.ClientOrderID].Before(asOf) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // refreshOrders reads every accepted order of the entered zones.
 func (r *Runner) refreshOrders(ctx context.Context, entered []entry) error {
 	orders := r.ordersByZone()
@@ -280,11 +301,14 @@ func (r *Runner) refreshOrders(ctx context.Context, entered []entry) error {
 			if ctx.Err() != nil || r.stopped() {
 				return nil
 			}
+			at := r.now()
 			if _, err := r.manager.Refresh(context.WithoutCancel(ctx), o.ClientOrderID); err != nil {
 				if err := r.failed(e.name, "refresh", err); err != nil {
 					return err
 				}
+				continue
 			}
+			r.refreshed[o.ClientOrderID] = at
 		}
 	}
 	return nil
@@ -362,6 +386,10 @@ func (r *Runner) stepZone(ctx context.Context, name string, quotes map[string]zo
 			}
 			resolved[step.OrderID] = true
 		}
+		// A signal may have come while the quote was read: no step starts after one.
+		if ctx.Err() != nil {
+			return nil
+		}
 		r.logStep(name, step)
 		over, err := r.do(ctx, e, step)
 		if over || err != nil {
@@ -415,9 +443,11 @@ func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step) (over bool
 			err = fmt.Errorf("the admission has no buy for %s", step.Leg)
 			break
 		}
-		return r.place(calls, e, zoneorders.Leg(step.Leg), binancespotdemo.Buy, e.facts.Buys[i].Price, e.facts.Buys[i].Quantity)
+		return r.place(context.WithValue(calls, runKey{}, ctx), e, zoneorders.Leg(step.Leg), binancespotdemo.Buy,
+			e.facts.Buys[i].Price, e.facts.Buys[i].Quantity)
 	case zoneplan.StepSell:
-		return r.place(calls, e, zoneorders.Exit, binancespotdemo.Sell, step.Price, step.Quantity)
+		return r.place(context.WithValue(calls, runKey{}, ctx), e, zoneorders.Exit, binancespotdemo.Sell,
+			step.Price, step.Quantity)
 	default:
 		err = fmt.Errorf("unknown step %q", step.Action)
 	}
@@ -425,6 +455,22 @@ func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step) (over bool
 		return true, r.failed(e.name, string(step.Action), err)
 	}
 	return over, nil
+}
+
+// runKey holds the context of the run on the context of an order's send.
+type runKey struct{}
+
+// sender is the exchange as the journal's manager sees it. It sends no order
+// once the run is over, also when the claim is already on disk: the order is
+// then not_sent, and its leg keeps its other tries.
+type sender struct{ Exchange }
+
+func (s sender) Place(ctx context.Context, filters binancespotdemo.Filters,
+	order binancespotdemo.NewOrder) (binancespotdemo.PlaceResult, error) {
+	if run, ok := ctx.Value(runKey{}).(context.Context); ok && run.Err() != nil {
+		return binancespotdemo.PlaceResult{}, fmt.Errorf("%w: zone-demo is stopping", binancespotdemo.ErrNotSent)
+	}
+	return s.Exchange.Place(ctx, filters, order)
 }
 
 // place sends one order. An order that is not accepted is a failed call.
@@ -498,8 +544,8 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 		}
 		name := zoneName(c.Zone)
 		admission, err := r.ask(ctx, c, portfolio, quotes)
-		if r.stopped() {
-			return nil // the quote was not read
+		if ctx.Err() != nil || r.stopped() {
+			return nil // a signal came, or the quote was not read
 		}
 		if err != nil {
 			r.log.Error("admit", "zone", name, "error", err.Error())

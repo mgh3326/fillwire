@@ -320,10 +320,10 @@ func TestNoExchangeCallAfterAStopUntilThePauseIsOver(t *testing.T) {
 					b.ex.bids["BTCUSDT"] = "100.4"
 					b.fillBuy(btcZone, zoneorders.Entry1)
 				}
-				stopped := false
+				stopped, atStop := false, 0
 				b.ex.fail = func(m, _ string) error {
 					if m == method && !stopped {
-						stopped = true
+						stopped, atStop = true, len(b.ex.calls)
 						return c.stop
 					}
 					return nil
@@ -334,8 +334,8 @@ func TestNoExchangeCallAfterAStopUntilThePauseIsOver(t *testing.T) {
 				}
 				at, calls := b.clock.now, len(b.ex.calls)
 				// The call that stopped is the last one.
-				if last := b.ex.calls[calls-1]; !strings.HasPrefix(last, method+" ") {
-					t.Fatalf("calls after the stop: %v", b.ex.calls)
+				if calls != atStop {
+					t.Fatalf("calls after the stop: %v", b.ex.calls[atStop:])
 				}
 				for b.clock.now.Before(at.Add(c.pause - 2*passEvery)) {
 					b.pass()
@@ -450,5 +450,51 @@ func TestResultsAreWrittenOnAChangeAndOnceAMinute(t *testing.T) {
 		"state": "entered", "finished_at": nil, "average_buy": nil, "average_sell": nil, "r": nil, "t1": "110",
 		"bought": "0", "gross": "0", "planned_loss": "0",
 		"marks": fields{"t1": nil, "half": nil, "exit": nil},
+	})
+}
+
+func TestNothingNewStartsAfterASignal(t *testing.T) {
+	// pass does one pass that a signal can end.
+	pass := func(t *testing.T, b *bench, at func(stop func())) {
+		t.Helper()
+		ctx, stop := context.WithCancel(context.Background())
+		t.Cleanup(stop)
+		at(stop)
+		b.clock.now = b.clock.now.Add(passEvery)
+		if err := b.runner.Pass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		b.ex.onQuote = nil
+	}
+	t.Run("during the quote of a candidate", func(t *testing.T) {
+		b := newBench(t)
+		b.publish(t0, symbol("SOLUSDT", zone()))
+		b.start()
+		pass(t, b, func(stop func()) { b.ex.onQuote = stop })
+		b.wantNote(solZone, noteAdmitted, false)
+		b.onceEach(0)
+	})
+	t.Run("during the quote of an entered zone", func(t *testing.T) {
+		b := admittedWithoutOrders(t)
+		pass(t, b, func(stop func()) { b.ex.onQuote = stop })
+		b.wantOrders(solZone)
+		b.onceEach(0)
+	})
+	t.Run("after the step is chosen", func(t *testing.T) {
+		b := newBench(t)
+		b.publish(t0, symbol("SOLUSDT", zone()))
+		b.start()
+		// The buy is logged, then claimed, then sent.
+		pass(t, b, func(stop func()) { b.onLog(`"action":"buy"`, stop) })
+		b.wantOrders(solZone, "entry1 4.878@105 not_sent")
+		if b.ex.count("Place") != 0 {
+			t.Fatalf("calls %v", b.ex.calls)
+		}
+		// The leg still has its other tries.
+		b.restart()
+		b.pass()
+		b.wantOrders(solZone, "entry1 4.878@105 not_sent",
+			"entry1 4.878@105 accepted", "entry2 4.878@103 accepted", "entry3 9.756@101 accepted")
+		b.onceEach(3)
 	})
 }

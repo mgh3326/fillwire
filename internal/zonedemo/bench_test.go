@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -318,6 +319,40 @@ func (b *bench) restart() {
 		b.t.Fatal(err)
 	}
 	b.start()
+}
+
+// onLog calls do when the runner writes a log line holding text.
+func (b *bench) onLog(text string, do func()) {
+	b.runner.log = slog.New(slog.NewJSONHandler(writerFunc(func(line []byte) (int, error) {
+		if bytes.Contains(line, []byte(text)) {
+			do()
+		}
+		return b.out.Write(line)
+	}), nil))
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(line []byte) (int, error) { return f(line) }
+
+// admittedWithoutOrders starts a bench and stops it right after the SOL zone's
+// admitted note, before any order of it.
+func admittedWithoutOrders(t *testing.T) *bench {
+	t.Helper()
+	b := newBench(t)
+	b.publish(t0, symbol("SOLUSDT", zone()))
+	b.start()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	b.onLog(`"msg":"admitted"`, stop)
+	b.clock.now = b.clock.now.Add(passEvery)
+	if err := b.runner.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.wantNote(solZone, noteAdmitted, true)
+	b.onceEach(0)
+	b.restart()
+	return b
 }
 
 // publish writes the signal file with a report of this as_of.
