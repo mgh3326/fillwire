@@ -58,7 +58,13 @@ func (t *reconnectTransport) Read(ctx context.Context) ([]byte, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-t.closed:
-		return nil, io.EOF
+		// A frame queued before the drop is still delivered before EOF.
+		select {
+		case frame := <-t.in:
+			return frame, nil
+		default:
+			return nil, io.EOF
+		}
 	case frame := <-t.in:
 		return frame, nil
 	}
@@ -112,14 +118,20 @@ func reconnectACK(t *reconnectTransport, raw []byte, msgCD, msg1 string) {
 	}
 }
 
-type pacedClock struct{ now time.Time }
+// gatedClock holds every reconnect backoff until the test releases it, so the
+// reader's own reaction decides the outcome, not the wall clock. Each backoff
+// is announced on parked and fires only when the test sends on its channel.
+type gatedClock struct {
+	now    time.Time
+	parked chan chan time.Time
+}
 
-func (c pacedClock) Now() time.Time { return c.now }
+func (c gatedClock) Now() time.Time { return c.now }
 
-func (c pacedClock) After(delay time.Duration) <-chan time.Time {
-	result := make(chan time.Time, 1)
-	time.AfterFunc(delay, func() { result <- c.now.Add(delay) })
-	return result
+func (c gatedClock) After(time.Duration) <-chan time.Time {
+	fire := make(chan time.Time, 1)
+	c.parked <- fire
+	return fire
 }
 
 func TestCacheOnlyReconnectOPSP0011TerminatesReader(t *testing.T) {
@@ -138,20 +150,23 @@ func TestCacheOnlyReconnectOPSP0011TerminatesReader(t *testing.T) {
 	})
 	rejectionSeen := make(chan struct{}, 1)
 	second := newReconnectTransport(func(transport *reconnectTransport, raw []byte) {
-		reconnectACK(transport, raw, "OPSP0011", "approval rejected")
+		// Recorded before the ACK is delivered: the reader can only end on this
+		// rejection after rejectionSeen is already set.
 		select {
 		case rejectionSeen <- struct{}{}:
 		default:
 		}
+		reconnectACK(transport, raw, "OPSP0011", "approval rejected")
 	})
 	var dials atomic.Int32
+	parked := make(chan chan time.Time, 4)
 	cfg := Config{
 		Endpoint:    "live",
 		HTSID:       "HTS_EXAMPLE",
 		Approval:    provider,
 		EventBuffer: 1,
 		Backoff:     ws.BackoffConfig{Min: 10 * time.Millisecond, Max: 10 * time.Millisecond, Factor: 1, Jitter: -1},
-		Clock:       pacedClock{now: time.Date(2026, time.September, 9, 21, 0, 0, 0, time.FixedZone("KST", 9*60*60))},
+		Clock:       gatedClock{now: time.Date(2026, time.September, 9, 21, 0, 0, 0, time.FixedZone("KST", 9*60*60)), parked: parked},
 		Dialer: ws.DialerFunc(func(context.Context, string) (ws.Transport, error) {
 			switch dials.Add(1) {
 			case 1:
@@ -169,31 +184,35 @@ func TestCacheOnlyReconnectOPSP0011TerminatesReader(t *testing.T) {
 	go func() { done <- New(cfg).Run(ctx, make(chan ws.Event, 1)) }()
 	select {
 	case <-first.subscribed:
-	case <-time.After(time.Second):
-		t.Fatal("initial synthetic subscription did not complete")
+	case err := <-done:
+		t.Fatalf("Reader.Run returned before the initial subscription: %v", err)
 	}
-	time.Sleep(time.Millisecond)
 	first.drop()
+	// The reader backs off once before its reconnect; release that backoff so
+	// the second socket dials, and only then can it be rejected.
+	select {
+	case fire := <-parked:
+		fire <- time.Time{}
+	case err := <-done:
+		t.Fatalf("Reader.Run returned before the reconnect backoff: %v", err)
+	}
+	// No backoff is released after the rejection, so the reader alone decides:
+	// it must end with the cache-only failure, not dial again.
 	select {
 	case <-rejectionSeen:
-	case <-time.After(time.Second):
-		t.Fatal("synthetic OPSP0011 ACK was not observed")
-	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrCacheOnlyApprovalUnavailable) {
-			t.Fatalf("Reader.Run error = %v, want named cache-only failure", err)
-		}
-		if got := ProcessExitCode(err); got != ExitCodeCacheOnlyApprovalUnavailable {
-			t.Fatalf("process exit code = %d, want %d", got, ExitCodeCacheOnlyApprovalUnavailable)
-		}
-	case <-time.After(2 * time.Second):
-		cancel()
+		err = <-done
+	case err = <-done:
 		select {
-		case <-done:
-		case <-time.After(time.Second):
+		case <-rejectionSeen:
+		default:
+			t.Fatalf("Reader.Run returned before the synthetic OPSP0011 ACK: %v", err)
 		}
-		t.Fatal("Reader.Run stayed alive after cache-only reconnect failure")
+	}
+	if !errors.Is(err, ErrCacheOnlyApprovalUnavailable) {
+		t.Fatalf("Reader.Run error = %v, want named cache-only failure", err)
+	}
+	if got := ProcessExitCode(err); got != ExitCodeCacheOnlyApprovalUnavailable {
+		t.Fatalf("process exit code = %d, want %d", got, ExitCodeCacheOnlyApprovalUnavailable)
 	}
 	if got := provider.reissueCalls.Load(); got != 1 {
 		t.Fatalf("go-kis Reissue calls observed = %d, want 1", got)
