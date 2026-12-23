@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"github.com/mgh3326/fillwire/internal/kistape"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
-	"github.com/mgh3326/fillwire/internal/recording"
 )
 
 const tapeTestTargets = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
@@ -218,6 +218,10 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	targets := filepath.Join(t.TempDir(), "targets.json")
+	if err := os.WriteFile(targets, []byte(tapeTestTargets), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		path string
@@ -230,24 +234,32 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&output, nil))
-			settings := resolveKisTapeSettings(tapeTestConfig(t, filepath.Join(t.TempDir(), "targets.json")))
-			if !settings.enabled || settings.err != nil {
-				t.Fatalf("recorder settings rejected: %+v", settings)
+			// The lane's constructor is replaced by a stub that records the
+			// config and refuses to start, so runKISTape runs its real startup
+			// up to the hand-over and stops there without a KIS session.
+			var configs []kistape.Config
+			errStop := errors.New("stop before the KIS session")
+			previous := newKISTapeLane
+			newKISTapeLane = func(cfg kistape.Config) (*kistape.Lane, error) {
+				configs = append(configs, cfg)
+				return nil, errStop
 			}
-			calendar := nxtCalendarForKISTape(tc.path, logger)
-			slots, err := ratebudget.NewSlots(8)
+			t.Cleanup(func() { newKISTapeLane = previous })
+			config := strings.TrimSuffix(string(tapeTestConfig(t, targets)), "\n") + "\nnxt_calendar = \"" + tc.path + "\"\n"
+			slots, err := ratebudget.NewSlots(kisTapeLimitMax)
 			if err != nil {
 				t.Fatal(err)
 			}
-			sink, err := recording.NewSink(t.TempDir(), kistape.StreamBook, kistape.StreamTrade)
-			if err != nil {
-				t.Fatal(err)
+			budget := &sessionBudget{slots: slots, limit: kisTapeLimitMax}
+			err = runKISTape(context.Background(), []byte(config), nil, logger, budget, func() {})
+			if !errors.Is(err, errStop) {
+				t.Fatalf("runKISTape error = %v, want the stub's refusal to start", err)
 			}
-			defer sink.Close()
-			cfg := kistapeLaneConfig(settings, []kistape.Target{{Market: kistape.MarketKR, Symbol: "005930", Venue: "KRX"}},
-				nil, "live", slots, sink, nil, logger, calendar)
-			if (cfg.Calendar != nil) != tc.want {
-				t.Fatalf("calendar handed to kistape.New present=%v, want %v", cfg.Calendar != nil, tc.want)
+			if len(configs) != 1 {
+				t.Fatalf("recorder lanes built = %d, want 1", len(configs))
+			}
+			if (configs[0].Calendar != nil) != tc.want {
+				t.Fatalf("calendar handed to kistape.New present=%v, want %v", configs[0].Calendar != nil, tc.want)
 			}
 			gotErrors := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해")
 			wantErrors := 0
@@ -257,11 +269,6 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 			if gotErrors != wantErrors {
 				t.Fatalf("calendar errors logged=%d, want %d: %s", gotErrors, wantErrors, output.String())
 			}
-			lane, err := kistape.New(cfg)
-			if err != nil {
-				t.Fatalf("recorder lane did not start: %v", err)
-			}
-			lane.Close()
 		})
 	}
 }

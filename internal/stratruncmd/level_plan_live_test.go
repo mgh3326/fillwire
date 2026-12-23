@@ -713,21 +713,22 @@ func TestKRLiveSendsNoCancelAtOrAfterTheClose(t *testing.T) {
 	}
 }
 
-func TestKRLiveIntentOutsideThePlanStopsTheRunnerBeforeAnyChild(t *testing.T) {
-	entry := func(limit, quantity int64, expires string) func(string, bool) string {
-		return func(day string, _ bool) string {
-			id := krLiveID(day)
-			return fmt.Sprintf(`{"leg":null,"status":"issued","intent_id":%q,"journal_key":"lps:%s","expires_at":%q,"max_quantity":%d,"limit_price_krw":%d,"order_price":null}`,
-				id, id, expires, quantity, limit)
-		}
+// krLiveEntry is AT's issued answer for the buy leg, with the given limit, quantity and expiry.
+func krLiveEntry(limit, quantity int64, expires string) func(string, bool) string {
+	return func(day string, _ bool) string {
+		id := krLiveID(day)
+		return fmt.Sprintf(`{"leg":null,"status":"issued","intent_id":%q,"journal_key":"lps:%s","expires_at":%q,"max_quantity":%d,"limit_price_krw":%d,"order_price":null}`,
+			id, id, expires, quantity, limit)
 	}
+}
+
+func TestKRLiveIntentOutsideThePlanStopsTheRunnerBeforeAnyChild(t *testing.T) {
 	for name, answer := range map[string]func(string, bool) string{
-		"other limit":         entry(69900, 1, "2026-12-03T06:30:00Z"),
-		"limit off the tick":  entry(70001, 1, "2026-12-03T06:30:00Z"),
-		"more than the plan":  entry(70000, 3, "2026-12-03T06:30:00Z"),
-		"expires after plan":  entry(70000, 1, "2026-12-10T06:31:00Z"),
-		"expires another day": entry(70000, 1, "2026-12-04T06:30:00Z"),
-		"expired yesterday":   entry(70000, 1, "2026-12-02T06:30:00Z"),
+		"other limit":         krLiveEntry(69900, 1, "2026-12-03T06:30:00Z"),
+		"more than the plan":  krLiveEntry(70000, 3, "2026-12-03T06:30:00Z"),
+		"expires after plan":  krLiveEntry(70000, 1, "2026-12-10T06:31:00Z"),
+		"expires another day": krLiveEntry(70000, 1, "2026-12-04T06:30:00Z"),
+		"expired yesterday":   krLiveEntry(70000, 1, "2026-12-02T06:30:00Z"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newKRLiveHarness(t)
@@ -741,6 +742,22 @@ func TestKRLiveIntentOutsideThePlanStopsTheRunnerBeforeAnyChild(t *testing.T) {
 				t.Fatalf("journal = %v", h.markers())
 			}
 		})
+	}
+}
+
+// The plan's own trigger and lower bound are off the KRX grid, and AT answers
+// that same price: the limit matches the plan, so only the tick clause can refuse it.
+func TestKRLiveLimitOffTheTickIsRefusedBeforeAnyChild(t *testing.T) {
+	h := newKRLiveHarness(t)
+	h.plan = levelV3LivePlanAt(t, "70001")
+	h.at.set(func() { h.at.issueAnswer = krLiveEntry(70001, 1, "2026-12-03T06:30:00Z") })
+	err := h.try(h.book("70000"), 1)
+	if err == nil || !strings.Contains(err.Error(), "does not match the triggered plan") {
+		t.Fatalf("error = %v", err)
+	}
+	h.want(1, 0)
+	if len(h.markers()) != 0 {
+		t.Fatalf("journal = %v", h.markers())
 	}
 }
 

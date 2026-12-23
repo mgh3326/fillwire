@@ -215,6 +215,10 @@ func logNXTCalendarStatus(path string, calendarErr error, logger *slog.Logger) {
 	processNXTCalendarStatus.log(path, calendarErr, logger)
 }
 
+// newKISTapeLane builds the recorder's lane. It is a seam: a test replaces it
+// to see the config runKISTape hands over, without a KIS session.
+var newKISTapeLane = kistape.New
+
 func nxtCalendarForKISTape(path string, logger *slog.Logger) *marketminute.Calendar {
 	calendar, err := loadNXTCalendar(path)
 	logNXTCalendarStatus(path, err, logger)
@@ -466,7 +470,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	defer closeMirror()
-	lane, err := kistape.New(kistapeLaneConfig(settings, targets, fetchTargets, input.KIS.Endpoint,
+	lane, err := newKISTapeLane(kistapeLaneConfig(settings, targets, fetchTargets, input.KIS.Endpoint,
 		budget.slots, sink, mirror, logger, nxtCalendar))
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)

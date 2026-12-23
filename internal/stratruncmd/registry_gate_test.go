@@ -391,7 +391,13 @@ func TestRegistryStageNeverReachesTheOtherRoute(t *testing.T) {
 
 func levelV3LivePlan(t *testing.T) v3LevelPlan {
 	t.Helper()
-	body := `{"plan_id":4,"batch_id":1,"plan_version":2,"symbol":"005930","state":"active","quote_currency":"KRW","session":"krx_regular","venue":"KRX","side":"buy","account_type":"live","horizon":"short","mock_only":false,"v2_source":"stored","expiry":"2026-12-10T06:30:00Z","quantity":"2","trigger":{"kind":"ask_at_or_below","params":{"session":"krx_regular","venue":"KRX","max_quote_age_seconds":"2","price":"70000"}},"order_price":{"method":"limit_at_plan","lower_bound":"70000","upper_bound":"70200"}}`
+	return levelV3LivePlanAt(t, "70000")
+}
+
+// levelV3LivePlanAt is the live buy plan with its trigger and lower bound at price.
+func levelV3LivePlanAt(t *testing.T, price string) v3LevelPlan {
+	t.Helper()
+	body := `{"plan_id":4,"batch_id":1,"plan_version":2,"symbol":"005930","state":"active","quote_currency":"KRW","session":"krx_regular","venue":"KRX","side":"buy","account_type":"live","horizon":"short","mock_only":false,"v2_source":"stored","expiry":"2026-12-10T06:30:00Z","quantity":"2","trigger":{"kind":"ask_at_or_below","params":{"session":"krx_regular","venue":"KRX","max_quote_age_seconds":"2","price":"` + price + `"}},"order_price":{"method":"limit_at_plan","lower_bound":"` + price + `","upper_bound":"70200"}}`
 	var row planRowV2
 	if err := json.Unmarshal([]byte(body), &row); err != nil {
 		t.Fatal(err)
