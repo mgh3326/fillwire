@@ -19,6 +19,8 @@ type Filters struct {
 	StepSize    Decimal
 	// MinNotional is the larger of MIN_NOTIONAL and NOTIONAL when both exist.
 	MinNotional Decimal
+	// MaxNotional is NOTIONAL's maxNotional; zero means no maximum.
+	MaxNotional Decimal
 }
 
 // Rule names the order rule a price or quantity fails.
@@ -35,6 +37,7 @@ const (
 	RuleMinQuantity Rule = "below the minimum quantity"
 	RuleMaxQuantity Rule = "above the maximum quantity"
 	RuleMinNotional Rule = "below the minimum notional"
+	RuleMaxNotional Rule = "above the maximum notional"
 )
 
 // FilterError reports the rule that failed.
@@ -53,6 +56,7 @@ func (f Filters) Fit(price, quantity Decimal) (Decimal, Decimal, error) {
 		return fail(RuleFilters)
 	}
 	price, quantity = price.floor(f.TickSize), quantity.floor(f.StepSize)
+	notional := new(big.Rat).Mul(price.Rat(), quantity.Rat())
 	switch {
 	case price.Sign() == 0 || price.Cmp(f.MinPrice) < 0:
 		return fail(RuleMinPrice)
@@ -62,8 +66,10 @@ func (f Filters) Fit(price, quantity Decimal) (Decimal, Decimal, error) {
 		return fail(RuleMinQuantity)
 	case f.MaxQuantity.Sign() != 0 && quantity.Cmp(f.MaxQuantity) > 0:
 		return fail(RuleMaxQuantity)
-	case new(big.Rat).Mul(price.Rat(), quantity.Rat()).Cmp(f.MinNotional.Rat()) < 0:
+	case notional.Cmp(f.MinNotional.Rat()) < 0:
 		return fail(RuleMinNotional)
+	case f.MaxNotional.Sign() != 0 && notional.Cmp(f.MaxNotional.Rat()) > 0:
+		return fail(RuleMaxNotional)
 	}
 	return price, quantity, nil
 }
@@ -115,6 +121,7 @@ func (c *Client) Filters(ctx context.Context, symbol string) (Filters, error) {
 			MaxQty      *Decimal `json:"maxQty"`
 			StepSize    *Decimal `json:"stepSize"`
 			MinNotional *Decimal `json:"minNotional"`
+			MaxNotional *Decimal `json:"maxNotional"`
 		}
 		var kind struct {
 			FilterType string `json:"filterType"`
@@ -149,10 +156,16 @@ func (c *Client) Filters(ctx context.Context, symbol string) (Filters, error) {
 			if f.MinNotional.Cmp(out.MinNotional) > 0 {
 				out.MinNotional = *f.MinNotional
 			}
+			if kind.FilterType == "NOTIONAL" && f.MaxNotional != nil {
+				out.MaxNotional = *f.MaxNotional
+			}
 		}
 	}
 	if !seen["PRICE_FILTER"] || !seen["LOT_SIZE"] || (!seen["MIN_NOTIONAL"] && !seen["NOTIONAL"]) {
 		return Filters{}, malformed(ep, "missing PRICE_FILTER, LOT_SIZE or minimum notional")
+	}
+	if out.MaxNotional.Sign() != 0 && out.MaxNotional.Cmp(out.MinNotional) < 0 {
+		return Filters{}, malformed(ep, "maximum notional below the minimum")
 	}
 	return out, nil
 }

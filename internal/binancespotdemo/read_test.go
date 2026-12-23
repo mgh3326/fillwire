@@ -156,7 +156,7 @@ func TestFiltersFromExchangeInfo(t *testing.T) {
 	got, err := c.Filters(context.Background(), "ETHBTC")
 	want := Filters{Symbol: "ETHBTC", Status: "TRADING", MinPrice: dec("0.00000001"), MaxPrice: dec("1000"),
 		TickSize: dec("0.00000001"), MinQuantity: dec("0.001"), MaxQuantity: dec("100000"), StepSize: dec("0.001"),
-		MinNotional: dec("0.002")}
+		MinNotional: dec("0.002"), MaxNotional: dec("10000")}
 	if err != nil || got != want {
 		t.Fatalf("filters = %+v err=%v", got, err)
 	}
@@ -187,12 +187,51 @@ func TestFiltersFromExchangeInfo(t *testing.T) {
 	}
 }
 
+func TestMaxNotionalFromExchangeInfo(t *testing.T) {
+	maximum := func(field string) string {
+		return strings.Replace(notionalFilter, `"maxNotional":"10000.00000000",`, field, 1)
+	}
+	for _, tc := range []struct {
+		name      string
+		filters   []string
+		want      string
+		malformed bool
+	}{
+		{"present", []string{notionalFilter}, "10000", false},
+		{"absent", []string{maximum("")}, "0", false},
+		{"zero", []string{maximum(`"maxNotional":"0",`)}, "0", false},
+		{"zero with decimals", []string{maximum(`"maxNotional":"0.00000000",`)}, "0", false},
+		{"equal to the minimum", []string{maximum(`"maxNotional":"0.002",`)}, "0.002", false},
+		{"MIN_NOTIONAL only", []string{minNotional}, "0", false},
+		{"MIN_NOTIONAL has none", []string{strings.Replace(minNotional, `"avgPriceMins":5`, `"maxNotional":"5"`, 1)}, "0", false},
+		{"negative", []string{maximum(`"maxNotional":"-1",`)}, "", true},
+		{"not a number", []string{maximum(`"maxNotional":"many",`)}, "", true},
+		{"below the minimum", []string{maximum(`"maxNotional":"0.00199999",`)}, "", true},
+		{"below a later MIN_NOTIONAL", []string{maximum(`"maxNotional":"0.002",`),
+			strings.Replace(minNotional, "0.00100000", "0.00300000", 1)}, "", true},
+	} {
+		c, _ := newFake(t, answer(200, exchangeInfo(append([]string{priceFilter, lotFilter}, tc.filters...)...)))
+		got, err := c.Filters(context.Background(), "ETHBTC")
+		if tc.malformed {
+			if err == nil || !strings.Contains(err.Error(), "malformed") || got != (Filters{}) {
+				t.Errorf("%s: filters=%+v err=%v, want malformed", tc.name, got, err)
+			}
+			continue
+		}
+		if err != nil || got.MaxNotional.String() != tc.want {
+			t.Errorf("%s: maximum=%s err=%v, want %s", tc.name, got.MaxNotional, err, tc.want)
+		}
+	}
+}
+
 func TestFitRoundsDownAndNamesTheMinimum(t *testing.T) {
 	filters := Filters{Symbol: "ETHBTC", Status: "TRADING", MinPrice: dec("0.00000100"), MaxPrice: dec("1000"),
 		TickSize: dec("0.00000001"), MinQuantity: dec("0.001"), MaxQuantity: dec("100"), StepSize: dec("0.001"),
 		MinNotional: dec("0.0001")}
 	coarse := filters
 	coarse.TickSize, coarse.StepSize, coarse.MinQuantity = dec("0.05"), dec("5"), dec("5")
+	capped := filters
+	capped.MaxNotional = dec("2")
 	noTick := filters
 	noTick.TickSize, noTick.MinPrice, noTick.MaxPrice = Decimal{}, Decimal{}, Decimal{}
 	for _, tc := range []struct {
@@ -218,6 +257,11 @@ func TestFitRoundsDownAndNamesTheMinimum(t *testing.T) {
 		{"above the maximum price", filters, "1000.00000001", "1", "", "", RuleMaxPrice},
 		{"above the maximum quantity", filters, "1", "100.001", "", "", RuleMaxQuantity},
 		{"not loaded", Filters{}, "1", "1", "", "", RuleFilters},
+		{"just above the maximum notional", capped, "1.00000001", "2", "", "", RuleMaxNotional},
+		{"exactly the maximum notional", capped, "1", "2", "1", "2", ""},
+		{"quantity rounds down to the maximum notional", capped, "1", "2.000999", "1", "2", ""},
+		{"price rounds down to the maximum notional", capped, "1.000000009", "2", "1", "2", ""},
+		{"maximum quantity comes first", capped, "1", "100.001", "", "", RuleMaxQuantity},
 	} {
 		price, quantity, err := tc.filters.Fit(dec(tc.price), dec(tc.quantity))
 		if tc.rule != "" {

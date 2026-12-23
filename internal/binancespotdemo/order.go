@@ -179,8 +179,9 @@ func (c *Client) Place(ctx context.Context, filters Filters, order NewOrder) (Pl
 	return PlaceResult{Outcome: Accepted, Order: accepted}, nil
 }
 
-// newOrderQuery refuses, before anything is sent, an order the exchange's rules
-// do not allow.
+// newOrderQuery refuses, before anything is sent, bad input and an order that
+// Filters.check refuses: symbol status, tick, step, and the price, quantity and
+// notional bounds. The exchange's other filters are not checked.
 func newOrderQuery(filters Filters, order NewOrder) (price, quantity Decimal, q query, err error) {
 	refuse := func(what string) (Decimal, Decimal, query, error) {
 		return Decimal{}, Decimal{}, nil, fmt.Errorf("%w: %s", ErrNotSent, what)
