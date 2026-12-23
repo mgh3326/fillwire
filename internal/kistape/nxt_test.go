@@ -91,6 +91,87 @@ func TestNXTClosedDayDoesNotSubscribeOrTakeSlot(t *testing.T) {
 	}
 }
 
+func TestNXTCalendarSchedulerUsesClosedDays(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 12, 25, 8, 10, 0, 0, kst.Zone)
+		started := time.Now()
+		now := func() time.Time { return base.Add(time.Since(started)) }
+		targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX", NXTEligible: true}}
+		slots := sharedBudget(t, 8, "fills")
+		lane, _, _ := newLane(t, targets, slots, now)
+		lane.cfg.Calendar = calendar
+		session := &fakeSession{}
+		defer lane.Close()
+		lane.Attach(context.Background(), session)
+		synctest.Wait()
+		baseHeld := len(slots.Held())
+		assertNoNXT := func(at string) {
+			t.Helper()
+			if got := session.calls(); slices.Contains(got, "H0NXASP0:005930") {
+				t.Fatalf("NXT subscribed at %s: %v", at, got)
+			}
+			if len(slots.Held()) != baseHeld {
+				t.Fatalf("NXT slot taken at %s: %v", at, slots.Held())
+			}
+		}
+		assertNoNXT("2026-12-25 08:10")
+		time.Sleep(7*time.Hour + 50*time.Minute)
+		synctest.Wait()
+		assertNoNXT("2026-12-25 16:00")
+		time.Sleep(64 * time.Hour)
+		synctest.Wait()
+		if got := session.calls(); !slices.Contains(got, "H0NXASP0:005930") {
+			t.Fatalf("NXT not subscribed at 2026-12-28 08:00: %v", got)
+		}
+		if len(slots.Held()) != baseHeld+1 {
+			t.Fatalf("Monday NXT slot count=%d, want %d: %v", len(slots.Held()), baseHeld+1, slots.Held())
+		}
+	})
+}
+
+func TestNXTStaleWarningFollowsActualSubscription(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		want bool
+	}{
+		{name: "open", at: time.Date(2026, 12, 28, 8, 10, 0, 0, kst.Zone), want: true},
+		{name: "closed", at: time.Date(2026, 12, 25, 8, 10, 0, 0, kst.Zone)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				started := time.Now()
+				now := func() time.Time { return tc.at.Add(time.Since(started)) }
+				targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX", NXTEligible: true}}
+				slots := sharedBudget(t, 8, "fills")
+				lane, _, _ := newLane(t, targets, slots, now)
+				lane.cfg.Calendar = calendar
+				var logs bytes.Buffer
+				lane.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+				session := &fakeSession{}
+				defer lane.Close()
+				lane.Attach(context.Background(), session)
+				synctest.Wait()
+				time.Sleep(6 * time.Minute)
+				synctest.Wait()
+				got := logs.String()
+				hasWarning := strings.Contains(got, "KIS 기록 스트림 정체") && strings.Contains(got, "H0NXASP0:005930")
+				if hasWarning != tc.want {
+					t.Fatalf("stale warning present=%v want=%v logs=%s", hasWarning, tc.want, got)
+				}
+			})
+		})
+	}
+}
+
 type nxtHolidayRecoverySession struct{ fakeSession }
 
 func (s *nxtHolidayRecoverySession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {

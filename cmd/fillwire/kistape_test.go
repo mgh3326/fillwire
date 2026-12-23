@@ -9,6 +9,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kistape"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/recording"
 )
 
 const tapeTestTargets = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
@@ -28,23 +33,58 @@ directory = "` + t.TempDir() + `"
 }
 
 func TestNXTCalendarErrorLogsOnceAcrossRetries(t *testing.T) {
-	malformed := filepath.Join(t.TempDir(), "calendar.json")
-	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
+	path := filepath.Join(t.TempDir(), "calendar.json")
+	var output bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&output, nil))
+	status := &nxtCalendarStatus{}
+	read := func() *marketminute.Calendar {
+		calendar, err := loadNXTCalendar(path)
+		status.log(path, err, logger)
+		return calendar
+	}
+	if calendar := read(); calendar != nil {
+		t.Fatalf("first missing-file start calendar = %v", calendar)
+	}
+	if calendar := read(); calendar != nil {
+		t.Fatalf("second missing-file start calendar = %v", calendar)
+	}
+	if got := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해"); got != 1 {
+		t.Fatalf("same failure logged %d times: %s", got, output.String())
+	}
+	if err := os.WriteFile(path, []byte(`{"kr_closed":["2026-12-25"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{filepath.Join(t.TempDir(), "missing.json"), malformed} {
-		var output bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&output, nil))
-		for range 3 {
-			calendar, err := loadNXTCalendar(path)
-			if calendar != nil || err == nil {
-				t.Fatalf("loadNXTCalendar(%q) = %v, %v; want weekday fallback and error", path, calendar, err)
-			}
-			logNXTCalendarStatus(path, err, logger)
-		}
-		if got := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해"); got != 1 {
-			t.Fatalf("calendar error log count for %q = %d, logs: %s", path, got, output.String())
-		}
+	if calendar := read(); calendar == nil || !calendar.KRTradingDay(time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("valid calendar was not loaded on next start: %v", calendar)
+	}
+	if got := strings.Count(output.String(), "NXT 기록 달력을 사용합니다"); got != 1 {
+		t.Fatalf("success logged %d times: %s", got, output.String())
+	}
+	if err := os.WriteFile(path, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if calendar := read(); calendar != nil {
+		t.Fatalf("malformed calendar = %v", calendar)
+	}
+	if got := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해"); got != 2 {
+		t.Fatalf("failure after success logged %d total times: %s", got, output.String())
+	}
+}
+
+func TestNXTCalendarStatusLogsChangedFailuresAndUnsetOnce(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&output, nil))
+	status := &nxtCalendarStatus{}
+	status.log("calendar.json", errors.New("first failure"), logger)
+	status.log("calendar.json", errors.New("first failure"), logger)
+	status.log("calendar.json", errors.New("second failure"), logger)
+	status.log("", nil, logger)
+	status.log("", nil, logger)
+	if got := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해"); got != 2 {
+		t.Fatalf("changed failures logged %d times: %s", got, output.String())
+	}
+	if got := strings.Count(output.String(), "NXT 기록 달력이 설정되지 않아"); got != 1 {
+		t.Fatalf("unset calendar logged %d times: %s", got, output.String())
 	}
 }
 
@@ -165,6 +205,63 @@ func TestNXTCalendarConfigFallback(t *testing.T) {
 			if (calendar != nil) != tc.calendar || (err != nil) != tc.err {
 				t.Fatalf("calendar=%v error=%v, want calendar=%v error=%v", calendar != nil, err, tc.calendar, tc.err)
 			}
+		})
+	}
+}
+
+func TestNXTCalendarStartupWiring(t *testing.T) {
+	valid := filepath.Join(t.TempDir(), "valid.json")
+	if err := os.WriteFile(valid, []byte(`{"kr_closed":["2026-12-25"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	malformed := filepath.Join(t.TempDir(), "malformed.json")
+	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+		want bool
+	}{
+		{name: "missing", path: filepath.Join(t.TempDir(), "missing.json")},
+		{name: "malformed", path: malformed},
+		{name: "valid", path: valid, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&output, nil))
+			settings := resolveKisTapeSettings(tapeTestConfig(t, filepath.Join(t.TempDir(), "targets.json")))
+			if !settings.enabled || settings.err != nil {
+				t.Fatalf("recorder settings rejected: %+v", settings)
+			}
+			calendar := nxtCalendarForKISTape(tc.path, logger)
+			slots, err := ratebudget.NewSlots(8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink, err := recording.NewSink(t.TempDir(), kistape.StreamBook, kistape.StreamTrade)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.Close()
+			cfg := kistapeLaneConfig(settings, []kistape.Target{{Market: kistape.MarketKR, Symbol: "005930", Venue: "KRX"}},
+				nil, "live", slots, sink, nil, logger, calendar)
+			if (cfg.Calendar != nil) != tc.want {
+				t.Fatalf("calendar handed to kistape.New present=%v, want %v", cfg.Calendar != nil, tc.want)
+			}
+			gotErrors := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해")
+			wantErrors := 0
+			if !tc.want {
+				wantErrors = 1
+			}
+			if gotErrors != wantErrors {
+				t.Fatalf("calendar errors logged=%d, want %d: %s", gotErrors, wantErrors, output.String())
+			}
+			lane, err := kistape.New(cfg)
+			if err != nil {
+				t.Fatalf("recorder lane did not start: %v", err)
+			}
+			lane.Close()
 		})
 	}
 }
