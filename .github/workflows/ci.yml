@@ -52,11 +52,13 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: go vet
         run: GOMAXPROCS=4 go vet -p=4 ./...
+      # A pull request runs every test once, under -race below; no test is skipped there.
       - name: go test
+        if: github.event_name != 'pull_request'
         run: GOMAXPROCS=4 go test -count=1 -p=4 ./...
       # The full -race suite is the deploy stage's job (operator decision
       # 2026-11-07, hk:doc decision/2026-11-07/fleet-ci-three-tiers-r2 §1);
-      # pull requests keep today's check unchanged.
+      # pull requests run it here.
       - name: go test -race
         if: github.event_name == 'pull_request'
         run: GOMAXPROCS=4 go test -race -p=4 ./... -count=1
