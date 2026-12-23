@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -496,6 +497,87 @@ func TestNXTBookWindowReleasesSharedSlot(t *testing.T) {
 		synctest.Wait()
 		if got := session.unsubs(); !slices.Equal(got, []string{"H0NXASP0:005930", "H0NXASP0:005930"}) {
 			t.Fatalf("unsubscriptions after demotion = %v", got)
+		}
+	})
+}
+
+type lendingSession struct {
+	t                              *testing.T
+	held                           map[string]bool
+	fixed, limit                   int
+	failSubscribe, failUnsubscribe string
+}
+
+func (s *lendingSession) Subscribe(_ context.Context, tr, key string) error {
+	id := tr + ":" + key
+	if id == s.failSubscribe {
+		return errors.New("subscribe failed")
+	}
+	s.held[id] = true
+	if got := len(s.held) + s.fixed; got > s.limit {
+		s.t.Errorf("wire registrations after subscribing %s = %d, limit %d", id, got, s.limit)
+	}
+	return nil
+}
+
+func (s *lendingSession) Unsubscribe(_ context.Context, tr, key string) error {
+	id := tr + ":" + key
+	if id == s.failUnsubscribe {
+		return errors.New("unsubscribe failed")
+	}
+	delete(s.held, id)
+	return nil
+}
+
+func (s *lendingSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	return s.Unsubscribe(ctx, tr, key)
+}
+
+func (s *lendingSession) check(t *testing.T, slots *ratebudget.Slots, books, trades, nxt int) {
+	t.Helper()
+	counts := make(map[string]int)
+	for id := range s.held {
+		tr, key, _ := strings.Cut(id, ":")
+		counts[tr]++
+		if !slices.ContainsFunc(slots.Held(), func(h ratebudget.Held) bool { return h.ID == slotID(tr, key) }) {
+			t.Errorf("missing budget slot for %s", id)
+		}
+	}
+	if counts[TRKRBook] != books || counts[TRKRTrade] != trades || counts[TRNXTBook] != nxt {
+		t.Errorf("wire holds %d KRX books, %d KRX trades and %d NXT books, want %d, %d and %d",
+			counts[TRKRBook], counts[TRKRTrade], counts[TRNXTBook], books, trades, nxt)
+	}
+	if got := len(slots.Held()); got != len(s.held)+s.fixed {
+		t.Errorf("budget holds %d slots, wire holds %d including fixed", got, len(s.held)+s.fixed)
+	}
+}
+
+func TestNXTSlotLendingWindows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		beforeOpen := nxtAt(8, 0).Add(-time.Second)
+		now := func() time.Time { return beforeOpen.Add(time.Since(start)) }
+		slots := sharedBudget(t, 40, "fills")
+		var targets []Target
+		for i := 1; i <= 18; i++ {
+			targets = append(targets, Target{Market: MarketKR, Venue: "KRX", Symbol: fmt.Sprintf("%06d", i), NXTEligible: true})
+		}
+		lane, _, _ := newLane(t, targets, slots, now)
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 40}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 18, 18, 0)
+		for _, step := range []struct{ hour, minute, trades, nxt int }{
+			{8, 0, 1, 18},
+			{8, 50, 18, 0},
+			{15, 40, 1, 18},
+			{20, 0, 18, 0},
+		} {
+			time.Sleep(nxtAt(step.hour, step.minute).Sub(now()))
+			synctest.Wait()
+			t.Logf("checking %02d:%02d", step.hour, step.minute)
+			session.check(t, slots, 18, step.trades, step.nxt)
 		}
 	})
 }
