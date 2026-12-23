@@ -504,6 +504,49 @@ func TestShadowPathResolvesDotDotAfterSymlinks(t *testing.T) {
 	}
 }
 
+func TestShadowOutputsCollidingOnCaseInsensitiveFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("jump/../rows.jsonl", filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real/sub", filepath.Join(dir, "jump")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real/ROWS.jsonl", filepath.Join(dir, "b")); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Lstat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folded, err := os.Lstat(filepath.Join(dir, "PROBE"))
+	caseInsensitive := err == nil && os.SameFile(original, folded)
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	err = validateOutputPaths(&options{out: filepath.Join(dir, "a"), dbShadowOut: filepath.Join(dir, "b")})
+	if caseInsensitive {
+		if err == nil || !strings.Contains(err.Error(), "-db-shadow-out and -out") {
+			t.Fatalf("case-insensitive outputs accepted: %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("distinct outputs refused on a case-sensitive filesystem: %v", err)
+	}
+	for _, name := range []string{"rows.jsonl", "ROWS.jsonl"} {
+		if _, err := os.Lstat(filepath.Join(realDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("validation created %s: %v", name, err)
+		}
+	}
+}
+
 func TestShadowOutputsToSameMissingTargetRefused(t *testing.T) {
 	dir := t.TempDir()
 	input := filepath.Join(dir, "targets")
