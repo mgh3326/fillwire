@@ -1,6 +1,7 @@
 package marketminute
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -90,6 +91,10 @@ type Calendar struct {
 // LoadCalendar parses the calendar JSON. Unknown fields are refused so a
 // misspelled key cannot silently open a closed day.
 func LoadCalendar(data []byte) (*Calendar, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%w: root must be a JSON object", ErrCalendar)
+	}
 	var file calendarFile
 	if err := jsonx.DecodeStrict(data, &file); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCalendar, err)

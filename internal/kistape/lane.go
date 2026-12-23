@@ -749,6 +749,7 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 		case <-reconnect:
 			l.sweepStale(ctx, session)
 		case <-boundary:
+			l.sweepStale(ctx, session)
 			scheduleNXT()
 			l.updateNXT(ctx, session, targets)
 		case <-recheck.C:
@@ -888,6 +889,11 @@ func (l *Lane) sweepStale(ctx context.Context, session Session) {
 		err := call(session.UnsubscribeUnheld)
 		var rejection *ws.SubscribeError
 		if errors.As(err, &rejection) {
+			if pair.tr == TRNXTBook {
+				if active, _ := nxtSession(l.now(), l.cfg.Calendar); !active {
+					continue
+				}
+			}
 			priority := 0
 			if pair.tr == TRNXTBook {
 				priority = -1

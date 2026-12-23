@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +25,27 @@ registration_limit = 40
 targets_file = "` + targetsFile + `"
 directory = "` + t.TempDir() + `"
 `)
+}
+
+func TestNXTCalendarErrorLogsOnceAcrossRetries(t *testing.T) {
+	malformed := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(t.TempDir(), "missing.json"), malformed} {
+		var output bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&output, nil))
+		for range 3 {
+			calendar, err := loadNXTCalendar(path)
+			if calendar != nil || err == nil {
+				t.Fatalf("loadNXTCalendar(%q) = %v, %v; want weekday fallback and error", path, calendar, err)
+			}
+			logNXTCalendarStatus(path, err, logger)
+		}
+		if got := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해"); got != 1 {
+			t.Fatalf("calendar error log count for %q = %d, logs: %s", path, got, output.String())
+		}
+	}
 }
 
 func TestSharedSessionBudgetNotInstalledWhenTargetsFileUnreadable(t *testing.T) {
@@ -115,7 +138,7 @@ func TestNXTCalendarConfigFallback(t *testing.T) {
 	}
 	missing := filepath.Join(t.TempDir(), "missing.json")
 	malformed := filepath.Join(t.TempDir(), "malformed.json")
-	if err := os.WriteFile(malformed, []byte(`{"kr_closed":["bad"]}`), 0o600); err != nil {
+	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

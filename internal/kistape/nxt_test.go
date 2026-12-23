@@ -12,11 +12,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/mgh3326/fillwire/internal/marketminute"
-
 	"github.com/mgh3326/fillwire/internal/book"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 func nxtAt(hour, minute int) time.Time {
@@ -89,6 +89,77 @@ func TestNXTClosedDayDoesNotSubscribeOrTakeSlot(t *testing.T) {
 	if len(slots.Held()) != baseHeld+1 {
 		t.Fatalf("next trading day held slots = %v", slots.Held())
 	}
+}
+
+type nxtHolidayRecoverySession struct{ fakeSession }
+
+func (s *nxtHolidayRecoverySession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	if tr == TRNXTBook {
+		return &ws.SubscribeError{TR: tr, RTCD: "1"}
+	}
+	return s.fakeSession.UnsubscribeUnheld(ctx, tr, key)
+}
+
+func TestNXTStaleRecoveryWaitsForCalendarWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 12, 25, 8, 10, 0, 0, kst.Zone)
+		started := time.Now()
+		now := func() time.Time { return base.Add(time.Since(started)) }
+		targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX", NXTEligible: true}}
+		slots := sharedBudget(t, 8, "fills")
+		lane, _, _ := newLane(t, targets, slots, now)
+		lane.cfg.Calendar = calendar
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return targets, nil }
+		lane.cfg.RefreshInterval = 7 * 24 * time.Hour
+		session := &nxtHolidayRecoverySession{}
+		defer lane.Close()
+		lane.Attach(context.Background(), session)
+		synctest.Wait()
+		key := regKey{TRNXTBook, "005930"}
+		lane.mu.Lock()
+		lane.stale[key] = true
+		lane.mu.Unlock()
+
+		lane.Reconnected()
+		synctest.Wait()
+		if got := session.calls(); slices.Contains(got, "H0NXASP0:005930") {
+			t.Fatalf("NXT recovery probe subscribed during closed morning: %v", got)
+		}
+		if held := slots.Held(); slices.ContainsFunc(held, func(h ratebudget.Held) bool { return h.ID == slotID(TRNXTBook, "005930") }) {
+			t.Fatalf("closed-day recovery took the NXT slot: %v", held)
+		}
+
+		time.Sleep(7*time.Hour + 50*time.Minute)
+		synctest.Wait()
+		lane.Reconnected()
+		synctest.Wait()
+		if got := session.calls(); slices.Contains(got, "H0NXASP0:005930") {
+			t.Fatalf("NXT recovery probe subscribed during closed afternoon: %v", got)
+		}
+		if held := slots.Held(); slices.ContainsFunc(held, func(h ratebudget.Held) bool { return h.ID == slotID(TRNXTBook, "005930") }) {
+			t.Fatalf("closed-afternoon recovery took the NXT slot: %v", held)
+		}
+
+		time.Sleep(64 * time.Hour)
+		synctest.Wait()
+		got := session.calls()
+		nxtCalls := 0
+		for _, call := range got {
+			if call == "H0NXASP0:005930" {
+				nxtCalls++
+			}
+		}
+		if nxtCalls != 2 {
+			t.Fatalf("NXT recovery and open subscriptions at next window = %v, want probe and active subscription", got)
+		}
+		if held := slots.Held(); !slices.ContainsFunc(held, func(h ratebudget.Held) bool { return h.ID == slotID(TRNXTBook, "005930") }) {
+			t.Fatalf("next-window subscription did not hold the NXT slot: %v", held)
+		}
+	})
 }
 
 // nxtBookRecord builds the field groups in KIS's 65-column asking_price_nxt

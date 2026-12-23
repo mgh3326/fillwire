@@ -77,6 +77,20 @@ type kisTapeSettings struct {
 	auctionErr error
 }
 
+type nxtCalendarLoad struct {
+	once     sync.Once
+	logOnce  sync.Once
+	calendar *marketminute.Calendar
+	err      error
+}
+
+var nxtCalendarLoads sync.Map
+
+func nxtCalendarLoadFor(path string) *nxtCalendarLoad {
+	load, _ := nxtCalendarLoads.LoadOrStore(path, &nxtCalendarLoad{})
+	return load.(*nxtCalendarLoad)
+}
+
 // resolveKisTapeSettings never fails the other lanes' configuration.
 func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	reject := func(reason string) kisTapeSettings {
@@ -196,11 +210,27 @@ func loadNXTCalendar(path string) (*marketminute.Calendar, error) {
 	if path == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return marketminute.LoadCalendar(data)
+	load := nxtCalendarLoadFor(path)
+	load.once.Do(func() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			load.err = err
+			return
+		}
+		load.calendar, load.err = marketminute.LoadCalendar(data)
+	})
+	return load.calendar, load.err
+}
+
+func logNXTCalendarStatus(path string, calendarErr error, logger *slog.Logger) {
+	load := nxtCalendarLoadFor(path)
+	load.logOnce.Do(func() {
+		if path == "" {
+			logger.Info("NXT 기록 달력이 설정되지 않아 휴장일을 알 수 없습니다")
+		} else if calendarErr != nil {
+			logger.Error("NXT 기록 달력을 읽지 못해 요일 규칙으로 계속합니다", "error", calendarErr.Error())
+		}
+	})
 }
 
 // sessionBudget is the shared KIS session subscription budget. It exists only
@@ -334,11 +364,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, settings.err)
 	}
 	nxtCalendar, calendarErr := loadNXTCalendar(settings.nxtCalendar)
-	if settings.nxtCalendar == "" {
-		logger.Info("NXT 기록 달력이 설정되지 않아 휴장일을 알 수 없습니다")
-	} else if calendarErr != nil {
-		logger.Error("NXT 기록 달력을 읽지 못해 요일 규칙으로 계속합니다", "error", calendarErr.Error())
-	}
+	logNXTCalendarStatus(settings.nxtCalendar, calendarErr, logger)
 	// The recorder runs only inside the shared budget: without it its
 	// subscriptions would escape the one accounting the other lanes use.
 	if budget == nil || budget.slotsOrNil() == nil {
