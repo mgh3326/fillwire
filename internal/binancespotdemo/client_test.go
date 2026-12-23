@@ -484,6 +484,7 @@ func TestPlaceRefusesBeforeAnyRequest(t *testing.T) {
 		{"price off the tick", func(o *NewOrder, _ *Filters) { o.Price = "50000.125" }, RuleTickSize},
 		{"quantity off the step", func(o *NewOrder, _ *Filters) { o.Quantity = "0.000015" }, RuleStepSize},
 		{"below the minimum notional", func(o *NewOrder, _ *Filters) { o.Quantity = "0.00001" }, RuleMinNotional},
+		{"above the maximum notional", func(_ *NewOrder, f *Filters) { f.MaxNotional = dec("50") }, RuleMaxNotional},
 		{"symbol halted", func(_ *NewOrder, f *Filters) { f.Status = "HALT" }, RuleStatus},
 		{"no filters", func(_ *NewOrder, f *Filters) { *f = Filters{} }, ""},
 		{"filters of another symbol", func(_ *NewOrder, f *Filters) { f.Symbol = "ETHUSDT" }, ""},
