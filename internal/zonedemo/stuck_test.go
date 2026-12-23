@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/binancespotdemo"
 	"github.com/mgh3326/fillwire/internal/zoneorders"
@@ -130,6 +131,74 @@ func TestAnUnknownStuckBuyDoesNotHoldUpTheSales(t *testing.T) {
 			b.wantOrders(solZone, "entry1 4.878@105 done", "entry2 4.878@103 uncertain", c.sale+" done")
 			b.wantNote(solZone, noteFinished, false)
 			b.onceEach(3)
+		})
+	}
+}
+
+// A read that fails by the client's timeout takes longer than a quote stays
+// usable, and every pass makes it again. The quote is read again after it.
+func TestASlowStuckBuyDoesNotHoldUpTheSales(t *testing.T) {
+	// The client's timeout of one call, and the rest of the round trip.
+	const timeout = 15*time.Second + time.Millisecond
+	for _, c := range []struct{ name, bid, mark, sale string }{
+		{"stop", "100.4", noteMarkExit, "exit 4.873@100.09 accepted"},
+		{"t1", "110", noteMarkT1, "exit 2.436@109.67 accepted"},
+	} {
+		t.Run(c.name+", a slow cancel", func(t *testing.T) {
+			b := entered(t)
+			b.fillBuy(solZone, zoneorders.Entry1)
+			b.pass()
+			b.ex.unreadable, b.ex.slow = b.order(solZone, zoneorders.Entry2).ClientOrderID, timeout
+			b.ex.bids["SOLUSDT"] = c.bid
+			b.pass()
+			b.wantNote(solZone, c.mark, true)
+			b.wantOrders(solZone, buyStates([3]zoneorders.State{"done", "accepted", "done"}, c.sale)...)
+		})
+		t.Run(c.name+", a slow resolve", func(t *testing.T) {
+			b := unknownSecondBuy(t, false)
+			b.fillBuy(solZone, zoneorders.Entry1)
+			b.ex.slow = timeout
+			b.ex.bids["SOLUSDT"] = c.bid
+			b.pass()
+			b.wantNote(solZone, c.mark, true)
+			b.wantOrders(solZone, "entry1 4.878@105 done", "entry2 4.878@103 uncertain", c.sale)
+		})
+	}
+}
+
+// A quote is read once a pass while it is usable, and a failed read is not
+// tried again in the pass.
+func TestAQuoteIsReadOnceAPass(t *testing.T) {
+	for name, c := range map[string]struct {
+		slow   time.Duration // of the stuck buy's reads
+		failAt int           // this read of the pass and later ones fail
+		want   int           // reads in the pass
+	}{
+		"read":                        {0, 0, 1},
+		"failed":                      {0, 1, 1},
+		"failed again after too long": {time.Minute, 2, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := entered(t)
+			b.fillBuy(solZone, zoneorders.Entry1)
+			b.pass()
+			b.ex.unreadable, b.ex.slow = b.order(solZone, zoneorders.Entry2).ClientOrderID, c.slow
+			reads := 0
+			b.ex.fail = func(method, _ string) error {
+				if method != "BookTicker" {
+					return nil
+				}
+				if reads++; c.failAt != 0 && reads >= c.failAt {
+					return errors.New("connection reset")
+				}
+				return nil
+			}
+			b.clock.now = t0.Add(49 * time.Hour) // expired: the mark needs no quote
+			b.pass()
+			b.wantNote(solZone, noteMarkExit, true)
+			if reads != c.want {
+				t.Errorf("%d quotes in a pass of several steps, want %d\n%s", reads, c.want, b.out.String())
+			}
 		})
 	}
 }

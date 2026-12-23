@@ -331,10 +331,13 @@ func (r *Runner) refreshOrders(ctx context.Context, entered []entry) error {
 	return nil
 }
 
-// quote reads a symbol's quote, once a pass. A failed or forbidden read is the
-// zero Quote.
+// quote reads a symbol's quote, once a pass, and again when it has grown too old
+// to use, as it does while a call for an order times out. A failed or forbidden
+// read is the zero Quote and is not tried again in the pass.
 func (r *Runner) quote(ctx context.Context, symbol string, quotes map[string]zoneplan.Quote) zoneplan.Quote {
-	if quote, read := quotes[symbol]; read {
+	// The zero Quote of a failed read has no time and is kept.
+	if quote, read := quotes[symbol]; read &&
+		(quote.ReceivedAt.IsZero() || r.now().Sub(quote.ReceivedAt) <= zoneplan.MaxQuoteAge) {
 		return quote
 	}
 	var quote zoneplan.Quote

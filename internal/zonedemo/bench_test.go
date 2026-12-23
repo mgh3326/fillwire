@@ -66,8 +66,10 @@ type fakeExchange struct {
 	rest     bool                              // a sale stays open
 	onQuote  func()
 	rejected map[string]bool // symbols whose orders are refused
-	// unreadable is the client order id of an order whose every read fails.
+	// unreadable is the client order id of an order whose every read fails,
+	// after it took slow.
 	unreadable string
+	slow       time.Duration
 }
 
 func newFake(clock *testClock) *fakeExchange {
@@ -199,6 +201,7 @@ func (f *fakeExchange) Lookup(_ context.Context, symbol, id string) (binancespot
 		return binancespotdemo.Order{}, err
 	}
 	if id == f.unreadable {
+		f.clock.now = f.clock.now.Add(f.slow)
 		return binancespotdemo.Order{}, errors.New("connection reset")
 	}
 	if o := f.find(id); o != nil {

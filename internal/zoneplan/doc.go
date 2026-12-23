@@ -70,6 +70,9 @@
 // never stuck: after a failed resolve or cancel of a sell the caller takes no
 // further step, as a second sale could sell twice.
 //
+// A Stop of the exchange and a journal failure make no buy stuck. After a Stop
+// the caller makes no call for a while, and a journal failure ends its run.
+//
 // # What the caller stores
 //
 // Its zone facts and three buys from the admission, its orders and fills, the
