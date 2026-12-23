@@ -1013,3 +1013,19 @@ func TestHeldQuantity(t *testing.T) {
 		t.Fatalf("after reopen: %s", got)
 	}
 }
+
+// A sell that pays its commission in the base asset can leave less than
+// nothing, which Held reports rather than hides.
+func TestHeldBelowZero(t *testing.T) {
+	r := newRig(t)
+	r.filled(request(t, "z", Entry1, "1"), 1)
+	exit := r.accept(request(t, "z", Exit, "1"))
+	sold := r.trade(exit, 2, "1")
+	sold.Commission, sold.CommissionAsset = dec(t, "0.001"), "BTC"
+	r.answers(r.view(exit, "FILLED", "1"), sold)
+	r.refresh(exit.ClientOrderID)
+	if held, err := r.m.Held("z"); !errors.Is(err, ErrNegativeHeld) {
+		t.Fatalf("Held: %s %v", held, err)
+	}
+	r.refusesPlace(request(t, "z", Exit, "0.00000001"), ErrExceedsHeld)
+}

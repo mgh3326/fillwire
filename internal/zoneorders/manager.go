@@ -15,7 +15,9 @@ import (
 )
 
 // Manager sends and follows the orders of one journal directory. It is safe for
-// concurrent use.
+// concurrent use. Resolve, Refresh and Cancel hold its lock while they call the
+// exchange, so one order is not reconciled twice at once. Place holds it only
+// to write the claim and the answer.
 type Manager struct {
 	client Client
 	now    func() time.Time
@@ -96,10 +98,15 @@ func (m *Manager) load(dir string, file *os.File) error {
 	return nil
 }
 
-// Close releases the journal and its lock.
+// Close releases the journal and its lock. A closed Manager writes nothing and,
+// except for a Place already under way, calls nothing.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if errors.Is(m.journal.failed, ErrClosed) {
+		return nil
+	}
+	m.journal.failed = ErrClosed
 	return m.journal.file.Close()
 }
 

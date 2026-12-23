@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/binancespotdemo"
 )
 
 func TestTornLastLineIsCutAndReported(t *testing.T) {
@@ -238,5 +240,36 @@ func TestNoteRefusesBadInput(t *testing.T) {
 	}
 	if len(readFile(t, dir)) != 0 {
 		t.Fatal("a refused note wrote a line")
+	}
+}
+
+func TestAClosedManagerDoesNothing(t *testing.T) {
+	dir := t.TempDir()
+	ex := &fake{}
+	next := int64(0)
+	ex.place = accepts(&next)
+	m := openManager(t, dir, ex, &testClock{now: start})
+	o, err := m.Place(ctx, binancespotdemo.Filters{}, request(t, "z", Entry1, "1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	ex.seen()
+	before := readFile(t, dir)
+	_, errPlace := m.Place(ctx, binancespotdemo.Filters{}, request(t, "y", Entry1, "1"))
+	_, errRefresh := m.Refresh(ctx, o.ClientOrderID)
+	_, errCancel := m.Cancel(ctx, o.ClientOrderID)
+	for i, err := range []error{errPlace, errRefresh, errCancel, m.Note("z", "k", json.RawMessage(`1`))} {
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("operation %d: %v, want ErrClosed", i, err)
+		}
+	}
+	if calls := ex.seen(); len(calls) != 0 || !bytes.Equal(before, readFile(t, dir)) {
+		t.Errorf("a closed manager acted: %v", calls)
 	}
 }

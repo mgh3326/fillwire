@@ -110,6 +110,7 @@ var (
 	ErrNegativeHeld   = errors.New("zoneorders: the zone's fills sell more than they bought")
 	ErrNoteConflict   = errors.New("zoneorders: the note key already holds other content")
 	ErrLocked         = errors.New("zoneorders: another process holds the journal")
+	ErrClosed         = errors.New("zoneorders: the manager is closed")
 	ErrCorruptJournal = errors.New("zoneorders: the journal cannot be read")
 	// ErrJournalFailed latches: no further write until the journal is opened
 	// again.

@@ -1,0 +1,65 @@
+// Package zoneorders sends LIMIT GTC spot orders to Binance Spot Demo (virtual
+// money) for a caller's price zones and follows them to proven fills. It decides
+// no price, size or time: its caller does. It reads no environment variable and
+// logs nothing.
+//
+// # Journal
+//
+// One directory holds orders.jsonl, appended to under an exclusive lock, one
+// JSON object a line, each written and fsynced before anything acts on it. A
+// claim is on disk before its order is sent, and an order is sent at most once.
+// Open cuts a last line that has no newline, which nothing was done for, and
+// records that in a torn_tail line. Any other line it cannot replay makes Open
+// fail with the file as it was. After a failed append the Manager refuses every
+// further write until it is opened again.
+//
+// The caller names an order by zone and leg (entry1, entry2, entry3, exit).
+// Its client order id is "zn1-" and the first 32 hex characters of SHA-256 over
+// zone, leg and attempt number, separated by zero bytes. A zone holds one
+// symbol.
+//
+// # States
+//
+//	claimed   → accepted | rejected | not_sent | uncertain
+//	uncertain → accepted | absent
+//	accepted  → done
+//
+// rejected, not_sent, absent and done are final. A claim with no result when
+// the journal is opened becomes uncertain. An uncertain order is never sent
+// again.
+//
+//   - not_sent: nothing left this process.
+//   - rejected: the exchange refused the order.
+//   - uncertain: it may or may not exist. This includes the refusal "Duplicate
+//     order sent.", because an earlier order under the id may exist.
+//   - done: the exchange's status is final and the journaled fills add up to
+//     its executed quantity.
+//
+// # Absent
+//
+// Resolve looks an uncertain order up by client order id. When the exchange
+// does not have it, that alone proves nothing. The order is absent only when
+//
+//   - at least five minutes have passed since the claim, and
+//   - the page of the symbol's trades since one minute before the claim is
+//     complete, and
+//   - no trade on it has the order's side, a time from one minute before to
+//     five minutes after the claim, a price the limit allows and a quantity no
+//     larger than the order's. Trades of another order of this journal do not
+//     count.
+//
+// Otherwise it stays uncertain, and its zone takes no new claim.
+//
+// # Gates
+//
+// A claim is refused, with no line and no call, while the zone has a claimed or
+// uncertain order or the leg an accepted one; for an entry leg that had an
+// accepted or done order; after three claims of the leg in a row ended
+// rejected, not_sent or absent; for an exit larger than the zone's held
+// quantity; and for a symbol other than that of the zone's accepted or done
+// orders.
+//
+// Held quantity is what was bought, minus what was sold, minus the commissions
+// paid in the base asset (the symbol without USDT), from the journal's fills
+// only and in exact arithmetic. The account balance is never read.
+package zoneorders
