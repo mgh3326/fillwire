@@ -42,7 +42,7 @@ func runServeCLI(args []string) int {
 		logger.Error("serve 설정 파일을 읽지 못했습니다")
 		return 1
 	}
-	slots, healthAddr, err := serveModules(contents, logger)
+	slots, healthAddr, drain, err := serveModules(contents, logger)
 	if err != nil {
 		logger.Error("serve 설정 오류", "reason", err)
 		return 1
@@ -55,18 +55,21 @@ func runServeCLI(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger.Info("serve 상태 엔드포인트 시작", "listen", listener.Addr())
-	if err := serve(ctx, listener, newSupervisor(slots, logger)); err != nil {
+	if err := serve(ctx, listener, newSupervisor(slots, logger), drain); err != nil {
 		logger.Error("serve 상태 서버 오류", "reason", err)
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, listener net.Listener, supervisor *supervisor) error {
+// serve runs the modules until ctx ends. drain runs after all of them have
+// stopped, so that no order event can follow it.
+func serve(ctx context.Context, listener net.Listener, supervisor *supervisor, drain func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", supervisor.health)
+	mux.HandleFunc("GET /readyz", supervisor.readiness)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	httpDone := make(chan error, 1)
 	go func() { httpDone <- server.Serve(listener) }()
@@ -83,6 +86,7 @@ func serve(ctx context.Context, listener net.Listener, supervisor *supervisor) e
 	}
 	cancel()
 	<-modulesDone
+	drain()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -91,19 +95,20 @@ func serve(ctx context.Context, listener net.Listener, supervisor *supervisor) e
 
 // serveModules is the registry. A new feed only needs its config section
 // and a module factory here. Shared transports are dependencies of feeds.
-func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, error) {
+// The returned function is what serve drains once the modules have stopped.
+func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, func(), error) {
 	var settings struct {
 		HealthAddress string `toml:"health_listen"`
 	}
 	if _, err := strictTable(contents, "serve", &settings); err != nil {
-		return nil, "", errors.New("잘못된 TOML 또는 [serve] 설정")
+		return nil, "", nil, errors.New("잘못된 TOML 또는 [serve] 설정")
 	}
 	if settings.HealthAddress == "" {
 		settings.HealthAddress = "127.0.0.1:8792"
 	}
 	var doc map[string]any
 	if err := toml.Unmarshal(contents, &doc); err != nil {
-		return nil, "", errors.New("잘못된 TOML 설정")
+		return nil, "", nil, errors.New("잘못된 TOML 설정")
 	}
 	enabled := func(section string) (bool, error) {
 		raw, present := doc[section]
@@ -143,9 +148,9 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 	budget := sharedSessionBudget(contents, tape, books, futures, kisDoc.Endpoint)
 	// One quote health outlives every toss_ws attempt the supervisor starts.
 	tossQuote := tossws.NewQuoteHealth()
-	refresh := serveHoldingsRefresh(contents, logger)
+	refresh, drainRefresh := serveHoldingsRefresh(contents, logger)
 	registry := map[string]func(context.Context, func()) error{
-		"holdings_refresh": func(ctx context.Context, ready func()) error {
+		holdingsRefreshModule: func(ctx context.Context, ready func()) error {
 			periodic, err := resolveHoldingsPeriodic(contents)
 			if err != nil {
 				return err
@@ -298,8 +303,8 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 		on, _ := table["enabled"].(bool)
 		signals, _ := table["refresh_holdings"].(bool)
 		if on && signals {
-			slots = append(slots, &moduleSlot{name: "order_refresh", Module: &serviceModule{
-				name: "order_refresh",
+			slots = append(slots, &moduleSlot{name: orderRefreshModule, Module: &serviceModule{
+				name: orderRefreshModule,
 				start: func(ctx context.Context, ready func()) error {
 					if _, err := refresh(); err != nil {
 						return errors.Join(errModuleStopped, err)
@@ -324,7 +329,7 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			}
 		}
 		if !needsKIS {
-			return slots, settings.HealthAddress, nil
+			return slots, settings.HealthAddress, drainRefresh, nil
 		}
 		slots = append(slots, &moduleSlot{name: "kis_session", Module: &serviceModule{
 			name: "kis_session",
@@ -344,7 +349,7 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			}, alerter),
 		}})
 	}
-	return slots, settings.HealthAddress, nil
+	return slots, settings.HealthAddress, drainRefresh, nil
 }
 
 func serveAlertInterval(contents []byte) (time.Duration, error) {

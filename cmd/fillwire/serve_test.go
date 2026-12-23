@@ -62,7 +62,7 @@ func TestDispatchProcess(t *testing.T) {
 
 func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	defaults, address, err := serveModules(nil, logger)
+	defaults, address, _, err := serveModules(nil, logger)
 	if err != nil || address != "127.0.0.1:8792" {
 		t.Fatalf("default serve config: address=%q, err=%v", address, err)
 	}
@@ -79,7 +79,7 @@ func TestServeRegistryIsOptInAndHasNoOrderModules(t *testing.T) {
 	}
 	for _, section := range []string{"alpaca", "binance_demo", "binance_fills", "upbit_fills", "gatewayd", "holdings_refresh", "kis_book_tape", "kis_fills", "kis_futures", "kis_quotes", "books", "quotes", "toss_ws", "upbit", "execmock", "execsim", "execupbit", "kis-mock-edge"} {
 		t.Run(section, func(t *testing.T) {
-			slots, _, err := serveModules([]byte("["+section+"]\nenabled = true"), logger)
+			slots, _, _, err := serveModules([]byte("["+section+"]\nenabled = true"), logger)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -574,7 +574,7 @@ func TestKISAuxiliarySharedGenerationExitRetriesWithoutAlert(t *testing.T) {
 func TestServeReportsInvalidOrderRefreshSeparately(t *testing.T) {
 	cfg := []byte("[binance_fills]\nenabled = true\nrefresh_holdings = true\ndirectory = 'fixture'\n")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	slots, _, err := serveModules(cfg, logger)
+	slots, _, _, err := serveModules(cfg, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
