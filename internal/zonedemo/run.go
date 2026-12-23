@@ -331,10 +331,13 @@ func (r *Runner) refreshOrders(ctx context.Context, entered []entry) error {
 	return nil
 }
 
-// quote reads a symbol's quote, once a pass. A failed or forbidden read is the
-// zero Quote.
+// quote reads a symbol's quote, once a pass, and again when it has grown too old
+// to use, as it does while a call for an order times out. A failed or forbidden
+// read is the zero Quote and is not tried again in the pass.
 func (r *Runner) quote(ctx context.Context, symbol string, quotes map[string]zoneplan.Quote) zoneplan.Quote {
-	if quote, read := quotes[symbol]; read {
+	// The zero Quote of a failed read has no time and is kept.
+	if quote, read := quotes[symbol]; read &&
+		(quote.ReceivedAt.IsZero() || r.now().Sub(quote.ReceivedAt) <= zoneplan.MaxQuoteAge) {
 		return quote
 	}
 	var quote zoneplan.Quote
@@ -352,9 +355,9 @@ func (r *Runner) quote(ctx context.Context, symbol string, quotes map[string]zon
 }
 
 // next asks zoneplan for the zone's next step.
-func (r *Runner) next(e entry, quote zoneplan.Quote) (zoneplan.Step, error) {
+func (r *Runner) next(e entry, quote zoneplan.Quote, stuck map[string]bool) (zoneplan.Step, error) {
 	orders := r.ordersByZone()[e.name]
-	planned, err := planOrders(orders)
+	planned, err := planOrders(orders, stuck)
 	if err != nil {
 		return zoneplan.Step{}, err
 	}
@@ -373,9 +376,11 @@ func (r *Runner) next(e entry, quote zoneplan.Quote) (zoneplan.Step, error) {
 }
 
 // stepZone takes the steps of an entered zone until it waits or finishes, a
-// call fails, an order would be resolved a second time, or maxSteps are done.
+// step fails and do does not let it go on, an order would be resolved a second
+// time, or maxSteps are done.
 func (r *Runner) stepZone(ctx context.Context, name string, quotes map[string]zoneplan.Quote) error {
 	resolved := map[string]bool{}
+	stuck := map[string]bool{} // the buys whose resolve or cancel failed in this pass
 	for range maxSteps {
 		if ctx.Err() != nil || r.stopped() {
 			return nil
@@ -389,7 +394,7 @@ func (r *Runner) stepZone(ctx context.Context, name string, quotes map[string]zo
 		if r.stopped() {
 			return nil
 		}
-		step, err := r.next(e, quote)
+		step, err := r.next(e, quote, stuck)
 		if err != nil {
 			r.log.Error("next step", "zone", name, "error", err.Error())
 			return nil
@@ -412,7 +417,7 @@ func (r *Runner) stepZone(ctx context.Context, name string, quotes map[string]zo
 			return nil
 		}
 		r.logStep(name, step)
-		over, err := r.do(ctx, e, step)
+		over, err := r.do(ctx, e, step, stuck)
 		if over || err != nil {
 			return err
 		}
@@ -441,8 +446,10 @@ func (r *Runner) logStep(zone string, step zoneplan.Step) {
 }
 
 // do carries out one step. over is true when the zone takes no further step in
-// this pass.
-func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step) (over bool, err error) {
+// this pass. A buy whose resolve or cancel fails is added to stuck instead, so
+// that it holds up no sale.
+func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step,
+	stuck map[string]bool) (over bool, err error) {
 	calls := context.WithoutCancel(ctx)
 	switch step.Action {
 	case zoneplan.StepResolve:
@@ -481,9 +488,26 @@ func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step) (over bool
 		err = fmt.Errorf("unknown step %q", step.Action)
 	}
 	if err != nil {
-		return true, r.failed(e.name, string(step.Action), err)
+		if err := r.failed(e.name, string(step.Action), err); err != nil {
+			return true, err
+		}
+		// Only a buy's resolve or cancel lets the zone go on: not after a Stop,
+		// and never a sell's, as a second sale could sell twice.
+		if r.stopped() || !r.isBuy(step.OrderID) {
+			return true, nil
+		}
+		stuck[step.OrderID] = true
+		return false, nil
 	}
 	return over, nil
+}
+
+// isBuy reports that the journal has a buy of this client order id. Only resolve
+// and cancel steps name one.
+func (r *Runner) isBuy(id string) bool {
+	return slices.ContainsFunc(r.manager.Orders(), func(o zoneorders.Order) bool {
+		return o.ClientOrderID == id && o.Side == binancespotdemo.Buy
+	})
 }
 
 // runKey holds the context of the run on the context of an order's send.

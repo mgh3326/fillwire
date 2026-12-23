@@ -122,8 +122,14 @@ func (b *book) gate(r Request, at time.Time) error {
 			continue
 		}
 		switch o.State {
-		case StateClaimed, StateUncertain:
+		case StateClaimed:
 			return ErrZoneUnresolved
+		case StateUncertain:
+			// A sale is at most what fills prove, so an unknown buy does not
+			// hold it up. A new buy waits, and so does a sale after an unknown one.
+			if r.Leg != Exit || o.Leg == Exit {
+				return ErrZoneUnresolved
+			}
 		case StateAccepted, StateDone:
 			otherSymbol = otherSymbol || o.Symbol != r.Symbol
 		}

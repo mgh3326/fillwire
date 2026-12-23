@@ -33,6 +33,7 @@ type Order struct {
 	Tries    int                     // never accepted: how often it was tried
 	OpenedAt time.Time               // open: since when
 	Filled   binancespotdemo.Decimal // what its fills add up to
+	Stuck    bool                    // its resolve or cancel failed; read for a buy only
 }
 
 // Reason is why a mark was made.
@@ -121,9 +122,12 @@ func Next(e Entered, now time.Time) (Step, error) {
 	cancel := func(o Order) (Step, error) { return Step{Action: StepCancel, OrderID: o.ID}, nil }
 	openBuy := func(o Order) bool { return o.Leg != Exit && o.State == OrderOpen }
 	openSell := func(o Order) bool { return o.Leg == Exit && o.State == OrderOpen }
+	// A sell is never stuck: a second sale could sell twice.
+	stuckBuy := func(o Order) bool { return o.Leg != Exit && o.Stuck }
+	_, stuck := e.find(stuckBuy)
 
 	// Row 1.
-	if o, ok := e.find(func(o Order) bool { return o.State == OrderUnknown }); ok {
+	if o, ok := e.find(func(o Order) bool { return o.State == OrderUnknown && !stuckBuy(o) }); ok {
 		return Step{Action: StepResolve, OrderID: o.ID}, nil
 	}
 	usable := e.Quote.usable(now)
@@ -136,7 +140,7 @@ func Next(e Entered, now time.Time) (Step, error) {
 	exiting, reached := e.Marks.Exit != nil, e.Marks.T1 != nil
 	// Row 7.
 	if exiting || reached {
-		if o, ok := e.find(openBuy); ok {
+		if o, ok := e.find(func(o Order) bool { return openBuy(o) && !o.Stuck }); ok {
 			return cancel(o)
 		}
 	}
@@ -149,7 +153,11 @@ func Next(e Entered, now time.Time) (Step, error) {
 	}
 	// Rows 10 and 11.
 	if exiting {
-		return e.leave(usable)
+		step, err := e.leave(usable)
+		if stuck && step.Action == StepFinish {
+			return wait, nil // row 11 does not apply
+		}
+		return step, err
 	}
 	// Rows 12 and 13.
 	if reached {
@@ -159,7 +167,7 @@ func Next(e Entered, now time.Time) (Step, error) {
 		}
 	}
 	// Row 14.
-	if !reached {
+	if !reached && !stuck {
 		for _, leg := range []Leg{Entry1, Entry2, Entry3} {
 			if e.mayBuy(leg) {
 				return Step{Action: StepBuy, Leg: leg}, nil
@@ -167,7 +175,7 @@ func Next(e Entered, now time.Time) (Step, error) {
 		}
 	}
 	// Row 15.
-	if _, open := e.find(openBuy); !open && e.Held.Sign() == 0 {
+	if _, open := e.find(openBuy); !open && !stuck && e.Held.Sign() == 0 {
 		return Step{Action: StepFinish}, nil
 	}
 	// Row 16.

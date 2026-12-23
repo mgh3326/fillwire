@@ -59,12 +59,13 @@ type Quote struct {
 	ReceivedAt time.Time
 }
 
-const maxQuoteAge = 15 * time.Second
+// MaxQuoteAge is how long after it was received a quote stays usable.
+const MaxQuoteAge = 15 * time.Second
 
-// usable reports whether the quote was received at most maxQuoteAge before now,
+// usable reports whether the quote was received at most MaxQuoteAge before now,
 // not after it, and has 0 < bid < ask.
 func (q Quote) usable(now time.Time) bool {
-	return !q.ReceivedAt.After(now) && now.Sub(q.ReceivedAt) <= maxQuoteAge &&
+	return !q.ReceivedAt.After(now) && now.Sub(q.ReceivedAt) <= MaxQuoteAge &&
 		q.Bid.Sign() > 0 && q.Bid.Cmp(q.Ask) < 0
 }
 

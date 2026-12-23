@@ -161,8 +161,9 @@ func (r *Runner) ordersByZone() map[string][]zoneorders.Order {
 	return out
 }
 
-// planOrders says of each order what zoneplan needs to know.
-func planOrders(orders []zoneorders.Order) ([]zoneplan.Order, error) {
+// planOrders says of each order what zoneplan needs to know. stuck holds the
+// client order ids of the buys whose resolve or cancel failed.
+func planOrders(orders []zoneorders.Order, stuck map[string]bool) ([]zoneplan.Order, error) {
 	out := make([]zoneplan.Order, 0, len(orders))
 	for _, o := range orders {
 		filled := new(big.Rat)
@@ -173,7 +174,7 @@ func planOrders(orders []zoneorders.Order) ([]zoneplan.Order, error) {
 		if err != nil {
 			return nil, err
 		}
-		p := zoneplan.Order{ID: o.ClientOrderID, Leg: zoneplan.Leg(o.Leg), Filled: sum}
+		p := zoneplan.Order{ID: o.ClientOrderID, Leg: zoneplan.Leg(o.Leg), Filled: sum, Stuck: stuck[o.ClientOrderID]}
 		switch o.State {
 		case zoneorders.StateClaimed, zoneorders.StateUncertain:
 			p.State = zoneplan.OrderUnknown
