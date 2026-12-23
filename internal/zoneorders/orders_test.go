@@ -529,6 +529,111 @@ func TestGates(t *testing.T) {
 	})
 }
 
+// fails makes one claim of the request end as state. The line that says so is
+// written after the claim line, so that the two have different times.
+func (r *rig) fails(request Request, state State) {
+	r.t.Helper()
+	r.ex.place = func(binancespotdemo.NewOrder) (binancespotdemo.PlaceResult, error) {
+		r.clock.advance(time.Second)
+		switch state {
+		case StateRejected:
+			return binancespotdemo.PlaceResult{Outcome: binancespotdemo.Rejected}, nil
+		case StateNotSent:
+			return binancespotdemo.PlaceResult{}, binancespotdemo.ErrNotSent
+		}
+		return binancespotdemo.PlaceResult{Cause: errors.New("timeout")}, nil
+	}
+	o, err := r.place(request)
+	if err == nil && state == StateAbsent {
+		r.ex.lookup = notFound
+		r.ex.since = func(string, time.Time) (binancespotdemo.TradePage, error) {
+			return binancespotdemo.TradePage{Complete: true}, nil
+		}
+		r.clock.advance(absentAfter)
+		o, err = r.m.Resolve(ctx, o.ClientOrderID)
+	}
+	if err != nil || o.State != state {
+		r.t.Fatalf("claim: %+v, %v, want %s", o, err, state)
+	}
+}
+
+// waitsAMinute asserts that the request is refused until 60 seconds after now,
+// the time of the leg's latest failure, and leaves the clock there.
+func (r *rig) waitsAMinute(request Request, reopen bool) {
+	r.t.Helper()
+	r.refusesPlace(request, ErrThreeFailures)
+	if reopen {
+		r.reopen()
+	}
+	r.clock.advance(59999 * time.Millisecond)
+	r.refusesPlace(request, ErrThreeFailures)
+	r.clock.advance(time.Millisecond)
+}
+
+func TestExitIsClaimedAgainAMinuteAfterItsLatestFailure(t *testing.T) {
+	for name, states := range map[string][]State{
+		"rejected last": {StateNotSent, StateAbsent, StateRejected},
+		"not_sent last": {StateAbsent, StateRejected, StateNotSent},
+		"absent last":   {StateRejected, StateNotSent, StateAbsent},
+	} {
+		for how, reopen := range map[string]bool{"one manager": false, "opened again": true} {
+			t.Run(name+", "+how, func(t *testing.T) {
+				r := newRig(t)
+				r.filled(request(t, "z", Entry1, "1"), 1)
+				exit := request(t, "z", Exit, "1")
+				for _, state := range states {
+					r.fails(exit, state)
+				}
+				r.waitsAMinute(exit, reopen)
+				// The fourth claim is sent, fails and starts another minute.
+				r.ex.seen()
+				r.fails(exit, states[2])
+				if n := r.ex.count("Place"); n != 1 {
+					t.Fatalf("%d Place calls for the fourth claim, want 1", n)
+				}
+				r.waitsAMinute(exit, reopen)
+				if fifth := r.accept(exit); fifth.Attempt != 5 {
+					t.Fatalf("attempt %d, want 5", fifth.Attempt)
+				}
+				// The journal with the two later claims opens.
+				r.reopen()
+			})
+		}
+	}
+}
+
+func TestExitRetryKeepsTheOtherGates(t *testing.T) {
+	r := newRig(t)
+	r.filled(request(t, "z", Entry1, "1"), 1)
+	exit := request(t, "z", Exit, "1")
+	for range 3 {
+		r.fails(exit, StateRejected)
+	}
+	// A clock that is before the latest failure refuses.
+	r.clock.advance(-time.Hour)
+	r.refusesPlace(exit, ErrThreeFailures)
+	r.clock.advance(time.Hour + time.Minute)
+	r.refusesPlace(request(t, "z", Exit, "1.1"), ErrExceedsHeld)
+	other := exit
+	other.Symbol = "ETHUSDT"
+	r.refusesPlace(other, ErrZoneSymbol)
+	r.uncertain(exit)
+	r.clock.advance(24 * time.Hour)
+	r.refusesPlace(exit, ErrZoneUnresolved)
+}
+
+func TestEntryStaysRefusedAfterThreeFailures(t *testing.T) {
+	r := newRig(t)
+	entry := request(t, "z", Entry1, "1")
+	for _, state := range []State{StateRejected, StateNotSent, StateAbsent} {
+		r.fails(entry, state)
+	}
+	r.clock.advance(24 * time.Hour)
+	r.refusesPlace(entry, ErrThreeFailures)
+	r.reopen()
+	r.refusesPlace(entry, ErrThreeFailures)
+}
+
 func TestTwoClaimsAtOnceSendOnce(t *testing.T) {
 	r := newRig(t)
 	release := make(chan struct{})

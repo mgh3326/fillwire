@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mgh3326/fillwire/internal/binancespotdemo"
@@ -19,6 +20,10 @@ import (
 const maxZoneBytes = 120
 
 const quoteAsset = "USDT"
+
+// exitRetryAfter is how long after its latest failure an exit leg that failed
+// three times in a row may be claimed again.
+const exitRetryAfter = time.Minute
 
 var symbolPattern = regexp.MustCompile(`^[A-Z0-9]{1,16}` + quoteAsset + `$`)
 
@@ -97,10 +102,11 @@ func (b *book) attempts(zone string, leg Leg) int {
 	return n
 }
 
-// gate refuses a claim that the journal's orders do not allow.
-func (b *book) gate(r Request) error {
+// gate refuses a claim made at at that the journal's orders do not allow.
+func (b *book) gate(r Request, at time.Time) error {
 	var otherSymbol, open, entryUsed bool
 	failures := 0
+	var failedAt time.Time // of the latest failure in the run
 	for _, o := range b.orders {
 		if o.Zone != r.Zone {
 			continue
@@ -121,6 +127,7 @@ func (b *book) gate(r Request) error {
 			entryUsed, failures = entryUsed || r.Leg != Exit, 0
 		default:
 			failures++
+			failedAt = o.stateAt
 		}
 	}
 	switch {
@@ -130,7 +137,7 @@ func (b *book) gate(r Request) error {
 		return ErrLegOpen
 	case entryUsed:
 		return ErrEntryUsed
-	case failures >= 3:
+	case failures >= 3 && (r.Leg != Exit || at.Sub(failedAt) < exitRetryAfter):
 		return ErrThreeFailures
 	case r.Leg == Exit && r.Quantity.Rat().Cmp(b.held(r.Zone)) > 0:
 		return ErrExceedsHeld
@@ -233,7 +240,7 @@ func (b *book) checkClaim(r record) error {
 	if r.Attempt != attempt || r.ClientOrderID != clientOrderID(r.Zone, r.Leg, attempt) {
 		return errors.New("claim line with the wrong attempt or client order id")
 	}
-	return b.gate(request)
+	return b.gate(request, r.At)
 }
 
 func (o *Order) checkFills(fills []Fill) error {
@@ -278,7 +285,7 @@ func (b *book) apply(r record) {
 		o.Fills = append(o.Fills, r.Trades...)
 	default:
 		o := b.byID[r.ClientOrderID]
-		o.State = State(r.Kind)
+		o.State, o.stateAt = State(r.Kind), r.At
 		o.Reason = r.Reason
 		if o.State == StateAccepted {
 			o.ExchangeOrderID = *r.OrderID

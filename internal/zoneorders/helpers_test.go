@@ -141,7 +141,16 @@ func openManager(t *testing.T, dir string, client Client, clock *testClock) *Man
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() {
+		_ = m.Close()
+		// Every journal a test leaves behind opens again.
+		again, err := Open(dir, client, clock.Now)
+		if err != nil {
+			t.Errorf("open the journal again: %v", err)
+			return
+		}
+		_ = again.Close()
+	})
 	return m
 }
 
@@ -192,12 +201,16 @@ func wantKinds(t *testing.T, dir string, want ...string) {
 	}
 }
 
-// lines builds a journal file, numbering the records and stamping start.
+// lines builds a journal file, numbering the records and stamping start on
+// those without a time.
 func lines(t *testing.T, records ...record) []byte {
 	t.Helper()
 	var data []byte
 	for i, r := range records {
-		r.Seq, r.At = int64(i+1), start
+		r.Seq = int64(i + 1)
+		if r.At.IsZero() {
+			r.At = start
+		}
 		line, err := encodeLine(r)
 		if err != nil {
 			t.Fatal(err)

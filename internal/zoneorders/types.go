@@ -66,6 +66,8 @@ type Order struct {
 	Status          string // the exchange's final status, when done
 	Reason          string // why rejected, not_sent or uncertain
 	Fills           []Fill // proven by the exchange
+
+	stateAt time.Time // of the line that moved it to State; zero while claimed
 }
 
 // Fill is one trade of an order.
