@@ -12,6 +12,8 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/kistape"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/recording"
 )
 
 const tapeTestTargets = `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
@@ -233,8 +235,17 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 				t.Fatalf("recorder settings rejected: %+v", settings)
 			}
 			calendar := nxtCalendarForKISTape(tc.path, logger)
+			slots, err := ratebudget.NewSlots(8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink, err := recording.NewSink(t.TempDir(), kistape.StreamBook, kistape.StreamTrade)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.Close()
 			cfg := kistapeLaneConfig(settings, []kistape.Target{{Market: kistape.MarketKR, Symbol: "005930", Venue: "KRX"}},
-				nil, "live", nil, nil, nil, logger, calendar)
+				nil, "live", slots, sink, nil, logger, calendar)
 			if (cfg.Calendar != nil) != tc.want {
 				t.Fatalf("calendar handed to kistape.New present=%v, want %v", cfg.Calendar != nil, tc.want)
 			}
@@ -246,6 +257,11 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 			if gotErrors != wantErrors {
 				t.Fatalf("calendar errors logged=%d, want %d: %s", gotErrors, wantErrors, output.String())
 			}
+			lane, err := kistape.New(cfg)
+			if err != nil {
+				t.Fatalf("recorder lane did not start: %v", err)
+			}
+			lane.Close()
 		})
 	}
 }
