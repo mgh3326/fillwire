@@ -21,7 +21,10 @@
   전체 값을 확인합니다. 아래 `PIN`에 이 값을 지정합니다. 두 유닛은 각각 256 MiB 상한을
   사용합니다. pi의 실제 사용량과 OOM 여부를 그림자 기간에 확인합니다.
 - 스크립트는 arm64 다이제스트를 당겨 확인한 뒤 현재 핀을 교체합니다. serve는 컨테이너의
-  실제 이미지와 `/healthz` 200, collector는 컨테이너의 실제 이미지와 실행 상태를 검사합니다.
+  실제 이미지와 `/readyz` 200, collector는 컨테이너의 실제 이미지와 실행 상태를 검사합니다.
+  `/readyz`는 `order_refresh`와 `holdings_refresh`를 뺀 활성 모듈이 모두 실행 중이면 200입니다.
+  `/readyz`가 404이면(롤백으로 시작한 이전 이미지) 같은 표본에서 `/healthz` 200을 검사합니다.
+  보유 갱신 설정이 빠져도 배포는 통과하고 `/healthz`는 503으로 남으므로 배포 뒤 본문을 확인합니다.
   두 유닛 모두 같은 컨테이너가 자동 재시작 없이 6초 이상 연속으로 검사를 통과해야 합니다.
   두 검사와 별도로 기록의 신선도를 확인합니다. 성공한 교체의 직전 핀은 `.previous`에 남습니다.
   이전 이미지의 로컬 캐시는 롤백을 위해 보존합니다. INT, TERM, HUP를 받으면 직전
@@ -32,7 +35,8 @@
 sudo systemctl daemon-reload
 sudo bash /usr/local/sbin/deploy-serve.sh fillwire-serve "$PIN"
 sudo bash /usr/local/sbin/deploy-serve.sh quote-collector "$PIN"
-curl --fail http://127.0.0.1:8792/healthz
+curl --fail http://127.0.0.1:8792/readyz   # 배포 판정
+curl http://127.0.0.1:8792/healthz          # 보유 갱신 설정까지 포함한 상태
 ```
 
 배포 중단 뒤에는 해당 배포 프로세스와 그 하위 명령이 모두 끝났는지 먼저 확인합니다.

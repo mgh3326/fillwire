@@ -49,6 +49,10 @@ write_pin() {
   mv -f "$lock/pin" "$1"
 }
 
+serve_status() {
+  curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:8792$1"
+}
+
 restart_and_gate() {
   # Cancel any scheduled auto-restart before clearing the counters.
   systemctl stop "$unit" || return 1
@@ -62,8 +66,12 @@ restart_and_gate() {
   for ((attempt=0; attempt<16; attempt++)); do
     status=200
     if [[ $name == fillwire-serve ]]; then
-      status=$(curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' \
-        http://127.0.0.1:8792/healthz) || status=
+      # /readyz leaves out the holdings refresh setup, which /healthz reports.
+      status=$(serve_status /readyz) || status=
+      # A rollback may start an image that has no /readyz.
+      if [[ $status == 404 ]]; then
+        status=$(serve_status /healthz) || status=
+      fi
     fi
     if [[ $status == 200 ]] && systemctl is-active --quiet "$unit" &&
       snapshot=$(docker container inspect --format '{{.State.Running}} {{.Config.Image}} {{.Id}} {{.State.StartedAt}}' "$name" 2>/dev/null) &&

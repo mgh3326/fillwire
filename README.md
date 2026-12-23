@@ -83,6 +83,11 @@ enabled = true
 `failed` 상태이면 HTTP 503입니다. KIS 세션 점유와 cache-only 승인키의 영구 실패,
 Toss 개인 스트림의 인증 중단은 재시도하지 않습니다. gatewayd는 별도 리스너에서
 기존 `GET /healthz`를 제공합니다.
+`GET /readyz`는 본문이 `/healthz`와 같고 배포 판정에 씁니다. 보유 갱신 설정을 보고하는
+`order_refresh`와 `holdings_refresh`를 뺀 활성 모듈이 모두 실행 중이면 HTTP 200, 아니면
+503입니다. 갱신 설정이 빠지면 `/healthz`는 503이지만 배포는 통과합니다.
+[배포 스크립트](scripts/deploy-serve.sh)는 `/readyz`를 조회하고, 404이면(롤백으로 시작한
+이전 이미지) 같은 표본에서 `/healthz`를 조회합니다.
 `kis_session`은 KIS 모듈이 사용하는 공유 세션입니다. 실행 상태는 프로세스 내부의
 모듈 상태를 나타냅니다. 시세 신선도와 업스트림 API 가용성은 기존 모듈 로그를 확인합니다.
 모듈이 종료되면 해당 모듈을 1초부터 최대 1분까지 지수 백오프로 다시 시작합니다.

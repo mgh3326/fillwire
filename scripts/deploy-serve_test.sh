@@ -85,13 +85,23 @@ if [[ ( $1 == start || $1 == restart ) && -f $TEST_FAILURE ]] && cmp -s "$TEST_F
   exit 1
 fi
 MOCK
+# By default /healthz answers 503, as with a missing refresh setup, and /readyz
+# answers 200. TEST_UNHEALTHY names a pin that is not ready although /healthz is
+# 200. TEST_NO_READYZ names a pin whose image has no /readyz; its /healthz
+# answers TEST_OLD_HEALTHZ.
 cat > "$tmp/bin/curl" <<'MOCK'
 #!/bin/bash
+url=${@: -1}
+path=/${url##*/}
 echo curl >> "$TEST_LOG"
-if [[ -f ${TEST_UNHEALTHY:-} ]] && cmp -s "$TEST_UNHEALTHY" "$TEST_CURRENT"; then
-  printf 503
+echo "probe $path" >> "$TEST_LOG"
+pinned() { [[ -f $1 ]] && cmp -s "$1" "$TEST_CURRENT"; }
+if pinned "${TEST_NO_READYZ:-}"; then
+  [[ $path == /healthz ]] && printf '%s' "${TEST_OLD_HEALTHZ:-200}" || printf 404
+elif pinned "${TEST_UNHEALTHY:-}"; then
+  [[ $path == /healthz ]] && printf 200 || printf 503
 else
-  printf 200
+  [[ $path == /healthz ]] && printf 503 || printf 200
 fi
 MOCK
 printf '#!/bin/bash\necho tick >> "$TEST_TICK"\n' > "$tmp/bin/sleep"
@@ -129,7 +139,12 @@ refuse "$a"
 grep -qx 'systemctl stop fillwire-serve.service' "$TEST_LOG"
 rm "$TEST_FAILURE"
 
+probes() { grep -cx "probe $1" "$TEST_LOG" || true; }
+
+: > "$TEST_LOG"
 deploy "$a"
+# /readyz decides while /healthz is 503.
+[[ $(probes /readyz) == 7 && $(probes /healthz) == 0 ]]
 deploy --check
 deploy "$b"
 assert_pin "$current" "$b"
@@ -150,11 +165,38 @@ grep -q 'deployment failed; restored' "$tmp/output"
 rm "$TEST_FAILURE"
 export TEST_UNHEALTHY="$tmp/unhealthy"
 printf 'IMAGE=%s\n' "$b" > "$TEST_UNHEALTHY"
+: > "$TEST_LOG"
 refuse "$b"
 assert_pin "$current" "$a"
 assert_pin "$current.previous" "$b"
+# A /readyz 503 is an answer: it never falls back to /healthz.
+[[ $(probes /healthz) == 0 ]]
 
+# The old image has no /readyz, so restoring it is gated on /healthz.
+export TEST_NO_READYZ="$tmp/no-readyz"
+printf 'IMAGE=%s\n' "$a" > "$TEST_NO_READYZ"
+: > "$TEST_LOG"
+refuse "$b"
+grep -q 'deployment failed; restored' "$tmp/output"
+assert_pin "$current" "$a"
+[[ $(probes /healthz) == 7 ]]
 unset TEST_UNHEALTHY
+
+# 404 asks /healthz in the same sample: seven of each, one after the other.
+printf 'IMAGE=%s\n' "$b" > "$TEST_NO_READYZ"
+: > "$TEST_LOG"
+deploy "$b"
+assert_pin "$current" "$b"
+[[ $(probes /readyz) == 7 && $(probes /healthz) == 7 ]]
+[[ $(grep '^probe ' "$TEST_LOG" | paste -d ' ' - - | grep -cx 'probe /readyz probe /healthz') == 7 ]]
+deploy --rollback
+assert_pin "$current" "$a"
+assert_pin "$current.previous" "$b"
+export TEST_OLD_HEALTHZ=503
+refuse "$b"
+grep -q 'deployment failed; restored' "$tmp/output"
+assert_pin "$current" "$a"
+unset TEST_NO_READYZ TEST_OLD_HEALTHZ
 
 for fault in TEST_REPLACE TEST_AUTO_RESTART; do
   export "$fault=$tmp/fault"
