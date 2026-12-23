@@ -419,9 +419,11 @@ func TestGates(t *testing.T) {
 	t.Run("zone has an uncertain order", func(t *testing.T) {
 		r := newRig(t)
 		r.uncertain(request(t, "z", Entry1, "1"))
-		for _, leg := range []Leg{Entry1, Entry2, Exit} {
+		for _, leg := range []Leg{Entry1, Entry2} {
 			r.refusesPlace(request(t, "z", leg, "1"), ErrZoneUnresolved)
 		}
+		// The sale gate that follows: nothing is held.
+		r.refusesPlace(request(t, "z", Exit, "1"), ErrExceedsHeld)
 		r.accept(request(t, "other", Entry1, "1"))
 	})
 	t.Run("leg has an accepted order", func(t *testing.T) {
@@ -620,6 +622,29 @@ func TestExitRetryKeepsTheOtherGates(t *testing.T) {
 	r.uncertain(exit)
 	r.clock.advance(24 * time.Hour)
 	r.refusesPlace(exit, ErrZoneUnresolved)
+}
+
+// A sale is at most what the fills prove, so a buy of unknown outcome does not
+// hold it up. A sale of unknown outcome does, and so does a buy being sent.
+func TestAnUncertainBuyDoesNotRefuseASale(t *testing.T) {
+	r := newRig(t)
+	r.filled(request(t, "z", Entry1, "1"), 1)
+	r.ex.place = func(binancespotdemo.NewOrder) (binancespotdemo.PlaceResult, error) {
+		if _, err := r.place(request(t, "z", Exit, "1")); !errors.Is(err, ErrZoneUnresolved) {
+			t.Errorf("sale while a buy is being sent: %v", err)
+		}
+		return binancespotdemo.PlaceResult{Cause: errors.New("timeout")}, nil
+	}
+	if o, err := r.place(request(t, "z", Entry2, "1")); err != nil || o.State != StateUncertain {
+		t.Fatalf("Place: %+v, %v", o, err)
+	}
+	r.refusesPlace(request(t, "z", Entry3, "1"), ErrZoneUnresolved)
+	r.refusesPlace(request(t, "z", Exit, "1.1"), ErrExceedsHeld)
+	r.uncertain(request(t, "z", Exit, "0.4"))
+	r.refusesPlace(request(t, "z", Exit, "0.4"), ErrZoneUnresolved)
+	// The journal with a sale after an unknown buy replays.
+	r.reopen()
+	r.refusesPlace(request(t, "z", Exit, "0.4"), ErrZoneUnresolved)
 }
 
 func TestEntryStaysRefusedAfterThreeFailures(t *testing.T) {

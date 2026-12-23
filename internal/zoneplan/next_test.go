@@ -194,6 +194,44 @@ func TestNextRows(t *testing.T) {
 	})
 }
 
+// A stuck buy is skipped by rows 1 and 7 and still counts as outstanding.
+func TestNextStuckBuy(t *testing.T) {
+	held := holding("4.878", "105")
+	stuck := func(o Order) Order { o.Stuck = true; return o }
+	unknown := stuck(Order{ID: "u1", Leg: Entry1, State: OrderUnknown})
+	open := stuck(openOrder("b1", Entry1, 0))
+	checkNext(t, []nextCase{
+		{"row 1 skips it", entered(with(unknown, Order{ID: "s1", Leg: Exit, State: OrderUnknown})),
+			Step{Action: StepResolve, OrderID: "s1"}},
+		{"row 2 with it", entered(expired, held, with(unknown)), mark(StepMarkExit, ReasonExpiry, "106")},
+		{"row 3 with it", entered(held, t1Marked, bidding("104", "104.01"), with(unknown)), mark(StepMarkExit, ReasonBreakeven, "104")},
+		{"row 5 with it", entered(held, bidding("100", "100.01"), with(unknown)), mark(StepMarkExit, ReasonStopped, "100")},
+		{"row 5 holding nothing", entered(bidding("100", "100.01"), with(unknown)), mark(StepMarkExit, ReasonUnfilled, "100")},
+		{"row 6 with it", entered(held, bidding("110", "110.01"), with(open)), t1Step},
+		{"row 7 skips it", entered(exitMarked, held, with(open, openOrder("b2", Entry2, 0))),
+			Step{Action: StepCancel, OrderID: "b2"}},
+		{"row 8 with it", entered(exitMarked, held, with(open, openOrder("s1", Exit, 5*time.Second))),
+			Step{Action: StepCancel, OrderID: "s1"}},
+		{"row 9 with it", entered(exitMarked, held, with(open, openOrder("s1", Exit, 0))), waitStep},
+		{"row 10 with an open one", entered(exitMarked, held, with(open)), sell("105.68", "4.878")},
+		{"row 10 with an unknown one", entered(exitMarked, held, with(unknown)), sell("105.68", "4.878")},
+		{"row 11 holding nothing", entered(exitMarked, with(unknown)), waitStep},
+		{"row 11 below a minimum", entered(exitMarked, holding("0.04", "105"), with(open)), waitStep},
+		{"row 12 with it", entered(t1Marked, held, with(open)),
+			Step{Action: StepMarkHalf, Mark: Mark{Reason: ReasonHalf, At: nextNow, Bid: dec("106"), Quantity: dec("2.439")}}},
+		{"row 13 with it", entered(t1Marked, halfMarked("2.439"), held, with(unknown)), sell("105.68", "2.439")},
+		{"row 14 buys nothing beside an unknown one", entered(with(unknown)), waitStep},
+		{"row 14 buys nothing beside an open one", entered(with(open)), waitStep},
+		{"row 15 does not finish", entered(t1Marked, halfMarked("4.878"), with(unknown, finalOrder("s1", Exit, "4.878"))), waitStep},
+
+		{"a sell is never stuck when unknown", entered(exitMarked, held, with(stuck(Order{ID: "s1", Leg: Exit, State: OrderUnknown}))),
+			Step{Action: StepResolve, OrderID: "s1"}},
+		{"a sell is never stuck when open", entered(exitMarked, held, with(stuck(openOrder("s1", Exit, 5*time.Second)))),
+			Step{Action: StepCancel, OrderID: "s1"}},
+		{"a sell does not keep a zone as stuck", entered(exitMarked, with(stuck(finalOrder("s1", Exit, "4.878")))), finish("0")},
+	})
+}
+
 // Both rows of each case hold; the earlier one is the step.
 func TestNextEarlierRowWins(t *testing.T) {
 	held := holding("4.878", "105")

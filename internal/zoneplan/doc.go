@@ -27,7 +27,7 @@
 // at most 15 seconds before now, not after it, and has 0 < bid < ask.
 //
 //	 #  when                                                        step
-//	 1  an order's result is unknown                                resolve that order
+//	 1  an order that is not a stuck buy has an unknown result      resolve that order
 //	 2  no exit mark, and now ≥ expires_at                          mark exit: expiry when something is held, else unfilled
 //	 3  no exit mark, quote usable, t1 mark, held > 0,              mark exit: breakeven
 //	    bid ≤ average paid
@@ -35,19 +35,20 @@
 //	    bid ≥ average paid + 2 × (t1 − average paid)
 //	 5  no exit mark, no t1 mark, quote usable, bid ≤ stop          mark exit: stopped when something is held, else unfilled
 //	 6  no exit mark, no t1 mark, quote usable, held > 0, bid ≥ t1  mark t1
-//	 7  exit mark or t1 mark, and a buy is open                     cancel that buy
+//	 7  exit mark or t1 mark, and a buy that is not stuck is open   cancel that buy
 //	 8  a sell is open for 5 seconds or more                        cancel that sell
 //	 9  a sell is open for less than 5 seconds                      wait
 //	10  exit mark, and held passes Filters.Fit                      sell held; without a usable quote, wait
-//	11  exit mark, and held is zero or below a minimum              finish, with the unsold quantity
+//	11  exit mark, held is zero or below a minimum, no stuck buy    finish, with the unsold quantity
 //	12  t1 mark without a half quantity                             mark half: half of what is held, or all of
 //	                                                                it when that half is below a minimum
 //	13  t1 mark, and less than the half quantity is sold            sell the rest, at most what is held;
 //	                                                                without a usable quote, wait. A rest below a
 //	                                                                minimum counts as sold
-//	14  no t1 mark, a buy leg was never accepted and was tried      buy that leg, in the order entry1, entry2,
-//	    fewer than three times                                      entry3
-//	15  nothing is held and no buy is open or left to try           finish
+//	14  no t1 mark, no stuck buy, and a buy leg was never accepted  buy that leg, in the order entry1, entry2,
+//	    and was tried fewer than three times                        entry3
+//	15  nothing is held, no buy is open or left to try, and no      finish
+//	    buy is stuck
 //	16  otherwise                                                   wait
 //
 // A sell price is the bid × 0.997, rounded down to the tick by Filters.Fit. A
@@ -58,6 +59,16 @@
 // The caller stores the content of a mark step and asks again. Marks are never
 // removed and an exit mark is never replaced. A leg that was accepted once is
 // never bought again, also when it was canceled without a fill.
+//
+// # A stuck buy
+//
+// A buy whose resolve or cancel failed is stuck (Order.Stuck) until the caller
+// tries it again. Rows 1 and 7 skip it, so that rows 2 to 6, 8 to 10, 12 and 13
+// work on what is proven held: a sale is never larger than that, and what the
+// buy turns out to have filled is sold by the same rows once it is read. It is
+// still outstanding, so with one rows 11, 14 and 15 do not apply. A sell is
+// never stuck: after a failed resolve or cancel of a sell the caller takes no
+// further step, as a second sale could sell twice.
 //
 // # What the caller stores
 //

@@ -140,8 +140,8 @@ func TestRestartAfterAStoredTarget(t *testing.T) {
 	}
 }
 
-// afterMark makes a mark, fails the cancel that follows it and restarts with a
-// quote that would make no mark.
+// afterMark makes a mark, stops the exchange at the cancel that follows it and
+// restarts with a quote that would make no mark.
 func afterMark(t *testing.T, bid, key string) *bench {
 	t.Helper()
 	b := entered(t)
@@ -149,7 +149,7 @@ func afterMark(t *testing.T, bid, key string) *bench {
 	b.pass()
 	b.ex.fail = func(method, _ string) error {
 		if method == "Cancel" {
-			return errors.New("connection reset")
+			return &binancespotdemo.Stop{Status: 429}
 		}
 		return nil
 	}

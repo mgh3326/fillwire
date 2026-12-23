@@ -427,7 +427,11 @@ func TestAJournalFailureDuringACancelOrAResolveEndsTheRun(t *testing.T) {
 	if !errors.Is(err, zoneorders.ErrJournalFailed) {
 		t.Fatalf("Pass: %v, want a journal failure\n%s", err, b.out.String())
 	}
-	// Nothing is asked of the exchange after it but the reads of the same order.
+	// The failed step is the last one, and nothing is asked of the exchange
+	// after it but the reads of the same order.
+	if steps := b.logged("step"); steps[len(steps)-1]["action"] != name {
+		t.Fatalf("steps after the journal failed:\n%s", b.out.String())
+	}
 	for _, call := range b.ex.calls[atFailure:] {
 		if !strings.HasPrefix(call, "Lookup") {
 			t.Fatalf("calls after the journal failed: %v", b.ex.calls[atFailure:])

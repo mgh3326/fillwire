@@ -48,16 +48,21 @@
 //     larger than the order's. Trades of another order of this journal do not
 //     count.
 //
-// Otherwise it stays uncertain, and its zone takes no new claim.
+// Otherwise it stays uncertain, and the gates below apply to its zone.
 //
 // # Gates
 //
 // A claim is refused, with no line and no call, while the zone has a claimed or
-// uncertain order or the leg an accepted one; for an entry leg that had an
-// accepted or done order; after three claims of the leg in a row ended
-// rejected, not_sent or absent; for an exit larger than the zone's held
+// uncertain order (except as below) or the leg an accepted one; for an entry
+// leg that had an accepted or done order; after three claims of the leg in a row
+// ended rejected, not_sent or absent; for an exit larger than the zone's held
 // quantity; and for a symbol other than that of the zone's accepted or done
 // orders.
+//
+// An uncertain entry order does not refuse an exit claim: the exit is at most
+// the held quantity, which fills prove. It still refuses an entry claim, and an
+// uncertain exit refuses every claim. A version without this exception cannot
+// open a journal that holds such an exit claim.
 //
 // For an entry leg the refusal after three failures is for good. The exit leg
 // is refused only until 60 seconds have passed since the latest failure, so
