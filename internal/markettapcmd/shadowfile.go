@@ -1,9 +1,6 @@
 package markettapcmd
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -62,39 +59,67 @@ func validateOutputPaths(opts *options) error {
 	return nil
 }
 
-// Resolve existing symlinks so rotation takes place at the actual file. For
+// Resolve existing symlinks so rotation takes place at the actual file. A
+// dangling link resolves to its missing target, whose parent must exist. For
 // new files, resolve the parent too, to catch aliases before creating either.
 func shadowPath(path string) (string, os.FileInfo, error) {
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		parent, name := filepath.Split(path)
-		if name == "" {
-			return "", nil, fmt.Errorf("%s is not a file path", path)
+	if path == "" || strings.HasSuffix(path, string(os.PathSeparator)) {
+		return "", nil, fmt.Errorf("%s is not a file path", path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, err
+	}
+	seen := make(map[string]struct{})
+	for range 255 {
+		info, err := os.Lstat(abs)
+		if errors.Is(err, os.ErrNotExist) {
+			dir, name := filepath.Split(abs)
+			if name == "" {
+				return "", nil, fmt.Errorf("%s is not a file path", path)
+			}
+			resolvedDir, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				return "", nil, err
+			}
+			return filepath.Join(resolvedDir, name), nil, nil
+		} else if err != nil {
+			return "", nil, err
 		}
-		dir, err := filepath.EvalSymlinks(parent)
+		if info.Mode()&os.ModeSymlink != 0 {
+			if _, ok := seen[abs]; ok {
+				return "", nil, fmt.Errorf("%s: symlink loop", path)
+			}
+			seen[abs] = struct{}{}
+			target, err := os.Readlink(abs)
+			if err != nil {
+				return "", nil, err
+			}
+			if filepath.IsAbs(target) {
+				abs = filepath.Clean(target)
+			} else {
+				abs = filepath.Join(filepath.Dir(abs), target)
+			}
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(abs)
 		if err != nil {
 			return "", nil, err
 		}
-		absolute, err := filepath.Abs(filepath.Join(dir, name))
-		return absolute, nil, err
-	} else if err != nil {
-		return "", nil, err
+		resolved, err = filepath.Abs(resolved)
+		if err != nil {
+			return "", nil, err
+		}
+		info, err = os.Stat(resolved)
+		if err != nil {
+			return "", nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return "", nil, fmt.Errorf("%s is not a regular file", path)
+		}
+		return resolved, info, nil
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", nil, err
-	}
-	resolved, err = filepath.Abs(resolved)
-	if err != nil {
-		return "", nil, err
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return "", nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return "", nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	return resolved, info, nil
+	return "", nil, fmt.Errorf("%s: too many symlink hops", path)
 }
 
 // rotatingShadow receives one complete JSONL line per Write. Each caller
@@ -132,8 +157,9 @@ func openRotatingShadow(path string, clock func() time.Time) (*rotatingShadow, e
 	return s, nil
 }
 
-// Inspect the first row and last byte only. An unknown last byte also rules
-// out appending: a failed read must not turn a torn tail into an interior row.
+// Label the file by its last write day and check only the last byte. An
+// unknown last byte also rules out appending: a failed read must not turn a
+// torn tail into an interior row.
 func existingShadow(path string, info os.FileInfo) (day string, unterminated bool) {
 	day = info.ModTime().UTC().Format(shadowDayLayout)
 	file, err := os.Open(path)
@@ -144,22 +170,6 @@ func existingShadow(path string, info os.FileInfo) (day string, unterminated boo
 	var last [1]byte
 	_, err = file.ReadAt(last[:], info.Size()-1)
 	unterminated = err != nil || last[0] != '\n'
-
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 4096), 1<<20)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var first struct {
-			TimeUTC time.Time `json:"time_utc"`
-		}
-		if json.Unmarshal(line, &first) == nil && !first.TimeUTC.IsZero() {
-			day = first.TimeUTC.UTC().Format(shadowDayLayout)
-		}
-		break
-	}
 	return day, unterminated
 }
 
