@@ -52,20 +52,21 @@ func TestShadowRotatesBeforeCrossingSizeOrUTCDay(t *testing.T) {
 	assertFileBytes(t, path, next)
 }
 
-func TestShadowOpeningPreservesExistingFile(t *testing.T) {
+func TestShadowOpeningUsesModificationDay(t *testing.T) {
 	for _, tc := range []struct {
 		name, data, day string
+		mtime           time.Time
 	}{
-		{"first row time", "{\"time_utc\":\"2026-12-16T06:59:00+09:00\"}\n{\"time_utc\":\"2026-12-16T00:00:00Z\"}\n", "20261215"},
-		{"mtime fallback", "{\"time_utc\":\"unreadable\"}\n", "20261214"},
-		{"complete without newline", `{"time_utc":"2026-12-16T00:00:00Z"}`, "20261216"},
+		{"mtime over first row time", "{\"time_utc\":\"2026-12-16T06:59:00+09:00\"}\n{\"time_utc\":\"2026-12-16T00:00:00Z\"}\n", "20261214", time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)},
+		{"unreadable first row", "{\"time_utc\":\"unreadable\"}\n", "20261214", time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)},
+		{"complete without newline", `{"time_utc":"2026-12-15T00:00:00Z"}`, "20261216", time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out")
 			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			mtime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			mtime := tc.mtime
 			if err := os.Chtimes(path, mtime, mtime); err != nil {
 				t.Fatal(err)
 			}
@@ -135,6 +136,9 @@ func TestShadowShortWriteIsTerminalAndRestartPreservesPrefix(t *testing.T) {
 		}
 	}
 	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, now, now); err != nil {
 		t.Fatal(err)
 	}
 	if short.calls != 1 || !bytes.Equal(short.got, line) {
@@ -210,12 +214,386 @@ func TestMarketTapRotatesRawAndKROutput(t *testing.T) {
 	raw, kr := filepath.Join(f.dir, "raw"), filepath.Join(f.dir, "kr")
 	writeFile(t, raw, old)
 	writeFile(t, kr, old)
+	oldDay := time.Date(2001, 1, 2, 12, 0, 0, 0, time.UTC)
+	for _, path := range []string{raw, kr} {
+		if err := os.Chtimes(path, oldDay, oldDay); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if code, _, stderr := f.run(t, "-out", raw, "-kr-writer", "shadow", "-kr-writer-out", kr,
 		"-kr-targets-url", f.at.URL+"/trading/api/research-minutes/targets", "-kr-targets-token-env", "FILLWIRE_TEST_TARGETS_TOKEN"); code != 0 {
 		t.Fatalf("raw/KR exit %d: %s", code, stderr)
 	}
 	assertRotatedRows(t, raw, old)
 	assertRotatedRows(t, kr, old)
+}
+
+func TestShadowRestartKeepsUTCDayAcrossMidnight(t *testing.T) {
+	day := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	before := []byte("{\"time_utc\":\"2026-12-16T23:59:00Z\"}\n")
+	after := []byte("{\"time_utc\":\"2026-12-17T00:01:00Z\"}\n")
+	nextDay := []byte("{\"time_utc\":\"2026-12-18T00:01:00Z\"}\n")
+	write := func(t *testing.T, path string, now time.Time, line []byte) {
+		t.Helper()
+		s, err := openRotatingShadow(path, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.Write(line); n != len(line) || err != nil {
+			s.Close()
+			t.Fatalf("write: n=%d err=%v", n, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restartedDir := t.TempDir()
+	restarted := filepath.Join(restartedDir, "out.jsonl")
+	write(t, restarted, day.Add(30*time.Second), before)
+	write(t, restarted, day.Add(time.Minute), after)
+	if names := strings.Join(readDirNames(t, restartedDir), ","); names != "out.jsonl" {
+		t.Fatalf("restart created an archive: %s", names)
+	}
+	want := append(bytes.Clone(before), after...)
+	assertFileBytes(t, restarted, want)
+
+	continuousDir := t.TempDir()
+	continuous := filepath.Join(continuousDir, "out.jsonl")
+	now := day.Add(30 * time.Second)
+	s, err := openRotatingShadow(continuous, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(before); err != nil {
+		t.Fatal(err)
+	}
+	now = day.Add(time.Minute)
+	if _, err := s.Write(after); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if names := strings.Join(readDirNames(t, continuousDir), ","); names != "out.jsonl" {
+		t.Fatalf("continuous run created an archive: %s", names)
+	}
+	assertFileBytes(t, continuous, want)
+
+	write(t, restarted, day.AddDate(0, 0, 1).Add(time.Minute), nextDay)
+	assertFileBytes(t, restarted+".20261217", want)
+	assertFileBytes(t, restarted, nextDay)
+}
+
+func TestShadowRestartArchivesLastWriteDay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	existing := []byte("{\"time_utc\":\"2026-12-15T12:00:00Z\"}\n{\"time_utc\":\"2026-12-16T12:00:00Z\"}\n")
+	if err := os.WriteFile(path, existing, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	last := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, last, last); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 17, 0, 1, 0, 0, time.UTC)
+	s, err := openRotatingShadow(path, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := []byte("{\"time_utc\":\"2026-12-17T00:01:00Z\"}\n")
+	if _, err := s.Write(line); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFileBytes(t, path+".20261216", existing)
+	assertFileBytes(t, path, line)
+}
+
+func TestShadowUnfinishedLastRowRotatesSameDay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	existing := []byte("{\"a\":1}\n{\"a\":")
+	if err := os.WriteFile(path, existing, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, now, now); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openRotatingShadow(path, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := []byte("{\"a\":2}\n")
+	if _, err := s.Write(line); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFileBytes(t, path+".20261217", existing)
+	assertFileBytes(t, path, line)
+}
+
+func TestShadowPathCreatesMissingSymlinkTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		links func(t *testing.T, dir string) (link, target string)
+	}{
+		{"one hop relative", func(t *testing.T, dir string) (string, string) {
+			link := filepath.Join(dir, "out.jsonl")
+			if err := os.Symlink("target.jsonl", link); err != nil {
+				t.Fatal(err)
+			}
+			return link, filepath.Join(dir, "target.jsonl")
+		}},
+		{"one hop absolute", func(t *testing.T, dir string) (string, string) {
+			target := filepath.Join(dir, "target.jsonl")
+			link := filepath.Join(dir, "out.jsonl")
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			return link, target
+		}},
+		{"two hops", func(t *testing.T, dir string) (string, string) {
+			link := filepath.Join(dir, "out.jsonl")
+			if err := os.Symlink("mid.jsonl", link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("target.jsonl", filepath.Join(dir, "mid.jsonl")); err != nil {
+				t.Fatal(err)
+			}
+			return link, filepath.Join(dir, "target.jsonl")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			link, target := tc.links(t, dir)
+			raw, err := os.Readlink(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateOutputPaths(&options{out: link}); err != nil {
+				t.Fatalf("validate: %v", err)
+			}
+			if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("validation created target: %v", err)
+			}
+			day := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+			now := day
+			s, err := openRotatingShadow(link, func() time.Time { return now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := []byte("{\"time_utc\":\"2026-12-17T11:59:00Z\"}\n")
+			if _, err := s.Write(first); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			now = day.Add(24 * time.Hour)
+			second := []byte("{\"time_utc\":\"2026-12-18T12:00:00Z\"}\n")
+			if _, err := s.Write(second); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("link is no longer a symlink: %v %v", info, err)
+			}
+			if got, err := os.Readlink(link); err != nil || got != raw {
+				t.Fatalf("link target changed: %q %v", got, err)
+			}
+			assertFileBytes(t, target+".20261217", first)
+			assertFileBytes(t, target, second)
+			assertFileBytes(t, link, second)
+			if _, err := os.Stat(link + ".20261217"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("archive at the link, not the target: %v", err)
+			}
+		})
+	}
+}
+
+func TestShadowPathRefusesLoopAndMissingParent(t *testing.T) {
+	t.Run("loop", func(t *testing.T) {
+		dir := t.TempDir()
+		a, b := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+		for _, err := range []error{os.Symlink("b.jsonl", a), os.Symlink("a.jsonl", b)} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := validateOutputPaths(&options{out: a}); err == nil {
+			t.Fatal("loop accepted")
+		}
+		if _, err := openRotatingShadow(a, time.Now); err == nil {
+			t.Fatal("loop opened")
+		}
+		if names := strings.Join(readDirNames(t, dir), ","); names != "a.jsonl,b.jsonl" {
+			t.Fatalf("loop created files: %s", names)
+		}
+	})
+	t.Run("missing parent", func(t *testing.T) {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "out.jsonl")
+		if err := os.Symlink("missing/target.jsonl", link); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateOutputPaths(&options{out: link}); err == nil {
+			t.Fatal("missing parent accepted")
+		}
+		if _, err := openRotatingShadow(link, time.Now); err == nil {
+			t.Fatal("missing parent opened")
+		}
+		if names := strings.Join(readDirNames(t, dir), ","); names != "out.jsonl" {
+			t.Fatalf("missing parent created files: %s", names)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing parent was created: %v", err)
+		}
+		if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("link was replaced: %v %v", info, err)
+		}
+	})
+}
+
+func TestShadowPathResolvesDotDotAfterSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	logs := filepath.Join(dir, "b", "c", "logs")
+	data := filepath.Join(dir, "b", "c", "data")
+	aliasDir := filepath.Join(dir, "a")
+	for _, path := range []string{logs, data, aliasDir} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../b/c/logs", filepath.Join(aliasDir, "logs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../data/x.jsonl", filepath.Join(logs, "out.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	canonicalData, err := filepath.EvalSymlinks(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(canonicalData, "x.jsonl")
+	alias := filepath.Join(aliasDir, "logs", "out.jsonl")
+	got, info, err := shadowPath(alias)
+	if err != nil || got != want || info != nil {
+		t.Fatalf("dangling link: got=%q info=%v err=%v, want=%q", got, info, err, want)
+	}
+	if err := os.WriteFile(want, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, info, err = shadowPath(alias)
+	if err != nil || got != want || info == nil || info.Size() != 3 {
+		t.Fatalf("existing target: got=%q info=%v err=%v, want=%q", got, info, err, want)
+	}
+	raw := filepath.Join(aliasDir, "logs") + "/../data/new.jsonl"
+	wantNew := filepath.Join(canonicalData, "new.jsonl")
+	got, info, err = shadowPath(raw)
+	if err != nil || got != wantNew || info != nil {
+		t.Fatalf("dot-dot input: got=%q info=%v err=%v, want=%q", got, info, err, wantNew)
+	}
+}
+
+func TestShadowOutputsCollidingOnCaseInsensitiveFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("jump/../rows.jsonl", filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real/sub", filepath.Join(dir, "jump")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real/ROWS.jsonl", filepath.Join(dir, "b")); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Lstat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folded, err := os.Lstat(filepath.Join(dir, "PROBE"))
+	caseInsensitive := err == nil && os.SameFile(original, folded)
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	err = validateOutputPaths(&options{out: filepath.Join(dir, "a"), dbShadowOut: filepath.Join(dir, "b")})
+	if caseInsensitive {
+		if err == nil || !strings.Contains(err.Error(), "-db-shadow-out and -out") {
+			t.Fatalf("case-insensitive outputs accepted: %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("distinct outputs refused on a case-sensitive filesystem: %v", err)
+	}
+	for _, name := range []string{"rows.jsonl", "ROWS.jsonl"} {
+		if _, err := os.Lstat(filepath.Join(realDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("validation created %s: %v", name, err)
+		}
+	}
+}
+
+func TestShadowOutputsToSameMissingTargetRefused(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "targets")
+	calendar := filepath.Join(dir, "calendar")
+	targets := `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`
+	writeFile(t, input, targets)
+	writeFile(t, calendar, "{}")
+	missing := filepath.Join(dir, "missing.jsonl")
+	linkA, linkB := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+	if err := os.Symlink("missing.jsonl", linkA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(missing, linkB); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	args := []string{"-enabled", "-targets", input, "-calendar", calendar, "-out", linkA, "-db-writer", "shadow", "-db-shadow-out", linkB}
+	if code := Run(args, io.Discard, &stderr); code != ExitConfiguration || !strings.Contains(stderr.String(), "-db-shadow-out and -out") {
+		t.Fatalf("code=%d stderr=%q", code, &stderr)
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("target was created before refusing: %v", err)
+	}
+
+	toInput := filepath.Join(dir, "to-input.jsonl")
+	if err := os.Symlink("targets", toInput); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	args = []string{"-enabled", "-targets", input, "-calendar", calendar, "-out", toInput}
+	if code := Run(args, io.Discard, &stderr); code != ExitConfiguration || !strings.Contains(stderr.String(), "-out and -targets") {
+		t.Fatalf("input alias: code=%d stderr=%q", code, &stderr)
+	}
+	assertFileBytes(t, input, []byte(targets))
+}
+
+func readDirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(entries))
+	for i, entry := range entries {
+		names[i] = entry.Name()
+	}
+	return names
 }
 
 func assertRotatedRows(t *testing.T, path, old string) {

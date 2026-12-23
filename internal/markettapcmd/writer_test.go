@@ -67,6 +67,10 @@ func TestShadowWriterPollsTheTargetsAPI(t *testing.T) {
 	shadow := filepath.Join(dir, "us_candles_1m.jsonl")
 	const oldShadow = "{\"time_utc\":\"2001-01-02T00:00:00Z\"}\n"
 	writeFile(t, shadow, oldShadow)
+	oldDay := time.Date(2001, 1, 2, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(shadow, oldDay, oldDay); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, calendar, fmt.Sprintf(`{"us_day_market":[{"start":%q,"end":%q}]}`,
 		time.Now().Add(-time.Hour).Format(time.RFC3339), time.Now().Add(time.Hour).Format(time.RFC3339)))
 	writeFile(t, venues, `{"NVDA":"NASD","BRK.B":"NYSE"}`)
