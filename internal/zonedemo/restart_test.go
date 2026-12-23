@@ -318,3 +318,59 @@ func TestOnlyJournalFailuresAreRuntimeFailures(t *testing.T) {
 		}
 	}
 }
+
+// laterZone is formed an hour after the fixture zone, at lower prices, so that
+// a price that ends the first does not touch it.
+func laterZone() fields {
+	return zone(fields{"formed_open": t0, "top": "95", "mid": "93", "bottom": "91", "stop": "90.45"})
+}
+
+func TestAnEnteredZoneKeepsItsSymbolBusyAfterARestart(t *testing.T) {
+	b := entered(t)
+	b.publish(t0, symbol("SOLUSDT", zone(), laterZone()))
+	b.restart()
+	b.pass()
+	later := "SOLUSDT/2027-03-01T12:00:00Z"
+	b.wantNote(later, noteAdmitted, false)
+	if refused := b.logged("refused"); len(refused) != 1 || refused[0]["refusal"] != "symbol_busy" {
+		t.Errorf("refusals %v", refused)
+	}
+	b.ex.bids["SOLUSDT"] = "100.4"
+	b.pass()
+	b.ex.bids["SOLUSDT"] = "106"
+	b.passes(2)
+	b.wantNote(solZone, noteFinished, true)
+	b.wantNote(later, noteAdmitted, true)
+}
+
+func TestFiveAdmissionsInAnHourAreTheMost(t *testing.T) {
+	b := newBench(t)
+	var report []fields
+	for _, name := range symbols {
+		report = append(report, symbol(name, zone()))
+	}
+	b.publish(t0, report...)
+	b.start().pass()
+	b.onceEach(15)
+	// All five end unfilled: the price falls under the stop before any fill.
+	for _, name := range symbols {
+		b.ex.bids[name] = "100.4"
+	}
+	b.passes(3)
+	for _, name := range symbols {
+		b.wantNote(name+"/2027-03-01T11:00:00Z", noteFinished, true)
+		b.ex.bids[name] = "106"
+	}
+	b.publish(t0, symbol("SOLUSDT", laterZone()))
+	b.restart()
+	b.pass()
+	later := "SOLUSDT/2027-03-01T12:00:00Z"
+	b.wantNote(later, noteAdmitted, false)
+	if refused := b.logged("refused"); len(refused) != 1 || refused[0]["refusal"] != "too_many_entries" {
+		t.Errorf("refusals %v", refused)
+	}
+	b.clock.now = t0.Add(5*time.Minute + time.Hour + time.Minute)
+	b.publish(t0.Add(time.Hour), symbol("SOLUSDT", laterZone()))
+	b.pass()
+	b.wantNote(later, noteAdmitted, true)
+}
