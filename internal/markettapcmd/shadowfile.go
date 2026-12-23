@@ -15,8 +15,7 @@ const shadowFileCap int64 = 128 << 20
 const shadowDayLayout = "20060102"
 
 // validateOutputPaths runs before any of the output openers. Stat follows
-// links, so a second name for an existing inode is also a conflict, and a
-// case-insensitive directory folds two missing names into one file.
+// links, so a second name for an existing inode is also a conflict.
 func validateOutputPaths(opts *options) error {
 	type namedFile struct {
 		flag, path string
@@ -131,17 +130,13 @@ func shadowPath(path string) (string, os.FileInfo, error) {
 	return "", nil, fmt.Errorf("%s: too many symlink hops", path)
 }
 
-// sameMissingShadowPath reports whether two missing output paths name one file.
-// The parents are resolved regular directories; a case-insensitive directory
-// also folds names that differ only by case.
+// sameMissingShadowPath reports whether two missing output paths may name one
+// file: one directory and names equal under case folding. A case-sensitive file
+// system would keep such names apart; they are refused there too.
 func sameMissingShadowPath(a, b string) bool {
 	dirA, nameA := filepath.Split(a)
 	dirB, nameB := filepath.Split(b)
-	if nameA == "" || nameB == "" {
-		return false
-	}
-	sameName := nameA == nameB
-	if !sameName && !strings.EqualFold(nameA, nameB) {
+	if nameA == "" || !strings.EqualFold(nameA, nameB) {
 		return false
 	}
 	infoA, err := os.Stat(dirA)
@@ -149,77 +144,7 @@ func sameMissingShadowPath(a, b string) bool {
 		return false
 	}
 	infoB, err := os.Stat(dirB)
-	if err != nil || !os.SameFile(infoA, infoB) {
-		return false
-	}
-	return sameName || shadowDirCaseInsensitive(dirA)
-}
-
-// shadowDirCaseInsensitive checks the filesystem holding dir by comparing an
-// existing path component with its case-swapped spelling.
-func shadowDirCaseInsensitive(dir string) bool {
-	sep := string(os.PathSeparator)
-	for p := filepath.Clean(dir); ; {
-		parent := filepath.Dir(p)
-		if parent == p {
-			break
-		}
-		if alt, ok := swapASCIICase(filepath.Base(p)); ok {
-			original, err := os.Stat(p)
-			if err != nil {
-				return false
-			}
-			altPath := parent + sep + alt
-			if parent == sep {
-				altPath = sep + alt
-			}
-			matched, err := os.Stat(altPath)
-			if err != nil {
-				return false
-			}
-			return os.SameFile(original, matched)
-		}
-		p = parent
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		alt, ok := swapASCIICase(entry.Name())
-		if !ok {
-			continue
-		}
-		original, err := os.Stat(dir + sep + entry.Name())
-		if err != nil {
-			continue
-		}
-		altPath := dir + sep + alt
-		if dir == sep {
-			altPath = sep + alt
-		}
-		matched, err := os.Stat(altPath)
-		if err != nil {
-			return false
-		}
-		return os.SameFile(original, matched)
-	}
-	return false
-}
-
-func swapASCIICase(name string) (string, bool) {
-	for i := range len(name) {
-		switch c := name[i]; {
-		case 'a' <= c && c <= 'z':
-			return name[:i] + string(c-'a'+'A') + name[i+1:], true
-		case 'A' <= c && c <= 'Z':
-			return name[:i] + string(c-'A'+'a') + name[i+1:], true
-		}
-	}
-	return "", false
+	return err == nil && os.SameFile(infoA, infoB)
 }
 
 // rotatingShadow receives one complete JSONL line per Write. Each caller
