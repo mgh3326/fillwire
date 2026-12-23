@@ -77,19 +77,13 @@ type kisTapeSettings struct {
 	auctionErr error
 }
 
-type nxtCalendarLoad struct {
-	once     sync.Once
-	logOnce  sync.Once
-	calendar *marketminute.Calendar
-	err      error
+type nxtCalendarStatus struct {
+	mu      sync.Mutex
+	last    map[string]string
+	started map[string]bool
 }
 
-var nxtCalendarLoads sync.Map
-
-func nxtCalendarLoadFor(path string) *nxtCalendarLoad {
-	load, _ := nxtCalendarLoads.LoadOrStore(path, &nxtCalendarLoad{})
-	return load.(*nxtCalendarLoad)
-}
+var processNXTCalendarStatus = &nxtCalendarStatus{}
 
 // resolveKisTapeSettings never fails the other lanes' configuration.
 func resolveKisTapeSettings(contents []byte) kisTapeSettings {
@@ -210,27 +204,75 @@ func loadNXTCalendar(path string) (*marketminute.Calendar, error) {
 	if path == "" {
 		return nil, nil
 	}
-	load := nxtCalendarLoadFor(path)
-	load.once.Do(func() {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			load.err = err
-			return
-		}
-		load.calendar, load.err = marketminute.LoadCalendar(data)
-	})
-	return load.calendar, load.err
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return marketminute.LoadCalendar(data)
 }
 
 func logNXTCalendarStatus(path string, calendarErr error, logger *slog.Logger) {
-	load := nxtCalendarLoadFor(path)
-	load.logOnce.Do(func() {
-		if path == "" {
-			logger.Info("NXT 기록 달력이 설정되지 않아 휴장일을 알 수 없습니다")
-		} else if calendarErr != nil {
-			logger.Error("NXT 기록 달력을 읽지 못해 요일 규칙으로 계속합니다", "error", calendarErr.Error())
+	processNXTCalendarStatus.log(path, calendarErr, logger)
+}
+
+func nxtCalendarForKISTape(path string, logger *slog.Logger) *marketminute.Calendar {
+	calendar, err := loadNXTCalendar(path)
+	logNXTCalendarStatus(path, err, logger)
+	return calendar
+}
+
+func kistapeLaneConfig(settings kisTapeSettings, targets []kistape.Target, fetchTargets func(context.Context) ([]kistape.Target, error),
+	session string, slots *ratebudget.Slots, sink *recording.Sink, mirror redis.Cmdable, logger *slog.Logger,
+	calendar *marketminute.Calendar) kistape.Config {
+	return kistape.Config{
+		Targets:         targets,
+		FetchTargets:    fetchTargets,
+		RefreshInterval: settings.refreshInterval,
+		Slots:           slots,
+		Session:         session,
+		Sink:            sink,
+		Redis:           mirror,
+		MaxLen:          settings.maxLen,
+		Buffer:          settings.buffer,
+		Logger:          logger,
+		Calendar:        calendar,
+	}
+}
+
+func (s *nxtCalendarStatus) log(path string, calendarErr error, logger *slog.Logger) {
+	if path == "" {
+		s.mu.Lock()
+		if s.started == nil {
+			s.started = make(map[string]bool)
 		}
-	})
+		first := !s.started[""]
+		s.started[""] = true
+		s.mu.Unlock()
+		if first {
+			logger.Info("NXT 기록 달력이 설정되지 않아 휴장일을 알 수 없습니다")
+		}
+		return
+	}
+	state := "success"
+	if calendarErr != nil {
+		state = "error:" + calendarErr.Error()
+	}
+	s.mu.Lock()
+	if s.last == nil {
+		s.last = make(map[string]string)
+	}
+	previous, seen := s.last[path]
+	if seen && previous == state {
+		s.mu.Unlock()
+		return
+	}
+	s.last[path] = state
+	s.mu.Unlock()
+	if calendarErr != nil {
+		logger.Error("NXT 기록 달력을 읽지 못해 요일 규칙으로 계속합니다", "error", calendarErr.Error())
+	} else {
+		logger.Info("NXT 기록 달력을 사용합니다", "path", path)
+	}
 }
 
 // sessionBudget is the shared KIS session subscription budget. It exists only
@@ -363,8 +405,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		budget.fail(settings.err)
 		return errors.Join(reader.ErrApprovalConfig, settings.err)
 	}
-	nxtCalendar, calendarErr := loadNXTCalendar(settings.nxtCalendar)
-	logNXTCalendarStatus(settings.nxtCalendar, calendarErr, logger)
+	nxtCalendar := nxtCalendarForKISTape(settings.nxtCalendar, logger)
 	// The recorder runs only inside the shared budget: without it its
 	// subscriptions would escape the one accounting the other lanes use.
 	if budget == nil || budget.slotsOrNil() == nil {
@@ -425,19 +466,8 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
 	defer closeMirror()
-	lane, err := kistape.New(kistape.Config{
-		Targets:         targets,
-		FetchTargets:    fetchTargets,
-		RefreshInterval: settings.refreshInterval,
-		Slots:           budget.slots,
-		Session:         input.KIS.Endpoint,
-		Sink:            sink,
-		Redis:           mirror,
-		MaxLen:          settings.maxLen,
-		Buffer:          settings.buffer,
-		Logger:          logger,
-		Calendar:        nxtCalendar,
-	})
+	lane, err := kistape.New(kistapeLaneConfig(settings, targets, fetchTargets, input.KIS.Endpoint,
+		budget.slots, sink, mirror, logger, nxtCalendar))
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)
 	}
