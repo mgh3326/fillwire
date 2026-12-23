@@ -255,9 +255,11 @@ func (r *Runner) readSignal() {
 	r.signalProblem = problem
 }
 
-// keepTarget applies a listed target once its fill history is known.
+// keepTarget applies a listed target once its fill history is known. A final
+// target and a marked zone's target no longer change, so such a zone is never
+// held back.
 func (r *Runner) keepTarget(e entry, orders []zoneorders.Order) error {
-	if r.report != nil {
+	if r.report != nil && !e.target.Final && e.marks.T1 == nil {
 		if record, listed := r.report.records[e.name]; listed {
 			if !r.fillsKnown(orders, record.AsOf) {
 				r.holdTarget(e.name, record.AsOf.After(e.target.AsOf))
