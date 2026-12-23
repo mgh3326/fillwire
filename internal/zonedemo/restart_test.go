@@ -545,6 +545,59 @@ func TestHeldBackTargetAllowsStop(t *testing.T) {
 		"entry1 4.878@105 done", "entry2 4.878@103 done", "entry3 9.756@101 done", "exit 4.873@100.09 accepted")
 }
 
+// A final target no longer changes, so a later report must not keep the zone
+// from T1 while one of its orders cannot be read.
+func TestAFinalTargetIsNotHeldBack(t *testing.T) {
+	b := entered(t)
+	b.clock.now = t0.Add(70 * time.Minute)
+	b.fillBuy(solZone, zoneorders.Entry1)
+	// The report of the hour of the first fill makes 108 final.
+	b.publish(t0.Add(time.Hour), symbol("SOLUSDT", zone(fields{"t1": "108"})))
+	b.pass()
+	if note, _ := b.note(solZone, "target/1"); !strings.Contains(note, `"t1":"108","final":true`) {
+		t.Fatalf("target/1 %s\n%s", note, b.out.String())
+	}
+	b.wantNote(solZone, noteMarkT1, false)
+	b.wantOrders(solZone,
+		"entry1 4.878@105 done", "entry2 4.878@103 accepted", "entry3 9.756@101 accepted")
+
+	b.clock.now = t0.Add(2 * time.Hour)
+	b.publish(t0.Add(2*time.Hour), symbol("SOLUSDT", zone(fields{"t1": "113"})))
+	b.ex.unreadable = b.order(solZone, zoneorders.Entry2).ClientOrderID
+	b.ex.bids["SOLUSDT"] = "108"
+	b.pass()
+	if len(b.logged("refresh")) == 0 {
+		t.Fatalf("entry2 was read\n%s", b.out.String())
+	}
+	if note, _ := b.note(solZone, noteMarkT1); !strings.Contains(note, `"t1":"108"`) {
+		t.Fatalf("mark/t1 %s\n%s", note, b.out.String())
+	}
+	if held := b.logged("target held back"); len(held) != 0 {
+		t.Fatalf("held-back log entries: %v", held)
+	}
+}
+
+// A marked target no longer changes either, final or not.
+func TestAMarkedTargetIsNotHeldBack(t *testing.T) {
+	b := entered(t)
+	b.clock.now = t0.Add(70 * time.Minute)
+	b.fillBuy(solZone, zoneorders.Entry1)
+	b.ex.unreadable = b.order(solZone, zoneorders.Entry2).ClientOrderID
+	b.ex.bids["SOLUSDT"] = "110"
+	b.pass() // the report of t0 is older than the hour of the fill: 110 is not final
+	b.wantNote(solZone, noteMarkT1, true)
+	b.wantNote(solZone, "target/1", false)
+
+	b.publish(t0.Add(time.Hour), symbol("SOLUSDT", zone(fields{"t1": "113"})))
+	b.pass()
+	if got := b.order(solZone, zoneorders.Entry2).State; got != zoneorders.StateAccepted {
+		t.Fatalf("entry2 is %s, want it still unread", got)
+	}
+	if held := b.logged("target held back"); len(held) != 0 {
+		t.Fatalf("held-back log entries: %v", held)
+	}
+}
+
 func TestStoredTargetWithoutAReportRecord(t *testing.T) {
 	for _, missing := range []bool{true, false} {
 		b := entered(t)
