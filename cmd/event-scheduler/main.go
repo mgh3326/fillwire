@@ -492,7 +492,7 @@ func buildScheduler(ctx context.Context, cfg eventscheduler.RuntimeConfig, logge
 			return nil, nil, exitFailed
 		}
 		cleanupFns = append(cleanupFns, writer.Close)
-		naverResearchSource = &naverresearch.SourceCollector{Client: naverresearch.NewHTTPClient(), Store: writer}
+		naverResearchSource = &naverresearch.SourceCollector{Client: naverresearch.NewHTTPClient(), Store: writer, Logger: logger}
 	}
 	if cfg.KRInvestorFlow.Enabled {
 		writerDSN := os.Getenv(cfg.WriterDSNEnv)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
@@ -20,6 +21,8 @@ type SourceCollector struct {
 	PageSize         int
 	BaselineBefore   *time.Time
 	KnownIDsOverride map[string]map[string]struct{}
+	// Logger receives store failures; nil discards them.
+	Logger *slog.Logger
 }
 
 func (*SourceCollector) RecoveryWindow() time.Duration { return 30 * time.Minute }
@@ -134,6 +137,7 @@ func (s *SourceCollector) Poll(ctx context.Context, cursor json.RawMessage) (jso
 	}
 	inserted, err := s.Store.Ingest(ctx, run, rows)
 	if err != nil {
+		s.logStoreFailure(err)
 		return nil, results, fmt.Errorf("naver_research: store failed")
 	}
 	nextCursor := json.RawMessage(`{}`)
@@ -403,6 +407,16 @@ func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, categor
 		}
 	}
 	return out, nextState, nil
+}
+
+// logStoreFailure keeps the existing code text and adds the PostgreSQL SQLSTATE.
+// The server message, statement parameters and DSN are never logged.
+func (s *SourceCollector) logStoreFailure(err error) {
+	logger := s.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	logger.Error("naver_research store failed", "code", "error", "sqlstate", sqlState(err))
 }
 
 func errorCode(err error) string {

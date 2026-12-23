@@ -265,6 +265,15 @@ func runCategoryCoverage(flagsRaw, errorsRaw []byte) map[string]bool {
 	return covered
 }
 
+// sqlState returns the SQLSTATE of a server error, or "" for any other failure.
+func sqlState(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
 func textPointer(value pgtype.Text) *string {
 	if !value.Valid {
 		return nil
