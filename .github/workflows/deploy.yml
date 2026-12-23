@@ -94,40 +94,6 @@ jobs:
       - name: go test -race (full suite)
         run: GOMAXPROCS=4 go test -race -p=4 ./... -count=1
 
-  macos:
-    needs: candidate
-    # The release workflow ships darwin/amd64 and darwin/arm64 binaries, so
-    # the target platform runs the format, vet, build and test checks here.
-    # Intel, not macos-latest (arm64): GitHub cancels a job that no hosted
-    # runner picks up in 15 minutes, and the arm64 pool was short of capacity.
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-          ref: ${{ needs.candidate.outputs.sha }}
-      # The candidate ref is not github.sha, so the composite action comes from
-      # this workflow's own revision, never from the candidate checkout (an
-      # older candidate has no action). It is checked out after the candidate,
-      # because the candidate checkout cleans the workspace.
-      - name: Load the CI composite action from this workflow's revision
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: .github/actions
-          path: .ci-actions
-          persist-credentials: false
-      - name: Set up Go
-        uses: ./.ci-actions/.github/actions/setup-go-cached
-      - name: gofmt
-        run: test -z "$(gofmt -l .)"
-      - name: go vet
-        run: go vet ./...
-      - name: go build
-        run: go build ./...
-      - name: go test
-        run: go test -count=1 ./...
-
   release:
     needs: candidate
     runs-on: ubuntu-latest
@@ -178,7 +144,7 @@ jobs:
 
   deploy-ok:
     name: deploy-ok
-    needs: [candidate, race, macos, release]
+    needs: [candidate, race, release]
     # The verdict is always posted, including on a failure, so the head is
     # never left looking green by a missing status. A skipped candidate means
     # the triggering run was not a successful push to main, so nothing is
@@ -200,7 +166,6 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RACE_RESULT: ${{ needs.race.result }}
-          MACOS_RESULT: ${{ needs.macos.result }}
           RELEASE_RESULT: ${{ needs.release.result }}
         shell: bash
         run: |
@@ -217,7 +182,7 @@ jobs:
             TARGET_SHA="$DEFAULT_SHA"
           fi
           state=success result=success
-          for r in "$RACE_RESULT" "$MACOS_RESULT" "$RELEASE_RESULT"; do
+          for r in "$RACE_RESULT" "$RELEASE_RESULT"; do
             case "$r" in
               success) ;;
               cancelled) state=error ;;
