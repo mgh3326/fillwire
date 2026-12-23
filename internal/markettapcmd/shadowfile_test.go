@@ -504,7 +504,53 @@ func TestShadowPathResolvesDotDotAfterSymlinks(t *testing.T) {
 	}
 }
 
-func TestShadowOutputsCollidingOnCaseInsensitiveFilesystem(t *testing.T) {
+func TestShadowMissingOutputNamesDifferingOnlyInCase(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "targets")
+	calendar := filepath.Join(dir, "calendar")
+	writeFile(t, input, `{"targets":[{"market":"kr","symbol":"005930","venue":"KRX"}]}`)
+	writeFile(t, calendar, "{}")
+	one, two, link := filepath.Join(dir, "one"), filepath.Join(dir, "two"), filepath.Join(dir, "link")
+	for _, err := range []error{os.Mkdir(one, 0o755), os.Mkdir(two, 0o755), os.Symlink("one", link)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(one, "rows.jsonl")
+	assertNothingCreated := func(t *testing.T) {
+		t.Helper()
+		if names := append(readDirNames(t, one), readDirNames(t, two)...); len(names) != 0 {
+			t.Fatalf("created output files: %q", names)
+		}
+	}
+	for name, second := range map[string]string{
+		"one directory":                    filepath.Join(one, "ROWS.jsonl"),
+		"two paths to one directory":       filepath.Join(link, "ROWS.jsonl"),
+		"same name through a linked alias": filepath.Join(link, "rows.jsonl"),
+	} {
+		t.Run("refused/"+name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			args := []string{"-enabled", "-targets", input, "-calendar", calendar, "-out", out, "-db-writer", "shadow", "-db-shadow-out", second}
+			if code := Run(args, io.Discard, &stderr); code != ExitConfiguration || !strings.Contains(stderr.String(), "-db-shadow-out and -out") {
+				t.Fatalf("code=%d stderr=%q", code, &stderr)
+			}
+			assertNothingCreated(t)
+		})
+	}
+	for name, second := range map[string]string{
+		"two directories":               filepath.Join(two, "ROWS.jsonl"),
+		"different names one directory": filepath.Join(one, "other.jsonl"),
+	} {
+		t.Run("accepted/"+name, func(t *testing.T) {
+			if err := validateOutputPaths(&options{out: out, dbShadowOut: second}); err != nil {
+				t.Fatalf("distinct outputs refused: %v", err)
+			}
+			assertNothingCreated(t)
+		})
+	}
+}
+
+func TestShadowOutputsThroughLinksDifferingOnlyInCaseRefused(t *testing.T) {
 	dir := t.TempDir()
 	realDir := filepath.Join(dir, "real")
 	if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0o755); err != nil {
@@ -519,26 +565,9 @@ func TestShadowOutputsCollidingOnCaseInsensitiveFilesystem(t *testing.T) {
 	if err := os.Symlink("real/ROWS.jsonl", filepath.Join(dir, "b")); err != nil {
 		t.Fatal(err)
 	}
-	probe := filepath.Join(dir, "probe")
-	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	original, err := os.Lstat(probe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	folded, err := os.Lstat(filepath.Join(dir, "PROBE"))
-	caseInsensitive := err == nil && os.SameFile(original, folded)
-	if err := os.Remove(probe); err != nil {
-		t.Fatal(err)
-	}
-	err = validateOutputPaths(&options{out: filepath.Join(dir, "a"), dbShadowOut: filepath.Join(dir, "b")})
-	if caseInsensitive {
-		if err == nil || !strings.Contains(err.Error(), "-db-shadow-out and -out") {
-			t.Fatalf("case-insensitive outputs accepted: %v", err)
-		}
-	} else if err != nil {
-		t.Fatalf("distinct outputs refused on a case-sensitive filesystem: %v", err)
+	err := validateOutputPaths(&options{out: filepath.Join(dir, "a"), dbShadowOut: filepath.Join(dir, "b")})
+	if err == nil || !strings.Contains(err.Error(), "-db-shadow-out and -out") {
+		t.Fatalf("outputs differing only in case accepted: %v", err)
 	}
 	for _, name := range []string{"rows.jsonl", "ROWS.jsonl"} {
 		if _, err := os.Lstat(filepath.Join(realDir, name)); !errors.Is(err, os.ErrNotExist) {
