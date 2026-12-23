@@ -229,17 +229,18 @@ func kistapeLaneConfig(settings kisTapeSettings, targets []kistape.Target, fetch
 	session string, slots *ratebudget.Slots, sink *recording.Sink, mirror redis.Cmdable, logger *slog.Logger,
 	calendar *marketminute.Calendar) kistape.Config {
 	return kistape.Config{
-		Targets:         targets,
-		FetchTargets:    fetchTargets,
-		RefreshInterval: settings.refreshInterval,
-		Slots:           slots,
-		Session:         session,
-		Sink:            sink,
-		Redis:           mirror,
-		MaxLen:          settings.maxLen,
-		Buffer:          settings.buffer,
-		Logger:          logger,
-		Calendar:        calendar,
+		Targets:                 targets,
+		FetchTargets:            fetchTargets,
+		RefreshInterval:         settings.refreshInterval,
+		Slots:                   slots,
+		Session:                 session,
+		Sink:                    sink,
+		Redis:                   mirror,
+		MaxLen:                  settings.maxLen,
+		Buffer:                  settings.buffer,
+		Logger:                  logger,
+		Calendar:                calendar,
+		PreserveAfternoonTrades: settings.minuteBars.mode != krcandles.ModeOff,
 	}
 }
 

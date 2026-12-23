@@ -97,6 +97,8 @@ type Config struct {
 	// Calendar, when set, supplies Korean trading days and regular-session
 	// bounds for NXT's holiday and special-day windows.
 	Calendar *marketminute.Calendar
+	// PreserveAfternoonTrades keeps the KRX trade feed for minute bars.
+	PreserveAfternoonTrades bool
 	// Sink writes the JSONL partitions; it must be built with the kis-book
 	// and kis-trade stream names.
 	Sink *recording.Sink
@@ -213,6 +215,10 @@ type Lane struct {
 	demote    chan string
 	reconnect chan struct{}
 
+	// Owned by the subscription loop after regular Attach finishes.
+	nxtActive bool
+	nxtTrades map[string]nxtTradeState
+
 	cancel   context.CancelFunc
 	workers  sync.WaitGroup
 	written  atomic.Uint64
@@ -265,6 +271,7 @@ func New(cfg Config) (*Lane, error) {
 		mirror:    make(chan writeItem, cfg.Buffer),
 		demote:    make(chan string, cfg.Buffer),
 		reconnect: make(chan struct{}, 1),
+		nxtTrades: make(map[string]nxtTradeState),
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -745,6 +752,9 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 				}
 			}
 		case <-refresh:
+			if active, _ := l.nxtMode(); active != l.nxtActive {
+				l.updateNXT(ctx, session, targets)
+			}
 			targets = l.refreshTargets(ctx, session, targets)
 		case <-reconnect:
 			l.sweepStale(ctx, session)
@@ -754,6 +764,7 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 			l.updateNXT(ctx, session, targets)
 		case <-recheck.C:
 			l.reconcile(ctx)
+			l.retryNXTTrades(ctx, session, targets)
 		case id := <-l.demote:
 			l.evictDemoted(ctx, id)
 		}
@@ -782,7 +793,7 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	}
 	var regular, nxt []subscription
 	desired := make(map[regKey]bool)
-	active, _ := nxtSession(l.now(), l.cfg.Calendar)
+	active, lending := l.nxtMode()
 	for _, target := range targets {
 		for _, pair := range target.registrations() {
 			tr, key := pair[0], pair[1]
@@ -804,6 +815,12 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	}
 	l.mu.Unlock()
 
+	for symbol := range l.nxtTrades {
+		if !desired[regKey{TRKRTrade, symbol}] {
+			delete(l.nxtTrades, symbol)
+		}
+	}
+
 	var added AttachResult
 	removed, removeFailed := 0, 0
 	for _, reg := range obsolete {
@@ -816,6 +833,7 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 			removeFailed++
 		}
 	}
+	l.restoreNXTTrades(ctx, session, targets, active)
 	// A failed NXT release means the session is not answering: further
 	// releases in this refresh would only add more stale slots.
 	nxtReleaseStopped := false
@@ -825,14 +843,21 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 		}
 		key := regKey{sub.tr, frameID(sub.tr, sub.key, sub.target)}
 		l.mu.Lock()
-		skip := l.regs[key] != nil || l.stale[regKey{sub.tr, sub.key}]
+		skip := l.regs[key] != nil || l.stale[regKey{sub.tr, sub.key}] ||
+			(sub.tr == TRKRTrade && l.nxtTrades[sub.key] != 0)
 		l.mu.Unlock()
 		if skip {
 			continue
 		}
-		err := l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
+		var err error
+		if sub.tr == TRNXTBook {
+			err = l.subscribeNXT(ctx, session, sub.target, lending)
+		} else {
+			err = l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
+		}
+		canReclaim := sub.tr != TRNXTBook && !(lending && sub.tr == TRKRTrade && sub.target.NXTEligible)
 		var refusal *ratebudget.Refusal
-		if sub.tr != TRNXTBook && errors.As(err, &refusal) && ctx.Err() == nil && !nxtReleaseStopped {
+		if canReclaim && errors.As(err, &refusal) && ctx.Err() == nil && !nxtReleaseStopped {
 			if victim := l.lowestNXT(); victim != nil {
 				if l.removeSubscription(ctx, session, victim) {
 					removed++
@@ -879,6 +904,9 @@ func (l *Lane) sweepStale(ctx context.Context, session Session) {
 	for _, pair := range pairs {
 		if ctx.Err() != nil {
 			return
+		}
+		if pair.tr == TRKRTrade && l.nxtTrades[pair.id] == tradeLent {
+			continue
 		}
 		call := func(op func(context.Context, string, string) error) error {
 			callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)

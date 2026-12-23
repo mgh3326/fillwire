@@ -413,17 +413,17 @@ func TestNXTBookTape(t *testing.T) {
 				t.Fatalf("attach = %+v", result)
 			}
 			want := []string{"H0STASP0:005930", "H0STCNT0:005930", "H0STASP0:000660", "H0STCNT0:000660"}
-			if capacity == 7 {
-				waitForNXT(t, func() bool { return lane.Stats().Refused == 1 })
-				if got := session.calls(); !slices.Equal(got, want) || len(session.unsubs()) != 0 {
-					t.Fatalf("subscribe = %v, unsubscribe = %v", got, session.unsubs())
-				}
-				return
-			}
 			want = append(want, "H0NXASP0:005930")
 			waitForNXT(t, func() bool { return lane.Stats().Symbols["H0NXASP0:005930"] != nil })
 			if got := session.calls(); !slices.Equal(got, want) {
 				t.Fatalf("subscribe = %v, want %v", got, want)
+			}
+			var wantRemoved []string
+			if capacity == 7 {
+				wantRemoved = []string{TRKRTrade + ":005930"}
+			}
+			if got := session.unsubs(); !slices.Equal(got, wantRemoved) {
+				t.Fatalf("unsubscribe = %v, want %v", got, wantRemoved)
 			}
 			raw := "0|H0NXASP0|002|" + nxtBookRecord("005930", "080000") + "^" + nxtBookRecord("000660", "080001")
 			lane.Handle(ws.Event{TR: TRNXTBook, Raw: []byte(raw), ReceivedAt: at})
@@ -506,10 +506,13 @@ type lendingSession struct {
 	held                           map[string]bool
 	fixed, limit                   int
 	failSubscribe, failUnsubscribe string
+	trace                          []string
+	rejectUnheld                   bool
 }
 
 func (s *lendingSession) Subscribe(_ context.Context, tr, key string) error {
 	id := tr + ":" + key
+	s.trace = append(s.trace, "+"+id)
 	if id == s.failSubscribe {
 		return errors.New("subscribe failed")
 	}
@@ -522,6 +525,7 @@ func (s *lendingSession) Subscribe(_ context.Context, tr, key string) error {
 
 func (s *lendingSession) Unsubscribe(_ context.Context, tr, key string) error {
 	id := tr + ":" + key
+	s.trace = append(s.trace, "-"+id)
 	if id == s.failUnsubscribe {
 		return errors.New("unsubscribe failed")
 	}
@@ -530,6 +534,9 @@ func (s *lendingSession) Unsubscribe(_ context.Context, tr, key string) error {
 }
 
 func (s *lendingSession) UnsubscribeUnheld(ctx context.Context, tr, key string) error {
+	if s.rejectUnheld && tr == TRKRTrade {
+		return &ws.SubscribeError{TR: tr, RTCD: "1"}
+	}
 	return s.Unsubscribe(ctx, tr, key)
 }
 
@@ -558,10 +565,7 @@ func TestNXTSlotLendingWindows(t *testing.T) {
 		beforeOpen := nxtAt(8, 0).Add(-time.Second)
 		now := func() time.Time { return beforeOpen.Add(time.Since(start)) }
 		slots := sharedBudget(t, 40, "fills")
-		var targets []Target
-		for i := 1; i <= 18; i++ {
-			targets = append(targets, Target{Market: MarketKR, Venue: "KRX", Symbol: fmt.Sprintf("%06d", i), NXTEligible: true})
-		}
+		targets := lendingTargets(18)
 		lane, _, _ := newLane(t, targets, slots, now)
 		defer lane.Close()
 		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 40}
@@ -574,10 +578,258 @@ func TestNXTSlotLendingWindows(t *testing.T) {
 			{15, 40, 1, 18},
 			{20, 0, 18, 0},
 		} {
+			before := len(session.trace)
 			time.Sleep(nxtAt(step.hour, step.minute).Sub(now()))
 			synctest.Wait()
 			t.Logf("checking %02d:%02d", step.hour, step.minute)
 			session.check(t, slots, 18, step.trades, step.nxt)
+			if step.nxt == 0 {
+				changes := session.trace[before:]
+				if len(changes) != 35 {
+					t.Fatalf("window close made %d wire operations, want 35", len(changes))
+				}
+				for _, change := range changes[:18] {
+					if !strings.HasPrefix(change, "-"+TRNXTBook+":") {
+						t.Fatalf("expected all NXT books to be removed first: %v", changes)
+					}
+				}
+				for i, change := range changes[18:] {
+					want := "+" + TRKRTrade + ":" + targets[i+1].Symbol
+					if change != want {
+						t.Errorf("restoration %d = %s, want %s", i, change, want)
+					}
+				}
+			}
+		}
+	})
+}
+
+func lendingTargets(n int) []Target {
+	targets := make([]Target, 0, n)
+	for i := 1; i <= n; i++ {
+		targets = append(targets, Target{Market: MarketKR, Venue: "KRX", Symbol: fmt.Sprintf("%06d", i), NXTEligible: true})
+	}
+	return targets
+}
+
+func TestNXTSlotLendingStartsInsideWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slots := sharedBudget(t, 40, "fills")
+		lane, _, _ := newLane(t, lendingTargets(18), slots, func() time.Time { return nxtAt(8, 20) })
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 40}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 18, 1, 18)
+	})
+}
+
+func TestNXTSlotLendingPreservesAfternoonTradesForMinuteBars(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		now := func() time.Time { return nxtAt(8, 0).Add(time.Since(start)) }
+		slots := sharedBudget(t, 5, "fills")
+		lane, _, _ := newLane(t, lendingTargets(1), slots, now)
+		lane.cfg.PreserveAfternoonTrades = true
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 5}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 1, 0, 1)
+		time.Sleep(50 * time.Minute)
+		synctest.Wait()
+		time.Sleep(6*time.Hour + 50*time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 1, 1, 0)
+	})
+}
+
+func TestNXTSlotLendingRefreshAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		targets := lendingTargets(2)
+		slots := sharedBudget(t, 7, "fills")
+		if err := slots.AdmitWithoutDemotion("quote", 0); err != nil {
+			t.Fatal(err)
+		}
+		lane, _, _ := newLane(t, targets[:1], slots, func() time.Time { return nxtAt(8, 20) })
+		desired := targets[:1]
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return desired, nil }
+		lane.cfg.RefreshInterval = time.Minute
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 4, limit: 7}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 1, 1, 1)
+
+		// Replace the initial target with two new symbols. The first gets
+		// a regular pair, the second gets a book, and the first lends.
+		desired = lendingTargets(3)[1:]
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 2, 0, 1)
+		if !session.held[TRNXTBook+":000002"] {
+			t.Fatalf("first new target did not lend: %v", session.held)
+		}
+
+		// Force the stale recovery path to encounter a lent trade. Even
+		// with a free slot and a rejected cleanup, it must not probe it.
+		lane.mu.Lock()
+		lane.stale[regKey{TRKRTrade, "000002"}] = true
+		lane.mu.Unlock()
+		if _, err := slots.Reserve("temporary", 0); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait() // NXT was displaced, but the trade is still lent.
+		slots.Release("temporary")
+		session.rejectUnheld = true
+		before := len(session.trace)
+		if lane.Stats().Symbols[TRKRTrade+":000002"].Stale {
+			t.Error("lent trade reported as stale")
+		}
+		lane.Reconnected()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if slices.Contains(session.trace[before:], "+"+TRKRTrade+":000002") {
+			t.Fatalf("lent trade resubscribed: %v", session.trace[before:])
+		}
+		if !slices.ContainsFunc(slots.Held(), func(h ratebudget.Held) bool { return h.ID == "quote" && h.Priority == 0 }) {
+			t.Fatal("quote was demoted")
+		}
+	})
+}
+
+func TestNXTSlotLendingRollsBackFailedExchange(t *testing.T) {
+	for _, failTradeRemoval := range []bool{true, false} {
+		name := "NXT subscribe fails"
+		if failTradeRemoval {
+			name = "trade unsubscribe fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				slots := sharedBudget(t, 5, "fills")
+				lane, _, _ := newLane(t, lendingTargets(1), slots, func() time.Time { return nxtAt(8, 20) })
+				defer lane.Close()
+				trade, nxt := TRKRTrade+":000001", TRNXTBook+":000001"
+				session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 5}
+				want := []string{"-" + trade}
+				if failTradeRemoval {
+					session.failUnsubscribe = trade
+				} else {
+					session.failSubscribe = nxt
+					want = append(want, "+"+nxt, "-"+nxt, "+"+trade)
+				}
+				lane.Attach(t.Context(), session)
+				synctest.Wait()
+				session.check(t, slots, 1, 1, 0)
+				if got := session.trace[2:]; !slices.Equal(got, want) {
+					t.Fatalf("failed exchange operations = %v, want %v", got, want)
+				}
+				if lane.nxtTrades["000001"] == tradeLent {
+					t.Fatal("failed exchange marked the trade lent")
+				}
+				session.failUnsubscribe, session.failSubscribe = "", ""
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				session.check(t, slots, 1, 0, 1)
+			})
+		})
+	}
+}
+
+func TestNXTSlotLendingRefreshDropsLoan(t *testing.T) {
+	for _, remove := range []bool{true, false} {
+		name := "eligibility lost"
+		if remove {
+			name = "target removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				targets := lendingTargets(1)
+				slots := sharedBudget(t, 5, "fills")
+				start := time.Now()
+				now := func() time.Time { return nxtAt(8, 20).Add(time.Since(start)) }
+				lane, _, _ := newLane(t, targets, slots, now)
+				desired := slices.Clone(targets)
+				desired[0].NXTEligible = false
+				if remove {
+					desired[0].Symbol = "000002"
+				}
+				lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return desired, nil }
+				lane.cfg.RefreshInterval = time.Minute
+				defer lane.Close()
+				session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 5}
+				lane.Attach(t.Context(), session)
+				synctest.Wait()
+				session.check(t, slots, 1, 0, 1)
+				before := len(session.trace)
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				session.check(t, slots, len(desired), len(desired), 0)
+				if len(lane.nxtTrades) != 0 {
+					t.Errorf("refresh left a loan: %v", lane.nxtTrades)
+				}
+				if !remove {
+					want := []string{"-" + TRNXTBook + ":000001", "+" + TRKRTrade + ":000001"}
+					if got := session.trace[before:]; !slices.Equal(got, want) {
+						t.Errorf("eligibility changes = %v, want %v", got, want)
+					}
+				}
+				if remove && slices.Contains(session.trace[before:], "+"+TRKRTrade+":000001") {
+					t.Errorf("removed trade resubscribed: %v", session.trace[before:])
+				}
+				time.Sleep(29 * time.Minute)
+				synctest.Wait()
+				session.check(t, slots, len(desired), len(desired), 0)
+				if remove && slices.Contains(session.trace[before:], "+"+TRKRTrade+":000001") {
+					t.Errorf("removed trade resubscribed at window close: %v", session.trace[before:])
+				}
+			})
+		})
+	}
+}
+
+func TestNXTSlotLendingRetriesRestorationAfterWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		now := func() time.Time { return nxtAt(8, 49).Add(time.Since(start)) }
+		slots := sharedBudget(t, 5, "fills")
+		lane, _, _ := newLane(t, lendingTargets(1), slots, now)
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 5}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 1, 0, 1)
+		session.failUnsubscribe = TRNXTBook + ":000001"
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 1, 0, 1)
+		session.failUnsubscribe = ""
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 1, 1, 0)
+	})
+}
+
+func TestNXTSlotLendingRefreshReclaimsForBookOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		targets := lendingTargets(3)
+		slots := sharedBudget(t, 7, "fills")
+		lane, _, _ := newLane(t, targets[:2], slots, func() time.Time { return nxtAt(8, 20) })
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return targets, nil }
+		lane.cfg.RefreshInterval = time.Minute
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 7}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 2, 0, 2)
+		before := len(session.trace)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 3, 0, 1)
+		want := []string{"-" + TRNXTBook + ":000002", "+" + TRKRBook + ":000003"}
+		if got := session.trace[before:]; !slices.Equal(got, want) {
+			t.Errorf("refresh operations = %v, want %v", got, want)
 		}
 	})
 }
