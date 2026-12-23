@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/binancespotdemo"
 	"github.com/mgh3326/fillwire/internal/zoneorders"
+	"github.com/mgh3326/fillwire/internal/zoneplan"
 )
 
 // Each restart closes the journal and opens it again, so that only the journal
@@ -125,7 +127,8 @@ func TestRestartAfterAStoredTarget(t *testing.T) {
 	if note, _ := b.note(solZone, "target/2"); !strings.Contains(note, `"t1":"108","final":true`) {
 		t.Fatalf("target/2 %s", note)
 	}
-	b.publish(t0.Add(time.Hour), symbol("SOLUSDT", zone(fields{"t1": "111"})))
+	b.clock.now = t0.Add(time.Hour)
+	b.publish(b.clock.now, symbol("SOLUSDT", zone(fields{"t1": "111", "touch_open": t0})))
 	b.restart()
 	b.passes(3)
 	b.wantNote(solZone, "target/3", false)
@@ -438,5 +441,122 @@ func TestAnUnfilledZoneTakesTheNewestTargetAfterARestart(t *testing.T) {
 	b.passes(2)
 	if note, _ := b.note(solZone, "target/1"); !strings.Contains(note, `"t1":"113","final":false`) {
 		t.Fatalf("target/1 %s\n%s", note, b.out.String())
+	}
+}
+
+func TestNewerTargetBeforeT1(t *testing.T) {
+	for _, scenario := range []string{"restart", "exchange pause", "failed read", "uncertain buy"} {
+		t.Run(scenario, func(t *testing.T) {
+			var b *bench
+			if scenario == "uncertain buy" {
+				b = newBench(t)
+				b.publish(t0, symbol("SOLUSDT", zone()))
+				b.ex.lost = true
+				b.start().pass()
+			} else {
+				b = entered(t)
+			}
+			b.clock.now = t0.Add(70 * time.Minute)
+			b.fillBuy(solZone, zoneorders.Entry1)
+			b.clock.now = t0.Add(80 * time.Minute)
+			b.publish(t0.Add(time.Hour), symbol("SOLUSDT", zone(fields{"t1": "113"})))
+			b.ex.bids["SOLUSDT"] = "111"
+			assertNoT1 := func() {
+				t.Helper()
+				b.wantNote(solZone, noteMarkT1, false)
+				hasSell := slices.ContainsFunc(b.runner.manager.Orders(), func(order zoneorders.Order) bool {
+					return order.Leg == zoneorders.Exit
+				})
+				if b.ex.count("Cancel") != 0 || hasSell {
+					t.Fatalf("acted at the old target: %v", b.ex.calls)
+				}
+			}
+			switch scenario {
+			case "restart", "uncertain buy":
+				b.restart()
+			case "exchange pause":
+				b.ex.fail = func(method, _ string) error {
+					if method == "Lookup" {
+						return &binancespotdemo.Stop{Status: 429}
+					}
+					return nil
+				}
+				b.pass()
+				assertNoT1()
+				b.clock.now = b.clock.now.Add(time.Minute)
+			case "failed read":
+				// Know the fill, but fail to read the other open orders
+				// after the newer report's timestamp.
+				lookups := 0
+				b.ex.fail = func(method, _ string) error {
+					if method == "Lookup" {
+						lookups++
+						if lookups > 1 {
+							return errors.New("connection reset")
+						}
+					}
+					return nil
+				}
+				b.passes(2)
+				assertNoT1()
+				if held := b.logged("target held back"); len(held) != 1 {
+					t.Fatalf("held-back log entries: %v", held)
+				}
+			}
+			b.ex.fail = nil
+			b.pass()
+			assertNoT1()
+			wantFields(t, b.result(solZone), fields{"t1": "113"})
+			b.ex.bids["SOLUSDT"] = "113"
+			b.passes(2)
+			marks := 0
+			for _, step := range b.logged("step") {
+				if step["action"] == string(zoneplan.StepMarkT1) {
+					marks++
+				}
+			}
+			if note, _ := b.note(solZone, noteMarkT1); marks != 1 || !strings.Contains(note, `"t1":"113"`) {
+				t.Fatalf("T1 marks: %d, note: %s", marks, note)
+			}
+		})
+	}
+}
+
+func TestHeldBackTargetAllowsStop(t *testing.T) {
+	b := entered(t)
+	b.clock.now = t0.Add(70 * time.Minute)
+	b.fillBuy(solZone, zoneorders.Entry1)
+	b.pass()
+	b.publish(t0.Add(time.Hour), symbol("SOLUSDT", zone(fields{"t1": "113"})))
+	b.restart()
+	first := true
+	b.ex.fail = func(method, _ string) error {
+		if method == "Lookup" && first {
+			first = false
+			return errors.New("connection reset")
+		}
+		return nil
+	}
+	b.ex.bids["SOLUSDT"] = "100.4"
+	b.pass()
+	b.wantNote(solZone, noteMarkT1, false)
+	b.wantNote(solZone, noteMarkExit, true)
+	b.wantOrders(solZone,
+		"entry1 4.878@105 done", "entry2 4.878@103 done", "entry3 9.756@101 done", "exit 4.873@100.09 accepted")
+}
+
+func TestStoredTargetWithoutAReportRecord(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		b := entered(t)
+		b.fillBuy(solZone, zoneorders.Entry1)
+		if missing {
+			b.write([]byte("{"))
+		} else {
+			b.publish(t0, symbol("SOLUSDT"))
+		}
+		b.restart()
+		b.ex.bids["SOLUSDT"] = "110"
+		b.pass()
+		b.wantNote(solZone, noteMarkT1, true)
 	}
 }

@@ -31,33 +31,72 @@ type Manager struct {
 // Open reads and locks the journal in dir, an existing directory, and creates
 // the journal file when there is none. now stamps every line; nil is time.Now.
 func Open(dir string, client Client, now func() time.Time) (*Manager, error) {
+	return OpenChecked(dir, client, now, nil)
+}
+
+// OpenChecked runs check with the locked, replayed journal before creating or
+// repairing files. hasOrders includes claims without results. On a first open
+// the directory lock serializes checks and creation of the journal inode.
+func OpenChecked(dir string, client Client, now func() time.Time, check func(hasOrders bool) error) (*Manager, error) {
 	if client == nil {
 		return nil, errors.New("zoneorders: no client")
 	}
 	if now == nil {
 		now = time.Now
 	}
-	file, err := openJournal(dir)
+	directory, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{client: client, now: now, journal: journal{file: file}, book: newBook()}
-	if err := m.load(dir, file); err != nil {
+	defer directory.Close()
+	if err := lock(directory); err != nil {
+		return nil, err
+	}
+
+	m := &Manager{client: client, now: now, book: newBook()}
+	file, err := openJournal(dir, false)
+	missing := errors.Is(err, os.ErrNotExist)
+	var end, torn int
+	if !missing {
+		if err != nil {
+			return nil, err
+		}
+		end, torn, err = m.replay(file)
+		if err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+	}
+	if check != nil {
+		if err := check(len(m.book.orders) != 0); err != nil {
+			if file != nil {
+				_ = file.Close()
+			}
+			return nil, err
+		}
+	}
+	if missing {
+		file, err = openJournal(dir, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m.journal.file = file
+	if err := m.recover(dir, file, end, torn); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
 	return m, nil
 }
 
-// load replays the file and only then changes it: it cuts a torn last line and
-// marks every claim without a result uncertain.
-func (m *Manager) load(dir string, file *os.File) error {
+// replay builds the order book from complete lines without changing the file.
+func (m *Manager) replay(file *os.File) (end, torn int, err error) {
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrCorruptJournal, err)
+		return 0, 0, fmt.Errorf("%w: %w", ErrCorruptJournal, err)
 	}
-	whole := data[:bytes.LastIndexByte(data, '\n')+1]
-	for i, line := range bytes.SplitAfter(whole, []byte{'\n'}) {
+	end = bytes.LastIndexByte(data, '\n') + 1
+	for i, line := range bytes.SplitAfter(data[:end], []byte{'\n'}) {
 		if len(line) == 0 {
 			break // after the last newline
 		}
@@ -66,18 +105,23 @@ func (m *Manager) load(dir string, file *os.File) error {
 			err = m.book.check(r)
 		}
 		if err != nil {
-			return fmt.Errorf("%w: line %d: %w", ErrCorruptJournal, i+1, err)
+			return 0, 0, fmt.Errorf("%w: line %d: %w", ErrCorruptJournal, i+1, err)
 		}
 		m.book.apply(r)
 	}
+	return end, len(data) - end, nil
+}
+
+// recover cuts a torn last line and marks claims without results uncertain.
+func (m *Manager) recover(dir string, file *os.File, end, torn int) error {
 	if err := file.Chmod(0o600); err != nil {
 		return fmt.Errorf("zoneorders: journal mode: %w", err)
 	}
 	if err := syncDir(dir); err != nil {
 		return err
 	}
-	if torn := len(data) - len(whole); torn > 0 {
-		if err := file.Truncate(int64(len(whole))); err != nil {
+	if torn > 0 {
+		if err := file.Truncate(int64(end)); err != nil {
 			return fmt.Errorf("zoneorders: cut the torn line: %w", err)
 		}
 		if err := file.Sync(); err != nil {

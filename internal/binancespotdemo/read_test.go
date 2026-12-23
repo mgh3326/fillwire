@@ -297,3 +297,32 @@ func TestParseDecimal(t *testing.T) {
 		t.Error("comparison is wrong")
 	}
 }
+
+func TestUID(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       int64
+	}{
+		{"account", `{"uid":9007199254740993,"accountType":"SPOT","balances":[]}`, 9007199254740993},
+		{"missing", `{}`, 0},
+		{"null", `{"uid":null}`, 0},
+		{"zero", `{"uid":0}`, 0},
+		{"negative", `{"uid":-1}`, 0},
+		{"text", `{"uid":"9007199254740993"}`, 0},
+		{"fraction", `{"uid":1.5}`, 0},
+		{"overflow", `{"uid":9223372036854775808}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, exchange := newFake(t, answer(200, tc.body))
+			got, err := c.UID(t.Context())
+			if got != tc.want || (err == nil) != (tc.want != 0) {
+				t.Fatalf("UID = %d, %v; want %d", got, err, tc.want)
+			}
+			calls := exchange.requests()
+			if len(calls) != 1 || calls[0].method != http.MethodGet || calls[0].path != "/api/v3/account" ||
+				!strings.HasPrefix(calls[0].query, "recvWindow=5000&timestamp=1767323045006&signature=") {
+				t.Fatalf("requests: %+v", calls)
+			}
+		})
+	}
+}

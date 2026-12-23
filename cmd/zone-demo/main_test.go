@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -56,6 +57,8 @@ func dec(s string) binancespotdemo.Decimal {
 	}
 	return d
 }
+
+func (*exchange) UID(context.Context) (int64, error) { return 10001, nil }
 
 func (*exchange) Filters(_ context.Context, symbol string) (binancespotdemo.Filters, error) {
 	return binancespotdemo.Filters{Symbol: symbol, Status: "TRADING", TickSize: dec("0.01"), MinQuantity: dec("0.001"),
@@ -154,6 +157,12 @@ func TestSIGTERMExitsZeroAndLeavesTheJournal(t *testing.T) {
 
 func TestAFailedJournalWriteExitsOne(t *testing.T) {
 	signal, state := files(t)
+	// The account is already bound, so the first write is the journal note.
+	digest := sha256.Sum256([]byte("10001"))
+	binding := fmt.Appendf(nil, "{\"account_sha256\":\"%x\"}\n", digest)
+	if err := os.WriteFile(filepath.Join(state, "account.json"), binding, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var out bytes.Buffer
 	cmd, _ := command(t, "no-file-writes", &out, "-signal", signal, "-state", state, "-send")
 	err := cmd.Run()
