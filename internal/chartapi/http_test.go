@@ -149,3 +149,65 @@ func TestBudgetWaitStopsAtTheDeadline(t *testing.T) {
 		t.Fatalf("a short refill is waited out: err=%v slept=%v", err, slept)
 	}
 }
+
+// fill is wait (the default) or none, each at most once; anything else is 400.
+func TestHandlerFillParameter(t *testing.T) {
+	svc := newService(t, Config{Store: &fakeStore{}, Now: func() time.Time { return minute(10) }}, testAdapter(&fakeFetcher{result: Fetched{AsOf: minute(10)}}))
+	h := Handler(svc, testToken)
+	base := "/v1/bars?market=crypto&venue=test&symbol=X&interval=1m&from=2026-11-30T03:00:00Z&to=2026-11-30T03:02:00Z"
+
+	for _, suffix := range []string{"&fill=now", "&fill=", "&fill=none&fill=none", "&fill=wait&fill=none", "&fill=NONE"} {
+		if rec, body := get(t, h, base+suffix, testToken); rec.Code != http.StatusBadRequest || body["error"] != "invalid_request" {
+			t.Errorf("%s: %d %v, want 400 invalid_request", suffix, rec.Code, body)
+		}
+	}
+	// Without the parameter and with fill=wait the fill runs: the fake upstream
+	// covers nothing, so the answer is partial, as before the parameter existed.
+	for _, suffix := range []string{"", "&fill=wait"} {
+		rec, body := get(t, h, base+suffix, testToken)
+		if rec.Code != http.StatusOK || body["fill"].(map[string]any)["state"] != "partial" {
+			t.Errorf("%s: %d %v, want 200 and state partial", suffix, rec.Code, body)
+		}
+	}
+	if rec, body := get(t, h, base+"&fill=none", testToken); rec.Code != http.StatusOK || body["fill"].(map[string]any)["state"] != "skipped" {
+		t.Fatalf("fill=none: %d %v, want 200 and skipped", rec.Code, body)
+	}
+}
+
+// fill=none on a 4h request aggregates the stored minutes, reads the history
+// store, and marks a bucket with a missing minute incomplete, with no fetch.
+func TestAggregateNoFillUsesStoresWithoutFetching(t *testing.T) {
+	start := t0.Truncate(4 * time.Hour)
+	now := start.Add(12 * time.Hour)
+	candle := func(offset int, price, volume, source string) Bar {
+		b := bar(start.Add(time.Duration(offset)*time.Minute), price, source)
+		b.Volume = volume
+		return b
+	}
+	operational := &fakeStore{read: StoredRead{Bars: []Bar{candle(0, "10", "0.1", "pi")}}}
+	history := &fakeStore{read: StoredRead{Bars: []Bar{candle(5, "2.5", "2e-1", "research")}}}
+	fetch := &fakeFetcher{result: Fetched{AsOf: now, Bars: []Bar{candle(239, "13", "1", "rest")}}}
+	a := testAdapter(fetch)
+	a.MaxBars = 1440
+	svc := newService(t, Config{Store: operational, History: history, Now: func() time.Time { return now }}, a)
+	req := httptest.NewRequest(http.MethodGet,
+		"/v1/bars?market=crypto&venue=test&symbol=X&interval=4h&from=2026-11-30T00:00:00Z&to=2026-11-30T04:01:00Z&fill=none", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	Handler(svc, "test-token").ServeHTTP(rec, req)
+	var resp wireResponse
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+		t.Fatalf("HTTP %d %s", rec.Code, rec.Body.String())
+	}
+	if n := fetch.calls.Load(); n != 0 {
+		t.Fatalf("fetches = %d, want 0", n)
+	}
+	if resp.Fill.State != FillSkipped || resp.Fill.Source != "" || resp.Fill.SpanFrom != "" {
+		t.Fatalf("fill = %+v, want bare skipped", resp.Fill)
+	}
+	b := resp.Bars[0]
+	if b.Time != stamp(start) || b.Status != StatusIncomplete || b.MinutesExpected != 240 || b.MinutesPresent == nil || *b.MinutesPresent != 2 ||
+		b.Low == nil || *b.Low != "2.5" || b.Open == nil || *b.Open != "10" {
+		t.Fatalf("unexpected aggregate: %s", rec.Body.String())
+	}
+}
