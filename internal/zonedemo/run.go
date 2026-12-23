@@ -1,0 +1,549 @@
+package zonedemo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mgh3326/fillwire/internal/binancespotdemo"
+	"github.com/mgh3326/fillwire/internal/zoneorders"
+	"github.com/mgh3326/fillwire/internal/zoneplan"
+)
+
+const (
+	passEvery    = 5 * time.Second
+	filtersEvery = time.Hour
+	maxSteps     = 12 // of one zone in one pass
+	pauseFile    = "PAUSE"
+
+	stopAtLeast     = time.Minute
+	stopAtLeastAuth = 5 * time.Minute // HTTP 401 and 403
+
+	trading = "TRADING"
+)
+
+// notTrading is why a zone of a symbol that takes no orders is not asked.
+const notTrading zoneplan.Refusal = "symbol_not_trading"
+
+// symbols are the ones zoneplan.Admit allows; their filters are read at the
+// start.
+var symbols = []string{"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"}
+
+// Exchange is the part of binancespotdemo.Client the command uses.
+type Exchange interface {
+	zoneorders.Client
+	Filters(ctx context.Context, symbol string) (binancespotdemo.Filters, error)
+	BookTicker(ctx context.Context, symbol string) (binancespotdemo.BookTicker, error)
+}
+
+var _ Exchange = (*binancespotdemo.Client)(nil)
+
+// Options says where the files are.
+type Options struct {
+	Signal string           // the zone report file
+	State  string           // an existing directory
+	Out    io.Writer        // JSON lines
+	Now    func() time.Time // nil is time.Now
+}
+
+// Runner runs the passes of one state directory. It is not safe for concurrent
+// use.
+type Runner struct {
+	signal  string
+	state   string
+	out     io.Writer
+	client  Exchange
+	manager *zoneorders.Manager // nil in a dry run
+	now     func() time.Time
+	log     *slog.Logger
+
+	report        *report // the last signal file that was not refused
+	signalProblem string  // what was last logged about the signal file
+	symbols       []string
+	filters       map[string]binancespotdemo.Filters
+	filtersAt     time.Time
+	stopUntil     time.Time                   // no exchange call before it
+	refusals      map[string]zoneplan.Refusal // the last one logged of each zone
+	written       []byte                      // results.json without updated_at
+	writtenAt     time.Time
+}
+
+func newRunner(options Options, client Exchange) *Runner {
+	r := &Runner{
+		signal: options.Signal, state: options.State, out: options.Out, client: client, now: options.Now,
+		log: slog.New(slog.NewJSONHandler(options.Out, nil)), symbols: slices.Clone(symbols),
+		filters: map[string]binancespotdemo.Filters{}, refusals: map[string]zoneplan.Refusal{},
+	}
+	if r.now == nil {
+		r.now = time.Now
+	}
+	return r
+}
+
+// Open opens the journal of the state directory and reads the filters. A failed
+// read is an error, and so is a journal that is locked or cannot be read.
+func Open(ctx context.Context, options Options, client Exchange) (*Runner, error) {
+	r := newRunner(options, client)
+	manager, err := zoneorders.Open(options.State, client, r.now)
+	if err != nil {
+		return nil, err
+	}
+	r.manager = manager
+	// An entered zone needs the filters of its symbol whatever the signal says.
+	for _, e := range r.entries() {
+		if e.entered() && !slices.Contains(r.symbols, e.symbol) {
+			r.symbols = append(r.symbols, e.symbol)
+		}
+	}
+	if err := r.firstFilters(ctx); err != nil {
+		return nil, errors.Join(err, manager.Close())
+	}
+	return r, nil
+}
+
+// Close releases the journal.
+func (r *Runner) Close() error { return r.manager.Close() }
+
+// Run does a pass every five seconds until ctx is done. Its error is a runtime
+// failure.
+func (r *Runner) Run(ctx context.Context) error {
+	ticker := time.NewTicker(passEvery)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := r.Pass(ctx); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+// Pass does one round: it keeps the targets, refreshes the open orders, takes
+// the steps of the entered zones, admits new ones and writes the results. Its
+// error is a runtime failure. Once ctx is done no further call is started; one
+// that is under way finishes, so that no order is left unknown by it.
+func (r *Runner) Pass(ctx context.Context) error {
+	r.refreshFilters(ctx)
+	r.readSignal()
+	entered := r.entered()
+	if err := r.keepTargets(entered); err != nil {
+		return err
+	}
+	if err := r.refreshOrders(ctx, entered); err != nil {
+		return err
+	}
+	quotes := map[string]zoneplan.Quote{}
+	for _, e := range entered {
+		if err := r.stepZone(ctx, e.name, quotes); err != nil {
+			return err
+		}
+	}
+	paused := r.paused()
+	if !paused {
+		if err := r.admit(ctx, quotes); err != nil {
+			return err
+		}
+	}
+	r.writeResults(paused)
+	return nil
+}
+
+// failed logs an error of one zone. It returns the error only when it is a
+// runtime failure: the journal takes no more lines or cannot be trusted.
+func (r *Runner) failed(zone, what string, err error) error {
+	r.log.Error(what, "zone", zone, "error", err.Error())
+	if errors.Is(err, zoneorders.ErrJournalFailed) || errors.Is(err, zoneorders.ErrCorruptJournal) ||
+		errors.Is(err, zoneorders.ErrLocked) {
+		return err
+	}
+	r.stop(err)
+	return nil
+}
+
+// stop ends every exchange call for a while after a Stop of the exchange.
+func (r *Runner) stop(err error) {
+	var stop *binancespotdemo.Stop
+	if !errors.As(err, &stop) {
+		return
+	}
+	wait := max(stop.RetryAfter, stopAtLeast)
+	if stop.Status == http.StatusUnauthorized || stop.Status == http.StatusForbidden {
+		wait = max(wait, stopAtLeastAuth)
+	}
+	if until := r.now().Add(wait); until.After(r.stopUntil) {
+		r.stopUntil = until
+	}
+}
+
+func (r *Runner) stopped() bool { return r.now().Before(r.stopUntil) }
+
+// firstFilters reads every symbol's filters.
+func (r *Runner) firstFilters(ctx context.Context) error {
+	for _, symbol := range r.symbols {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		filters, err := r.client.Filters(context.WithoutCancel(ctx), symbol)
+		if err != nil {
+			return fmt.Errorf("first read of the %s filters: %w", symbol, err)
+		}
+		r.filters[symbol] = filters
+	}
+	r.filtersAt = r.now()
+	return nil
+}
+
+// refreshFilters reads the filters again after an hour. A failed read keeps the
+// old ones.
+func (r *Runner) refreshFilters(ctx context.Context) {
+	if r.now().Sub(r.filtersAt) < filtersEvery {
+		return
+	}
+	for _, symbol := range r.symbols {
+		if ctx.Err() != nil || r.stopped() {
+			return // try again in a later pass
+		}
+		filters, err := r.client.Filters(context.WithoutCancel(ctx), symbol)
+		if err != nil {
+			r.stop(err)
+			r.log.Error("filters", "symbol", symbol, "error", err.Error())
+			continue
+		}
+		r.filters[symbol] = filters
+	}
+	r.filtersAt = r.now()
+}
+
+// readSignal reads the signal file. When it is missing or refused, the last
+// good report stays in use.
+func (r *Runner) readSignal() {
+	next, err := readReport(r.signal)
+	var problem string
+	if err != nil {
+		problem = "signal file refused: " + err.Error()
+	} else {
+		r.report = &next
+		problem = strings.Join(next.skipped, "; ")
+	}
+	if problem != "" && problem != r.signalProblem {
+		r.log.Error("signal", "error", problem)
+	}
+	r.signalProblem = problem
+}
+
+// keepTargets reads the target of every entered zone that the report lists and
+// stores each change.
+func (r *Runner) keepTargets(entered []entry) error {
+	if r.report == nil {
+		return nil
+	}
+	orders := r.ordersByZone()
+	for _, e := range entered {
+		record, listed := r.report.records[e.name]
+		if !listed {
+			continue
+		}
+		next := e.target.Read(record, firstFill(orders[e.name]), e.marks.T1 != nil)
+		if next.T1 == e.target.T1 && next.Final == e.target.Final && next.AsOf.Equal(e.target.AsOf) {
+			continue
+		}
+		if err := r.note(e.name, noteTarget+strconv.Itoa(e.targets+1), next); err != nil {
+			if err := r.failed(e.name, "target", err); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// refreshOrders reads every accepted order of the entered zones.
+func (r *Runner) refreshOrders(ctx context.Context, entered []entry) error {
+	orders := r.ordersByZone()
+	for _, e := range entered {
+		for _, o := range orders[e.name] {
+			if o.State != zoneorders.StateAccepted {
+				continue
+			}
+			if ctx.Err() != nil || r.stopped() {
+				return nil
+			}
+			if _, err := r.manager.Refresh(context.WithoutCancel(ctx), o.ClientOrderID); err != nil {
+				if err := r.failed(e.name, "refresh", err); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// quote reads a symbol's quote, once a pass. A failed or forbidden read is the
+// zero Quote.
+func (r *Runner) quote(ctx context.Context, symbol string, quotes map[string]zoneplan.Quote) zoneplan.Quote {
+	if quote, read := quotes[symbol]; read {
+		return quote
+	}
+	var quote zoneplan.Quote
+	if ctx.Err() == nil && !r.stopped() {
+		ticker, err := r.client.BookTicker(context.WithoutCancel(ctx), symbol)
+		if err != nil {
+			r.stop(err)
+			r.log.Error("quote", "symbol", symbol, "error", err.Error())
+		} else {
+			quote = zoneplan.Quote{Bid: ticker.BidPrice, Ask: ticker.AskPrice, ReceivedAt: r.now()}
+		}
+	}
+	quotes[symbol] = quote
+	return quote
+}
+
+// next asks zoneplan for the zone's next step.
+func (r *Runner) next(e entry, quote zoneplan.Quote) (zoneplan.Step, error) {
+	orders := r.ordersByZone()[e.name]
+	planned, err := planOrders(orders)
+	if err != nil {
+		return zoneplan.Step{}, err
+	}
+	held, err := r.manager.Held(e.name)
+	if err != nil {
+		return zoneplan.Step{}, err
+	}
+	result, err := summarize(e.zone(), orders)
+	if err != nil {
+		return zoneplan.Step{}, err
+	}
+	return zoneplan.Next(zoneplan.Entered{
+		Zone: e.zone(), T1: e.target.T1, Marks: e.marks, Orders: planned, Held: held,
+		AveragePaid: result.AverageBuy, Quote: quote, Filters: r.filters[e.symbol],
+	}, r.now())
+}
+
+// stepZone takes the steps of an entered zone until it waits or finishes, a
+// call fails, an order would be resolved a second time, or maxSteps are done.
+func (r *Runner) stepZone(ctx context.Context, name string, quotes map[string]zoneplan.Quote) error {
+	resolved := map[string]bool{}
+	for range maxSteps {
+		if ctx.Err() != nil || r.stopped() {
+			return nil
+		}
+		e := r.read(name)
+		if e.err != nil {
+			r.log.Error("zone left alone", "zone", name, "error", e.err.Error())
+			return nil
+		}
+		quote := r.quote(ctx, e.symbol, quotes)
+		if r.stopped() {
+			return nil
+		}
+		step, err := r.next(e, quote)
+		if err != nil {
+			r.log.Error("next step", "zone", name, "error", err.Error())
+			return nil
+		}
+		switch step.Action {
+		case zoneplan.StepWait:
+			return nil
+		case zoneplan.StepResolve:
+			if resolved[step.OrderID] {
+				return nil
+			}
+			resolved[step.OrderID] = true
+		}
+		r.logStep(name, step)
+		over, err := r.do(ctx, e, step)
+		if over || err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runner) logStep(zone string, step zoneplan.Step) {
+	attrs := []any{"zone", zone, "action", step.Action}
+	if step.OrderID != "" {
+		attrs = append(attrs, "order", step.OrderID)
+	}
+	if step.Leg != "" {
+		attrs = append(attrs, "leg", step.Leg)
+	}
+	if step.Price.Sign() != 0 {
+		attrs = append(attrs, "price", step.Price)
+	}
+	if step.Quantity.Sign() != 0 {
+		attrs = append(attrs, "quantity", step.Quantity)
+	}
+	if step.Mark.Reason != "" {
+		attrs = append(attrs, "reason", step.Mark.Reason)
+	}
+	r.log.Info("step", attrs...)
+}
+
+// do carries out one step. over is true when the zone takes no further step in
+// this pass.
+func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step) (over bool, err error) {
+	calls := context.WithoutCancel(ctx)
+	switch step.Action {
+	case zoneplan.StepResolve:
+		_, err = r.manager.Resolve(calls, step.OrderID)
+	case zoneplan.StepCancel:
+		_, err = r.manager.Cancel(calls, step.OrderID)
+	case zoneplan.StepMarkExit:
+		err = r.note(e.name, noteMarkExit, step.Mark)
+	case zoneplan.StepMarkT1:
+		err = r.note(e.name, noteMarkT1, step.Mark)
+	case zoneplan.StepMarkHalf:
+		err = r.note(e.name, noteMarkHalf, step.Mark)
+	case zoneplan.StepFinish:
+		over = true
+		err = r.note(e.name, noteFinished, finishedNote{At: r.now().UTC(), Unsold: step.Quantity})
+	case zoneplan.StepBuy:
+		i := slices.IndexFunc(e.facts.Buys, func(b buyFacts) bool { return b.Leg == step.Leg })
+		if i < 0 {
+			err = fmt.Errorf("the admission has no buy for %s", step.Leg)
+			break
+		}
+		return r.place(calls, e, zoneorders.Leg(step.Leg), binancespotdemo.Buy, e.facts.Buys[i].Price, e.facts.Buys[i].Quantity)
+	case zoneplan.StepSell:
+		return r.place(calls, e, zoneorders.Exit, binancespotdemo.Sell, step.Price, step.Quantity)
+	default:
+		err = fmt.Errorf("unknown step %q", step.Action)
+	}
+	if err != nil {
+		return true, r.failed(e.name, string(step.Action), err)
+	}
+	return over, nil
+}
+
+// place sends one order. An order that is not accepted is a failed call.
+func (r *Runner) place(ctx context.Context, e entry, leg zoneorders.Leg, side binancespotdemo.Side,
+	price, quantity binancespotdemo.Decimal) (over bool, err error) {
+	order, err := r.manager.Place(ctx, r.filters[e.symbol], zoneorders.Request{
+		Zone: e.name, Leg: leg, Symbol: e.symbol, Side: side, Price: price, Quantity: quantity,
+	})
+	if err != nil {
+		return true, r.failed(e.name, "place "+string(leg), err)
+	}
+	if order.State != zoneorders.StateAccepted {
+		r.log.Error("order not accepted", "zone", e.name, "leg", leg, "state", order.State, "error", order.Reason)
+		return true, nil
+	}
+	return false, nil
+}
+
+// paused reports that no new zone is wanted. A PAUSE file that cannot be looked
+// at counts as one.
+func (r *Runner) paused() bool {
+	_, err := os.Stat(filepath.Join(r.state, pauseFile))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// candidates lists the zones of the report that were never admitted or
+// declined, in the order they are asked.
+func (r *Runner) candidates() []zoneplan.Candidate {
+	known := map[string]bool{}
+	if r.manager != nil {
+		for _, e := range r.entries() {
+			known[e.name] = e.admitted || e.declined
+		}
+	}
+	var out []zoneplan.Candidate
+	for _, c := range r.report.zones {
+		if !known[zoneName(c.Zone)] {
+			out = append(out, c)
+		}
+	}
+	zoneplan.SortCandidates(out)
+	return out
+}
+
+// ask answers for one candidate with the quote of its symbol. A zone of a
+// symbol that is not trading is not asked.
+func (r *Runner) ask(ctx context.Context, c zoneplan.Candidate, portfolio zoneplan.Portfolio,
+	quotes map[string]zoneplan.Quote) (zoneplan.Admission, error) {
+	filters := r.filters[c.Zone.Symbol]
+	var quote zoneplan.Quote
+	// Without filters the symbol is one Admit refuses, and needs no quote.
+	if filters.Symbol != "" {
+		if filters.Status != trading {
+			return zoneplan.Admission{Refusal: notTrading}, nil
+		}
+		quote = r.quote(ctx, c.Zone.Symbol, quotes)
+	}
+	return zoneplan.Admit(c, quote, portfolio, filters, r.now())
+}
+
+// admit asks for every candidate of the report and takes the first steps of
+// each zone it admits.
+func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) error {
+	if r.report == nil {
+		return nil
+	}
+	for _, c := range r.candidates() {
+		if ctx.Err() != nil || r.stopped() {
+			return nil
+		}
+		name := zoneName(c.Zone)
+		admission, err := r.ask(ctx, c, r.portfolio(), quotes)
+		if r.stopped() {
+			return nil // the quote was not read
+		}
+		if err != nil {
+			r.log.Error("admit", "zone", name, "error", err.Error())
+			continue
+		}
+		if admission.Refusal != "" {
+			r.refused(name, admission.Refusal)
+			if admission.Refusal.Final() {
+				if err := r.note(name, noteDeclined, declinedNote{Refusal: admission.Refusal, At: r.now().UTC()}); err != nil {
+					if err := r.failed(name, "decline", err); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		note := admittedNote{
+			Zone:   zoneFacts(c.Zone),
+			Target: zoneplan.Target{}.Read(c.Record, time.Time{}, false),
+			At:     r.now().UTC(),
+		}
+		for _, buy := range admission.Buys {
+			note.Buys = append(note.Buys, buyFacts(buy))
+		}
+		// The note is on disk before the zone's first order.
+		if err := r.note(name, noteAdmitted, note); err != nil {
+			if err := r.failed(name, "admit", err); err != nil {
+				return err
+			}
+			continue
+		}
+		delete(r.refusals, name)
+		r.log.Info("admitted", "zone", name, "buys", note.Buys)
+		if err := r.stepZone(ctx, name, quotes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refused logs a zone's refusal when it changed.
+func (r *Runner) refused(name string, refusal zoneplan.Refusal) {
+	if r.refusals[name] == refusal {
+		return
+	}
+	r.refusals[name] = refusal
+	r.log.Info("refused", "zone", name, "refusal", refusal)
+}
