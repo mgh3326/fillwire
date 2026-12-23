@@ -23,24 +23,31 @@ type Target struct {
 // the UTC hour that holds it: a record with as_of = H sets t1 and makes it
 // final, a record with a later as_of makes it final and sets t1 only when its
 // touch_open is H, and a record with an earlier as_of changes nothing. A record
-// without a t1 changes nothing.
+// without a t1 never sets one, so one with as_of = H changes nothing.
 func (t Target) Read(r Record, firstFill time.Time, marked bool) Target {
-	if t.Final || marked || r.T1.Sign() == 0 {
+	if t.Final || marked {
 		return t
+	}
+	set := func() {
+		if r.T1.Sign() > 0 {
+			t.T1, t.AsOf = r.T1, r.AsOf
+		}
 	}
 	if firstFill.IsZero() {
 		if !r.AsOf.Before(t.AsOf) {
-			t.T1, t.AsOf = r.T1, r.AsOf
+			set()
 		}
 		return t
 	}
-	hour := firstFill.UTC().Truncate(time.Hour)
-	if r.AsOf.Before(hour) {
-		return t
-	}
-	t.Final = true
-	if r.AsOf.Equal(hour) || r.TouchOpen.Equal(hour) {
-		t.T1, t.AsOf = r.T1, r.AsOf
+	switch hour := firstFill.UTC().Truncate(time.Hour); {
+	case r.AsOf.Equal(hour):
+		set()
+		t.Final = r.T1.Sign() > 0
+	case r.AsOf.After(hour):
+		if r.TouchOpen.Equal(hour) {
+			set()
+		}
+		t.Final = true
 	}
 	return t
 }

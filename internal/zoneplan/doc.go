@@ -59,7 +59,11 @@
 // removed and an exit mark is never replaced. A leg that was accepted once is
 // never bought again, also when it was canceled without a fill.
 //
-// The t1 mark keeps the t1 it reached, so row 4 needs nothing but the stored
-// marks and orders after a restart. The caller keeps the Target itself: before
-// the mark, a later record does not always carry the t1 that was fixed.
+// # What the caller stores
+//
+// Its zone facts and three buys from the admission, its orders and fills, and
+// the marks. The t1 mark keeps the t1 it reached. The caller also stores a
+// final Target: a restarted caller rebuilds a target that is not final from the
+// newest record, but after the first fill a later record carries the fixed t1
+// only when its touch_open is H.
 package zoneplan

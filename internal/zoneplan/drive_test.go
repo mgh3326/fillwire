@@ -26,7 +26,8 @@ type tick struct {
 	racing  []Leg         // a buy of these legs fills while it is being canceled
 }
 
-// stored is all that survives between two steps of a restarting caller.
+// stored is the marks and order facts that survive between two steps of a
+// restarting caller. The zone facts and buys of its admission survive too.
 type stored struct {
 	Marks  Marks       `json:"marks"`
 	Orders []*simOrder `json:"orders"`
@@ -47,14 +48,29 @@ type simFill struct {
 	At   time.Time `json:"at"`
 }
 
+// mode is how a path is played.
+type mode struct {
+	name       string
+	restart    bool // drop everything but what is stored, before every step
+	storeFinal bool // a restarted caller also stored the final Target
+	earlyTouch bool // the live market reached top an hour before the first fill
+}
+
+var modes = []mode{
+	{name: "in one process"},
+	{name: "restarted before every step", restart: true},
+	{name: "live touch an hour early", earlyTouch: true},
+	{name: "live touch an hour early, restarted", earlyTouch: true, restart: true, storeFinal: true},
+}
+
 type sim struct {
 	t       *testing.T
 	zone    Zone
 	buys    [3]Buy // the admitted plan
 	store   stored
 	target  Target // memory a restarting caller does not have
-	restart bool
-	touched time.Time // the hour the market first reached top
+	mode    mode
+	touched time.Time // the hour the live market first reached top
 	now     time.Time
 	tick    tick
 	bid     string
@@ -62,16 +78,25 @@ type sim struct {
 }
 
 // record is the newest report: one is published three minutes into each hour.
+// Its t1 is 108 at the zone's confirmation and 110 from the next hour on.
 func (s *sim) record() Record {
 	r := Record{AsOf: s.now.Add(-3 * time.Minute).Truncate(time.Hour), State: "waiting", Eligible: true, T1: dec("110")}
+	if !r.AsOf.After(s.zone.ConfirmedAt) {
+		r.T1 = dec("108")
+	}
 	if !s.touched.IsZero() && r.AsOf.After(s.touched) {
 		r.State, r.TouchOpen = "open", s.touched
 	}
 	return r
 }
 
-func newSim(t *testing.T, restart bool) *sim {
-	s := &sim{t: t, zone: testZone("105", "103", "101", "100.45"), restart: restart, now: base.Add(5 * time.Minute)}
+func newSim(t *testing.T, m mode) *sim {
+	s := &sim{t: t, zone: testZone("105", "103", "101", "100.45"), mode: m, now: base.Add(5 * time.Minute)}
+	// Every path's first fill that can lead to a t1 mark is in the hour after
+	// confirmation.
+	if m.earlyTouch {
+		s.touched = base
+	}
 	admitted, err := Admit(Candidate{Zone: s.zone, Record: s.record()}, quoteAt("106", "106.01", s.now),
 		Portfolio{}, solFilters(), s.now)
 	if err != nil || admitted.Refusal != "" {
@@ -118,11 +143,7 @@ func (s *sim) facts() Entered {
 	if held.Sign() < 0 {
 		s.t.Fatalf("after %v: sold more than held", s.trace)
 	}
-	target := s.target
-	if s.restart {
-		target = Target{}
-	}
-	s.target = target.Read(s.record(), firstFill, s.store.Marks.T1 != nil)
+	s.target = s.target.Read(s.record(), firstFill, s.store.Marks.T1 != nil)
 	return Entered{Zone: s.zone, T1: s.target.T1, Marks: s.store.Marks, Orders: orders, Held: s.decimal(held),
 		AveragePaid: result.AverageBuy, Quote: s.quote(), Filters: solFilters()}
 }
@@ -239,16 +260,24 @@ func (s *sim) log(format string, args ...any) {
 	s.trace = append(s.trace, fmt.Sprintf(format, args...))
 }
 
-// restartCaller keeps the stored marks and orders, as JSON, and nothing else.
+// restartCaller keeps what is stored, as JSON, and nothing else.
 func (s *sim) restartCaller() {
-	data, err := json.Marshal(s.store)
-	if err != nil {
-		s.t.Fatal(err)
+	reload := func(from, to any) {
+		data, err := json.Marshal(from)
+		if err == nil {
+			err = json.Unmarshal(data, to)
+		}
+		if err != nil {
+			s.t.Fatal(err)
+		}
 	}
-	s.store, s.target = stored{}, Target{}
-	if err := json.Unmarshal(data, &s.store); err != nil {
-		s.t.Fatal(err)
+	var store stored
+	reload(s.store, &store)
+	var target Target
+	if s.mode.storeFinal && s.target.Final {
+		reload(s.target, &target)
 	}
+	s.store, s.target = store, target
 }
 
 // play runs the ticks until the zone finishes and returns every step but wait.
@@ -267,7 +296,7 @@ func (s *sim) play(ticks []tick) []string {
 			o.Open = false
 		}
 		for taken := 0; look.steps == 0 || taken < look.steps; taken++ {
-			if s.restart {
+			if s.mode.restart {
 				s.restartCaller()
 			}
 			facts := s.facts()
@@ -361,13 +390,9 @@ func TestDrivenPaths(t *testing.T) {
 			[]string{"buy entry1", "exit stopped", "sell 4.873 @ 100.09", "finish 0.000122"}},
 	}
 	for _, path := range paths {
-		for _, restart := range []bool{false, true} {
-			name := path.name
-			if restart {
-				name += ", restarted before every step"
-			}
-			t.Run(name, func(t *testing.T) {
-				if got := newSim(t, restart).play(slices.Clone(path.ticks)); !slices.Equal(got, path.want) {
+		for _, m := range modes {
+			t.Run(path.name+", "+m.name, func(t *testing.T) {
+				if got := newSim(t, m).play(path.ticks); !slices.Equal(got, path.want) {
 					t.Errorf("steps = %q\nwant %q", got, path.want)
 				}
 			})

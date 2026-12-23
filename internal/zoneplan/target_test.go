@@ -35,7 +35,10 @@ func TestTargetRead(t *testing.T) {
 		{"record after H without touch_open", before, record(hour.Add(time.Hour), none, "113"), fill, false, "110", true},
 		{"record at H after the t1 mark", before, record(hour, none, "112"), fill, true, "110", false},
 		{"record after H after the t1 mark", before, record(hour.Add(time.Hour), hour, "112"), fill, true, "110", false},
-		{"record without t1", before, record(hour, none, "0"), fill, false, "110", false},
+		{"record at H without t1", before, record(hour, none, "0"), fill, false, "110", false},
+		{"record after H without t1", before, record(hour.Add(time.Hour), none, "0"), fill, false, "110", true},
+		{"record after H with touch_open = H without t1", before, record(hour.Add(time.Hour), hour, "0"), fill, false, "110", true},
+		{"record without t1 before a fill", before, record(hour, none, "0"), none, false, "110", false},
 		// A fill on the hour belongs to the hour it starts.
 		{"fill on the hour", before, record(hour, none, "112"), hour, false, "112", true},
 	}
