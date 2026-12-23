@@ -42,6 +42,7 @@ var symbols = []string{"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"}
 // Exchange is the part of binancespotdemo.Client the command uses.
 type Exchange interface {
 	zoneorders.Client
+	UID(ctx context.Context) (int64, error)
 	Filters(ctx context.Context, symbol string) (binancespotdemo.Filters, error)
 	BookTicker(ctx context.Context, symbol string) (binancespotdemo.BookTicker, error)
 }
@@ -93,11 +94,15 @@ func newRunner(options Options, client Exchange) *Runner {
 	return r
 }
 
-// Open opens the journal of the state directory and reads the filters. A failed
-// read is an error, and so is a journal that is locked or cannot be read.
+// Open locks the journal, checks its account binding and reads the filters.
 func Open(ctx context.Context, options Options, client Exchange) (*Runner, error) {
 	r := newRunner(options, client)
-	manager, err := zoneorders.Open(options.State, sender{client}, r.now)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	manager, err := zoneorders.OpenChecked(options.State, sender{client}, r.now, func(hasOrders bool) error {
+		return bindAccount(ctx, options.State, client, hasOrders)
+	})
 	if err != nil {
 		return nil, err
 	}

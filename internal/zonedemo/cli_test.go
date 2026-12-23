@@ -3,10 +3,13 @@ package zonedemo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -87,8 +90,8 @@ func TestADryRunPrintsOneLineAZoneAndTouchesNothing(t *testing.T) {
 	if files := stateFiles(t, b.state); len(files) != 0 {
 		t.Errorf("a dry run wrote %v", files)
 	}
-	if n := b.ex.count("Place") + b.ex.count("Cancel") + b.ex.count("Lookup") + b.ex.count("Trades"); n != 0 {
-		t.Errorf("%d order calls: %v", n, b.ex.calls)
+	if n := b.ex.count("UID") + b.ex.count("Place") + b.ex.count("Cancel") + b.ex.count("Lookup") + b.ex.count("Trades"); n != 0 {
+		t.Errorf("%d account or order calls: %v", n, b.ex.calls)
 	}
 }
 
@@ -210,5 +213,121 @@ func TestASignalDuringAFailingFilterReadExitsZero(t *testing.T) {
 	}
 	if err := again.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSendBindsTheJournalToOneAccount(t *testing.T) {
+	for _, scenario := range []string{"same account", "different account", "corrupt file", "unreadable file", "missing binding", "corrupt file without journal", "failed UID"} {
+		t.Run(scenario, func(t *testing.T) {
+			b := liveBench(t)
+			b.publish(time.Now().UTC(), symbol("SOLUSDT", liveZone()))
+			args := []string{"-signal", b.signal, "-state", b.state, "-send"}
+			path := filepath.Join(b.state, accountFile)
+			journal := filepath.Join(b.state, "orders.jsonl")
+			uidText := fmt.Sprint(b.ex.uid)
+			checkOutput := func(stdout, stderr string) {
+				t.Helper()
+				if strings.Contains(stdout+stderr, uidText) || strings.Contains(stdout+stderr, fmt.Sprint(b.ex.uid)) {
+					t.Fatal("account UID appeared in output")
+				}
+			}
+			if scenario != "corrupt file without journal" && scenario != "failed UID" {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				b.ex.fail = func(method, _ string) error {
+					if method == "Place" {
+						stop()
+					}
+					return nil
+				}
+				code, stdout, stderr := b.run(ctx, args...)
+				checkOutput(stdout, stderr)
+				if code != exitcode.OK || b.ex.count("Place") != 1 {
+					t.Fatalf("first run exit %d, calls %v: %s%s", code, b.ex.calls, stdout, stderr)
+				}
+				data, err := os.ReadFile(path)
+				want := fmt.Sprintf("{\"account_sha256\":\"%x\"}\n", sha256.Sum256([]byte(uidText)))
+				if err != nil || string(data) != want {
+					t.Fatalf("account binding did not match: %v", err)
+				}
+				info, err := os.Stat(path)
+				if err != nil || info.Mode().Perm() != 0o600 {
+					t.Fatalf("account binding mode: %v, %v", info, err)
+				}
+				// Leave a torn last line. A successful open should repair it.
+				f, err := os.OpenFile(journal, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.WriteString("{")
+				if err := errors.Join(err, f.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			b.ex.fail = nil
+			switch scenario {
+			case "different account":
+				b.ex.uid++
+			case "corrupt file", "corrupt file without journal":
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable file":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "missing binding":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "failed UID":
+				b.ex.fail = func(method, _ string) error {
+					return fmt.Errorf("%s failed for %s", method, uidText)
+				}
+			}
+
+			snapshot := func() map[string]string {
+				t.Helper()
+				out := map[string]string{}
+				for _, name := range stateFiles(t, b.state) {
+					path := filepath.Join(b.state, name)
+					info, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.IsDir() {
+						out[name] = "directory"
+						continue
+					}
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out[name] = fmt.Sprintf("%s %q", info.Mode(), data)
+				}
+				return out
+			}
+			before := snapshot()
+			b.ex.calls = nil
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			if scenario == "same account" {
+				b.ex.onQuote = stop
+			}
+			code, stdout, stderr := b.run(ctx, args...)
+			checkOutput(stdout, stderr)
+			if scenario == "same account" {
+				if code != exitcode.OK || b.ex.count("Lookup") != 1 || snapshot()["orders.jsonl"] == before["orders.jsonl"] {
+					t.Fatalf("restart exit %d, calls %v: %s%s", code, b.ex.calls, stdout, stderr)
+				}
+			} else if code != exitcode.Failure || b.ex.count("UID") != 1 || len(b.ex.calls) != 1 || !reflect.DeepEqual(before, snapshot()) {
+				t.Fatalf("refused start exit %d, calls %v, changed state %v: %s%s", code, b.ex.calls,
+					!reflect.DeepEqual(before, snapshot()), stdout, stderr)
+			}
+		})
 	}
 }

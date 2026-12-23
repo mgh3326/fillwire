@@ -2,6 +2,7 @@ package binancespotdemo
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
@@ -93,6 +94,21 @@ func (c *Client) trades(ctx context.Context, q query, symbol string, orderID *in
 		})
 	}
 	return page, nil
+}
+
+// UID reads the positive integer identifier of the signed Spot Demo account.
+func (c *Client) UID(ctx context.Context) (int64, error) {
+	var body struct {
+		UID json.RawMessage `json:"uid"`
+	}
+	if err := c.read(ctx, accountEndpoint, nil, &body); err != nil {
+		return 0, err
+	}
+	var uid int64
+	if err := json.Unmarshal(body.UID, &uid); err != nil || uid <= 0 {
+		return 0, malformed(accountEndpoint, "invalid uid")
+	}
+	return uid, nil
 }
 
 // Balance is one asset of the account.

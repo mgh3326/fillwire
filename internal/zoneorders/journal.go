@@ -97,19 +97,31 @@ func (j *journal) append(line []byte) error {
 }
 
 // openJournal opens dir's journal and takes its lock.
-func openJournal(dir string) (*os.File, error) {
-	file, err := os.OpenFile(dir+string(os.PathSeparator)+fileName, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+func openJournal(dir string, create bool) (*os.File, error) {
+	flags := os.O_RDWR | os.O_APPEND
+	if create {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	file, err := os.OpenFile(dir+string(os.PathSeparator)+fileName, flags, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("zoneorders: open journal: %w", err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lock(file); err != nil {
 		_ = file.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, ErrLocked
-		}
-		return nil, fmt.Errorf("zoneorders: lock journal: %w", err)
+		return nil, err
 	}
 	return file, nil
+}
+
+func lock(file *os.File) error {
+	err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return ErrLocked
+	}
+	if err != nil {
+		return fmt.Errorf("zoneorders: lock %s: %w", file.Name(), err)
+	}
+	return nil
 }
 
 func syncDir(dir string) error {
