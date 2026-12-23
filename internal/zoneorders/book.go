@@ -237,21 +237,24 @@ func (b *book) checkClaim(r record) error {
 }
 
 func (o *Order) checkFills(fills []Fill) error {
-	if o.State != StateAccepted || len(fills) == 0 {
+	switch {
+	case o.State != StateAccepted:
 		return fmt.Errorf("%w: fills after %s", ErrWrongState, o.State)
+	case len(fills) == 0:
+		return fmt.Errorf("%w: fills line without a trade", ErrUnprovenFills)
 	}
 	sum := o.filled()
 	seen := map[int64]bool{}
 	for _, fill := range fills {
 		if fill.TradeID < 0 || seen[fill.TradeID] || o.hasTrade(fill.TradeID) || fill.Quantity.Sign() == 0 ||
 			fill.CommissionAsset == "" || fill.Time.IsZero() {
-			return fmt.Errorf("fill of trade %d is repeated or incomplete", fill.TradeID)
+			return fmt.Errorf("%w: trade %d is repeated or incomplete", ErrUnprovenFills, fill.TradeID)
 		}
 		seen[fill.TradeID] = true
 		sum.Add(sum, fill.Quantity.Rat())
 	}
 	if sum.Cmp(o.Quantity.Rat()) > 0 {
-		return errors.New("fills are larger than the order")
+		return fmt.Errorf("%w: fills are larger than the order", ErrUnprovenFills)
 	}
 	return nil
 }
