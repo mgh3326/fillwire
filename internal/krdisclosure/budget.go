@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -48,6 +49,10 @@ type budgetEntry struct {
 	Calls int    `json:"calls"`
 }
 
+// budgetKeepDays is how long another key's entry is kept: it is dropped once
+// its day is more than this many days before the clock's KST day.
+const budgetKeepDays = 7
+
 // fileBudget keeps the KST-day count of keyed attempts in a file, so a
 // restart on the same day continues the count and every fillwire process
 // pointed at the same file shares one allowance. Each reservation takes an
@@ -82,7 +87,9 @@ func readBudget(path string) (budgetState, error) {
 	var state budgetState
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&state); err != nil || dec.More() || state.Format != budgetFormat || state.Keys == nil {
+	// The second decode must find the end of the file: only white space may
+	// follow the object.
+	if err := dec.Decode(&state); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF || state.Format != budgetFormat || state.Keys == nil {
 		return budgetState{}, errors.New("not a kr-disclosures budget file")
 	}
 	for _, e := range state.Keys {
@@ -108,7 +115,9 @@ func (b *fileBudget) reserve() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%w: budget file refused", errBudget)
 	}
-	day := b.clock().In(kst).Format("2006-01-02")
+	now := b.clock().In(kst)
+	day := now.Format("2006-01-02")
+	oldest := now.AddDate(0, 0, -budgetKeepDays).Format("2006-01-02")
 	entry := state.Keys[b.fingerprint]
 	switch {
 	case entry.Day > day:
@@ -124,7 +133,9 @@ func (b *fileBudget) reserve() (int, error) {
 	entry.Calls++
 	next := budgetState{Format: budgetFormat, Keys: map[string]budgetEntry{b.fingerprint: entry}}
 	for fp, e := range state.Keys {
-		if fp != b.fingerprint && e.Day >= day {
+		// Judged by the clock's day, not by the day this key counts against:
+		// that one may lie ahead and must not expire another key's count.
+		if fp != b.fingerprint && e.Day >= oldest {
 			next.Keys[fp] = e
 		}
 	}

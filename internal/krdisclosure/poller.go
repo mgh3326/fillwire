@@ -10,6 +10,10 @@ import (
 
 var kst = time.FixedZone("KST", 9*60*60)
 
+// writeAllowance is the store-write time one cycle may use before it starts no
+// further write, so a blocked store cannot hold the list read behind the queue.
+const writeAllowance = 10 * time.Second
+
 // errBudget stops keyed calls until the next KST day.
 var errBudget = errors.New("OpenDART daily call budget exhausted")
 
@@ -42,6 +46,14 @@ type pendingReceipt struct {
 	misses int
 }
 
+// queuedRow is a fetched filing the store has not accepted yet.
+type queuedRow struct {
+	ev Event
+	// attempt is the poller's write count at this row's last write; 0 means
+	// never tried.
+	attempt int
+}
+
 // poller is the minute loop's state for one KST day.
 type poller struct {
 	receipts receiptSource
@@ -60,7 +72,9 @@ type poller struct {
 	// queue holds rows an official response returned, normalized at that
 	// first response, until the store accepts or already holds them. It is not
 	// day-scoped: a day change never drops a fetched filing.
-	queue map[string]*Event
+	queue    map[string]*queuedRow
+	attempts int           // writes started
+	writing  time.Duration // time this cycle has spent in writes
 
 	day         time.Time
 	done        map[string]bool
@@ -131,16 +145,17 @@ func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
 		p.cycleNo, p.corpTriedAt = 0, map[string]int{}
 	}
 	if p.queue == nil {
-		p.queue = map[string]*Event{}
+		p.queue = map[string]*queuedRow{}
 	}
 	p.cycleNo++
+	p.writing = 0
 	sum = cycleSummary{Day: day.Format("2006-01-02")}
 	defer func() { sum.Pending, sum.ListCalls, sum.Unwritten = len(p.pending), p.calls, len(p.queue) }()
 
 	// Fetched rows first, whatever the scrape below does: the first response
 	// time stays first_received_at and no keyed call is needed.
-	for _, no := range sortedKeys(p.queue) {
-		if err := p.store(ctx, p.queue[no], &sum); err != nil {
+	for _, q := range p.queuedLeastRecentlyTried() {
+		if err := p.store(ctx, q, &sum); err != nil {
 			return sum, err
 		}
 	}
@@ -278,18 +293,27 @@ func (p *poller) emitRows(ctx context.Context, day time.Time, rows []map[string]
 			p.logger.Warn("unparseable DART list row", "rcept_no", no, "error", err.Error())
 			continue
 		}
-		p.queue[no] = &ev
-		if err := p.store(ctx, &ev, sum); err != nil {
+		q := &queuedRow{ev: ev}
+		p.queue[no] = q
+		if err := p.store(ctx, q, sum); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// store writes a queued row. A failed write leaves it queued for the next
-// cycle.
-func (p *poller) store(ctx context.Context, ev *Event, sum *cycleSummary) error {
+// store writes a queued row unless the cycle's write allowance is used up. A
+// row not written stays queued for a later cycle.
+func (p *poller) store(ctx context.Context, q *queuedRow, sum *cycleSummary) error {
+	if p.writing >= writeAllowance {
+		return nil
+	}
+	p.attempts++
+	q.attempt = p.attempts
+	ev := &q.ev
+	start := p.now()
 	inserted, err := p.out.write(ctx, *ev)
+	p.writing += p.now().Sub(start)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -312,12 +336,19 @@ func (p *poller) store(ctx context.Context, ev *Event, sum *cycleSummary) error 
 	return nil
 }
 
-func sortedKeys(m map[string]*Event) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+// queuedLeastRecentlyTried orders the queue so that a row which keeps failing
+// cannot hold back the others; receipt number breaks ties.
+func (p *poller) queuedLeastRecentlyTried() []*queuedRow {
+	out := make([]*queuedRow, 0, len(p.queue))
+	for _, q := range p.queue {
+		out = append(out, q)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].attempt != out[j].attempt {
+			return out[i].attempt < out[j].attempt
+		}
+		return out[i].ev.SourceEventID < out[j].ev.SourceEventID
+	})
 	return out
 }
 
