@@ -10,3 +10,7 @@
   OpenDART key is available to this session. Receipt numbers, corp codes, names, report names and
   submitters (`flr_nm`) come from the dsac001 recording. Stock codes and market classes come from the
   DART company popup (`dsae001/selectPopup.ax`). `rm` is the recording's 비고 column.
+- `dart_dividend_html_20261211900567.html` (hk 9914): the public DART filing 20261211900567 as
+  the exchange delivered it, an HTML page in the `<receipt>.xml` entry, copied unmodified from hk
+  evidence `evidence/2026-12-23/dart-krx-html-20261211900567`. CRLF line endings are kept. Used by
+  `daily_capital_html_test.go`.
