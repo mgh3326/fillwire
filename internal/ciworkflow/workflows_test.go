@@ -212,7 +212,7 @@ func TestParserSeesWorkflows(t *testing.T) {
 		"ci.yml":                     {"verify", "secrets", "publish", "auto-tag-test", "ci-ok-status", "deploy-dispatch"},
 		"ci-any-ref.yml":             {"validate", "verify", "secrets", "record"},
 		"post-ci-any-ref-status.yml": {"post"},
-		"deploy.yml":                 {"candidate", "race", "macos", "release", "deploy-ok"},
+		"deploy.yml":                 {"candidate", "race", "release", "deploy-ok"},
 		"release.yml":                {"build", "test", "publish"},
 	}
 	found := map[string]map[string]bool{}
