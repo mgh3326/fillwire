@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +125,64 @@ func TestOpenRefusesAndLeavesTheFile(t *testing.T) {
 			}
 			if got := readFile(t, dir); !bytes.Equal(got, data) {
 				t.Fatalf("file changed to %q", got)
+			}
+		})
+	}
+}
+
+func TestReplayOfExitClaimsAfterThreeFailures(t *testing.T) {
+	entry := clientOrderID("z", Entry1, 1)
+	at := func(d time.Duration, r record) record {
+		r.At = start.Add(d)
+		return r
+	}
+	// Three exit claims, each rejected half a minute after it was made: the
+	// latest failure is at failed, long after its claim.
+	const failed = 150 * time.Second
+	threeFailures := []record{
+		claimLine(t, "z", Entry1, 1, "1"), acceptedLine(entry, 7),
+		fillsLine(t, entry, fill(t, 1, "1", "0", "USDT")), doneLine(t, entry, "FILLED", "1"),
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		claimed := time.Duration(attempt-1) * time.Minute
+		threeFailures = append(threeFailures,
+			at(claimed, claimLine(t, "z", Exit, attempt, "1")),
+			at(claimed+30*time.Second, orderLine(StateRejected, clientOrderID("z", Exit, attempt))))
+	}
+	// with appends a fourth claim made at fourth, then more lines.
+	with := func(fourth time.Duration, more ...record) []byte {
+		records := append(slices.Clone(threeFailures), at(fourth, claimLine(t, "z", Exit, 4, "1")))
+		return lines(t, append(records, more...)...)
+	}
+	const fourthFailed = failed + 2*time.Minute
+	fourthFailure := at(fourthFailed, orderLine(StateNotSent, clientOrderID("z", Exit, 4)))
+	fifth := func(d time.Duration) record { return at(d, claimLine(t, "z", Exit, 5, "1")) }
+
+	for name, data := range map[string][]byte{
+		"the fourth a minute after": with(failed + time.Minute),
+		"the fifth a minute after":  with(failed+time.Minute, fourthFailure, fifth(fourthFailed+time.Minute)),
+		"the fourth much later":     with(failed + 24*time.Hour),
+	} {
+		t.Run(name, func(t *testing.T) {
+			openManager(t, writeJournal(t, data), &fake{}, &testClock{now: start})
+		})
+	}
+	for name, data := range map[string][]byte{
+		"the fourth too soon":           with(failed + 59999*time.Millisecond),
+		"the fourth before the failure": with(failed - time.Second),
+		"the fifth too soon":            with(failed+time.Minute, fourthFailure, fifth(fourthFailed+59999*time.Millisecond)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := writeJournal(t, data)
+			m, err := Open(dir, &fake{}, nil)
+			if err == nil {
+				_ = m.Close()
+			}
+			if !errors.Is(err, ErrCorruptJournal) || !errors.Is(err, ErrThreeFailures) {
+				t.Fatalf("Open: %v, want ErrCorruptJournal for ErrThreeFailures", err)
+			}
+			if !bytes.Equal(readFile(t, dir), data) {
+				t.Fatal("the file changed")
 			}
 		})
 	}

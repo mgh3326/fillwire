@@ -59,6 +59,14 @@
 // quantity; and for a symbol other than that of the zone's accepted or done
 // orders.
 //
+// For an entry leg the refusal after three failures is for good. The exit leg
+// is refused only until 60 seconds have passed since the latest failure, so
+// that a held position can still be sold after a short outage. Then one more
+// claim is allowed, and if that fails too the 60 seconds start again. A failure
+// is timed by the line that made the claim rejected, not_sent or absent, not by
+// the claim line, and a claim by its own line, so a journal replays as it was
+// written. A done order ends the run of failures.
+//
 // Held quantity is what was bought, minus what was sold, minus the commissions
 // paid in the base asset (the symbol without USDT), from the journal's fills
 // only and in exact arithmetic. The account balance is never read.
