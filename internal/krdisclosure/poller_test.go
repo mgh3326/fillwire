@@ -3,22 +3,29 @@ package krdisclosure
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 )
 
 type fakeReceipts struct {
-	rows  []Receipt
-	err   error
-	calls int
+	rows   []Receipt
+	err    error
+	calls  int
+	onRead func()
 }
 
 func (f *fakeReceipts) readNewest(_ context.Context, _ time.Time, _ func(string) bool) ([]Receipt, error) {
 	f.calls++
+	if f.onRead != nil {
+		f.onRead()
+	}
 	return f.rows, f.err
 }
 
@@ -384,5 +391,126 @@ func TestParseWindow(t *testing.T) {
 		if _, _, ok := parseWindow(bad); ok {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+// timedSink advances the poller's clock by took on every write.
+type timedSink struct {
+	now      *time.Time
+	took     time.Duration
+	fail     bool
+	attempts []string
+	written  []Event
+}
+
+func (s *timedSink) existing(context.Context, []string) (map[string]bool, error) { return nil, nil }
+
+func (s *timedSink) write(_ context.Context, ev Event) (bool, error) {
+	s.attempts = append(s.attempts, ev.SourceEventID)
+	*s.now = s.now.Add(s.took)
+	if s.fail {
+		return false, errors.New("insert DART filing: timeout")
+	}
+	s.written = append(s.written, ev)
+	return true, nil
+}
+
+// dayHeadReceipts returns n copies of a recorded day-page row under their own
+// receipt numbers, highest first as DART lists them, and their receipts.
+func dayHeadReceipts(t *testing.T, n int) ([]map[string]any, []Receipt) {
+	recorded := fixtureList(t, "list_day_20261201_p1.json")[0]
+	rows := make([]map[string]any, 0, n)
+	receipts := make([]Receipt, 0, n)
+	for i := n; i > 0; i-- {
+		row := maps.Clone(recorded)
+		no := fmt.Sprintf("20261201%06d", i)
+		row["rcept_no"] = no
+		rows = append(rows, row)
+		receipts = append(receipts, Receipt{no, "09:00", field(row, "corp_code")})
+	}
+	return rows, receipts
+}
+
+// With a store that only times out, a cycle stops starting writes after 10
+// seconds of them and reads on; retries rotate through the whole queue.
+func TestSlowFailingStoreDoesNotHoldTheListRead(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst)
+	rows, listed := dayHeadReceipts(t, 13)
+	receipts := &fakeReceipts{rows: listed}
+	out := &timedSink{now: &now, took: 5 * time.Second, fail: true}
+	p := newTestPoller(t, receipts, &fakeFilings{head: rows}, out, &now)
+	var before, atRead int // writes before this cycle, and at its list read
+	receipts.onRead = func() { atRead = len(out.attempts) }
+	for i := 0; i < 8; i++ {
+		before = len(out.attempts)
+		sum, err := p.cycle(context.Background())
+		if err != nil || sum.Unwritten != 13 || sum.GaveUp != 0 {
+			t.Fatalf("cycle %d: summary %+v, err %v", i, sum, err)
+		}
+		if atRead-before > 3 || len(out.attempts)-before > 3 {
+			t.Errorf("cycle %d: %d writes before the list read, %d in all", i, atRead-before, len(out.attempts)-before)
+		}
+		now = now.Add(time.Minute)
+	}
+	// The first cycle tries the first rows of the page. Then come the rows not
+	// yet tried, by receipt number, then the least recently tried.
+	first := []string{listed[0].No, listed[1].No}
+	var untried []string
+	for _, r := range listed[2:] {
+		untried = append(untried, r.No)
+	}
+	slices.Sort(untried)
+	want := slices.Concat(first, untried, first, untried[:1])
+	if !slices.Equal(out.attempts, want) {
+		t.Fatalf("attempts %v\nwant     %v", out.attempts, want)
+	}
+}
+
+// A healthy store takes the whole queue before the list read, each row with
+// the first_received_at of its first official response.
+func TestHealthyStoreTakesTheQueueBeforeTheListRead(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst)
+	first := now
+	rows, listed := dayHeadReceipts(t, 13)
+	receipts := &fakeReceipts{rows: listed}
+	out := &timedSink{now: &now, took: 5 * time.Second, fail: true}
+	p := newTestPoller(t, receipts, &fakeFilings{head: rows}, out, &now)
+	if sum, err := p.cycle(context.Background()); err != nil || sum.Unwritten != 13 {
+		t.Fatalf("summary %+v, err %v", sum, err)
+	}
+	now = now.Add(time.Minute)
+	out.took, out.fail = 100*time.Millisecond, false
+	writtenAtRead := 0
+	receipts.onRead = func() { writtenAtRead = len(out.written) }
+	sum, err := p.cycle(context.Background())
+	if err != nil || writtenAtRead != 13 || sum.Inserted != 13 || sum.Unwritten != 0 {
+		t.Fatalf("written before the list read %d, summary %+v, err %v", writtenAtRead, sum, err)
+	}
+	for _, ev := range out.written {
+		if !ev.FirstReceivedAt.Equal(first) {
+			t.Fatalf("%s first_received_at %v, want %v", ev.SourceEventID, ev.FirstReceivedAt, first)
+		}
+	}
+}
+
+// The allowance counts time spent writing only, and retries and new rows of one
+// cycle share it.
+func TestWriteAllowanceIsSharedAndCountsOnlyWrites(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst)
+	rows, listed := dayHeadReceipts(t, 3)
+	receipts := &fakeReceipts{rows: listed[:1]}
+	filings := &fakeFilings{head: rows[:1]}
+	out := &timedSink{now: &now, took: 5 * time.Second, fail: true}
+	p := newTestPoller(t, receipts, filings, out, &now)
+	if _, err := p.cycle(context.Background()); err != nil || len(out.attempts) != 1 {
+		t.Fatalf("attempts %v, err %v", out.attempts, err)
+	}
+	now = now.Add(time.Minute)
+	receipts.rows, filings.head = listed, rows
+	receipts.onRead = func() { now = now.Add(time.Minute) }
+	sum, err := p.cycle(context.Background())
+	want := []string{listed[0].No, listed[0].No, listed[1].No}
+	if err != nil || sum.Unwritten != 3 || !slices.Equal(out.attempts, want) {
+		t.Fatalf("attempts %v, want %v; summary %+v, err %v", out.attempts, want, sum, err)
 	}
 }
