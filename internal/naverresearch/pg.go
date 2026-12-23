@@ -298,7 +298,12 @@ func (s *PGStore) Ingest(ctx context.Context, run IngestionRun, reports []Report
 		}
 		inserted += int(tag.RowsAffected())
 	}
-	if _, err := tx.Exec(ctx, `UPDATE public.research_report_ingestion_runs SET inserted_count=$2, skipped_count=GREATEST($3-$2,0), finished_at=now() WHERE id=$1`, runID, inserted, len(reports)); err != nil {
+	// Computed in Go: an untyped $3-$2 in SQL fails with "operator is not unique".
+	skipped := len(reports) - inserted
+	if skipped < 0 {
+		skipped = 0
+	}
+	if _, err := tx.Exec(ctx, `UPDATE public.research_report_ingestion_runs SET inserted_count=$2, skipped_count=$3, finished_at=now() WHERE id=$1`, runID, inserted, skipped); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
