@@ -45,8 +45,10 @@ func runUpbitFillsCommand(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger := slog.Default()
+	refresh, drain := serveHoldingsRefresh(contents, logger)
+	defer drain()
 	return runUpbitFills(ctx, cfg.Directory, func(func() bool) {},
-		orderRefreshIfEnabled(cfg.RefreshHoldings, serveHoldingsRefresh(contents, logger), logger))
+		orderRefreshIfEnabled(cfg.RefreshHoldings, refresh, logger))
 }
 
 func resolveUpbitFillsSettings(contents []byte) (upbitFillsConfig, error) {

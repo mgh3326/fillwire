@@ -157,13 +157,30 @@ func runAttempt(run func() error) (err error) {
 	return errors.New("모듈 실행이 종료되었습니다")
 }
 
+// These modules report the setup of the holdings refresh signal to AT, not a
+// recorder. /healthz shows their failure; /readyz, the deploy gate, skips them.
+const (
+	holdingsRefreshModule = "holdings_refresh"
+	orderRefreshModule    = "order_refresh"
+)
+
 func (s *supervisor) health(w http.ResponseWriter, _ *http.Request) {
+	s.report(w, func(string) bool { return true })
+}
+
+func (s *supervisor) readiness(w http.ResponseWriter, _ *http.Request) {
+	s.report(w, func(name string) bool { return name != holdingsRefreshModule && name != orderRefreshModule })
+}
+
+// report writes every module's status. The answer is 503 when an enabled module
+// that required selects is not running.
+func (s *supervisor) report(w http.ResponseWriter, required func(string) bool) {
 	modules := make(map[string]moduleStatus, len(s.slots))
 	code := http.StatusOK
 	for _, slot := range s.slots {
 		status := slot.snapshot()
 		modules[slot.name] = status
-		if status.State != "disabled" && status.State != "running" {
+		if required(slot.name) && status.State != "disabled" && status.State != "running" {
 			code = http.StatusServiceUnavailable
 		}
 	}

@@ -7,12 +7,28 @@ import (
 	"os"
 	"regexp"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/mgh3326/fillwire/internal/holdingsrefresh"
 	"github.com/mgh3326/fillwire/internal/sink"
 	"github.com/mgh3326/fillwire/internal/tossws"
 	"github.com/pelletier/go-toml/v2"
 )
+
+// holdingsDrainLimit bounds the wait for order refresh signals at shutdown.
+const holdingsDrainLimit = 3 * time.Second
+
+// drainHoldings sends what order events left pending. Call it once every order
+// lane has stopped. A nil sender means that no refresh is configured.
+func drainHoldings(refresh *holdingsrefresh.Sender) {
+	if refresh == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), holdingsDrainLimit)
+	defer cancel()
+	refresh.Drain(ctx)
+}
 
 var krxOrderSymbol = regexp.MustCompile(`^[0-9][0-9A-Z]{5}$`)
 
@@ -30,8 +46,10 @@ func refreshTossOrder(ctx context.Context, h *holdingsrefresh.Sender, record tos
 
 // Construct lazily so recorder-only serve configurations need no ingest token.
 // All refresh producers share the rate gates across supervisor restarts.
-func serveHoldingsRefresh(contents []byte, logger *slog.Logger) func() (*holdingsrefresh.Sender, error) {
-	return sync.OnceValues(func() (*holdingsrefresh.Sender, error) {
+// drain drains that sender, and does not construct one.
+func serveHoldingsRefresh(contents []byte, logger *slog.Logger) (get func() (*holdingsrefresh.Sender, error), drain func()) {
+	var built atomic.Pointer[holdingsrefresh.Sender]
+	get = sync.OnceValues(func() (*holdingsrefresh.Sender, error) {
 		var input struct {
 			Ingest struct {
 				URL         string `toml:"url"`
@@ -53,8 +71,11 @@ func serveHoldingsRefresh(contents []byte, logger *slog.Logger) func() (*holding
 		if err != nil {
 			return nil, err
 		}
-		return holdingsrefresh.New(client, logger), nil
+		sender := holdingsrefresh.New(client, logger)
+		built.Store(sender)
+		return sender, nil
 	})
+	return get, func() { drainHoldings(built.Load()) }
 }
 
 func orderRefreshIfEnabled(enabled bool, get func() (*holdingsrefresh.Sender, error), logger *slog.Logger) *holdingsrefresh.Sender {

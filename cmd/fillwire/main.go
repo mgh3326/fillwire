@@ -404,6 +404,8 @@ func runWithDependencies(ctx context.Context, cfg runtimeConfig, logger *slog.Lo
 	upbitRecorder := startUpbitLane(cfg.upbit, logger)
 	defer upbitRecorder.halt()
 	refresh := holdingsrefresh.New(ingestClient, logger)
+	// Deferred first, so it runs after the lanes that use the sender stop.
+	defer drainHoldings(refresh)
 	stopHoldings := cfg.holdings.start(ctx, refresh)
 	defer stopHoldings()
 	stopTossWS := startTossWS(ctx, cfg.tossWS, logger, refresh)
