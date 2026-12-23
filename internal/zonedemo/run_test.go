@@ -498,3 +498,19 @@ func TestNothingNewStartsAfterASignal(t *testing.T) {
 		b.onceEach(3)
 	})
 }
+
+func TestPauseBetweenAdmissions(t *testing.T) {
+	b := newBench(t)
+	b.publish(t0, symbol("BTCUSDT", zone()), symbol("SOLUSDT", zone()))
+	b.start()
+	b.onLog(`"msg":"admitted"`, func() {
+		if err := os.WriteFile(filepath.Join(b.state, "PAUSE"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	b.pass()
+	b.wantNote(btcZone, noteAdmitted, true)
+	b.wantOrders(btcZone, "entry1 4.878@105 accepted", "entry2 4.878@103 accepted", "entry3 9.756@101 accepted")
+	b.wantNote(solZone, noteAdmitted, false)
+	wantFields(t, b.results(), fields{"paused": true})
+}

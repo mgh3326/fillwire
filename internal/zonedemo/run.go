@@ -74,6 +74,7 @@ type Runner struct {
 	filtersAt     time.Time
 	stopUntil     time.Time                   // no exchange call before it
 	refreshed     map[string]time.Time        // by client order id: its last read that succeeded
+	heldBack      map[string]bool             // zones whose newer target could not be applied
 	refusals      map[string]zoneplan.Refusal // the last one logged of each zone
 	written       []byte                      // results.json without updated_at
 	writtenAt     time.Time
@@ -84,7 +85,7 @@ func newRunner(options Options, client Exchange) *Runner {
 		signal: options.Signal, state: options.State, out: options.Out, client: client, now: options.Now,
 		log: slog.New(slog.NewJSONHandler(options.Out, nil)), symbols: slices.Clone(symbols),
 		filters: map[string]binancespotdemo.Filters{}, refusals: map[string]zoneplan.Refusal{},
-		refreshed: map[string]time.Time{},
+		refreshed: map[string]time.Time{}, heldBack: map[string]bool{},
 	}
 	if r.now == nil {
 		r.now = time.Now
@@ -133,19 +134,22 @@ func (r *Runner) Run(ctx context.Context) error {
 	return nil
 }
 
-// Pass does one round: it keeps the targets, refreshes the open orders, takes
+// Pass does one round: it refreshes the open orders, keeps the targets, takes
 // the steps of the entered zones, admits new ones and writes the results. Its
 // error is a runtime failure. Once ctx is done no further call is started; one
 // that is under way finishes, so that no order is left unknown by it.
 func (r *Runner) Pass(ctx context.Context) error {
 	r.refreshFilters(ctx)
-	r.readSignal()
 	entered := r.entered()
-	if err := r.keepTargets(entered); err != nil {
-		return err
-	}
 	if err := r.refreshOrders(ctx, entered); err != nil {
 		return err
+	}
+	r.readSignal()
+	orders := r.ordersByZone()
+	for _, e := range entered {
+		if err := r.keepTarget(e, orders[e.name]); err != nil {
+			return err
+		}
 	}
 	quotes := map[string]zoneplan.Quote{}
 	for _, e := range entered {
@@ -153,13 +157,10 @@ func (r *Runner) Pass(ctx context.Context) error {
 			return err
 		}
 	}
-	paused := r.paused()
-	if !paused {
-		if err := r.admit(ctx, quotes); err != nil {
-			return err
-		}
+	if err := r.admit(ctx, quotes); err != nil {
+		return err
 	}
-	r.writeResults(paused)
+	r.writeResults(r.paused())
 	return nil
 }
 
@@ -249,29 +250,38 @@ func (r *Runner) readSignal() {
 	r.signalProblem = problem
 }
 
-// keepTargets reads the target of every entered zone that the report lists and
-// stores each change.
-func (r *Runner) keepTargets(entered []entry) error {
-	if r.report == nil {
-		return nil
-	}
-	orders := r.ordersByZone()
-	for _, e := range entered {
-		record, listed := r.report.records[e.name]
-		if !listed || !r.fillsKnown(orders[e.name], record.AsOf) {
-			continue
-		}
-		next := e.target.Read(record, firstFill(orders[e.name]), e.marks.T1 != nil)
-		if next.T1 == e.target.T1 && next.Final == e.target.Final && next.AsOf.Equal(e.target.AsOf) {
-			continue
-		}
-		if err := r.note(e.name, noteTarget+strconv.Itoa(e.targets+1), next); err != nil {
-			if err := r.failed(e.name, "target", err); err != nil {
-				return err
+// keepTarget applies a listed target once its fill history is known.
+func (r *Runner) keepTarget(e entry, orders []zoneorders.Order) error {
+	if r.report != nil {
+		if record, listed := r.report.records[e.name]; listed {
+			if !r.fillsKnown(orders, record.AsOf) {
+				r.holdTarget(e.name, record.AsOf.After(e.target.AsOf))
+				return nil
+			}
+			next := e.target.Read(record, firstFill(orders), e.marks.T1 != nil)
+			if next.T1 != e.target.T1 || next.Final != e.target.Final || !next.AsOf.Equal(e.target.AsOf) {
+				if err := r.note(e.name, noteTarget+strconv.Itoa(e.targets+1), next); err != nil {
+					r.holdTarget(e.name, true)
+					return r.failed(e.name, "target", err)
+				}
 			}
 		}
 	}
+	r.holdTarget(e.name, false)
 	return nil
+}
+
+func (r *Runner) holdTarget(name string, held bool) {
+	if r.heldBack[name] == held {
+		return
+	}
+	if held {
+		r.heldBack[name] = true
+		r.log.Info("target held back", "zone", name)
+	} else {
+		delete(r.heldBack, name)
+		r.log.Info("target hold cleared", "zone", name)
+	}
 }
 
 // fillsKnown reports that every fill a zone had before asOf is in the journal:
@@ -380,6 +390,10 @@ func (r *Runner) stepZone(ctx context.Context, name string, quotes map[string]zo
 		switch step.Action {
 		case zoneplan.StepWait:
 			return nil
+		case zoneplan.StepMarkT1:
+			if r.heldBack[name] {
+				return nil
+			}
 		case zoneplan.StepResolve:
 			if resolved[step.OrderID] {
 				return nil
@@ -425,7 +439,15 @@ func (r *Runner) do(ctx context.Context, e entry, step zoneplan.Step) (over bool
 	calls := context.WithoutCancel(ctx)
 	switch step.Action {
 	case zoneplan.StepResolve:
-		_, err = r.manager.Resolve(calls, step.OrderID)
+		at := r.now()
+		var order zoneorders.Order
+		order, err = r.manager.Resolve(calls, step.OrderID)
+		if err == nil {
+			if order.State == zoneorders.StateAccepted {
+				r.refreshed[order.ClientOrderID] = at
+			}
+			return false, r.keepTarget(r.read(e.name), r.ordersByZone()[e.name])
+		}
 	case zoneplan.StepCancel:
 		_, err = r.manager.Cancel(calls, step.OrderID)
 	case zoneplan.StepMarkExit:
@@ -539,13 +561,13 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 	}
 	portfolio := r.portfolio()
 	for _, c := range r.candidates() {
-		if ctx.Err() != nil || r.stopped() {
+		if ctx.Err() != nil || r.stopped() || r.paused() {
 			return nil
 		}
 		name := zoneName(c.Zone)
 		admission, err := r.ask(ctx, c, portfolio, quotes)
-		if ctx.Err() != nil || r.stopped() {
-			return nil // a signal came, or the quote was not read
+		if ctx.Err() != nil || r.stopped() || r.paused() {
+			return nil // a signal, a Stop or PAUSE may have arrived during the quote
 		}
 		if err != nil {
 			r.log.Error("admit", "zone", name, "error", err.Error())
