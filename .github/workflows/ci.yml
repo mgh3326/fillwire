@@ -156,6 +156,14 @@ jobs:
           KR_NEWS_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
           KR_NEWS_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
         run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/krnews -run '^TestPostgres(UpsertAgainstAutoTraderNews|CompareLoadsStatusAndUTCReceiptTimes)$'
+      # hk 9912: Naver research Ingest as the writer role against the same
+      # service. REQUIRED makes a missing DSN fail this step instead of skipping.
+      - name: Verify Naver research Ingest records run counts as the writer role
+        env:
+          NAVER_RESEARCH_CI_REQUIRED: '1'
+          NAVER_RESEARCH_CI_ADMIN_DSN: postgres://postgres:fixture-admin@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          NAVER_RESEARCH_CI_WRITER_DSN: postgres://fillwire_ci:fillwire-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: GOMAXPROCS=4 go test -p 2 -count=1 ./internal/naverresearch -run '^TestPostgresIngestRecordsRunCounts$'
       # hk 9599: crypto notices write market_events + market_event_revisions as
       # at_marketdata_writer; the fixture database simulates the AT grants this
       # PR requests (UPDATE on market_events; SELECT/INSERT + sequence on
