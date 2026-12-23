@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -146,6 +147,14 @@ func (m *Manager) Orders() []Order {
 		orders[i] = o.clone()
 	}
 	return orders
+}
+
+// Zones lists every zone named by a claim or a note, in journal order, so that
+// a zone with a note and no order is found after a restart.
+func (m *Manager) Zones() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.book.zones)
 }
 
 // Held is what the zone's fills leave in the base asset: bought, minus sold,

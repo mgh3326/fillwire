@@ -50,10 +50,12 @@ type book struct {
 	orders []*Order // in claim order
 	byID   map[string]*Order
 	notes  map[noteKey]json.RawMessage
+	zones  []string        // named by a claim or a note, in journal order
+	named  map[string]bool // the zones already in zones
 }
 
 func newBook() book {
-	return book{byID: map[string]*Order{}, notes: map[noteKey]json.RawMessage{}}
+	return book{byID: map[string]*Order{}, notes: map[noteKey]json.RawMessage{}, named: map[string]bool{}}
 }
 
 // clientOrderID names the attempt'th claim of a zone's leg.
@@ -64,6 +66,14 @@ func clientOrderID(zone string, leg Leg, attempt int) string {
 
 // validText refuses text that a journal line would not give back unchanged.
 func validText(s string) bool { return s != "" && utf8.ValidString(s) }
+
+// name records a zone the first time a claim or a note names it.
+func (b *book) name(zone string) {
+	if !b.named[zone] {
+		b.named[zone] = true
+		b.zones = append(b.zones, zone)
+	}
+}
 
 func validZone(zone string) bool { return validText(zone) && len(zone) <= maxZoneBytes }
 
@@ -277,8 +287,10 @@ func (b *book) apply(r record) {
 		}
 		b.orders = append(b.orders, o)
 		b.byID[o.ClientOrderID] = o
+		b.name(r.Zone)
 	case kindNote:
 		b.notes[noteKey{r.Zone, r.Key}] = r.Note
+		b.name(r.Zone)
 	case kindTornTail:
 	case kindFills:
 		o := b.byID[r.ClientOrderID]

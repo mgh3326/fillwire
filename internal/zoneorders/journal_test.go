@@ -2,6 +2,7 @@ package zoneorders
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -335,5 +336,52 @@ func TestAClosedManagerDoesNothing(t *testing.T) {
 	}
 	if calls := ex.seen(); len(calls) != 0 || !bytes.Equal(before, readFile(t, dir)) {
 		t.Errorf("a closed manager acted: %v", calls)
+	}
+}
+
+func TestZonesListsNotedAndClaimedZones(t *testing.T) {
+	dir, clock := t.TempDir(), &testClock{now: start}
+	var next int64
+	m := openManager(t, dir, &fake{place: accepts(&next)}, clock)
+	if got := m.Zones(); len(got) != 0 {
+		t.Fatalf("zones of an empty journal: %v", got)
+	}
+	note := func(zone, key string) {
+		t.Helper()
+		if err := m.Note(zone, key, json.RawMessage(`1`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	place := func(zone string) {
+		t.Helper()
+		if _, err := m.Place(context.Background(), binancespotdemo.Filters{Symbol: "BTCUSDT"}, Request{
+			Zone: zone, Leg: Entry1, Symbol: "BTCUSDT", Side: binancespotdemo.Buy,
+			Price: dec(t, "100"), Quantity: dec(t, "1"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// In journal order, whether the zone's first line is a note or a claim, and
+	// each zone once. "noted" never has an order.
+	note("noted", "admitted")
+	place("claimed")
+	note("noted", "declined")
+	note("claimed", "admitted")
+	place("claimed-after-note")
+
+	want := []string{"noted", "claimed", "claimed-after-note"}
+	got := m.Zones()
+	if !slices.Equal(got, want) {
+		t.Fatalf("zones %v, want %v", got, want)
+	}
+	got[0] = "changed"
+	if again := m.Zones(); !slices.Equal(again, want) {
+		t.Fatalf("zones after changing the result: %v", again)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened := openManager(t, dir, &fake{}, clock).Zones(); !slices.Equal(reopened, want) {
+		t.Fatalf("zones after a reopen %v, want %v", reopened, want)
 	}
 }
