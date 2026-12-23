@@ -79,6 +79,11 @@ NXT 호가는 평일 08:00–08:50 및 15:40–20:00 KST에 대상당 슬롯
 구독보다 낮습니다. 예산이 부족한 NXT 구독은 다음 창에서 다시 시도하고,
 창이 닫히면 등록을 해제해 슬롯을 돌려줍니다. NXT 호가는 같은
 `kis-book/<UTC 날짜>/kr.jsonl`에 `venue: "NXT"`로 기록합니다.
+`nxt_calendar`에 `market-tap` 달력 파일 경로를 지정하면 휴장일에는 NXT를
+구독하지 않고, 해당 날짜의 KRX 정규장 시각을 기준으로 특별일 창을 적용합니다.
+연초 첫 거래일과 수능일에는 NXT 장전 창이 없으며, 수능일 장후 창은 정규장
+마감 10분 뒤부터 시작합니다. 키를 생략하거나 파일을 읽지 못하면 요일 기준
+창을 사용합니다. 파일 오류는 한 번 기록하고 기록기는 계속 실행합니다.
 [공식 KIS 샘플](https://github.com/koreainvestment/open-trading-api/blob/f098dc73cd418042d74f3c09c8dc6b80ee50f6a0/examples_llm/domestic_stock/asking_price_nxt/asking_price_nxt.py)은
 `H0NXASP0`와 65개 필드의 순서를 정의하지만, 운영에서 받은 실제 프레임은
 레코드당 62개 필드입니다(2026-12-01 확인). 기록기는 62개와 65개를 모두 받고

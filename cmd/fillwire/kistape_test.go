@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -104,5 +105,43 @@ token_env = "FILLWIRE_TAPE_TEST_TOKEN"
 		if (got.refreshInterval != tc.want && tc.want != 0) || (got.err != nil) != (tc.want == 0) {
 			t.Errorf("setting %q: interval = %v, error = %v", tc.setting, got.refreshInterval, got.err)
 		}
+	}
+}
+
+func TestNXTCalendarConfigFallback(t *testing.T) {
+	valid := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(valid, []byte(`{"kr_closed":["2026-12-25"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	malformed := filepath.Join(t.TempDir(), "malformed.json")
+	if err := os.WriteFile(malformed, []byte(`{"kr_closed":["bad"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path string
+		calendar   bool
+		err        bool
+	}{
+		{"absent", "", false, false},
+		{"valid", valid, true, false},
+		{"missing", missing, false, true},
+		{"malformed", malformed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tapeTestConfig(t, filepath.Join(t.TempDir(), "targets.json"))
+			text := strings.TrimSuffix(string(config), "\n")
+			if tc.path != "" {
+				text += "\nnxt_calendar = \"" + tc.path + "\"\n"
+			}
+			settings := resolveKisTapeSettings([]byte(text))
+			if !settings.enabled || settings.err != nil || settings.limit != 40 || settings.directory == "" {
+				t.Fatalf("recorder settings changed: %+v", settings)
+			}
+			calendar, err := loadNXTCalendar(settings.nxtCalendar)
+			if (calendar != nil) != tc.calendar || (err != nil) != tc.err {
+				t.Fatalf("calendar=%v error=%v, want calendar=%v error=%v", calendar != nil, err, tc.calendar, tc.err)
+			}
+		})
 	}
 }

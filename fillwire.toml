@@ -217,6 +217,8 @@ buffer = 1024
 # hk 7492: 체결로 만든 KRX 분봉을 public.kr_candles_1m 에 기록(기본 off). docs/kr-minute-writer.md
 # minute_bars = "off"                       # off/dry/shadow/write
 # minute_bars_calendar = "/etc/fillwire/market-tap-calendar.json"
+# NXT 호가의 휴장일·특별 개장일 규칙. 미설정 또는 파일 오류 시 요일 규칙으로 동작
+# nxt_calendar = "/etc/fillwire/market-tap-calendar.json"
 # minute_bars_out = "/var/lib/fillwire/kr-ws-bars.jsonl"   # shadow 만
 # minute_bars_dsn_env = "AT_MARKETDATA_WRITER_DSN"         # write 만
 # minute_bars_role = "at_marketdata_writer"

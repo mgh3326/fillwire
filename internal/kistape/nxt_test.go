@@ -1,14 +1,18 @@
 package kistape
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/marketminute"
 
 	"github.com/mgh3326/fillwire/internal/book"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
@@ -17,6 +21,75 @@ import (
 
 func nxtAt(hour, minute int) time.Time {
 	return time.Date(2026, 11, 30, hour, minute, 0, 0, kst.Zone)
+}
+
+func TestNXTSessionCalendar(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25","2026-12-31","2027-01-01"],"kr_sessions":{"2026-11-19":{"open":"10:00","close":"16:30"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := func(y int, m time.Month, d, hour, minute int) time.Time {
+		return time.Date(y, m, d, hour, minute, 0, 0, kst.Zone)
+	}
+	for _, tc := range []struct {
+		name   string
+		at     time.Time
+		active bool
+		next   time.Time
+	}{
+		{"closed run", date(2026, 12, 24, 20, 0), false, date(2026, 12, 28, 8, 0)},
+		{"new year pre skipped", date(2027, 1, 4, 8, 10), false, date(2027, 1, 4, 15, 40)},
+		{"new year after active", date(2027, 1, 4, 15, 40), true, date(2027, 1, 4, 20, 0)},
+		{"exam pre skipped", date(2026, 11, 19, 8, 10), false, date(2026, 11, 19, 16, 40)},
+		{"exam after active", date(2026, 11, 19, 16, 40), true, date(2026, 11, 19, 20, 0)},
+		{"ordinary day unchanged", date(2026, 11, 30, 8, 0), true, date(2026, 11, 30, 8, 50)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active, next := nxtSession(tc.at.UTC(), calendar)
+			if active != tc.active || !next.Equal(tc.next) {
+				t.Fatalf("active=%v next=%v, want %v %v", active, next, tc.active, tc.next)
+			}
+		})
+	}
+}
+
+func TestNXTClosedDayDoesNotSubscribeOrTakeSlot(t *testing.T) {
+	calendar, err := marketminute.LoadCalendar([]byte(`{"kr_closed":["2026-12-25"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 25, 8, 10, 0, 0, kst.Zone)
+	slots := sharedBudget(t, 8, "fills")
+	targets := []Target{{Market: MarketKR, Symbol: "005930", Venue: "KRX", NXTEligible: true}}
+	lane, _, _ := newLane(t, targets, slots, func() time.Time { return at })
+	lane.cfg.Calendar = calendar
+	var logs bytes.Buffer
+	lane.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	defer lane.Close()
+	session := &fakeSession{}
+	lane.Attach(context.Background(), session)
+	baseCalls, baseHeld := len(session.calls()), len(slots.Held())
+	for _, closedAt := range []time.Time{
+		time.Date(2026, 12, 25, 8, 10, 0, 0, kst.Zone),
+		time.Date(2026, 12, 25, 16, 0, 0, 0, kst.Zone),
+	} {
+		at = closedAt
+		lane.updateNXT(context.Background(), session, targets)
+		if len(session.calls()) != baseCalls || len(slots.Held()) != baseHeld {
+			t.Fatalf("closed at %v: subscriptions=%v held=%v", at, session.calls(), slots.Held())
+		}
+	}
+	if strings.Contains(strings.ToLower(logs.String()), "stale") {
+		t.Fatalf("closed day produced stale warning: %s", logs.String())
+	}
+	at = time.Date(2026, 12, 28, 8, 0, 0, 0, kst.Zone)
+	lane.updateNXT(context.Background(), session, targets)
+	if got := session.calls(); len(got) != baseCalls+1 || got[len(got)-1] != "H0NXASP0:005930" {
+		t.Fatalf("next trading day subscriptions = %v", got)
+	}
+	if len(slots.Held()) != baseHeld+1 {
+		t.Fatalf("next trading day held slots = %v", slots.Held())
+	}
 }
 
 // nxtBookRecord builds the field groups in KIS's 65-column asking_price_nxt

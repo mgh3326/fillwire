@@ -33,6 +33,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/book"
 	"github.com/mgh3326/fillwire/internal/bookfeed"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/recording"
 	"github.com/redis/go-redis/v9"
@@ -93,6 +94,9 @@ type Config struct {
 	Slots *ratebudget.Slots
 	// Session is recorded on every line: "live" or "mock".
 	Session string
+	// Calendar, when set, supplies Korean trading days and regular-session
+	// bounds for NXT's holiday and special-day windows.
+	Calendar *marketminute.Calendar
 	// Sink writes the JSONL partitions; it must be built with the kis-book
 	// and kis-trade stream names.
 	Sink *recording.Sink
@@ -458,7 +462,7 @@ func (l *Lane) Handle(ev ws.Event) {
 	case TRKRBook, TRKRTrade:
 		l.handleDomestic(ev, received, book.ParseFrame)
 	case TRNXTBook:
-		if active, _ := nxtSession(received); active {
+		if active, _ := nxtSession(received, l.cfg.Calendar); active {
 			l.handleDomestic(ev, received, book.ParseNXTFrame)
 		}
 	case TRUSBook, TRUSTrade:
@@ -706,7 +710,7 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 	var reconnect <-chan struct{}
 	var boundary <-chan time.Time
 	scheduleNXT := func() {
-		_, next := nxtSession(l.now())
+		_, next := nxtSession(l.now(), l.cfg.Calendar)
 		delay := next.Sub(l.now())
 		if timer == nil {
 			timer = time.NewTimer(delay)
@@ -777,7 +781,7 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	}
 	var regular, nxt []subscription
 	desired := make(map[regKey]bool)
-	active, _ := nxtSession(l.now())
+	active, _ := nxtSession(l.now(), l.cfg.Calendar)
 	for _, target := range targets {
 		for _, pair := range target.registrations() {
 			tr, key := pair[0], pair[1]
