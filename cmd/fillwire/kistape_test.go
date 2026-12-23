@@ -234,15 +234,13 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&output, nil))
-			// The lane's constructor is replaced by a stub that records the
-			// config and refuses to start, so runKISTape runs its real startup
-			// up to the hand-over and stops there without a KIS session.
+			// The lane's constructor is wrapped, not replaced: it records the
+			// config runKISTape hands over and then runs the real kistape.New.
 			var configs []kistape.Config
-			errStop := errors.New("stop before the KIS session")
 			previous := newKISTapeLane
 			newKISTapeLane = func(cfg kistape.Config) (*kistape.Lane, error) {
 				configs = append(configs, cfg)
-				return nil, errStop
+				return previous(cfg)
 			}
 			t.Cleanup(func() { newKISTapeLane = previous })
 			config := strings.TrimSuffix(string(tapeTestConfig(t, targets)), "\n") + "\nnxt_calendar = \"" + tc.path + "\"\n"
@@ -251,9 +249,28 @@ func TestNXTCalendarStartupWiring(t *testing.T) {
 				t.Fatal(err)
 			}
 			budget := &sessionBudget{slots: slots, limit: kisTapeLimitMax}
-			err = runKISTape(context.Background(), []byte(config), nil, logger, budget, func() {})
-			if !errors.Is(err, errStop) {
-				t.Fatalf("runKISTape error = %v, want the stub's refusal to start", err)
+			// A published session stands in for the KIS session. The recorder
+			// attaches to it, and runKISTape reaches ready only after the real
+			// constructor has accepted the config and the lane is running.
+			hub := newKISHub()
+			sessionCtx, cancelSession := context.WithCancel(context.Background())
+			defer cancelSession()
+			hub.publish(&kisSession{Session: fakeKISSession{}, ctx: sessionCtx, cancel: cancelSession})
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			defer cancelRun()
+			ready := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- runKISTape(runCtx, []byte(config), hub, logger, budget, func() { close(ready) })
+			}()
+			select {
+			case <-ready:
+			case err := <-done:
+				t.Fatalf("runKISTape returned before the ready callback: %v", err)
+			}
+			cancelRun()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("runKISTape error after ready = %v, want the run's cancellation", err)
 			}
 			if len(configs) != 1 {
 				t.Fatalf("recorder lanes built = %d, want 1", len(configs))

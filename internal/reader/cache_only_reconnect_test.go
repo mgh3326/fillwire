@@ -200,7 +200,14 @@ func TestCacheOnlyReconnectOPSP0011TerminatesReader(t *testing.T) {
 	// it must end with the cache-only failure, not dial again.
 	select {
 	case <-rejectionSeen:
-		err = <-done
+		// The bound is a failure-only clock: a reader that ignores the terminal
+		// signal parks and never returns, so it fails here by name. It is never
+		// reached on the passing path, where done arrives at once.
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Reader.Run did not end within 10s after the synthetic OPSP0011 rejection; it ignored the terminal approval signal")
+		}
 	case err = <-done:
 		select {
 		case <-rejectionSeen:
