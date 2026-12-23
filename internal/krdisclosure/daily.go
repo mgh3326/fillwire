@@ -57,28 +57,40 @@ func (c *DailyClient) List(ctx context.Context, day time.Time) ([]map[string]any
 	return nil, failure(codeBadResponse, "OpenDART page limit")
 }
 
-// Times returns nil when the public receipt list cannot account for every
-// official receipt. Untimed and ambiguous receipts count towards coverage.
-func (c *DailyClient) Times(ctx context.Context, day time.Time, official []map[string]any) map[string]string {
+// Times joins the public receipt list's HH:MM times to the official rows. It
+// returns every time found and counts the official receipts the public list
+// does not show: required when the row has a stock_code and its receipt number
+// is dated the collected day, other otherwise. An error means the public list
+// could not be read. Untimed and ambiguous receipts count as present.
+func (c *DailyClient) Times(ctx context.Context, day time.Time, official []map[string]any) (times map[string]string, required, other int, err error) {
+	times = map[string]string{}
 	if len(official) == 0 {
-		return map[string]string{}
+		return times, 0, 0, nil
 	}
 	receipts, err := c.receipts.readNewest(ctx, day, func(string) bool { return false })
 	if err != nil {
-		return nil
+		return nil, 0, 0, err
 	}
-	times := map[string]string{}
+	present := map[string]bool{}
 	for _, receipt := range receiptTimes(receipts) {
-		times[receipt.No] = receipt.Time
-	}
-	for _, row := range official {
-		if receipt := field(row, "rcept_no"); receipt != "" {
-			if _, seen := times[receipt]; !seen {
-				return nil
-			}
+		present[receipt.No] = true
+		if receipt.Time != "" {
+			times[receipt.No] = receipt.Time
 		}
 	}
-	return times
+	collected := day.Format("20060102")
+	for _, row := range official {
+		receipt := field(row, "rcept_no")
+		if receipt == "" || present[receipt] {
+			continue
+		}
+		if field(row, "stock_code") != "" && len(receipt) >= 8 && receipt[:8] == collected {
+			required++
+		} else {
+			other++
+		}
+	}
+	return times, required, other, nil
 }
 
 type Corp struct {

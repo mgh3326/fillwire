@@ -14,13 +14,16 @@ import (
 type fakeDART struct {
 	rows      []map[string]any
 	times     map[string]string
+	required  int
+	other     int
+	timesErr  error
 	err       error
 	detailErr error
 }
 
 func (f fakeDART) List(context.Context, time.Time) ([]map[string]any, error) { return f.rows, f.err }
-func (f fakeDART) Times(context.Context, time.Time, []map[string]any) map[string]string {
-	return f.times
+func (f fakeDART) Times(context.Context, time.Time, []map[string]any) (map[string]string, int, int, error) {
+	return f.times, f.required, f.other, f.timesErr
 }
 func (f fakeDART) Registry(context.Context) (krdisclosure.Registry, error) { return nil, nil }
 func (f fakeDART) Capital(context.Context, string, map[string]any, *krdisclosure.Event, krdisclosure.Registry, map[string]string) ([]krdisclosure.CapitalValue, error) {
@@ -43,9 +46,12 @@ func TestDARTPartitionFixtureParity(t *testing.T) {
 		{"unknown session", today, fakeDART{}, false, false, "failed", "unparseable", 0},
 		{"confirmed non-session", today, fakeDART{}, false, true, "succeeded", "", 0},
 		{"all malformed", today, fakeDART{rows: []map[string]any{{"rcept_no": "20261124000001"}}}, true, true, "failed", "unparseable", 0},
-		{"coverage missing", today, fakeDART{rows: official}, true, true, "pending", "receipt_time_unavailable", 1},
+		{"coverage missing", today, fakeDART{rows: official, required: 1}, true, true, "pending", "receipt_time_unavailable", 1},
 		{"covered but untimed", today, fakeDART{rows: official, times: map[string]string{}}, true, true, "succeeded", "", 1},
+		{"only other filings absent", today, fakeDART{rows: official, other: 1}, true, true, "succeeded", "", 1},
+		{"read failed", today, fakeDART{rows: official, timesErr: errors.New("list unreadable")}, true, true, "pending", "receipt_time_unavailable", 1},
 		{"detail failure", today, fakeDART{rows: official, detailErr: &krdisclosure.Failure{Code: "http_4xx", Credential: true}}, true, true, "failed", "http_4xx", 1},
+		{"detail failure kept over coverage", today, fakeDART{rows: official, required: 1, detailErr: &krdisclosure.Failure{Code: "http_4xx", Credential: true}}, true, true, "failed", "http_4xx", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := Source{Dart: tc.provider, Session: func(time.Time) (bool, bool) { return tc.open, tc.known }}
@@ -55,6 +61,41 @@ func TestDARTPartitionFixtureParity(t *testing.T) {
 			}
 			if p.EventCount() == 1 && (!p.Filings[0].PreserveDetail || p.Filings[0].Event.PublishedPrecision == nil) {
 				t.Fatalf("expected date-only list row that preserves detail: %+v", p.Filings[0])
+			}
+		})
+	}
+}
+
+// Found times are joined whenever the public list was read. A required
+// filing absent from it makes the day pending, but never drops a found time;
+// a failed read joins none.
+func TestDARTReceiptTimesJoinedByCoverage(t *testing.T) {
+	today := time.Date(2026, 11, 24, 0, 0, 0, 0, kst.Zone)
+	official := []map[string]any{{"rcept_no": "20261124000001", "rcept_dt": "20261124", "corp_code": "00123456", "stock_code": "005930", "corp_name": "테스트", "report_nm": "사업보고서"}}
+	timed := map[string]string{"20261124000001": "09:05"}
+	for _, tc := range []struct {
+		name     string
+		provider fakeDART
+		status   string
+		reason   string
+		joined   bool
+	}{
+		{"only other absent", fakeDART{rows: official, times: timed, other: 1}, "succeeded", "", true},
+		{"required absent", fakeDART{rows: official, times: timed, required: 1}, "pending", "receipt_time_unavailable", true},
+		{"read failed", fakeDART{rows: official, times: timed, timesErr: errors.New("list unreadable")}, "pending", "receipt_time_unavailable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := Source{Dart: tc.provider, Session: func(time.Time) (bool, bool) { return true, true }}
+			p := source.collectDART(context.Background(), today, today)
+			if p.Status != tc.status || p.Error != tc.reason || len(p.Filings) != 1 {
+				t.Fatalf("got %+v", p)
+			}
+			want := "20261124"
+			if tc.joined {
+				want = "2026-11-24 09:05:00"
+			}
+			if got := p.Filings[0].Event.RawPayload["rcept_dt"]; got != want {
+				t.Fatalf("rcept_dt=%v want %s", got, want)
 			}
 		})
 	}

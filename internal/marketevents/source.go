@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -55,7 +56,7 @@ type Store interface {
 
 type DartProvider interface {
 	List(context.Context, time.Time) ([]map[string]any, error)
-	Times(context.Context, time.Time, []map[string]any) map[string]string
+	Times(context.Context, time.Time, []map[string]any) (map[string]string, int, int, error)
 	Registry(context.Context) (krdisclosure.Registry, error)
 	Capital(context.Context, string, map[string]any, *krdisclosure.Event, krdisclosure.Registry, map[string]string) ([]krdisclosure.CapitalValue, error)
 }
@@ -69,6 +70,7 @@ type Source struct {
 	Clock     func() time.Time
 	Reference Store
 	Writer    Store
+	Logger    *slog.Logger
 }
 
 func slotOn(day time.Time, hour, minute int) time.Time {
@@ -233,7 +235,17 @@ func (s *Source) collectDART(ctx context.Context, day, today time.Time) Partitio
 		p.Status, p.Error, p.Started = "failed", dartCode(err), false
 		return p
 	}
-	times := s.Dart.Times(ctx, day, rows)
+	times, required, other, timesErr := s.Dart.Times(ctx, day, rows)
+	if timesErr != nil {
+		times, required, other = nil, 0, 0
+	}
+	if required > 0 || other > 0 {
+		logger := s.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Info("DART receipt coverage incomplete", "partition_date", p.Date, "required_absent", required, "other_absent", other)
+	}
 	clock := s.Clock
 	if clock == nil {
 		clock = time.Now
@@ -291,7 +303,7 @@ func (s *Source) collectDART(ctx context.Context, day, today time.Time) Partitio
 		default:
 			p.Status, p.Error, p.Started = "failed", "unparseable", false
 		}
-	} else if times == nil {
+	} else if timesErr != nil || required > 0 {
 		p.Status, p.Error = "pending", "receipt_time_unavailable"
 	}
 	return p
