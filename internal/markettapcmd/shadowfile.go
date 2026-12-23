@@ -62,62 +62,68 @@ func validateOutputPaths(opts *options) error {
 // Resolve existing symlinks so rotation takes place at the actual file. A
 // dangling link resolves to its missing target, whose parent must exist. For
 // new files, resolve the parent too, to catch aliases before creating either.
+// Parents are resolved by EvalSymlinks before unresolved names or link targets
+// are appended, so `..` is applied after directory links, not lexically.
 func shadowPath(path string) (string, os.FileInfo, error) {
-	if path == "" || strings.HasSuffix(path, string(os.PathSeparator)) {
+	sep := string(os.PathSeparator)
+	if path == "" || strings.HasSuffix(path, sep) {
 		return "", nil, fmt.Errorf("%s is not a file path", path)
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", nil, err
+	current := path
+	if !filepath.IsAbs(current) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", nil, err
+		}
+		if cwd == sep {
+			current = sep + current
+		} else {
+			current = cwd + sep + current
+		}
 	}
 	seen := make(map[string]struct{})
 	for range 255 {
-		info, err := os.Lstat(abs)
+		split := strings.LastIndexByte(current, os.PathSeparator)
+		if split < 0 || split == len(current)-1 {
+			return "", nil, fmt.Errorf("%s is not a file path", path)
+		}
+		dir, name := current[:split+1], current[split+1:]
+		resolvedDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", nil, err
+		}
+		if resolvedDir == sep {
+			current = sep + name
+		} else {
+			current = resolvedDir + sep + name
+		}
+		info, err := os.Lstat(current)
 		if errors.Is(err, os.ErrNotExist) {
-			dir, name := filepath.Split(abs)
-			if name == "" {
-				return "", nil, fmt.Errorf("%s is not a file path", path)
-			}
-			resolvedDir, err := filepath.EvalSymlinks(dir)
-			if err != nil {
-				return "", nil, err
-			}
-			return filepath.Join(resolvedDir, name), nil, nil
+			return current, nil, nil
 		} else if err != nil {
 			return "", nil, err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if _, ok := seen[abs]; ok {
-				return "", nil, fmt.Errorf("%s: symlink loop", path)
+		if info.Mode()&os.ModeSymlink == 0 {
+			if !info.Mode().IsRegular() {
+				return "", nil, fmt.Errorf("%s is not a regular file", path)
 			}
-			seen[abs] = struct{}{}
-			target, err := os.Readlink(abs)
-			if err != nil {
-				return "", nil, err
-			}
-			if filepath.IsAbs(target) {
-				abs = filepath.Clean(target)
-			} else {
-				abs = filepath.Join(filepath.Dir(abs), target)
-			}
-			continue
+			return current, info, nil
 		}
-		resolved, err := filepath.EvalSymlinks(abs)
+		if _, ok := seen[current]; ok {
+			return "", nil, fmt.Errorf("%s: symlink loop", path)
+		}
+		seen[current] = struct{}{}
+		target, err := os.Readlink(current)
 		if err != nil {
 			return "", nil, err
 		}
-		resolved, err = filepath.Abs(resolved)
-		if err != nil {
-			return "", nil, err
+		if filepath.IsAbs(target) {
+			current = target
+		} else if resolvedDir == sep {
+			current = sep + target
+		} else {
+			current = resolvedDir + sep + target
 		}
-		info, err = os.Stat(resolved)
-		if err != nil {
-			return "", nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return "", nil, fmt.Errorf("%s is not a regular file", path)
-		}
-		return resolved, info, nil
 	}
 	return "", nil, fmt.Errorf("%s: too many symlink hops", path)
 }

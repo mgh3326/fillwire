@@ -463,6 +463,47 @@ func TestShadowPathRefusesLoopAndMissingParent(t *testing.T) {
 	})
 }
 
+func TestShadowPathResolvesDotDotAfterSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	logs := filepath.Join(dir, "b", "c", "logs")
+	data := filepath.Join(dir, "b", "c", "data")
+	aliasDir := filepath.Join(dir, "a")
+	for _, path := range []string{logs, data, aliasDir} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../b/c/logs", filepath.Join(aliasDir, "logs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../data/x.jsonl", filepath.Join(logs, "out.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	canonicalData, err := filepath.EvalSymlinks(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(canonicalData, "x.jsonl")
+	alias := filepath.Join(aliasDir, "logs", "out.jsonl")
+	got, info, err := shadowPath(alias)
+	if err != nil || got != want || info != nil {
+		t.Fatalf("dangling link: got=%q info=%v err=%v, want=%q", got, info, err, want)
+	}
+	if err := os.WriteFile(want, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, info, err = shadowPath(alias)
+	if err != nil || got != want || info == nil || info.Size() != 3 {
+		t.Fatalf("existing target: got=%q info=%v err=%v, want=%q", got, info, err, want)
+	}
+	raw := filepath.Join(aliasDir, "logs") + "/../data/new.jsonl"
+	wantNew := filepath.Join(canonicalData, "new.jsonl")
+	got, info, err = shadowPath(raw)
+	if err != nil || got != wantNew || info != nil {
+		t.Fatalf("dot-dot input: got=%q info=%v err=%v, want=%q", got, info, err, wantNew)
+	}
+}
+
 func TestShadowOutputsToSameMissingTargetRefused(t *testing.T) {
 	dir := t.TempDir()
 	input := filepath.Join(dir, "targets")
