@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,6 +25,27 @@ registration_limit = 40
 targets_file = "` + targetsFile + `"
 directory = "` + t.TempDir() + `"
 `)
+}
+
+func TestNXTCalendarErrorLogsOnceAcrossRetries(t *testing.T) {
+	malformed := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(t.TempDir(), "missing.json"), malformed} {
+		var output bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&output, nil))
+		for range 3 {
+			calendar, err := loadNXTCalendar(path)
+			if calendar != nil || err == nil {
+				t.Fatalf("loadNXTCalendar(%q) = %v, %v; want weekday fallback and error", path, calendar, err)
+			}
+			logNXTCalendarStatus(path, err, logger)
+		}
+		if got := strings.Count(output.String(), "NXT 기록 달력을 읽지 못해"); got != 1 {
+			t.Fatalf("calendar error log count for %q = %d, logs: %s", path, got, output.String())
+		}
+	}
 }
 
 func TestSharedSessionBudgetNotInstalledWhenTargetsFileUnreadable(t *testing.T) {
@@ -104,5 +128,43 @@ token_env = "FILLWIRE_TAPE_TEST_TOKEN"
 		if (got.refreshInterval != tc.want && tc.want != 0) || (got.err != nil) != (tc.want == 0) {
 			t.Errorf("setting %q: interval = %v, error = %v", tc.setting, got.refreshInterval, got.err)
 		}
+	}
+}
+
+func TestNXTCalendarConfigFallback(t *testing.T) {
+	valid := filepath.Join(t.TempDir(), "calendar.json")
+	if err := os.WriteFile(valid, []byte(`{"kr_closed":["2026-12-25"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	malformed := filepath.Join(t.TempDir(), "malformed.json")
+	if err := os.WriteFile(malformed, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path string
+		calendar   bool
+		err        bool
+	}{
+		{"absent", "", false, false},
+		{"valid", valid, true, false},
+		{"missing", missing, false, true},
+		{"malformed", malformed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tapeTestConfig(t, filepath.Join(t.TempDir(), "targets.json"))
+			text := strings.TrimSuffix(string(config), "\n")
+			if tc.path != "" {
+				text += "\nnxt_calendar = \"" + tc.path + "\"\n"
+			}
+			settings := resolveKisTapeSettings([]byte(text))
+			if !settings.enabled || settings.err != nil || settings.limit != 40 || settings.directory == "" {
+				t.Fatalf("recorder settings changed: %+v", settings)
+			}
+			calendar, err := loadNXTCalendar(settings.nxtCalendar)
+			if (calendar != nil) != tc.calendar || (err != nil) != tc.err {
+				t.Fatalf("calendar=%v error=%v, want calendar=%v error=%v", calendar != nil, err, tc.calendar, tc.err)
+			}
+		})
 	}
 }

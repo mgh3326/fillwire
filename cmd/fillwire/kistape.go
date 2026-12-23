@@ -19,6 +19,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/krauction"
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/krminutews"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/reader"
 	"github.com/mgh3326/fillwire/internal/recording"
@@ -46,6 +47,7 @@ type kisTapeFileConfig struct {
 	RedisMirror       bool    `toml:"redis_mirror"`
 	MaxLen            int64   `toml:"max_len"`
 	Buffer            int     `toml:"buffer"`
+	NXTCalendar       string  `toml:"nxt_calendar"`
 }
 
 // kisTapeSettings is the resolved book-and-trade recorder. When err is set
@@ -65,6 +67,7 @@ type kisTapeSettings struct {
 	redisMirror     bool
 	maxLen          int64
 	buffer          int
+	nxtCalendar     string
 	minuteBars      minuteBarSettings
 	// minuteBarsErr rejects only the optional minute writer: the recorder
 	// and the shared budget keep running, and the writer stays off.
@@ -72,6 +75,20 @@ type kisTapeSettings struct {
 	auction       auctionSettings
 	// auctionErr rejects only the optional auction writer, the same way.
 	auctionErr error
+}
+
+type nxtCalendarLoad struct {
+	once     sync.Once
+	logOnce  sync.Once
+	calendar *marketminute.Calendar
+	err      error
+}
+
+var nxtCalendarLoads sync.Map
+
+func nxtCalendarLoadFor(path string) *nxtCalendarLoad {
+	load, _ := nxtCalendarLoads.LoadOrStore(path, &nxtCalendarLoad{})
+	return load.(*nxtCalendarLoad)
 }
 
 // resolveKisTapeSettings never fails the other lanes' configuration.
@@ -171,6 +188,7 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 	if settings.buffer <= 0 {
 		return reject("buffer must be positive")
 	}
+	settings.nxtCalendar = strings.TrimSpace(f.NXTCalendar)
 	minuteBars, err := resolveMinuteBarSettings(minuteTable)
 	if err != nil {
 		settings.minuteBarsErr = errors.New("kis_book_tape: " + err.Error())
@@ -186,6 +204,33 @@ func resolveKisTapeSettings(contents []byte) kisTapeSettings {
 		settings.auction = auction
 	}
 	return settings
+}
+
+func loadNXTCalendar(path string) (*marketminute.Calendar, error) {
+	if path == "" {
+		return nil, nil
+	}
+	load := nxtCalendarLoadFor(path)
+	load.once.Do(func() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			load.err = err
+			return
+		}
+		load.calendar, load.err = marketminute.LoadCalendar(data)
+	})
+	return load.calendar, load.err
+}
+
+func logNXTCalendarStatus(path string, calendarErr error, logger *slog.Logger) {
+	load := nxtCalendarLoadFor(path)
+	load.logOnce.Do(func() {
+		if path == "" {
+			logger.Info("NXT 기록 달력이 설정되지 않아 휴장일을 알 수 없습니다")
+		} else if calendarErr != nil {
+			logger.Error("NXT 기록 달력을 읽지 못해 요일 규칙으로 계속합니다", "error", calendarErr.Error())
+		}
+	})
 }
 
 // sessionBudget is the shared KIS session subscription budget. It exists only
@@ -318,6 +363,8 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		budget.fail(settings.err)
 		return errors.Join(reader.ErrApprovalConfig, settings.err)
 	}
+	nxtCalendar, calendarErr := loadNXTCalendar(settings.nxtCalendar)
+	logNXTCalendarStatus(settings.nxtCalendar, calendarErr, logger)
 	// The recorder runs only inside the shared budget: without it its
 	// subscriptions would escape the one accounting the other lanes use.
 	if budget == nil || budget.slotsOrNil() == nil {
@@ -389,6 +436,7 @@ func runKISTape(ctx context.Context, contents []byte, h *kisHub, logger *slog.Lo
 		MaxLen:          settings.maxLen,
 		Buffer:          settings.buffer,
 		Logger:          logger,
+		Calendar:        nxtCalendar,
 	})
 	if err != nil {
 		return errors.Join(reader.ErrApprovalConfig, err)

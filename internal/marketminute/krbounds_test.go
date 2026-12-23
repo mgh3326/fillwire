@@ -37,6 +37,7 @@ func TestKRRegularBounds(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
+		`null`,
 		`{"kr_sessions":{"2026-11-19":{"open":"16:30","close":"10:00"}}}`,
 		`{"kr_sessions":{"2026-11-19":{"open":"10","close":"16:30"}}}`,
 		`{"kr_sessions":{"19-11-2026":{"open":"10:00","close":"16:30"}}}`,

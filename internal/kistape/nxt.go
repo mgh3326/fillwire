@@ -6,24 +6,42 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
+	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
 // nxtSession returns the current state and next transition of the tape's
-// weekday NXT windows. End times are exclusive.
-func nxtSession(at time.Time) (active bool, next time.Time) {
+// weekday or calendar-based NXT windows. End times are exclusive.
+func nxtSession(at time.Time, calendars ...*marketminute.Calendar) (active bool, next time.Time) {
+	var calendar *marketminute.Calendar
+	if len(calendars) > 0 {
+		calendar = calendars[0]
+	}
 	local := at.In(kst.Zone)
 	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, kst.Zone)
 	for {
-		if day.Weekday() != time.Saturday && day.Weekday() != time.Sunday {
-			for _, window := range [][2]time.Duration{
-				{8 * time.Hour, 8*time.Hour + 50*time.Minute},
-				{15*time.Hour + 40*time.Minute, 20 * time.Hour},
-			} {
-				if start := day.Add(window[0]); at.Before(start) {
+		tradingDay := day.Weekday() != time.Saturday && day.Weekday() != time.Sunday
+		open, closeAt := day.Add(9*time.Hour), day.Add(15*time.Hour+30*time.Minute)
+		if calendar != nil {
+			tradingDay = calendar.KRTradingDay(day)
+			if tradingDay {
+				open, closeAt, tradingDay = calendar.KRRegularBounds(day)
+			}
+		}
+		if tradingDay {
+			windows := make([][2]time.Time, 0, 2)
+			if open.Hour() < 9 || (open.Hour() == 9 && open.Minute() == 0) {
+				windows = append(windows, [2]time.Time{day.Add(8 * time.Hour), day.Add(8*time.Hour + 50*time.Minute)})
+			}
+			afterStart := closeAt.Add(10 * time.Minute)
+			if afterStart.Before(day.Add(20 * time.Hour)) {
+				windows = append(windows, [2]time.Time{afterStart, day.Add(20 * time.Hour)})
+			}
+			for _, window := range windows {
+				if start := window[0]; at.Before(start) {
 					return false, start
 				}
-				if end := day.Add(window[1]); at.Before(end) {
+				if end := window[1]; at.Before(end) {
 					return true, end
 				}
 			}
@@ -42,7 +60,7 @@ func (l *Lane) updateNXT(ctx context.Context, session Session, targets []Target)
 		}
 
 		key := regKey{TRNXTBook, target.Symbol}
-		active, _ := nxtSession(l.now())
+		active, _ := nxtSession(l.now(), l.cfg.Calendar)
 
 		l.mu.Lock()
 		reg := l.regs[key]
