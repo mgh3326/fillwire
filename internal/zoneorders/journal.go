@@ -84,11 +84,8 @@ type journal struct {
 	failed error // set by the first failed append and never cleared
 }
 
-// append is one write followed by fsync.
+// append is one write followed by fsync. The caller has checked failed.
 func (j *journal) append(line []byte) error {
-	if j.failed != nil {
-		return j.failed
-	}
 	_, err := j.file.Write(line)
 	if err == nil {
 		err = j.file.Sync()

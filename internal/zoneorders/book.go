@@ -116,7 +116,7 @@ func (b *book) gate(r Request) error {
 		}
 		switch o.State {
 		case StateAccepted:
-			open, failures = true, 0
+			open = true // no claim of the leg can follow it
 		case StateDone:
 			entryUsed, failures = entryUsed || r.Leg != Exit, 0
 		default:

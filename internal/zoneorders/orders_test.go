@@ -834,6 +834,8 @@ func TestRefreshRefusesWhatTheTradesDoNotProve(t *testing.T) {
 		"trades add up to more": {func(r *rig, o Order, a *answer) { a.trades[1] = r.trade(o, 22, "0.3") }, ErrUnprovenFills},
 		"no trades yet":         {func(r *rig, o Order, a *answer) { a.trades = nil }, ErrUnprovenFills},
 		"journaled trade gone":  {func(r *rig, o Order, a *answer) { a.trades = []binancespotdemo.Trade{r.trade(o, 22, "0.6")} }, ErrUnprovenFills},
+		// The journal's fill and the new one add up, but the page does not.
+		"page without the journaled trade": {func(r *rig, o Order, a *answer) { a.trades = a.trades[1:] }, ErrUnprovenFills},
 		"same trade twice": {func(r *rig, o Order, a *answer) {
 			a.trades = []binancespotdemo.Trade{r.trade(o, 21, "0.4"), r.trade(o, 22, "0.1"), r.trade(o, 22, "0.1")}
 		}, ErrUnprovenFills},

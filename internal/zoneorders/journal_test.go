@@ -59,7 +59,10 @@ func TestOpenRefusesAndLeavesTheFile(t *testing.T) {
 	wrongSide.Side = "SELL"
 
 	good := lines(t, claim, accepted, bought, done)
-	gap := bytes.Replace(good, []byte(`{"seq":3,`), []byte(`{"seq":4,`), 1)
+	// The gap and the repeat are on the last line, so no later line trips them.
+	gap := bytes.Replace(good, []byte(`{"seq":4,`), []byte(`{"seq":5,`), 1)
+	repeated := bytes.Replace(good, []byte(`{"seq":4,`), []byte(`{"seq":3,`), 1)
+	noFirst := good[bytes.IndexByte(good, '\n')+1:]
 	damaged := bytes.Replace(good, []byte(`"kind":"accepted"`), []byte(`"kind":"accepted`), 1)
 	unknownField := bytes.Replace(good, []byte(`"kind":"accepted"`), []byte(`"kind":"accepted","x":1`), 1)
 	twoValues := bytes.Replace(good, []byte("}\n"), []byte("} {}\n"), 1)
@@ -69,6 +72,8 @@ func TestOpenRefusesAndLeavesTheFile(t *testing.T) {
 	cases := map[string][]byte{
 		"damaged middle line":         damaged,
 		"seq gap":                     gap,
+		"seq repeated":                repeated,
+		"seq not starting at one":     noFirst,
 		"unknown field":               unknownField,
 		"two values on a line":        twoValues,
 		"line without a time":         noTime,
