@@ -374,3 +374,14 @@ func TestFiveAdmissionsInAnHourAreTheMost(t *testing.T) {
 	b.pass()
 	b.wantNote(later, noteAdmitted, true)
 }
+
+func TestAZoneAdmittedInThisPassCountsForTheNext(t *testing.T) {
+	b := newBench(t)
+	b.publish(t0, symbol("SOLUSDT", zone(), laterZone()))
+	b.start().pass()
+	b.wantNote(solZone, noteAdmitted, true)
+	b.wantNote("SOLUSDT/2027-03-01T12:00:00Z", noteAdmitted, false)
+	if refused := b.logged("refused"); len(refused) != 1 || refused[0]["refusal"] != "symbol_busy" {
+		t.Errorf("refusals %v", refused)
+	}
+}

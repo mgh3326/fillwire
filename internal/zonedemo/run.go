@@ -491,12 +491,13 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 	if r.report == nil {
 		return nil
 	}
+	portfolio := r.portfolio()
 	for _, c := range r.candidates() {
 		if ctx.Err() != nil || r.stopped() {
 			return nil
 		}
 		name := zoneName(c.Zone)
-		admission, err := r.ask(ctx, c, r.portfolio(), quotes)
+		admission, err := r.ask(ctx, c, portfolio, quotes)
 		if r.stopped() {
 			return nil // the quote was not read
 		}
@@ -530,6 +531,7 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 			}
 			continue
 		}
+		count(&portfolio, c.Zone.Symbol, note.At)
 		delete(r.refusals, name)
 		r.log.Info("admitted", "zone", name, "buys", note.Buys)
 		if err := r.stepZone(ctx, name, quotes); err != nil {
@@ -537,6 +539,12 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 		}
 	}
 	return nil
+}
+
+// count adds a zone admitted in this pass to the portfolio.
+func count(portfolio *zoneplan.Portfolio, symbol string, at time.Time) {
+	portfolio.Unfinished = append(portfolio.Unfinished, symbol)
+	portfolio.Admitted = append(portfolio.Admitted, at)
 }
 
 // refused logs a zone's refusal when it changed.

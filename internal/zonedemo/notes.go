@@ -1,7 +1,6 @@
 package zonedemo
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -248,7 +247,7 @@ func (r *Runner) portfolio() zoneplan.Portfolio {
 			out.Admitted = append(out.Admitted, e.facts.At)
 		}
 	}
-	slices.SortStableFunc(done, func(a, b entry) int { return cmp.Compare(a.finishedAt.UnixNano(), b.finishedAt.UnixNano()) })
+	slices.SortStableFunc(done, func(a, b entry) int { return a.finishedAt.Compare(b.finishedAt) })
 	orders := r.ordersByZone()
 	results := make([]zoneplan.Result, 0, len(done))
 	for _, e := range done {

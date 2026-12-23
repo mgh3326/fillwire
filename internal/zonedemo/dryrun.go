@@ -46,8 +46,7 @@ func DryRun(ctx context.Context, options Options, client Exchange) error {
 		line.Refusal = admission.Refusal
 		if admission.Refusal == "" {
 			// Later zones are asked as after this admission.
-			portfolio.Unfinished = append(portfolio.Unfinished, c.Zone.Symbol)
-			portfolio.Admitted = append(portfolio.Admitted, r.now())
+			count(&portfolio, c.Zone.Symbol, r.now())
 			for _, buy := range admission.Buys {
 				line.Buys = append(line.Buys, buyFacts(buy))
 			}
