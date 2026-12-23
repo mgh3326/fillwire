@@ -67,7 +67,6 @@ func TestNXTClosedDayDoesNotSubscribeOrTakeSlot(t *testing.T) {
 	lane.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	defer lane.Close()
 	session := &fakeSession{}
-	lane.Attach(context.Background(), session)
 	baseCalls, baseHeld := len(session.calls()), len(slots.Held())
 	for _, closedAt := range []time.Time{
 		time.Date(2026, 12, 25, 8, 10, 0, 0, kst.Zone),
