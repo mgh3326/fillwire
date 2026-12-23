@@ -674,3 +674,85 @@ func TestUSMinuteWaitKeepsNormalFillCapacityAndCachedBars(t *testing.T) {
 		}
 	})
 }
+
+// fill=none answers the stored bars, labels the gap not_collected and reports
+// skipped: no fetch, no write, and no fill job left active or queued.
+func TestNoFillAnswersStoredBarsWithoutFilling(t *testing.T) {
+	store := &fakeStore{read: StoredRead{Bars: []Bar{bar(minute(0), "1", "db"), bar(minute(2), "3", "db")}}}
+	fetcher := &fakeFetcher{result: Fetched{AsOf: minute(10), Bars: []Bar{bar(minute(1), "2", "up")}, Covered: []Range{{From: minute(0), Until: minute(3)}}}}
+	writer := &fakeWriter{mode: WriteDB, store: store}
+	svc := newService(t, Config{Store: store, Writer: writer, Now: func() time.Time { return minute(10) }}, testAdapter(fetcher))
+
+	q := query(minute(0), minute(3))
+	q.NoFill = true
+	resp, err := svc.Bars(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatuses(t, resp.Bars, StatusConfirmed, StatusNotCollected, StatusConfirmed)
+	if resp.Fill.State != FillSkipped || resp.Fill.Span != nil || resp.Fill.Source != "" || resp.Fill.Continuing {
+		t.Fatalf("fill = %+v, want bare skipped", resp.Fill)
+	}
+	if n := fetcher.calls.Load(); n != 0 {
+		t.Fatalf("fetches = %d, want 0", n)
+	}
+	if n := len(writer.bars()); n != 0 {
+		t.Fatalf("writes = %d, want 0", n)
+	}
+	svc.fillMu.Lock()
+	active := len(svc.foreground) + len(svc.queue)
+	background := svc.background != nil
+	svc.fillMu.Unlock()
+	if active != 0 || background {
+		t.Fatalf("fill jobs left: foreground+queued %d, background %v", active, background)
+	}
+}
+
+// With nothing missing, fill=none is the same answer as before: state none.
+func TestNoFillWithNothingMissingIsNone(t *testing.T) {
+	store := &fakeStore{read: StoredRead{Bars: []Bar{bar(minute(0), "1", "db"), bar(minute(1), "2", "db")}}}
+	svc := newService(t, Config{Store: store, Now: func() time.Time { return minute(10) }}, testAdapter(&fakeFetcher{}))
+	q := query(minute(0), minute(2))
+	q.NoFill = true
+	resp, err := svc.Bars(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Fill.State != FillNone {
+		t.Fatalf("fill state = %s, want none", resp.Fill.State)
+	}
+}
+
+// A fill=none request does not wait for a fill of the same span that another
+// request started and that is still blocked upstream.
+func TestNoFillDoesNotWaitForBlockedFill(t *testing.T) {
+	fetcher := &fakeFetcher{gate: make(chan struct{}), started: make(chan struct{})}
+	svc := newService(t, Config{Store: &fakeStore{}, MaxWait: 2 * time.Second, Now: func() time.Time { return minute(10) }}, testAdapter(fetcher))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := svc.Bars(context.Background(), query(minute(0), minute(3))); err != nil {
+			t.Error(err)
+		}
+	}()
+	<-fetcher.started
+
+	q := query(minute(0), minute(3))
+	q.NoFill = true
+	start := time.Now()
+	resp, err := svc.Bars(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("fill=none took %s; it must not wait for the blocked fill", elapsed)
+	}
+	if resp.Fill.State != FillSkipped {
+		t.Fatalf("fill state = %s, want skipped", resp.Fill.State)
+	}
+	if n := fetcher.calls.Load(); n != 1 {
+		t.Fatalf("fetches = %d, want only the first request's 1", n)
+	}
+	close(fetcher.gate)
+	<-done
+}

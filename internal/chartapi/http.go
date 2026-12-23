@@ -67,7 +67,7 @@ func parseQuery(r *http.Request) (Query, error) {
 	values := r.URL.Query()
 	for name := range values {
 		switch name {
-		case "market", "venue", "symbol", "interval", "session", "from", "to":
+		case "market", "venue", "symbol", "interval", "session", "from", "to", "fill":
 		default:
 			return Query{}, errors.New("unknown parameter " + name)
 		}
@@ -89,6 +89,18 @@ func parseQuery(r *http.Request) (Query, error) {
 	if raw := values.Get("to"); raw != "" {
 		if q.To, err = time.Parse(time.RFC3339, raw); err != nil {
 			return Query{}, errors.New("to must be RFC3339 with an offset")
+		}
+	}
+	if fill, present := values["fill"]; present {
+		if len(fill) != 1 {
+			return Query{}, errors.New("fill may be given only once")
+		}
+		switch fill[0] {
+		case "wait":
+		case "none":
+			q.NoFill = true
+		default:
+			return Query{}, errors.New("fill must be wait or none")
 		}
 	}
 	return q, nil

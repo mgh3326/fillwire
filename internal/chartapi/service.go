@@ -185,6 +185,10 @@ type Query struct {
 	Session string
 	From    time.Time
 	To      time.Time
+	// NoFill asks for the stored bars only: no fill is started, queued or
+	// waited for, and missing bars are reported with fill state skipped. The
+	// zero value fills as before.
+	NoFill bool
 }
 
 // checkSession refuses a session parameter that is not allowed: any value
@@ -230,6 +234,7 @@ const (
 	FillBusy        FillState = "busy"         // too many fills in flight
 	FillError       FillState = "error"        // the upstream failed
 	FillUnavailable FillState = "unavailable"  // no fetcher serves this series
+	FillSkipped     FillState = "skipped"      // bars were missing and the request asked for no fill (NoFill)
 )
 
 // FillReport describes the fill behind a response.
@@ -376,6 +381,8 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	switch {
 	case len(missing) == 0:
 		resp.Fill.State = FillNone
+	case q.NoFill:
+		resp.Fill.State = FillSkipped
 	case adapter.Fetcher == nil:
 		resp.Fill.State = FillUnavailable
 	default:

@@ -82,6 +82,13 @@ Authorization: Bearer <token>
   `[from, to)`. 아직 시작하지 않은 봉은 기대하지 않으므로 `to` 는 현재 봉 다음으로 잘립니다.
 - `session`(선택): `market=us`의 1m·1h·4h 요청에서만 쓰는 세션 선택자입니다(`regular`·`pre`·`post`,
   [아래](#us-주식-1분봉-프리장애프터장-세션-hk-8994)). 다른 시장·간격에 값이 있으면(`regular` 포함) 400.
+- `fill`(선택): `wait`(기본)·`none`만 받습니다. 값이 없거나(`fill=`) 두 번 주거나 다른 값이면 400
+  `invalid_request`. `wait`(생략과 같음)은 빠진 봉을 채우고 `-max-wait` 동안 기다립니다.
+  `none`은 DB(운영 → 연구)에 있는 봉만 답하며 채우기를 시작하지 않고, 큐에 넣지도, 이미 돌고
+  있는 채우기를 기다리지도 않습니다. 기대 봉·상태·1h·4h 집계·세션 규칙·범위 상한은 그대로이고,
+  빠진 봉은 확정 시각이 지났으면 `not_collected`(집계는 `incomplete`)입니다. 빠진 봉이 없으면
+  `fill.state` 는 `none` 입니다. 기존 호출자는 `fill` 을 보내지 않으므로 바뀌지 않습니다.
+  `write_mode` 는 그 시리즈의 모드이므로, 채우기가 저장될지는 이 값으로 알 수 있습니다.
 - 한 요청 상한은 1m 기준 암호화폐·US 1440분, KR 2000분이며 1d는 1000봉입니다.
   1h·4h도 같은 분 예산을 사용합니다. 예를 들어 암호화폐는 최대 1h 24봉, 4h 6봉입니다.
 - 오류: 400 `invalid_request`, 401 `unauthorized`, 404 `unsupported_series`(시장·venue·간격
@@ -108,7 +115,9 @@ Authorization: Bearer <token>
 | `not_collected` | 확정 시각이 지났지만 자료 없음: 채우기 실패·시간 초과·한도 거절·페이지 상한 밖 |
 
 `fill.state`: `none`(빠진 봉 없음), `ok`, `partial`(페이지 상한 8쪽에서 멈춤), `timeout`
-(요청이 기다리기를 그만둠; 채우기는 계속), `rate_limited`, `busy`, `error`, `unavailable`.
+(요청이 기다리기를 그만둠; 채우기는 계속), `rate_limited`, `busy`, `error`, `unavailable`,
+`skipped`(`fill=none` 이고 빠진 봉이 있었음; 채우기를 시작·대기하지 않았으므로 `span_from`·
+`source`·`continuing` 은 없습니다).
 
 ### 연구 저장소와 1h·4h 집계
 
