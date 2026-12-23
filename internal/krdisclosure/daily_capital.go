@@ -1,6 +1,7 @@
 package krdisclosure
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type CapitalValue struct {
@@ -172,22 +174,70 @@ func (c *DailyClient) dividend(ctx context.Context, event Event, code string, mo
 }
 
 func isDividendCell(cell dividendCell) bool {
-	return cell.XMLName.Local == "TD" || cell.XMLName.Local == "TH" || cell.XMLName.Local == "TU"
+	name := cell.XMLName.Local
+	return strings.EqualFold(name, "TD") || strings.EqualFold(name, "TH") || strings.EqualFold(name, "TU")
+}
+
+var utf8BOM = []byte("\xEF\xBB\xBF")
+
+// isHTMLDocument reports whether document, after an optional UTF-8 byte-order
+// mark, white space and leading comments, starts with an HTML tag.
+func isHTMLDocument(document []byte) bool {
+	rest := bytes.TrimPrefix(document, utf8BOM)
+	for {
+		rest = bytes.TrimLeft(rest, " \t\r\n")
+		if !bytes.HasPrefix(rest, []byte("<!--")) {
+			break
+		}
+		end := bytes.Index(rest[4:], []byte("-->"))
+		if end < 0 {
+			return false
+		}
+		rest = rest[4+end+3:]
+	}
+	return hasFoldPrefix(rest, "<html") || hasFoldPrefix(rest, "<!doctype html")
+}
+
+func hasFoldPrefix(b []byte, prefix string) bool {
+	return len(b) >= len(prefix) && strings.EqualFold(string(b[:len(prefix)]), prefix)
 }
 
 func dividendDate(document []byte, generic bool) (string, error) {
-	decoder := xml.NewDecoder(strings.NewReader(string(document)))
+	var decoder *xml.Decoder
+	isHTML := isHTMLDocument(document)
+	if isHTML {
+		document = bytes.TrimPrefix(document, utf8BOM)
+		if !utf8.Valid(document) {
+			return "", failure(codeBadResponse, "invalid DART filing HTML encoding")
+		}
+		decoder = xml.NewDecoder(bytes.NewReader(document))
+		decoder.Strict = false
+		decoder.AutoClose = xml.HTMLAutoClose
+		decoder.Entity = xml.HTMLEntity
+	} else {
+		decoder = xml.NewDecoder(strings.NewReader(string(document)))
+	}
 	dates := map[string]bool{}
+	tables := 0
 	for {
 		token, err := decoder.Token()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
+			if isHTML {
+				return "", failure(codeBadResponse, "invalid DART filing HTML")
+			}
 			return "", failure(codeBadResponse, "invalid DART filing XML")
 		}
 		start, ok := token.(xml.StartElement)
-		if !ok || start.Name.Local != "TR" {
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(start.Name.Local, "TABLE") {
+			tables++
+		}
+		if !strings.EqualFold(start.Name.Local, "TR") {
 			continue
 		}
 		var row dividendRow
@@ -210,6 +260,9 @@ func dividendDate(document []byte, generic bool) (string, error) {
 				}
 			}
 		}
+	}
+	if isHTML && tables == 0 {
+		return "", failure(codeBadResponse, "DART filing HTML without table")
 	}
 	if len(dates) == 1 {
 		for date := range dates {
