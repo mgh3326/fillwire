@@ -5,8 +5,10 @@ hk 7490 / 결정 `decision/2026-11-30/at-market-data-to-fillwire` §7. auto_trad
 REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응답합니다. fillwire 가 응답하지
 않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
 
-어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·일봉(hk 8838)
-입니다. KR·US 주식은 시장별 플래그를 켜면 KIS 일봉을 조회합니다.
+어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·1h·4h·일봉
+(hk 8838, hk 10378)입니다. Binance 1h·4h는 `fill=wait`일 때 kline으로 바로 답하며 아무 것도
+저장하지 않습니다([아래](#binance-1h4h-봉-hk-10378)). KR·US 주식은 시장별 플래그를 켜면 KIS
+일봉을 조회합니다.
 
 ## 실행
 
@@ -90,7 +92,10 @@ Authorization: Bearer <token>
   `fill.state` 는 `none` 입니다. 기존 호출자는 `fill` 을 보내지 않으므로 바뀌지 않습니다.
   `write_mode` 는 그 시리즈의 모드이므로, 채우기가 저장될지는 이 값으로 알 수 있습니다.
 - 한 요청 상한은 1m 기준 암호화폐·US 1440분, KR 2000분이며 1d는 1000봉입니다.
-  1h·4h도 같은 분 예산을 사용합니다. 예를 들어 암호화폐는 최대 1h 24봉, 4h 6봉입니다.
+  1h·4h는 같은 분 예산을 사용합니다. 예를 들어 암호화폐는 최대 1h 24봉, 4h 6봉입니다.
+  예외: `market=crypto&venue=binance`의 1h·4h `fill=wait` 요청은 Binance kline
+  어댑터로 바로 답하므로 최대 1000봉입니다. `fill=none`은 예외를 쓰지 않고 예전 분
+  예산과 답을 유지합니다([아래](#binance-1h4h-봉-hk-10378)).
 - 오류: 400 `invalid_request`, 401 `unauthorized`, 404 `unsupported_series`(시장·venue·간격
   조합 없음), 503 `store_unavailable`(DB 읽기 실패: 호출자는 DB 를 직접 읽고 미수집 표시).
 
@@ -108,9 +113,9 @@ Authorization: Bearer <token>
 
 | `status` | 의미 |
 |---|---|
-| `incomplete` | 1h·4h 집계에서 기대 분봉 중 값이 빠짐 |
+| `incomplete` | 1h·4h 집계에서 기대 분봉 중 값이 빠짐. Binance 1h·4h kline 답에서는 아직 시작한 분이 기대보다 적거나 그 봉의 행이 없음 |
 | `confirmed` | 확정 봉. DB 행(`stored: true`) 또는 방금 읽은 확정 봉 |
-| `forming` | 아직 확정 전(1m: 시작 + 62초 전, 1d: 다음 00:00 UTC 전). 거래소에 봉이 있으면 값 포함, 기록하지 않음 |
+| `forming` | 아직 확정 전(1m: 시작 + 62초 전, Binance 1h·4h: 봉 시작 + 간격 + 2초 전, 1d: 다음 00:00 UTC 전). 거래소에 봉이 있으면 값 포함, 기록하지 않음 |
 | `no_trade` | 확정 시각이 지났고 체결이 없음이 증명됨: Python 수집기의 `upbit_minute_collection_coverage` 구간, 또는 이번 REST 걸음이 빠짐없이 읽은 구간에 봉이 없음(Upbit 는 무체결 분을 보내지 않음) |
 | `not_collected` | 확정 시각이 지났지만 자료 없음: 채우기 실패·시간 초과·한도 거절·페이지 상한 밖 |
 
@@ -190,6 +195,35 @@ hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader
   unresolvable identity"): 행이 없으면 시드하지 않고 쓰기를 건너뛰며 응답의 `fill.write_error` 로
   알립니다. 봉 자체는 그대로 응답합니다. auto_trader 가 종목 행을 만들면 다음 요청부터 저장됩니다.
 - Upbit 1m 의 Python 체크포인트 문제는 Binance 에 없어 write 모드에서 바로 씁니다(`-write-minutes` 불필요).
+
+### Binance 1h·4h 봉 (hk 10378)
+
+`market=crypto&venue=binance`의 1h·4h 요청은 `fill=wait`(기본)일 때 1분봉을 읽어 접지 않고,
+같은 간격의 Binance kline 으로 바로 답합니다. 응답 스키마와 상태 어휘는 바뀌지 않습니다.
+
+- **상한·범위**: 한 요청은 최대 1000봉이며 한 번의 `GET /api/v3/klines`(`interval=1h` 또는 `4h`,
+  `limit=1000`)로 읽습니다. 1000봉을 넘는 범위는 400 `invalid_request`입니다. `[from, to)`는
+  `aggregateBuckets`와 같은 UTC 격자에서 봉 시작 시각을 고르고 응답의 `from`/`to`도 그대로입니다.
+- **출처와 상태**: `fill.source`는 `binance`, 응답 봉 `source`는 `binance_rest_1h`/`binance_rest_4h`,
+  성공 시 `fill.state`는 `ok`입니다. 확정은 그 봉의 마지막 1분과 같은 시각, 즉 봉 시작 + 간격 +
+  2초 뒤입니다. kline 행이 있는 확정 봉은 행 값으로 `confirmed`이고 `minutes_expected`·
+  `minutes_present`는 60(1h)·240(4h)입니다. 아직 확정 전인 봉은 행 값을 싣고
+  `minutes_present`는 지금까지 시작한 이 봉의 분 수(현재 분 포함)입니다. 그 수가
+  `minutes_expected`보다 작으면 `incomplete`, 마지막 분과 확정 전까지는 `forming`입니다.
+  응답 범위에 그 봉의 행이 없으면(상장 전 포함) `incomplete`이고 값이 없으며
+  `minutes_present`는 0입니다.
+- **저장하지 않음**: 1h·4h 봉 테이블은 없으므로 이 경로는 아무 것도 쓰지 않습니다. 응답은
+  `write_mode: "dry"`, `fill.inserted` 0, `fill.continuing` false이고 writer·`RecordAttempt`를
+  부르지 않으며, 1분봉 채우기나 뒤이을 채우기를 시작·대기열에 넣지 않습니다.
+- **실패 규칙**: kline 요청이 실패하면(HTTP 429는 `rate_limited`, HTTP 5xx·잘못된 페이지는 `error`,
+  대기 시간 초과는 `timeout`, 동시 채우기 슬롯 부족은 `busy`) `fill.state`와 `fill.error`가 그
+  실패를 그대로 알리며 `none`·`ok`로 답하지 않습니다. 요청 범위가 오늘의 1440분 접기 예산 안이면
+  분봉 채우기 없이 저장된 1분봉만 접어 답하고, 넘으면 모든 봉을 값 없는 `incomplete`
+  (`minutes_present` 0)로 답합니다. 두 경우 모두 1분봉 요청이나 대기 중인 채우기는 없습니다.
+- **대기·예산·합치기**: `fill=wait` 대기(`-max-wait`), 동시 채우기 슬롯, 공유 Binance 요청 예산,
+  동일 요청 합치기는 다른 채우기와 같습니다.
+- **`fill=none`**: 이 예외를 쓰지 않고 오늘의 경로(저장된 1분봉만 접기)와 오늘의 상한
+  (암호화폐 1h 24봉·4h 6봉)을 그대로 유지합니다.
 
 ### KR 주식 어댑터 (hk 8840)
 
