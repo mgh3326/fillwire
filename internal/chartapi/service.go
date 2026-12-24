@@ -435,9 +435,9 @@ func (s *Service) barsFold(ctx context.Context, q Query, adapter Adapter, width 
 // barsFromKline answers a 1h or 4h request from the series' own kline
 // adapter: one upstream fetch, no store read and nothing stored. A fetch that
 // covered only part of the range without an error is still answered when the
-// adapter omits no-trade bars (Upbit). On a failed request it falls back to stored minutes when the window fits the
-// 1440-minute fold budget, otherwise every bucket is incomplete without
-// values.
+// adapter omits no-trade bars (Upbit). On a failed request it falls back to
+// stored minutes when the window fits the 1440-minute fold budget, otherwise
+// every bucket is incomplete without values.
 func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, width time.Duration) (*Response, error) {
 	now := s.now().UTC()
 	symbol, err := adapter.Symbol(q.Symbol)
