@@ -352,7 +352,9 @@ func retryAfter(raw string) time.Duration {
 func (f *fetcher) decode(market string, body []byte) ([]chartapi.Bar, error) {
 	// Exactly one top-level JSON array: null or trailing data is malformed, not
 	// an empty page (an empty page certifies the rest of the range as no-trade).
-	trimmed := bytes.TrimSpace(body)
+	// Trim JSON whitespace only: bytes.TrimSpace also strips \f, \v, NEL and NBSP,
+	// which JSON refuses, so "\f[]" would read as an empty page.
+	trimmed := bytes.Trim(body, " \t\r\n")
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, fmt.Errorf("upbit %s: candles response must be a JSON list", f.kind.path)
 	}

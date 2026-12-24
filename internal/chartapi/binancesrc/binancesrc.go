@@ -337,7 +337,9 @@ func errorCode(body []byte) int {
 // close time one millisecond before the next bar; otherwise the whole page is
 // refused (a malformed page must not certify the range).
 func (f *fetcher) decode(body []byte, window chartapi.Range, size int, received time.Time) ([]chartapi.Bar, error) {
-	trimmed := bytes.TrimSpace(body)
+	// Trim JSON whitespace only: bytes.TrimSpace also strips \f, \v, NEL and NBSP,
+	// which JSON refuses, so "\f[]" would read as an empty page.
+	trimmed := bytes.Trim(body, " \t\r\n")
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, fmt.Errorf("binance %s: klines response must be a JSON list", klinesPath)
 	}

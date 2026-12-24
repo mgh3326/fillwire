@@ -164,7 +164,7 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 		return chartapi.StoredRead{}, fmt.Errorf("chartstore: begin read: %w", err)
 	}
 	// Read-only: nothing to commit.
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollbackRead(ctx, tx)
 	bars, err := readBars(ctx, tx, t, s.Symbol, r)
 	if err != nil {
 		return chartapi.StoredRead{}, err
@@ -176,6 +176,21 @@ func (p *PG) Read(ctx context.Context, s chartapi.Series, r chartapi.Range) (cha
 		return chartapi.StoredRead{}, err
 	}
 	return chartapi.StoredRead{Bars: bars, NoTrade: ranges}, nil
+}
+
+// rollbackLimit bounds the cleanup of a read-only transaction: the read's
+// result is already decided, and a stalled database must not hold a pool
+// connection past the request. A var so the test can shorten it.
+var rollbackLimit = 2 * time.Second
+
+// rollbackRead ends a read-only transaction. The context keeps the request's
+// values but not its cancellation, so a cancelled request still gets its
+// rollback, capped at rollbackLimit. The error is ignored: the read's result is
+// decided before the rollback runs.
+func rollbackRead(ctx context.Context, tx pgx.Tx) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLimit)
+	defer cancel()
+	_ = tx.Rollback(rctx)
 }
 
 func readBars(ctx context.Context, q queryer, t table, symbol string, r chartapi.Range) ([]chartapi.Bar, error) {
