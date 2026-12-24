@@ -19,6 +19,8 @@ import (
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
+const hourTestToken = "test-token-0123456789"
+
 // countingServer records every Binance request and serves a test handler.
 type countingServer struct {
 	mu      sync.Mutex
@@ -303,9 +305,9 @@ func TestKlineBarsOneRequestNoStoreNoWrite(t *testing.T) {
 				"interval": {string(tc.interval)}, "from": {start.Format(time.RFC3339)}, "to": {over.Format(time.RFC3339)},
 			}
 			req := httptest.NewRequest(http.MethodGet, "/v1/bars?"+vals.Encode(), nil)
-			req.Header.Set("Authorization", "Bearer test-token-0123456789")
+			req.Header.Set("Authorization", "Bearer "+hourTestToken)
 			rec := httptest.NewRecorder()
-			chartapi.Handler(svc, "test-token-0123456789").ServeHTTP(rec, req)
+			chartapi.Handler(svc, hourTestToken).ServeHTTP(rec, req)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("1001 bars: HTTP %d %s, want 400", rec.Code, rec.Body.String())
 			}
@@ -847,7 +849,7 @@ func TestBinance4hResponseKeysMatchFold(t *testing.T) {
 		url.QueryEscape(start.Format(time.RFC3339)) + "&to=" + url.QueryEscape(end.Format(time.RFC3339))
 	get := func(h http.Handler) map[string]any {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
-		req.Header.Set("Authorization", "Bearer test-token-0123456789")
+		req.Header.Set("Authorization", "Bearer "+hourTestToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -860,8 +862,8 @@ func TestBinance4hResponseKeysMatchFold(t *testing.T) {
 		return body
 	}
 	foldKeys, klineKeys := map[string]struct{}{}, map[string]struct{}{}
-	keyPaths(get(chartapi.Handler(fold, "test-token-0123456789")), "", foldKeys)
-	keyPaths(get(chartapi.Handler(kline, "test-token-0123456789")), "", klineKeys)
+	keyPaths(get(chartapi.Handler(fold, hourTestToken)), "", foldKeys)
+	keyPaths(get(chartapi.Handler(kline, hourTestToken)), "", klineKeys)
 	if len(foldKeys) == 0 || len(klineKeys) == 0 {
 		t.Fatal("empty key sets")
 	}
