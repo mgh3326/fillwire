@@ -769,7 +769,8 @@ func TestRefreshRegularSubscriptionsReclaimOwnNXTSlots(t *testing.T) {
 		if _, err := slots.Admit("auction", 0); err != nil {
 			t.Fatal(err)
 		}
-		lane, _, _ := newLane(t, initial, slots, func() time.Time { return nxtAt(8, 10) })
+		lane, _, _ := newLane(t, initial, slots, func() time.Time { return nxtAt(15, 40) })
+		lane.cfg.PreserveAfternoonTrades = true
 		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) {
 			return append(initial, Target{Market: MarketKR, Venue: "KRX", Symbol: "041510"}), nil
 		}
@@ -851,7 +852,8 @@ func TestRefreshStopsNXTReleasesAfterFailure(t *testing.T) {
 		)
 		// 3 reserved for the session, plus two regular pairs and two NXT books.
 		slots := sharedBudget(t, 9, "fills")
-		lane, _, _ := newLane(t, initial, slots, func() time.Time { return nxtAt(8, 10) })
+		lane, _, _ := newLane(t, initial, slots, func() time.Time { return nxtAt(15, 40) })
+		lane.cfg.PreserveAfternoonTrades = true
 		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return grown, nil }
 		lane.cfg.RefreshInterval = time.Minute
 		session := &unsubscribeOutageSession{}

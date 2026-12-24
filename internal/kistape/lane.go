@@ -97,6 +97,8 @@ type Config struct {
 	// Calendar, when set, supplies Korean trading days and regular-session
 	// bounds for NXT's holiday and special-day windows.
 	Calendar *marketminute.Calendar
+	// PreserveAfternoonTrades keeps the KRX trade feed for minute bars.
+	PreserveAfternoonTrades bool
 	// Sink writes the JSONL partitions; it must be built with the kis-book
 	// and kis-trade stream names.
 	Sink *recording.Sink
@@ -213,6 +215,11 @@ type Lane struct {
 	demote    chan string
 	reconnect chan struct{}
 
+	// Owned by the subscription loop after regular Attach finishes.
+	nxtActive   bool
+	nxtTrades   map[string]nxtTradeState
+	nxtRejected map[string]bool // definitive loan rejections for the current window
+
 	cancel   context.CancelFunc
 	workers  sync.WaitGroup
 	written  atomic.Uint64
@@ -255,16 +262,18 @@ func New(cfg Config) (*Lane, error) {
 		now = time.Now
 	}
 	l := &Lane{
-		cfg:       cfg,
-		now:       now,
-		regs:      make(map[regKey]*registration),
-		stats:     make(map[string]*symbolStat),
-		stale:     make(map[regKey]bool),
-		evicted:   make(map[string]bool),
-		queue:     make(chan writeItem, cfg.Buffer),
-		mirror:    make(chan writeItem, cfg.Buffer),
-		demote:    make(chan string, cfg.Buffer),
-		reconnect: make(chan struct{}, 1),
+		cfg:         cfg,
+		now:         now,
+		regs:        make(map[regKey]*registration),
+		stats:       make(map[string]*symbolStat),
+		stale:       make(map[regKey]bool),
+		evicted:     make(map[string]bool),
+		queue:       make(chan writeItem, cfg.Buffer),
+		mirror:      make(chan writeItem, cfg.Buffer),
+		demote:      make(chan string, cfg.Buffer),
+		reconnect:   make(chan struct{}, 1),
+		nxtTrades:   make(map[string]nxtTradeState),
+		nxtRejected: make(map[string]bool),
 	}
 	// A shared-budget demotion frees the slot without telling this lane; the
 	// hook hands the id to demoteLoop, which removes the wire registration.
@@ -367,11 +376,15 @@ func (l *Lane) log() *slog.Logger {
 // session. The slot is released when the subscribe fails, and a failed
 // rollback unsubscribe keeps the slot charged until removal is confirmed.
 func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key string, allowDemotion bool) error {
-	id := slotID(tr, key)
 	priority := 0
 	if tr == TRNXTBook {
 		priority = -1
 	}
+	return l.subscribeAtPriority(ctx, session, t, tr, key, priority, allowDemotion)
+}
+
+func (l *Lane) subscribeAtPriority(ctx context.Context, session Session, t Target, tr, key string, priority int, allowDemotion bool) error {
+	id := slotID(tr, key)
 	var err error
 	if allowDemotion {
 		_, err = l.cfg.Slots.Admit(id, priority)
@@ -384,6 +397,12 @@ func (l *Lane) subscribe(ctx context.Context, session Session, t Target, tr, key
 	callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
 	err = session.Subscribe(callCtx, tr, key)
 	cancel()
+	if tr == TRNXTBook && priority == 0 && errors.Is(err, ws.ErrSubscribeFailed) {
+		// A fresh loan received a negative ACK. It holds no wire
+		// registration, so the slot can go back to the trade now.
+		l.cfg.Slots.Release(id)
+		return err
+	}
 	if err != nil {
 		cleanCtx, clean := context.WithTimeout(context.WithoutCancel(ctx), subscribeTimeout)
 		uerr := session.UnsubscribeUnheld(cleanCtx, tr, key)
@@ -745,6 +764,9 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 				}
 			}
 		case <-refresh:
+			if active, _ := l.nxtMode(); active != l.nxtActive {
+				l.updateNXT(ctx, session, targets)
+			}
 			targets = l.refreshTargets(ctx, session, targets)
 		case <-reconnect:
 			l.sweepStale(ctx, session)
@@ -754,6 +776,7 @@ func (l *Lane) subscriptionLoop(ctx context.Context, session Session, regularAtt
 			l.updateNXT(ctx, session, targets)
 		case <-recheck.C:
 			l.reconcile(ctx)
+			l.retryNXTTrades(ctx, session, targets)
 		case id := <-l.demote:
 			l.evictDemoted(ctx, id)
 		}
@@ -782,7 +805,7 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	}
 	var regular, nxt []subscription
 	desired := make(map[regKey]bool)
-	active, _ := nxtSession(l.now(), l.cfg.Calendar)
+	active, lending := l.nxtMode()
 	for _, target := range targets {
 		for _, pair := range target.registrations() {
 			tr, key := pair[0], pair[1]
@@ -804,6 +827,12 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	}
 	l.mu.Unlock()
 
+	for symbol := range l.nxtTrades {
+		if !desired[regKey{TRKRTrade, symbol}] {
+			delete(l.nxtTrades, symbol)
+		}
+	}
+
 	var added AttachResult
 	removed, removeFailed := 0, 0
 	for _, reg := range obsolete {
@@ -816,6 +845,7 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 			removeFailed++
 		}
 	}
+	l.restoreNXTTrades(ctx, session, targets, active)
 	// A failed NXT release means the session is not answering: further
 	// releases in this refresh would only add more stale slots.
 	nxtReleaseStopped := false
@@ -825,14 +855,22 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 		}
 		key := regKey{sub.tr, frameID(sub.tr, sub.key, sub.target)}
 		l.mu.Lock()
-		skip := l.regs[key] != nil || l.stale[regKey{sub.tr, sub.key}]
+		skip := l.regs[key] != nil || l.stale[regKey{sub.tr, sub.key}] ||
+			(sub.tr == TRKRTrade && l.nxtTrades[sub.key] != 0) ||
+			(sub.tr == TRNXTBook && l.nxtRejected[sub.key])
 		l.mu.Unlock()
 		if skip {
 			continue
 		}
-		err := l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
+		var err error
+		if sub.tr == TRNXTBook {
+			err = l.subscribeNXT(ctx, session, sub.target, lending)
+		} else {
+			err = l.subscribe(ctx, session, sub.target, sub.tr, sub.key, false)
+		}
+		canReclaim := sub.tr != TRNXTBook && !(lending && sub.tr == TRKRTrade && sub.target.NXTEligible)
 		var refusal *ratebudget.Refusal
-		if sub.tr != TRNXTBook && errors.As(err, &refusal) && ctx.Err() == nil && !nxtReleaseStopped {
+		if canReclaim && errors.As(err, &refusal) && ctx.Err() == nil && !nxtReleaseStopped {
 			if victim := l.lowestNXT(); victim != nil {
 				if l.removeSubscription(ctx, session, victim) {
 					removed++
@@ -851,15 +889,25 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	return targets
 }
 
-// lowestNXT selects only a registration owned by this tape, with a stable
-// tie break when several NXT books share the same priority.
+// lowestNXT selects the lowest-priority held NXT registration owned by
+// this tape, breaking ties by the largest symbol key.
 func (l *Lane) lowestNXT() *registration {
+	priorities := make(map[string]int)
+	for _, held := range l.cfg.Slots.Held() {
+		priorities[held.ID] = held.Priority
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var victim *registration
+	var victimPriority int
 	for key, reg := range l.regs {
-		if key.tr == TRNXTBook && (victim == nil || reg.key > victim.key) {
-			victim = reg
+		if key.tr != TRNXTBook {
+			continue
+		}
+		priority, held := priorities[slotID(reg.tr, reg.key)]
+		if held && (victim == nil || priority < victimPriority || (priority == victimPriority && reg.key > victim.key)) {
+			victim, victimPriority = reg, priority
 		}
 	}
 	return victim
@@ -880,6 +928,9 @@ func (l *Lane) sweepStale(ctx context.Context, session Session) {
 		if ctx.Err() != nil {
 			return
 		}
+		if pair.tr == TRKRTrade && l.nxtTrades[pair.id] == tradeLent {
+			continue
+		}
 		call := func(op func(context.Context, string, string) error) error {
 			callCtx, cancel := context.WithTimeout(ctx, subscribeTimeout)
 			defer cancel()
@@ -889,14 +940,21 @@ func (l *Lane) sweepStale(ctx context.Context, session Session) {
 		err := call(session.UnsubscribeUnheld)
 		var rejection *ws.SubscribeError
 		if errors.As(err, &rejection) {
-			if pair.tr == TRNXTBook {
-				if active, _ := nxtSession(l.now(), l.cfg.Calendar); !active {
-					continue
-				}
-			}
 			priority := 0
 			if pair.tr == TRNXTBook {
+				active, _ := nxtSession(l.now(), l.cfg.Calendar)
+				// A lost closing ACK can strand the borrowed slot. Probe
+				// outside the window only to unblock a trade's return.
+				if !active && l.nxtTrades[pair.id] != tradeNeedsRestore {
+					continue
+				}
 				priority = -1
+				for _, held := range l.cfg.Slots.Held() {
+					if held.ID == id {
+						priority = held.Priority
+						break
+					}
+				}
 			}
 			if l.cfg.Slots.AdmitWithoutDemotion(id, priority) == nil {
 				subscribeErr := call(session.Subscribe)
