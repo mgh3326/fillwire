@@ -77,7 +77,7 @@ func MapReport(category string, item Item, detail Detail) (Report, error) {
 	}
 	var candidates json.RawMessage
 	if symbolCode.MatchString(item.ItemCode) {
-		candidate := map[string]any{"symbol": item.ItemCode, "market": "kr", "source": Source, "name": nil, "broker_code": nil, "goal_price": price, "goal_price_reason": reason, "opinion": nullable(opinion), "opinion_type": nullable(opinionType)}
+		candidate := map[string]any{"symbol": item.ItemCode, "market": "kr", "source": Source, "name": nil, "broker_code": nil, "goal_price": price, "goal_price_reason": nullable(reason), "opinion": nullable(opinion), "opinion_type": nullable(opinionType)}
 		if item.ItemName != "" {
 			candidate["name"] = item.ItemName
 		}
