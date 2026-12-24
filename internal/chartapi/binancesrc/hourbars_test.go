@@ -705,6 +705,102 @@ func TestIdenticalKlineRequestsShareOneExchangeRequest(t *testing.T) {
 	}
 }
 
+// A registered 1h/4h adapter without a fetcher is unavailable, not a panic,
+// and follows the same failure fallback.
+func TestNilFetcherKlineAdapterIsUnavailable(t *testing.T) {
+	start := utc("2026-12-12T00:00:00Z")
+	for _, tc := range []struct {
+		name    string
+		buckets int
+	}{
+		{"inside budget", 1},
+		{"beyond budget", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := start.Add(time.Duration(tc.buckets) * 4 * time.Hour)
+			now := end.Add(time.Hour)
+			srv := &countingServer{handler: func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unavailable adapter reached the exchange: %s", r.URL)
+			}}
+			c := newHourClient(t, now, srv, 0)
+			adapters := c.Adapters()
+			for i := range adapters {
+				if adapters[i].Interval == chartapi.Interval4h {
+					adapters[i].Fetcher = nil
+				}
+			}
+			store := &countingStore{bars: []chartapi.Bar{{
+				Time: start, Open: "1", High: "1", Low: "1", Close: "1",
+				Volume: "1", Value: "1", Source: "stored", FirstReceivedAt: start.Add(70 * time.Second), Closed: true,
+			}}}
+			writer := &countingWriter{mode: chartapi.WriteDB}
+			svc := newBinanceService(t, c, now, chartapi.Config{Store: store, Writer: writer}, adapters...)
+			resp, err := svc.Bars(context.Background(), hourQuery(start, end, chartapi.Interval4h))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Fill.State != chartapi.FillUnavailable || resp.WriteMode != chartapi.WriteDry || resp.Fill.Inserted != 0 {
+				t.Fatalf("fill = %+v, write mode %s", resp.Fill, resp.WriteMode)
+			}
+			if len(resp.Bars) != tc.buckets {
+				t.Fatalf("bars = %d, want %d", len(resp.Bars), tc.buckets)
+			}
+			if tc.buckets == 1 {
+				b := resp.Bars[0]
+				if b.Status != chartapi.StatusIncomplete || b.MinutesPresent != 1 || b.Bar == nil {
+					t.Fatalf("folded bar = %+v (%+v)", b, b.Bar)
+				}
+			} else {
+				for i, b := range resp.Bars {
+					if b.Status != chartapi.StatusIncomplete || b.MinutesPresent != 0 || b.Bar != nil {
+						t.Fatalf("bar %d = %+v (%+v)", i, b, b.Bar)
+					}
+				}
+			}
+			if writes, attempts := writer.counts(); writes != 0 || attempts != 0 {
+				t.Fatalf("writes = %d attempts = %d, want 0 and 0", writes, attempts)
+			}
+			if srv.count() != 0 {
+				t.Fatalf("unavailable adapter made %d HTTP requests", srv.count())
+			}
+		})
+	}
+}
+
+// When from lands after the clipped to, the response keeps to = from instead
+// of an inverted range.
+func TestKlineInvertedRangeToEqualsFrom(t *testing.T) {
+	start := utc("2026-12-12T00:00:00Z")
+	now := start.Add(30 * time.Second)
+	from := start.Add(5 * time.Hour)
+	for _, tc := range []struct {
+		name string
+		to   time.Time
+	}{
+		{"explicit future to", start.Add(6 * time.Hour)},
+		{"omitted to", time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &countingServer{handler: func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("empty range reached the exchange: %s", r.URL)
+			}}
+			c := newHourClient(t, now, srv, 0)
+			store := &countingStore{}
+			svc := newBinanceService(t, c, now, chartapi.Config{Store: store})
+			resp, err := svc.Bars(context.Background(), hourQuery(from, tc.to, chartapi.Interval4h))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.From.Equal(from) || !resp.To.Equal(from) || resp.Fill.State != chartapi.FillNone || len(resp.Bars) != 0 {
+				t.Fatalf("resp = from %s to %s fill %+v bars %d, want to = from", resp.From, resp.To, resp.Fill, len(resp.Bars))
+			}
+			if store.readCount() != 0 || srv.count() != 0 {
+				t.Fatalf("store reads = %d requests = %d, want 0 and 0", store.readCount(), srv.count())
+			}
+		})
+	}
+}
+
 func keyPaths(v any, prefix string, out map[string]struct{}) {
 	switch x := v.(type) {
 	case map[string]any:

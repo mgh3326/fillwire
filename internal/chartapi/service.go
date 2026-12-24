@@ -458,6 +458,7 @@ func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, w
 	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval, Session: adapter.Session}
 	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: WriteDry}
 	if !from.Before(to) {
+		resp.To = from
 		resp.Fill.State = FillNone
 		return resp, nil
 	}
@@ -468,6 +469,10 @@ func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, w
 	if len(buckets) == 0 {
 		resp.Fill.State = FillNone
 		return resp, nil
+	}
+	if adapter.Fetcher == nil {
+		resp.Fill.State = FillUnavailable
+		return s.klineFailureFallback(ctx, q, width, buckets, now, resp)
 	}
 	span := Range{From: buckets[0].From, Until: buckets[len(buckets)-1].Until}
 	waitBound := time.Now().Add(s.maxWait)
@@ -506,6 +511,14 @@ func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, w
 		resp.Bars = klineBars(adapter, buckets, result.fetched)
 		return resp, nil
 	}
+	return s.klineFailureFallback(ctx, q, width, buckets, now, resp)
+}
+
+// klineFailureFallback answers a failed or unavailable kline request: stored
+// minutes folded without a fill when the window fits the 1440-minute budget,
+// otherwise every bucket incomplete without values.
+func (s *Service) klineFailureFallback(ctx context.Context, q Query, width time.Duration, buckets []Range, now time.Time, resp *Response) (*Response, error) {
+	state := resp.Fill.State
 	foldAdapter, foldErr := s.registry.Lookup(q.Market, q.Venue, Interval1m, q.Session)
 	if foldErr == nil && fitsMinuteBudget(buckets, foldAdapter.MaxBars) {
 		folded, err := s.barsFold(ctx, q, foldAdapter, width, true, now)
