@@ -876,3 +876,31 @@ func TestBinance4hResponseKeysMatchFold(t *testing.T) {
 		}
 	}
 }
+
+// A kline fetch that stopped at its page cap (partial) keeps the failure rule:
+// the Upbit partial answer does not apply, so even the covered bucket has no
+// values beyond the fold budget.
+func TestKlinePartialKeepsFailureRule(t *testing.T) {
+	start := utc("2026-12-12T00:00:00Z")
+	end := start.Add(25 * time.Hour)
+	now := end.Add(time.Hour)
+	body := bucketRows(start, 1, time.Hour)
+	srv := &countingServer{handler: func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}}
+	c := newHourClient(t, now, srv, 1)
+	c.MaxPages = 1
+	svc := newBinanceService(t, c, now, chartapi.Config{})
+	resp, err := svc.Bars(context.Background(), hourQuery(start, end, chartapi.Interval1h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Fill.State != chartapi.FillPartial || len(resp.Bars) != 25 {
+		t.Fatalf("fill = %+v, bars = %d", resp.Fill, len(resp.Bars))
+	}
+	for i, b := range resp.Bars {
+		if b.Status != chartapi.StatusIncomplete || b.Bar != nil || b.MinutesPresent != 0 {
+			t.Fatalf("bar %d = %+v (%+v)", i, b, b.Bar)
+		}
+	}
+}
