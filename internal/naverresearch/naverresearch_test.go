@@ -806,3 +806,76 @@ func TestGoalPriceReasonInSymbolCandidates(t *testing.T) {
 		}
 	}
 }
+
+func TestBacklogResumesAfterSeekAndDrainEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tail     int
+		arrivals int
+	}{
+		{name: "boundary_at_start_of_seek_window"},
+		{name: "short_seek_tail", tail: 50},
+		{name: "new_reports_shift_drain_boundary", tail: 600, arrivals: 2 * PageSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeClient{pages: map[string]map[int]Page{}, details: map[string]Detail{}}
+			setNewest := func(newest int) {
+				pages := make(map[int]Page)
+				for id := newest; id >= 0; id-- {
+					index := (newest - id) / PageSize
+					nid := strconv.Itoa(id)
+					page := pages[index]
+					page.Index = index
+					page.HasNext = id > 0
+					page.Items = append(page.Items, Item{NID: nid})
+					pages[index] = page
+					client.details[nid] = Detail{NID: nid}
+				}
+				client.pages["market"] = pages
+			}
+			newest := MaxListPages*PageSize + tc.tail
+			setNewest(newest)
+			store := &fakeStore{known: map[string]map[string]struct{}{"market": {"0": {}}}}
+			source := &SourceCollector{Client: client, Store: store}
+
+			var cursor json.RawMessage
+			arrivals := tc.arrivals
+			for range 80 {
+				next, _, err := source.Poll(context.Background(), cursor)
+				var state sourceCursor
+				if decodeErr := json.Unmarshal(next, &state); decodeErr != nil {
+					t.Fatal(decodeErr)
+				}
+				market := state.Categories["market"]
+				if arrivals > 0 && market.Mode == "drain" && market.PageIndex == 1 {
+					newest += arrivals
+					setNewest(newest)
+					arrivals = 0
+				}
+				if string(next) == `{}` {
+					if err != nil || arrivals != 0 {
+						t.Fatalf("finished with err=%v, arrivals still pending=%d", err, arrivals)
+					}
+					stored := make(map[string]int)
+					for _, batch := range store.reports {
+						for _, row := range batch {
+							stored[row.SourceReportID]++
+						}
+					}
+					if len(stored) != newest {
+						t.Fatalf("stored %d distinct reports, want %d", len(stored), newest)
+					}
+					for id := 1; id <= newest; id++ {
+						if n := stored[strconv.Itoa(id)]; n != 1 {
+							t.Fatalf("stored NID %d %d times, want once", id, n)
+						}
+					}
+					return
+				}
+				cursor = next
+				client.calls = nil
+			}
+			t.Fatalf("cursor did not drain: %s", cursor)
+		})
+	}
+}

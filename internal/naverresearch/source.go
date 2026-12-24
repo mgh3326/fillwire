@@ -361,9 +361,6 @@ func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, categor
 		}
 		if pageNo == pageLimit-1 {
 			if knownAtStart {
-				if mode == "drain" {
-					return out, state, errors.New("page_cap")
-				}
 				return out, categoryCursor{PageIndex: index + 1, Mode: "seek", PageSpan: MaxListPages - 1}, errors.New("page_cap")
 			}
 			out.Truncated = true
@@ -387,14 +384,12 @@ func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, categor
 			if mode == "seek" {
 				nextState.PageSpan = MaxListPages - 1
 			}
-		} else if mode == "drain" && state.PageIndex > 0 {
+		} else if state.PageIndex > 0 {
 			span := state.PageSpan
 			if span <= 0 {
 				span = MaxListPages - 1
 			}
 			nextState = categoryCursor{PageIndex: max(0, state.PageIndex-span), Mode: "drain", PageSpan: span}
-		} else if mode == "seek" && len(unseen) > 100 {
-			nextState = categoryCursor{PageIndex: state.PageIndex, Mode: "drain", PageSpan: MaxListPages - 1}
 		}
 	}
 	for i := len(selected) - 1; i >= 0; i-- {
