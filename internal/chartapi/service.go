@@ -277,7 +277,7 @@ type fillResult struct {
 
 // Bars answers q: stored bars first, then a bounded, coalesced fill of the
 // missing ones. A 1h or 4h request for a series with its own kline adapter
-// (Binance) is answered from that adapter in one request; everything else
+// (Binance, Upbit) is answered from that adapter in one fetch; everything else
 // folds 1m bars.
 func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if err := checkSession(q); err != nil {
@@ -433,8 +433,9 @@ func (s *Service) barsFold(ctx context.Context, q Query, adapter Adapter, width 
 }
 
 // barsFromKline answers a 1h or 4h request from the series' own kline
-// adapter: one upstream request, no store read and nothing stored. On a
-// failed request it falls back to stored minutes when the window fits the
+// adapter: one upstream fetch, no store read and nothing stored. A fetch that
+// covered only part of the range without an error is still answered when the
+// adapter omits no-trade bars (Upbit). On a failed request it falls back to stored minutes when the window fits the
 // 1440-minute fold budget, otherwise every bucket is incomplete without
 // values.
 func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, width time.Duration) (*Response, error) {
@@ -507,7 +508,9 @@ func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, w
 	resp.Fill.Continuing = job.continuing
 	s.fillMu.Unlock()
 	resp.Fill.State = state
-	if state == FillOK {
+	// For an upstream that omits no-trade bars, a walk stopped by its page cap
+	// still answers the buckets it covered. Others take the failure rule.
+	if state == FillOK || (state == FillPartial && adapter.OmitsNoTrade) {
 		resp.Bars = klineBars(adapter, buckets, result.fetched)
 		return resp, nil
 	}
@@ -582,8 +585,10 @@ func incompleteKlineBars(buckets []Range) []BarStatus {
 
 // klineBars builds the decision-table answer for one kline fetch: confirmed
 // for a final bucket, incomplete while fewer minutes started than expected,
-// forming in the last minute and until final, and incomplete without values
-// when the answered span has no row for the bucket.
+// forming in the last minute and until final. A bucket without a row is
+// incomplete without values, except when the adapter omits no-trade bars and
+// the fetch covered the bucket: then it is no_trade once final and forming
+// before that.
 func klineBars(adapter Adapter, buckets []Range, fetched Fetched) []BarStatus {
 	rows := indexBars(fetched.Bars)
 	out := make([]BarStatus, 0, len(buckets))
@@ -593,6 +598,12 @@ func klineBars(adapter Adapter, buckets []Range, fetched Fetched) []BarStatus {
 		row, ok := rows[bucket.From.UnixNano()]
 		if !ok {
 			item.Status = StatusIncomplete
+			if adapter.OmitsNoTrade && inRanges(fetched.Covered, bucket.From) {
+				item.Status = StatusNoTrade
+				if adapter.Schedule.FinalAt(bucket.From).After(fetched.AsOf) {
+					item.Status = StatusForming
+				}
+			}
 			out = append(out, item)
 			continue
 		}

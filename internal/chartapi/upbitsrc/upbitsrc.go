@@ -1,6 +1,7 @@
 // Package upbitsrc is the Upbit adapter of the chart read-through API: KRW
-// one-minute bars and KRW/USDT day bars from Upbit's public quotation REST
-// (no credential). It mirrors auto_trader's Python writers:
+// one-minute, one-hour and four-hour bars and KRW/USDT day bars from Upbit's
+// public quotation REST (no credential). The 1m and 1d adapters mirror
+// auto_trader's Python writers:
 //
 //   - 1m (app/services/minute_candles/upbit_collector.py): a bar is final 62s
 //     after its open (CANDLE_FINALIZATION_DELAY); pages of 200 walk backward
@@ -13,6 +14,10 @@
 //     get_last_closed_bucket_kst): a day bar opens at 00:00 UTC (KST 09:00) and
 //     is final 24h later; KRW-/USDT- markets (upbit_daily_candle_partition);
 //     source "upbit".
+//
+// The 1h and 4h adapters read Upbit's own 60- and 240-minute candles, which
+// open on the UTC grid. They share the 1m page walk and rate budget, a bar is
+// final 2s after its close, and nothing is stored: there is no table for them.
 //
 // The 1m source is SourceMinute, not the Python collector's "upbit_rest_1m":
 // that collector resumes from max(time) of its own source, so a fill written
@@ -63,6 +68,10 @@ const (
 	SourceMinute = "upbit_rest_recovery_1m"
 	// SourceDay is the Python daily sync's Upbit source.
 	SourceDay = "upbit"
+	// SourceHour and SourceFourHour mark 1h and 4h bars read from Upbit's
+	// 60- and 240-minute candles. They are answered, never stored.
+	SourceHour     = "upbit_rest_1h"
+	SourceFourHour = "upbit_rest_4h"
 
 	// MinuteFinalAfterOpen is the Python collector's CANDLE_FINALIZATION_DELAY.
 	MinuteFinalAfterOpen = 62 * time.Second
@@ -70,6 +79,9 @@ const (
 	MaxMinuteBars = 1440
 	// MaxDayBars caps one 1d request.
 	MaxDayBars = 1000
+	// MaxHourBars caps one 1h or 4h request; DefaultMaxPages holds 1600 rows,
+	// enough for them and the forming bar.
+	MaxHourBars = 1000
 
 	userAgent = "fillwire-chart-api/1 (public data)"
 )
@@ -127,7 +139,7 @@ func NewHTTPClient() *http.Client {
 	}
 }
 
-// Adapters returns the 1m and 1d adapters served by c.
+// Adapters returns the 1m, 1h, 4h and 1d adapters served by c.
 func (c *Client) Adapters() []chartapi.Adapter {
 	return []chartapi.Adapter{
 		{
@@ -140,6 +152,8 @@ func (c *Client) Adapters() []chartapi.Adapter {
 			OmitsNoTrade: true,
 			MaxBars:      MaxMinuteBars,
 		},
+		c.hourAdapter(chartapi.Interval1h, hourKind),
+		c.hourAdapter(chartapi.Interval4h, fourHourKind),
 		{
 			Market:       "crypto",
 			Venue:        "upbit",
@@ -150,6 +164,20 @@ func (c *Client) Adapters() []chartapi.Adapter {
 			OmitsNoTrade: true,
 			MaxBars:      MaxDayBars,
 		},
+	}
+}
+
+// hourAdapter serves 1h or 4h from the exchange's own candle of that width.
+func (c *Client) hourAdapter(interval chartapi.Interval, k kind) chartapi.Adapter {
+	return chartapi.Adapter{
+		Market:       "crypto",
+		Venue:        "upbit",
+		Interval:     interval,
+		Schedule:     chartapi.Continuous{Step: k.step, FinalAfterOpen: k.step + 2*time.Second},
+		Fetcher:      &fetcher{client: c, kind: k},
+		Symbol:       symbolRule(krwMarket, "1h and 4h bars serve KRW- markets only"),
+		OmitsNoTrade: true,
+		MaxBars:      MaxHourBars,
 	}
 }
 
@@ -168,12 +196,16 @@ type kind struct {
 	endpoint string
 	step     time.Duration
 	source   string
-	unit     bool // minute candles carry "unit": 1
+	unit     string // the "unit" minute candles carry; empty for day candles
 }
 
 var (
-	minuteKind = kind{path: "/v1/candles/minutes/1", endpoint: EndpointMinutes, step: time.Minute, source: SourceMinute, unit: true}
-	dayKind    = kind{path: "/v1/candles/days", endpoint: EndpointDays, step: 24 * time.Hour, source: SourceDay}
+	minuteKind = kind{path: "/v1/candles/minutes/1", endpoint: EndpointMinutes, step: time.Minute, source: SourceMinute, unit: "1"}
+	// The hour candles are minute candles of a wider unit and draw from the
+	// same request budget as 1m.
+	hourKind     = kind{path: "/v1/candles/minutes/60", endpoint: EndpointMinutes, step: time.Hour, source: SourceHour, unit: "60"}
+	fourHourKind = kind{path: "/v1/candles/minutes/240", endpoint: EndpointMinutes, step: 4 * time.Hour, source: SourceFourHour, unit: "240"}
+	dayKind      = kind{path: "/v1/candles/days", endpoint: EndpointDays, step: 24 * time.Hour, source: SourceDay}
 )
 
 type fetcher struct {
@@ -369,7 +401,7 @@ func (f *fetcher) decode(market string, body []byte) ([]chartapi.Bar, error) {
 	}
 	bars := make([]chartapi.Bar, 0, len(rows))
 	for _, row := range rows {
-		if row.Market != market || (f.kind.unit && row.Unit.String() != "1") {
+		if row.Market != market || (f.kind.unit != "" && row.Unit.String() != f.kind.unit) {
 			return nil, fmt.Errorf("upbit %s: malformed candle for %s", f.kind.path, market)
 		}
 		stamp, err := time.Parse("2006-01-02T15:04:05", row.UTC)
