@@ -5,9 +5,10 @@ hk 7490 / 결정 `decision/2026-11-30/at-market-data-to-fillwire` §7. auto_trad
 REST 로 채워 쓰기 계약대로 기록한 뒤 봉마다 상태를 붙여 응답합니다. fillwire 가 응답하지
 않으면 auto_trader 는 DB 를 직접 읽고 미수집으로 표시합니다(fail-soft, hk 7491).
 
-어댑터는 Upbit 1분봉(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·1h·4h·일봉
-(hk 8838, hk 10378)입니다. Binance 1h·4h는 `fill=wait`일 때 kline으로 바로 답하며 아무 것도
-저장하지 않습니다([아래](#binance-1h4h-봉-hk-10378)). KR·US 주식은 시장별 플래그를 켜면 KIS
+어댑터는 Upbit 1분봉·1h·4h(KRW-)·일봉(KRW-/USDT-)과 Binance 현물 `<BASE>USDT` 1분봉·1h·4h·일봉
+(hk 8838, hk 10378, hk 10409)입니다. Upbit와 Binance의 1h·4h는 `fill=wait`일 때 거래소의 1h·4h 봉으로
+바로 답하며 아무 것도 저장하지 않습니다([Upbit](#upbit-1h4h-봉-hk-10409),
+[Binance](#binance-1h4h-봉-hk-10378)). KR·US 주식은 시장별 플래그를 켜면 KIS
 일봉을 조회합니다.
 
 ## 실행
@@ -93,9 +94,9 @@ Authorization: Bearer <token>
   `write_mode` 는 그 시리즈의 모드이므로, 채우기가 저장될지는 이 값으로 알 수 있습니다.
 - 한 요청 상한은 1m 기준 암호화폐·US 1440분, KR 2000분이며 1d는 1000봉입니다.
   1h·4h는 같은 분 예산을 사용합니다. 예를 들어 암호화폐는 최대 1h 24봉, 4h 6봉입니다.
-  예외: `market=crypto&venue=binance`의 1h·4h `fill=wait` 요청은 Binance kline
-  어댑터로 바로 답하므로 최대 1000봉입니다. `fill=none`은 예외를 쓰지 않고 예전 분
-  예산과 답을 유지합니다([아래](#binance-1h4h-봉-hk-10378)).
+  예외: `market=crypto`의 `venue=upbit`(KRW-)·`venue=binance` 1h·4h `fill=wait` 요청은 거래소의
+  1h·4h 봉으로 바로 답하므로 최대 1000봉입니다. `fill=none`은 예외를 쓰지 않고 예전 분
+  예산과 답을 유지합니다([Upbit](#upbit-1h4h-봉-hk-10409), [Binance](#binance-1h4h-봉-hk-10378)).
 - 오류: 400 `invalid_request`, 401 `unauthorized`, 404 `unsupported_series`(시장·venue·간격
   조합 없음), 503 `store_unavailable`(DB 읽기 실패: 호출자는 DB 를 직접 읽고 미수집 표시).
 
@@ -113,10 +114,10 @@ Authorization: Bearer <token>
 
 | `status` | 의미 |
 |---|---|
-| `incomplete` | 1h·4h 집계에서 기대 분봉 중 값이 빠짐. Binance 1h·4h kline 답에서는 아직 시작한 분이 기대보다 적거나 그 봉의 행이 없음 |
+| `incomplete` | 1h·4h 집계에서 기대 분봉 중 값이 빠짐. Upbit·Binance 1h·4h 거래소 봉 답에서는 아직 시작한 분이 기대보다 적음. 그 봉의 행이 없는 경우는 Binance 는 항상, Upbit 는 읽지 못한 구간(`partial`)만 |
 | `confirmed` | 확정 봉. DB 행(`stored: true`) 또는 방금 읽은 확정 봉 |
-| `forming` | 아직 확정 전(1m: 시작 + 62초 전, Binance 1h·4h: 봉 시작 + 간격 + 2초 전, 1d: 다음 00:00 UTC 전). 거래소에 봉이 있으면 값 포함, 기록하지 않음 |
-| `no_trade` | 확정 시각이 지났고 체결이 없음이 증명됨: Python 수집기의 `upbit_minute_collection_coverage` 구간, 또는 이번 REST 걸음이 빠짐없이 읽은 구간에 봉이 없음(Upbit 는 무체결 분을 보내지 않음) |
+| `forming` | 아직 확정 전(1m: 시작 + 62초 전, Upbit·Binance 1h·4h: 봉 시작 + 간격 + 2초 전, 1d: 다음 00:00 UTC 전). 거래소에 봉이 있으면 값 포함, 기록하지 않음 |
+| `no_trade` | 확정 시각이 지났고 체결이 없음이 증명됨: Python 수집기의 `upbit_minute_collection_coverage` 구간, 또는 이번 REST 걸음이 빠짐없이 읽은 구간에 봉이 없음(Upbit 는 무체결 분·1h·4h 봉을 보내지 않음) |
 | `not_collected` | 확정 시각이 지났지만 자료 없음: 채우기 실패·시간 초과·한도 거절·페이지 상한 밖 |
 
 `fill.state`: `none`(빠진 봉 없음), `ok`, `partial`(페이지 상한 8쪽에서 멈춤), `timeout`
@@ -130,6 +131,8 @@ Authorization: Bearer <token>
   `confirmed`이며 DB에 저장된 `source`를 그대로 내보냅니다. 값이 있는 1m 항목에
   `store: "operational"`, `"history"`, `"rest"` 중 하나가 표시됩니다. 연구 DB에는 쓰지
   않습니다. 연구 DB 조회 실패는 `store_unavailable`입니다.
+- 아래 규칙은 분봉을 접어 답하는 경우의 것입니다. Upbit KRW-·Binance의 1h·4h `fill=wait` 답은
+  거래소의 1h·4h 봉을 씁니다.
 - 1h·4h의 `[from, to)`는 집계 봉의 시작 시각으로 적용합니다. 선택한 봉은 그 구간에 속한
   분봉으로 계산합니다. 암호화폐는 UTC 정시 기준입니다. 주식은 각 세션 시작에 맞추고 마지막
   봉은 세션 마감에서 자릅니다. US 조기 마감과 NXT 세션 사이의 휴장 구간도 달력에 따릅니다.
@@ -224,6 +227,47 @@ hk 7488 쓰기 계약·스키마 스냅샷이 들어오기 전까지 auto_trader
   동일 요청 합치기는 다른 채우기와 같습니다.
 - **`fill=none`**: 이 예외를 쓰지 않고 오늘의 경로(저장된 1분봉만 접기)와 오늘의 상한
   (암호화폐 1h 24봉·4h 6봉)을 그대로 유지합니다.
+
+### Upbit 1h·4h 봉 (hk 10409)
+
+`market=crypto&venue=upbit`의 KRW- 마켓 1h·4h 요청은 `fill=wait`(기본)일 때 1분봉을 읽어 접지 않고,
+Upbit의 60분·240분 캔들로 바로 답합니다. 응답 스키마와 상태 어휘는 바뀌지 않습니다.
+
+- **상한·출처**: 한 요청은 최대 1000봉이고 넘으면 400 `invalid_request`입니다.
+  `GET /v1/candles/minutes/60`(1h) 또는 `/240`(4h)을 200행씩 `to` 커서로 거꾸로 읽습니다(1000봉이면
+  5회). `fill.source`는 `upbit`, 응답 봉 `source`는 `upbit_rest_1h`/`upbit_rest_4h`입니다.
+  `[from, to)`는 UTC 격자의 봉 시작 시각에 적용하며, Upbit 60·240분 캔들도 이 격자에서 시작합니다.
+  `KRW-`가 아닌 마켓은 400입니다.
+- **저장하지 않음**: 1h·4h 봉 테이블은 없으므로 이 경로는 저장된 봉을 읽지도 쓰지도 않습니다(아래
+  실패 규칙의 분봉 접기만 예외적으로 읽음). 응답은 `write_mode: "dry"`, `fill.inserted` 0,
+  `fill.continuing` false이고 writer·`RecordAttempt`를 부르지 않으며, 1분봉 채우기나 뒤이을 채우기를
+  시작·대기열에 넣지 않습니다.
+- **상태**: 확정은 봉 시작 + 간격 + 2초 뒤이며, 확정 여부는 채우기를 시작한 시각으로 판단합니다.
+
+| 봉 | Upbit 응답 | 답 |
+|---|---|---|
+| 확정 | 행 있음 | `confirmed`, 행의 값, `minutes_expected` = `minutes_present` = 60 또는 240 |
+| 확정 | 읽은 구간인데 행 없음 | `no_trade`, 값 없음, `minutes_present` 0 |
+| 확정 전 | 행 있음 | 지금까지 시작한 분이 기대보다 적으면 `incomplete`, 마지막 분부터 확정 전까지 `forming` |
+| 확정 전 | 읽은 구간인데 행 없음 | `forming`, 값 없음, `minutes_present` 0 |
+| 무관 | 읽지 못한 구간 | `incomplete`, 값 없음, `minutes_present` 0 |
+
+- **무체결**: Upbit는 체결이 없는 캔들을 보내지 않으므로, 빠짐없이 읽은 구간에 행이 없는 확정 봉은
+  `no_trade`입니다(상장 전 봉 포함).
+- **`minutes_present`의 뜻**: 확정 봉의 60·240은 "거래소의 봉 하나가 그 구간 전체를 덮는다"는 뜻이며
+  체결이 있었던 분의 수가 아닙니다.
+- **부분 답(`partial`)**: 오류 없이 걸음이 페이지 상한에서 멈춰 앞부분을 읽지 못하면, 읽은 구간은 위
+  표대로 답하고 나머지는 `incomplete`이며 `fill.state`는 `partial`입니다. 정상 응답에서는 1000봉이 페이지
+  상한(8쪽, 1600행) 안에 있습니다.
+- **실패 규칙**: 요청이 실패하면(HTTP 429·418과 예산 거절은 `rate_limited`, 그 밖의 HTTP 오류·잘못된
+  페이지·`unit`이 60/240이 아닌 행은 `error`, 대기 시간 초과는 `timeout`, 동시 채우기 슬롯 부족은
+  `busy`) 앞 쪽들을 이미 읽었어도 그 값을 쓰지 않습니다. `fill.state`와 `fill.error`가 실패를 알리며,
+  요청 범위가 1440분 접기 예산 안이면 분봉 채우기 없이 저장된 1분봉만 접어 답하고, 넘으면 모든 봉을 값
+  없는 `incomplete`(`minutes_present` 0)로 답합니다.
+- **예산·합치기**: 1분봉과 같은 Upbit 분 캔들 요청 예산(`-upbit-rate`/`-upbit-burst`)을 씁니다.
+  `-max-wait` 대기, 동시 채우기 슬롯, 동일 요청 합치기는 다른 채우기와 같습니다.
+- **`fill=none`**: 이 경로를 쓰지 않고 예전처럼 저장된 1분봉만 접으며, 상한도 예전 그대로(1h 24봉·4h
+  6봉)입니다.
 
 ### KR 주식 어댑터 (hk 8840)
 
