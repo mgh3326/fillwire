@@ -368,6 +368,35 @@ func TestContinuationDoesNotReaskUnservedSlots(t *testing.T) {
 	})
 }
 
+// A fill that outlived its request still continues for the slots a narrower
+// read may serve: here the newest minute came back and the older one did not.
+func TestContinuationStillAsksANarrowerRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var spans []Range
+		fetcher := fetchFunc(func(_ context.Context, _ Series, span Range) (Fetched, error) {
+			spans = append(spans, span)
+			if len(spans) > 1 {
+				return Fetched{AsOf: minute(10), Covered: []Range{span}}, nil
+			}
+			time.Sleep(time.Second)
+			fetched, err := unservedAnswer(span, minute(10))
+			fetched.Bars = []Bar{bar(minute(1), "2", "up")}
+			return fetched, err
+		})
+		svc := newService(t, Config{Writer: &fakeWriter{mode: WriteShadow}, Now: func() time.Time { return minute(10) },
+			MaxWait: 50 * time.Millisecond}, testAdapter(fetcher))
+		defer svc.Close()
+		if _, err := svc.Bars(t.Context(), query(minute(0), minute(2))); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if len(spans) != 2 || spans[1] != (Range{From: minute(0), Until: minute(1)}) {
+			t.Fatalf("fetched spans: %v", spans)
+		}
+	})
+}
+
 func TestRememberedSlotsShrinkTheAskedSpan(t *testing.T) {
 	day := 24 * time.Hour
 	yesterday := t0.Truncate(day).Add(-day)

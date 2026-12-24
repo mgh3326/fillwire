@@ -27,6 +27,16 @@ type rememberedSlot struct {
 	// unserved marks a slot no source could serve; otherwise the exchange
 	// answered that it has no bar.
 	unserved bool
+	// failed is the window of the read that could not serve an unserved slot.
+	// A source may fail a window only because it cannot reach its far end, so
+	// the entry holds only against a read that would contain it.
+	failed Range
+}
+
+// repeats reports whether a read of ask would contain the read of failed, and
+// so could do no better.
+func repeats(ask, failed Range) bool {
+	return !ask.From.After(failed.From) && !ask.Until.Before(failed.Until)
 }
 
 type rememberedSeries struct {
@@ -48,25 +58,42 @@ func newSlotMemory(limit int) *slotMemory {
 	return &slotMemory{series: make(map[Series]*rememberedSeries), limit: limit}
 }
 
-// split takes the slots with a live entry out of missing. It returns the slots
-// still unknown, the remembered ones (by slot, true when unserved) and whether
-// any of those is unserved.
-func (m *slotMemory) split(series Series, missing []time.Time, now time.Time) (unknown []time.Time, remembered map[int64]bool, unserved bool) {
+// split takes the slots with a live entry out of missing; next is the series'
+// Schedule.Next. It returns the slots still unknown, the remembered ones (by
+// slot, true when unserved) and whether any of those is unserved. An unserved
+// entry counts only when the read this request would make, from the first to
+// the last slot not known to be absent, repeats the one that failed.
+func (m *slotMemory) split(series Series, missing []time.Time, next func(time.Time) time.Time, now time.Time) (unknown []time.Time, remembered map[int64]bool, unserved bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entries := m.series[series]
 	if entries == nil {
 		return missing, nil, false
 	}
-	remembered = make(map[int64]bool)
-	for _, slot := range missing {
+	live := func(slot time.Time) (rememberedSlot, bool) {
 		entry, ok := entries.slots[slot.UnixNano()]
-		if !ok || !now.Before(entry.expires) {
-			unknown = append(unknown, slot)
+		return entry, ok && now.Before(entry.expires)
+	}
+	remembered = make(map[int64]bool)
+	var open []time.Time
+	for _, slot := range missing {
+		if entry, ok := live(slot); ok && !entry.unserved {
+			remembered[slot.UnixNano()] = false
 			continue
 		}
-		remembered[slot.UnixNano()] = entry.unserved
-		unserved = unserved || entry.unserved
+		open = append(open, slot)
+	}
+	if len(open) == 0 {
+		return nil, remembered, false
+	}
+	ask := Range{From: open[0], Until: next(open[len(open)-1])}
+	for _, slot := range open {
+		if entry, ok := live(slot); ok && repeats(ask, entry.failed) {
+			remembered[slot.UnixNano()] = true
+			unserved = true
+			continue
+		}
+		unknown = append(unknown, slot)
 	}
 	return unknown, remembered, unserved
 }
@@ -164,6 +191,16 @@ func (m *slotMemory) makeRoom(series Series, add []slotRecord, now time.Time) {
 	}
 }
 
+// rangeOf returns the range of ranges that holds t.
+func rangeOf(ranges []Range, t time.Time) (Range, bool) {
+	for _, r := range ranges {
+		if r.Contains(t) {
+			return r, true
+		}
+	}
+	return Range{}, false
+}
+
 // recordFetch records what one finished fetch learned about its missing slots
 // (hk 10408). A bar removes an entry. A final slot with no bar is absent when
 // the upstream covered it, and unserved when every source answered and none
@@ -181,15 +218,19 @@ func (s *Service) recordFetch(adapter Adapter, series Series, missing []time.Tim
 			continue
 		}
 		var entry rememberedSlot
+		failed, unserved := rangeOf(fetched.Unserved, slot)
 		switch {
 		case inRanges(fetched.Covered, slot):
+			if inRanges(fetched.Withheld, slot) {
+				continue
+			}
 			ttl := absentRecentTTL
 			if fetched.AsOf.Sub(finalAt) >= absentAge {
 				ttl = absentSettledTTL
 			}
 			entry.expires = now.Add(ttl)
-		case inRanges(fetched.Unserved, slot):
-			entry = rememberedSlot{expires: now.Add(unservedTTL), unserved: true}
+		case unserved:
+			entry = rememberedSlot{expires: now.Add(unservedTTL), unserved: true, failed: failed}
 		default:
 			continue
 		}

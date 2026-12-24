@@ -244,14 +244,21 @@ func remainingMinutes(adapter Adapter, missing []time.Time, result fillResult, n
 			continue
 		}
 		_, fetched := bars[slot.UnixNano()]
-		// Covered and unserved slots are answered: asking again at once would
-		// only repeat the answer.
 		if !finalAt.After(result.fetched.AsOf) &&
-			((fetched && result.writeErr == nil) ||
-				(!fetched && (inRanges(result.fetched.Covered, slot) || inRanges(result.fetched.Unserved, slot)))) {
+			((fetched && result.writeErr == nil) || (!fetched && inRanges(result.fetched.Covered, slot))) {
 			continue
 		}
 		remaining = append(remaining, slot)
 	}
-	return remaining
+	if len(remaining) == 0 {
+		return nil
+	}
+	// An unserved slot is left out only when continuing would repeat the read
+	// that failed; a narrower one may be served.
+	ask := Range{From: remaining[0], Until: adapter.Schedule.Next(remaining[len(remaining)-1])}
+	return slices.DeleteFunc(remaining, func(slot time.Time) bool {
+		_, fetched := bars[slot.UnixNano()]
+		failed, unserved := rangeOf(result.fetched.Unserved, slot)
+		return !fetched && unserved && !adapter.Schedule.FinalAt(slot).After(result.fetched.AsOf) && repeats(ask, failed)
+	})
 }

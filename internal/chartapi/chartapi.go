@@ -142,9 +142,14 @@ type Fetched struct {
 	AsOf time.Time
 	// Unserved are sub-ranges, outside Covered, for which every source was
 	// really asked and answered, and none could serve them. A budget refusal,
-	// a timeout, a cancellation and an unknown cause are never Unserved. Only
-	// the source-pool fetchers fill it.
+	// a timeout, a cancellation and an unknown cause are never Unserved. Each
+	// range is the whole window that was asked: a narrower read may still be
+	// served. Only the source-pool fetchers fill it.
 	Unserved []Range
+	// Withheld are sub-ranges, possibly inside Covered, that the upstream holds
+	// back on purpose (a delayed feed): a slot there with no bar was not
+	// answered, and nothing is remembered about it.
+	Withheld []Range
 }
 
 // RateLimitError is implemented by an upstream error that may be the

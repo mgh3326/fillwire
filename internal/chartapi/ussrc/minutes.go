@@ -130,6 +130,11 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 	if err != nil {
 		return fetched, err
 	}
+	if report.FeedDelay > 0 {
+		// A bar is closed 70 s after its start, so a delayed source left out
+		// everything that started later than this.
+		fetched.Withheld = []chartapi.Range{{From: fetched.AsOf.Add(-report.FeedDelay - 70*time.Second), Until: r.Until}}
+	}
 	if len(report.Unserved) == 0 {
 		fetched.Covered = []chartapi.Range{r}
 		return fetched, nil

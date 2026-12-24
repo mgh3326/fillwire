@@ -398,7 +398,7 @@ func (s *Service) barsFold(ctx context.Context, q Query, adapter Adapter, width 
 	var remembered map[int64]bool
 	var unserved bool
 	if !noFill {
-		missing, remembered, unserved = s.memory.split(series, missing, now)
+		missing, remembered, unserved = s.memory.split(series, missing, sched.Next, now)
 	}
 
 	var fill *fillResult

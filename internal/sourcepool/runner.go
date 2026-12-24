@@ -72,6 +72,9 @@ type RunReport struct {
 	BudgetRetryAfter time.Duration `json:"-"`
 	// UnservedTimeout indicates a timeout on a source for still-unserved work.
 	UnservedTimeout bool `json:"-"`
+	// FeedDelay is the longest feed delay among the sources that delivered
+	// items.
+	FeedDelay time.Duration `json:"-"`
 }
 
 type delivery struct {
@@ -115,6 +118,10 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 	healthy := r.admitted(pool)
 	if len(healthy) == 0 {
 		return report, ErrNoSource
+	}
+	delays := make(map[string]time.Duration, len(healthy))
+	for _, source := range healthy {
+		delays[source.Name()] = FeedDelay(source, pool)
 	}
 	pending := make([]int, len(items))
 	for index := range pending {
@@ -204,6 +211,7 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 			}
 			report.Bars[delivered.source] += len(delivered.bars)
 			report.Delivered[delivered.source]++
+			report.FeedDelay = max(report.FeedDelay, delays[delivered.source])
 		}
 		kept := healthy[:0]
 		for _, source := range healthy {
