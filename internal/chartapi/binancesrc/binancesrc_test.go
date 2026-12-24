@@ -573,7 +573,7 @@ func TestDefaultPageAndBudget(t *testing.T) {
 	}
 }
 
-func TestServiceAggregatesBinanceMinutesIntoHour(t *testing.T) {
+func TestServiceAnswersBinanceHourFromKline(t *testing.T) {
 	now := utc("2026-12-12T01:10:00Z")
 	c, srv := newClient(t, minutePages, now)
 	svc := newService(t, c, nil, now)
@@ -584,12 +584,14 @@ func TestServiceAggregatesBinanceMinutesIntoHour(t *testing.T) {
 		t.Fatalf("got %+v, %v", resp, err)
 	}
 	b := resp.Bars[0]
-	if !b.Time.Equal(btcWindow.From) || b.MinutesExpected != 60 || b.MinutesPresent != 10 || b.Status != chartapi.StatusIncomplete {
-		t.Fatalf("unexpected aggregate: %+v", b)
+	if !b.Time.Equal(btcWindow.From) || b.MinutesExpected != 60 || b.MinutesPresent != 0 || b.Status != chartapi.StatusIncomplete || b.Bar != nil {
+		t.Fatalf("unexpected kline answer: %+v", b)
 	}
-	for _, req := range srv.requests() {
-		if !strings.Contains(req, "interval=1m") {
-			t.Errorf("unexpected Binance request %s", req)
-		}
+	if resp.Fill.State != chartapi.FillOK || resp.Fill.Source != "binance" || resp.WriteMode != chartapi.WriteDry {
+		t.Fatalf("fill = %+v, mode %s", resp.Fill, resp.WriteMode)
+	}
+	requests := srv.requests()
+	if len(requests) != 1 || !strings.Contains(requests[0], "interval=1h") {
+		t.Fatalf("requests = %v, want one 1h kline request", requests)
 	}
 }

@@ -276,12 +276,19 @@ type fillResult struct {
 }
 
 // Bars answers q: stored bars first, then a bounded, coalesced fill of the
-// missing ones.
+// missing ones. A 1h or 4h request for a series with its own kline adapter
+// (Binance) is answered from that adapter in one request; everything else
+// folds 1m bars.
 func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if err := checkSession(q); err != nil {
 		return nil, err
 	}
 	width := aggregateWidth(q.Interval)
+	if width != 0 && !q.NoFill {
+		if adapter, err := s.registry.Lookup(q.Market, q.Venue, q.Interval, q.Session); err == nil {
+			return s.barsFromKline(ctx, q, adapter, width)
+		}
+	}
 	inputInterval := q.Interval
 	if width != 0 {
 		inputInterval = Interval1m
@@ -290,6 +297,13 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.barsFold(ctx, q, adapter, width, q.NoFill, s.now().UTC())
+}
+
+// barsFold is the minute read-and-fold path for 1h and 4h (and the direct
+// path for every other interval).
+func (s *Service) barsFold(ctx context.Context, q Query, adapter Adapter, width time.Duration, noFill bool, now time.Time) (*Response, error) {
+	now = now.UTC()
 	symbol, err := adapter.Symbol(q.Symbol)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -297,7 +311,6 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	if q.From.IsZero() {
 		return nil, fmt.Errorf("%w: from is required", ErrInvalid)
 	}
-	now := s.now().UTC()
 	sched := adapter.Schedule
 	to := q.To.UTC()
 	// Bars that have not opened yet are not expected.
@@ -381,7 +394,7 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 	switch {
 	case len(missing) == 0:
 		resp.Fill.State = FillNone
-	case q.NoFill:
+	case noFill:
 		resp.Fill.State = FillSkipped
 	case adapter.Fetcher == nil:
 		resp.Fill.State = FillUnavailable
@@ -417,6 +430,200 @@ func (s *Service) Bars(ctx context.Context, q Query) (*Response, error) {
 		resp.Bars = aggregateBars(buckets, resp.Bars)
 	}
 	return resp, nil
+}
+
+// barsFromKline answers a 1h or 4h request from the series' own kline
+// adapter: one upstream request, no store read and nothing stored. On a
+// failed request it falls back to stored minutes when the window fits the
+// 1440-minute fold budget, otherwise every bucket is incomplete without
+// values.
+func (s *Service) barsFromKline(ctx context.Context, q Query, adapter Adapter, width time.Duration) (*Response, error) {
+	now := s.now().UTC()
+	symbol, err := adapter.Symbol(q.Symbol)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if q.From.IsZero() {
+		return nil, fmt.Errorf("%w: from is required", ErrInvalid)
+	}
+	to := q.To.UTC()
+	started := now.Truncate(time.Minute).Add(time.Minute)
+	if to.IsZero() || to.After(started) {
+		to = started
+	}
+	from := q.From.UTC()
+	if !q.To.IsZero() && !from.Before(q.To) {
+		return nil, fmt.Errorf("%w: from must be before to", ErrInvalid)
+	}
+	series := Series{Market: adapter.Market, Venue: adapter.Venue, Symbol: symbol, Interval: adapter.Interval, Session: adapter.Session}
+	resp := &Response{Series: series, From: from, To: to, AsOf: now, WriteMode: WriteDry}
+	if !from.Before(to) {
+		resp.To = from
+		resp.Fill.State = FillNone
+		return resp, nil
+	}
+	buckets, err := klineBuckets(adapter, Range{From: from, Until: to}, width)
+	if err != nil {
+		return nil, err
+	}
+	if len(buckets) == 0 {
+		resp.Fill.State = FillNone
+		return resp, nil
+	}
+	if adapter.Fetcher == nil {
+		resp.Fill.State = FillUnavailable
+		return s.klineFailureFallback(ctx, q, width, buckets, now, resp)
+	}
+	span := Range{From: buckets[0].From, Until: buckets[len(buckets)-1].Until}
+	waitBound := time.Now().Add(s.maxWait)
+	waitCtx, cancel := context.WithDeadline(ctx, waitBound)
+	defer cancel()
+	resp.Fill.Source = adapter.Fetcher.Source()
+	starts := make([]time.Time, len(buckets))
+	for i, bucket := range buckets {
+		starts[i] = bucket.From
+	}
+	job := s.startFill(adapter, series, span, starts, waitBound)
+	resp.Fill.Span = &job.key.span
+	select {
+	case <-job.done:
+	case <-waitCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	var result fillResult
+	state := FillTimeout
+	s.fillMu.Lock()
+	select {
+	case <-job.done:
+		result = job.result
+		state, resp.Fill.Error = fillState(result, job.key.span)
+		resp.Fill.Inserted = result.inserted
+		resp.Fill.WriteError = errString(result.writeErr)
+	default:
+		resp.Fill.State = FillTimeout
+	}
+	resp.Fill.Continuing = job.continuing
+	s.fillMu.Unlock()
+	resp.Fill.State = state
+	if state == FillOK {
+		resp.Bars = klineBars(adapter, buckets, result.fetched)
+		return resp, nil
+	}
+	return s.klineFailureFallback(ctx, q, width, buckets, now, resp)
+}
+
+// klineFailureFallback answers a failed or unavailable kline request: stored
+// minutes folded without a fill when the window fits the 1440-minute budget,
+// otherwise every bucket incomplete without values.
+func (s *Service) klineFailureFallback(ctx context.Context, q Query, width time.Duration, buckets []Range, now time.Time, resp *Response) (*Response, error) {
+	state := resp.Fill.State
+	foldAdapter, foldErr := s.registry.Lookup(q.Market, q.Venue, Interval1m, q.Session)
+	if foldErr == nil && fitsMinuteBudget(buckets, foldAdapter.MaxBars) {
+		folded, err := s.barsFold(ctx, q, foldAdapter, width, true, now)
+		if err != nil {
+			return nil, err
+		}
+		folded.WriteMode = WriteDry
+		folded.Fill.State = state
+		folded.Fill.Error = resp.Fill.Error
+		folded.Fill.Source = resp.Fill.Source
+		folded.Fill.Span = resp.Fill.Span
+		folded.Fill.Inserted = 0
+		folded.Fill.Continuing = false
+		return folded, nil
+	}
+	resp.Bars = incompleteKlineBars(buckets)
+	return resp, nil
+}
+
+// klineBuckets selects bucket starts on the UTC grid exactly as
+// aggregateBuckets does for crypto, capped at the kline adapter's MaxBars.
+func klineBuckets(adapter Adapter, window Range, width time.Duration) ([]Range, error) {
+	limitError := fmt.Errorf("%w: range holds more than %d %s bars", ErrInvalid, adapter.MaxBars, adapter.Interval)
+	start := window.From.Truncate(width)
+	if start.Before(window.From) {
+		start = start.Add((window.From.Sub(start) / width) * width)
+		if start.Before(window.From) {
+			start = start.Add(width)
+		}
+	}
+	var out []Range
+	for ; start.Before(window.Until); start = start.Add(width) {
+		if len(out) >= adapter.MaxBars {
+			return nil, limitError
+		}
+		out = append(out, Range{From: start, Until: start.Add(width)})
+	}
+	return out, nil
+}
+
+// fitsMinuteBudget reports whether the buckets' expected minutes fit the
+// fold path's minute budget.
+func fitsMinuteBudget(buckets []Range, max int) bool {
+	total := 0
+	for _, bucket := range buckets {
+		total += minuteStarts(bucket)
+		if total > max {
+			return false
+		}
+	}
+	return total <= max
+}
+
+func incompleteKlineBars(buckets []Range) []BarStatus {
+	out := make([]BarStatus, 0, len(buckets))
+	for _, bucket := range buckets {
+		out = append(out, BarStatus{Time: bucket.From, Status: StatusIncomplete, MinutesExpected: minuteStarts(bucket)})
+	}
+	return out
+}
+
+// klineBars builds the decision-table answer for one kline fetch: confirmed
+// for a final bucket, incomplete while fewer minutes started than expected,
+// forming in the last minute and until final, and incomplete without values
+// when the answered span has no row for the bucket.
+func klineBars(adapter Adapter, buckets []Range, fetched Fetched) []BarStatus {
+	rows := indexBars(fetched.Bars)
+	out := make([]BarStatus, 0, len(buckets))
+	for _, bucket := range buckets {
+		expected := minuteStarts(bucket)
+		item := BarStatus{Time: bucket.From, MinutesExpected: expected}
+		row, ok := rows[bucket.From.UnixNano()]
+		if !ok {
+			item.Status = StatusIncomplete
+			out = append(out, item)
+			continue
+		}
+		bar := row
+		item.Bar = &bar
+		if !adapter.Schedule.FinalAt(bucket.From).After(fetched.AsOf) {
+			item.Status = StatusConfirmed
+			item.MinutesPresent = expected
+		} else {
+			nextMinute := fetched.AsOf.Truncate(time.Minute).Add(time.Minute)
+			until := bucket.Until
+			if nextMinute.Before(until) {
+				until = nextMinute
+			}
+			present := 0
+			if bucket.From.Before(until) {
+				present = minuteStarts(Range{From: bucket.From, Until: until})
+			}
+			if present > expected {
+				present = expected
+			}
+			item.MinutesPresent = present
+			if present < expected {
+				item.Status = StatusIncomplete
+			} else {
+				item.Status = StatusForming
+			}
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // readHistory bounds the study database read to the confirmed operational gaps.
@@ -527,40 +734,47 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 		}
 		final = append(final, bar)
 	}
-	writer := s.writerFor(series)
-	if recorder, ok := writer.(AttemptRecorder); ok {
-		finalAt := make(map[int64]bool, len(final))
-		for _, b := range final {
-			finalAt[b.Time.UnixNano()] = true
-		}
-		var attempted []time.Time
-		for _, t := range missing {
-			certain := !adapter.Schedule.FinalAt(t).After(fetched.AsOf) && inRanges(fetched.Covered, t)
-			if certain || finalAt[t.UnixNano()] {
-				attempted = append(attempted, t)
+	// A 1h/4h kline adapter answers directly: there is no table for these
+	// bars, so no writer and no attempt recording.
+	mode := s.modeFor(series)
+	if aggregateWidth(adapter.Interval) == 0 {
+		writer := s.writerFor(series)
+		if recorder, ok := writer.(AttemptRecorder); ok {
+			finalAt := make(map[int64]bool, len(final))
+			for _, b := range final {
+				finalAt[b.Time.UnixNano()] = true
+			}
+			var attempted []time.Time
+			for _, t := range missing {
+				certain := !adapter.Schedule.FinalAt(t).After(fetched.AsOf) && inRanges(fetched.Covered, t)
+				if certain || finalAt[t.UnixNano()] {
+					attempted = append(attempted, t)
+				}
+			}
+			if len(attempted) > 0 {
+				if err := recorder.RecordAttempt(ctx, series, attempted); err != nil {
+					result.writeErr = err
+				}
 			}
 		}
-		if len(attempted) > 0 {
-			if err := recorder.RecordAttempt(ctx, series, attempted); err != nil {
-				result.writeErr = err
+		if writer != nil && len(final) > 0 && result.writeErr == nil {
+			result.inserted, result.writeErr = writer.Write(ctx, series, final)
+			if result.writeErr == nil && writer.Mode() == WriteDB && s.store != nil {
+				// Another writer may hold some of these bars already (ON CONFLICT
+				// DO NOTHING kept its row), so answer from what is stored.
+				if again, err := s.store.Read(ctx, series, span); err == nil {
+					result.reread = &again
+				}
 			}
 		}
-	}
-	if writer != nil && len(final) > 0 && result.writeErr == nil {
-		result.inserted, result.writeErr = writer.Write(ctx, series, final)
-		if result.writeErr == nil && writer.Mode() == WriteDB && s.store != nil {
-			// Another writer may hold some of these bars already (ON CONFLICT
-			// DO NOTHING kept its row), so answer from what is stored.
-			if again, err := s.store.Read(ctx, series, span); err == nil {
-				result.reread = &again
-			}
-		}
+	} else {
+		mode = WriteDry
 	}
 	s.logger.Info("chart fill",
 		"series", series.Key(),
 		"span_from", span.From, "span_until", span.Until,
 		"fetched", len(fetched.Bars), "final", len(final), "inserted", result.inserted,
-		"mode", s.modeFor(series), "fetch_error", errString(err), "write_error", errString(result.writeErr))
+		"mode", mode, "fetch_error", errString(err), "write_error", errString(result.writeErr))
 	return result
 }
 

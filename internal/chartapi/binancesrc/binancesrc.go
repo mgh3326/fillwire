@@ -1,6 +1,7 @@
 // Package binancesrc is the Binance adapter of the chart read-through API:
-// spot <BASE>USDT one-minute and one-day bars from Binance's public market
-// data REST (GET /api/v3/klines, no key, no credential).
+// spot <BASE>USDT one-minute, one-hour, four-hour and one-day bars from
+// Binance's public market data REST (GET /api/v3/klines, no key, no
+// credential).
 //
 // It follows the writer contract's Binance spot rows (auto_trader
 // docs/contracts/market-data-writer.md):
@@ -61,6 +62,11 @@ const (
 
 	// SourceMinute is the writer contract's Binance spot REST recovery tag.
 	SourceMinute = "binance_rest_1m"
+	// SourceHour marks Binance spot hour bars answered straight from klines.
+	SourceHour = "binance_rest_1h"
+	// SourceFourHour marks Binance spot four-hour bars answered straight from
+	// klines.
+	SourceFourHour = "binance_rest_4h"
 	// SourceDay marks Binance spot day bars. The contract lists no Binance
 	// daily tag yet; the name follows SourceMinute.
 	SourceDay = "binance_rest_1d"
@@ -72,6 +78,8 @@ const (
 	MaxMinuteBars = 1440
 	// MaxDayBars caps one 1d request.
 	MaxDayBars = 1000
+	// MaxKlineBars caps one 1h or 4h request: one Binance klines page.
+	MaxKlineBars = 1000
 
 	// floorRetryAfter closes the endpoint when Binance answers 429 or 418
 	// without a Retry-After header.
@@ -133,7 +141,7 @@ func NewHTTPClient() *http.Client {
 	}
 }
 
-// Adapters returns the 1m and 1d adapters served by c.
+// Adapters returns the 1m, 1h, 4h and 1d adapters served by c.
 func (c *Client) Adapters() []chartapi.Adapter {
 	return []chartapi.Adapter{
 		{
@@ -144,6 +152,24 @@ func (c *Client) Adapters() []chartapi.Adapter {
 			Fetcher:  &fetcher{client: c, kind: minuteKind},
 			Symbol:   normalizeSymbol,
 			MaxBars:  MaxMinuteBars,
+		},
+		{
+			Market:   "crypto",
+			Venue:    "binance",
+			Interval: chartapi.Interval1h,
+			Schedule: chartapi.Continuous{Step: time.Hour, FinalAfterOpen: time.Hour + 2*time.Second},
+			Fetcher:  &fetcher{client: c, kind: hourKind},
+			Symbol:   normalizeSymbol,
+			MaxBars:  MaxKlineBars,
+		},
+		{
+			Market:   "crypto",
+			Venue:    "binance",
+			Interval: chartapi.Interval4h,
+			Schedule: chartapi.Continuous{Step: 4 * time.Hour, FinalAfterOpen: 4*time.Hour + 2*time.Second},
+			Fetcher:  &fetcher{client: c, kind: fourHourKind},
+			Symbol:   normalizeSymbol,
+			MaxBars:  MaxKlineBars,
 		},
 		{
 			Market:   "crypto",
@@ -172,8 +198,10 @@ type kind struct {
 }
 
 var (
-	minuteKind = kind{interval: "1m", step: time.Minute, source: SourceMinute}
-	dayKind    = kind{interval: "1d", step: 24 * time.Hour, source: SourceDay}
+	minuteKind   = kind{interval: "1m", step: time.Minute, source: SourceMinute}
+	hourKind     = kind{interval: "1h", step: time.Hour, source: SourceHour}
+	fourHourKind = kind{interval: "4h", step: 4 * time.Hour, source: SourceFourHour}
+	dayKind      = kind{interval: "1d", step: 24 * time.Hour, source: SourceDay}
 )
 
 type fetcher struct {
