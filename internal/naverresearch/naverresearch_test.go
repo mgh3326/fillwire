@@ -709,3 +709,41 @@ func TestBacklogBeyondScanCeilingResumesAcrossPolls(t *testing.T) {
 	}
 	t.Fatalf("cursor did not drain: stored=%d cursor=%s", stored, cursor)
 }
+
+func TestSourceCollectsConsecutiveListPages(t *testing.T) {
+	var indexes []string
+	list := map[string]string{
+		"0": `{"hasNext":true,"index":0,"items":[{"nid":"7"},{"nid":"6"}]}`,
+		"1": `{"hasNext":true,"index":1,"items":[{"nid":"5"},{"nid":"4"}]}`,
+		"2": `{"hasNext":false,"index":2,"items":[{"nid":"3"},{"nid":"2"}]}`,
+	}
+	client := &HTTPClient{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		path := strings.TrimPrefix(r.URL.Path, strings.TrimPrefix(APIBaseURL, "https://stock.naver.com")+"/")
+		if nid, ok := strings.CutPrefix(path, "market/"); ok {
+			return response(r, `{"nid":`+strconv.Quote(nid)+`}`), nil
+		}
+		index := r.URL.Query().Get("index")
+		if path == "market" {
+			indexes = append(indexes, index)
+			if body, ok := list[index]; ok {
+				return response(r, body), nil
+			}
+		}
+		return response(r, `{"hasNext":false,"index":`+index+`,"items":[]}`), nil
+	})}, Gate: naverbudget.New(time.Nanosecond)}
+	store := &fakeStore{known: map[string]map[string]struct{}{"market": {"3": {}}}}
+	source := &SourceCollector{Client: client, Store: store, PageSize: 2}
+	if _, _, err := source.Poll(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"0", "1", "2"}; !reflect.DeepEqual(indexes, want) {
+		t.Fatalf("list indexes=%v, want %v", indexes, want)
+	}
+	var stored []string
+	for _, row := range store.reports[0] {
+		stored = append(stored, row.SourceReportID)
+	}
+	if want := []string{"4", "5", "6", "7"}; !reflect.DeepEqual(stored, want) {
+		t.Fatalf("stored NIDs=%v, want %v", stored, want)
+	}
+}
