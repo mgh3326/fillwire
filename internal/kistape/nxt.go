@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -68,6 +69,9 @@ func (l *Lane) nxtMode() (active, lending bool) {
 
 func (l *Lane) subscribeNXT(ctx context.Context, session Session, target Target, lending bool) error {
 	symbol := target.Symbol
+	if l.nxtTrades[symbol] == tradeLent {
+		return l.subscribeAtPriority(ctx, session, target, TRNXTBook, symbol, 0, false)
+	}
 	err := l.subscribe(ctx, session, target, TRNXTBook, symbol, false)
 	if err == nil && l.nxtTrades[symbol] == tradeRestoredRetryNXT {
 		delete(l.nxtTrades, symbol)
@@ -91,7 +95,9 @@ func (l *Lane) subscribeNXT(ctx context.Context, session Session, target Target,
 		l.nxtTrades[symbol] = tradeNeedsRestore
 		return errors.New("kistape: KRX trade removal unconfirmed")
 	}
-	if err = l.subscribe(ctx, session, target, TRNXTBook, symbol, false); err == nil {
+	// Keep the borrowed slot at the trade's priority. The opening
+	// auction can otherwise take it before the trade comes back.
+	if err = l.subscribeAtPriority(ctx, session, target, TRNXTBook, symbol, 0, false); err == nil {
 		l.nxtTrades[symbol] = tradeLent
 		return nil
 	}
@@ -99,8 +105,12 @@ func (l *Lane) subscribeNXT(ctx context.Context, session Session, target Target,
 	// The failed NXT admission may still be charged if rollback was
 	// unconfirmed. Attempt the trade now and retry if no slot is available.
 	l.nxtTrades[symbol] = tradeNeedsRestore
+	rejected := errors.Is(err, ws.ErrSubscribeFailed)
+	if rejected {
+		l.nxtRejected[symbol] = true
+	}
 	var restored AttachResult
-	l.restoreNXTTrade(ctx, session, target, true, &restored)
+	l.restoreNXTTrade(ctx, session, target, !rejected, &restored)
 	return err
 }
 
@@ -141,7 +151,7 @@ func (l *Lane) restoreNXTTrades(ctx context.Context, session Session, targets []
 			if !parked {
 				l.nxtTrades[target.Symbol] = tradeNeedsRestore
 			}
-			l.restoreNXTTrade(ctx, session, target, parked, &result)
+			l.restoreNXTTrade(ctx, session, target, parked && !l.nxtRejected[target.Symbol], &result)
 		}
 	}
 	return result.Admitted
@@ -179,7 +189,7 @@ func (l *Lane) retryNXTTrades(ctx context.Context, session Session, targets []Ta
 func (l *Lane) admitNXT(ctx context.Context, session Session, target Target, lending bool, result *AttachResult) {
 	key := regKey{TRNXTBook, target.Symbol}
 	l.mu.Lock()
-	skip := l.regs[key] != nil || l.stale[key]
+	skip := l.regs[key] != nil || l.stale[key] || l.nxtRejected[key.id]
 	l.mu.Unlock()
 	if skip {
 		return
@@ -213,6 +223,7 @@ func (l *Lane) updateNXT(ctx context.Context, session Session, targets []Target)
 		}
 		return
 	}
+	clear(l.nxtRejected)
 	l.mu.Lock()
 	var books []*registration
 	for key, reg := range l.regs {
