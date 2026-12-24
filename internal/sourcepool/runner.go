@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -235,6 +236,41 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		}
 	}
 	return report, nil
+}
+
+// Exhausted returns the Unserved keys the report shows every source was really
+// asked about, answered, and could not serve. It is conservative, because the
+// report does not say why one item stayed unserved:
+//
+//   - every removed source must have answered that its read was incomplete; an
+//     error, a budget or circuit refusal or a timeout anywhere in the pass
+//     leaves nothing;
+//   - a removed source hands back the items after the failed one unasked, so
+//     only a one-item pass, or the first unserved item of a one-source pass,
+//     is known to have been asked.
+func (r RunReport) Exhausted() []string {
+	if len(r.Unserved) == 0 || len(r.Removed) == 0 || r.UnservedTimeout {
+		return nil
+	}
+	for _, why := range r.Removed {
+		if why != FailIncomplete {
+			return nil
+		}
+	}
+	var asked []string
+	switch {
+	case r.Items == 1:
+		asked = r.Unserved
+	case len(r.Removed) == 1:
+		asked = r.Unserved[:1]
+	}
+	var out []string
+	for _, key := range asked {
+		if !slices.Contains(r.UnservedBudget, key) {
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 func earlierRetry(a, b time.Duration) time.Duration {

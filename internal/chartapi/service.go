@@ -81,8 +81,10 @@ type Service struct {
 	queueChanged      chan struct{}
 	queue             []*fillJob
 	queuedMinutes     int
-	maxQueuedSpans    int
-	maxQueuedMinutes  int
+	// memory holds the slots a fetch answered without a bar (absent.go).
+	memory           *slotMemory
+	maxQueuedSpans   int
+	maxQueuedMinutes int
 	// onFillStart, when set (tests), runs as a request asks for a fill.
 	onFillStart func()
 }
@@ -102,6 +104,7 @@ func New(cfg Config) (*Service, error) {
 		maxWait:     cfg.MaxWait,
 		fillTimeout: cfg.FillTimeout,
 		logger:      cfg.Logger,
+		memory:      newSlotMemory(maxRememberedSlots),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -390,10 +393,21 @@ func (s *Service) barsFold(ctx context.Context, q Query, adapter Adapter, width 
 		missing = append(missing, slot)
 	}
 
+	// A slot a recent fetch already answered without a bar is not asked again.
+	// A request for stored bars only does not read that memory.
+	var remembered map[int64]bool
+	var unserved bool
+	if !noFill {
+		missing, remembered, unserved = s.memory.split(series, missing, now)
+	}
+
 	var fill *fillResult
 	switch {
 	case len(missing) == 0:
 		resp.Fill.State = FillNone
+		if unserved {
+			resp.Fill.State = FillPartial
+		}
 	case noFill:
 		resp.Fill.State = FillSkipped
 	case adapter.Fetcher == nil:
@@ -423,9 +437,12 @@ func (s *Service) barsFold(ctx context.Context, q Query, adapter Adapter, width 
 		}
 		resp.Fill.Continuing = job.continuing
 		s.fillMu.Unlock()
+		if unserved && (resp.Fill.State == FillNone || resp.Fill.State == FillOK) {
+			resp.Fill.State = FillPartial
+		}
 	}
 
-	resp.Bars = s.assemble(adapter, slots, stored, storedAt, historyAt, fill, now)
+	resp.Bars = s.assemble(adapter, slots, stored, storedAt, historyAt, remembered, fill, now)
 	if width != 0 {
 		resp.Bars = aggregateBars(buckets, resp.Bars)
 	}
@@ -712,6 +729,11 @@ func (s *Service) fill(adapter Adapter, series Series, span Range, missing []tim
 	}
 	fetched, err := adapter.Fetcher.Fetch(WithWaitBound(ctx, waitBound), series, span)
 	result = fillResult{fetched: fetched, fetchErr: err}
+	// Recorded once the writes are done, so an identical request arriving
+	// before then still joins this fill. The kline path records nothing.
+	if aggregateWidth(adapter.Interval) == 0 {
+		defer s.recordFetch(adapter, series, missing, fetched)
+	}
 	if background {
 		cancel()
 		// Partial pages remain writable after the fetch deadline.
@@ -785,7 +807,7 @@ func errString(err error) string {
 	return err.Error()
 }
 
-func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt, historyAt map[int64]Bar, fill *fillResult, now time.Time) []BarStatus {
+func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead, storedAt, historyAt map[int64]Bar, remembered map[int64]bool, fill *fillResult, now time.Time) []BarStatus {
 	var fetchedAt, rereadAt map[int64]Bar
 	if fill != nil {
 		fetchedAt = indexBars(fill.fetched.Bars)
@@ -823,6 +845,12 @@ func (s *Service) assemble(adapter Adapter, slots []time.Time, stored StoredRead
 			continue
 		}
 		if fill != nil && adapter.OmitsNoTrade && inRanges(fill.fetched.Covered, slot) && !sched.FinalAt(slot).After(fill.fetched.AsOf) {
+			out = append(out, BarStatus{Time: slot, Status: StatusNoTrade})
+			continue
+		}
+		// A remembered absent slot answers as right after the covering fetch.
+		// A remembered unserved slot falls through to not_collected.
+		if unserved, ok := remembered[key]; ok && !unserved && adapter.OmitsNoTrade {
 			out = append(out, BarStatus{Time: slot, Status: StatusNoTrade})
 			continue
 		}

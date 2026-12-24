@@ -244,8 +244,11 @@ func remainingMinutes(adapter Adapter, missing []time.Time, result fillResult, n
 			continue
 		}
 		_, fetched := bars[slot.UnixNano()]
+		// Covered and unserved slots are answered: asking again at once would
+		// only repeat the answer.
 		if !finalAt.After(result.fetched.AsOf) &&
-			((fetched && result.writeErr == nil) || (!fetched && inRanges(result.fetched.Covered, slot))) {
+			((fetched && result.writeErr == nil) ||
+				(!fetched && (inRanges(result.fetched.Covered, slot) || inRanges(result.fetched.Unserved, slot)))) {
 			continue
 		}
 		remaining = append(remaining, slot)

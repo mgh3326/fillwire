@@ -3,6 +3,7 @@ package ussrc
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -137,9 +138,12 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 	for _, key := range report.Unserved {
 		unserved[key] = true
 	}
+	exhausted := report.Exhausted()
 	for _, item := range items {
 		if !unserved[item.Key()] {
 			fetched.Covered = append(fetched.Covered, chartapi.Range{From: item.From, Until: item.To})
+		} else if slices.Contains(exhausted, item.Key()) {
+			fetched.Unserved = append(fetched.Unserved, chartapi.Range{From: item.From, Until: item.To})
 		}
 	}
 	return fetched, &FillError{Pool: pool, Items: len(items), Unserved: report.Unserved, UnservedBudget: report.UnservedBudget, Removed: report.Removed,
