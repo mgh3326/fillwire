@@ -235,6 +235,15 @@ func marketClass(class string) (string, error) {
 	}
 }
 
+// FeedDelay implements sourcepool.DelayedSource: the US feed is delayed, the
+// Korean one is not.
+func (s *Source) FeedDelay(pool sourcepool.Pool) time.Duration {
+	if pool == sourcepool.PoolUSRegular {
+		return usFeedDelay
+	}
+	return 0
+}
+
 // Fetch implements sourcepool.Source: one IVS11560 minute request
 // (chrt_clsf B, one-minute period, unadjusted) from the window's KST date,
 // or GSC10060 pages for a US regular item.

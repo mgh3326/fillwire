@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -71,6 +72,9 @@ type RunReport struct {
 	BudgetRetryAfter time.Duration `json:"-"`
 	// UnservedTimeout indicates a timeout on a source for still-unserved work.
 	UnservedTimeout bool `json:"-"`
+	// FeedDelay is the longest feed delay among the sources that delivered
+	// items.
+	FeedDelay time.Duration `json:"-"`
 }
 
 type delivery struct {
@@ -114,6 +118,10 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 	healthy := r.admitted(pool)
 	if len(healthy) == 0 {
 		return report, ErrNoSource
+	}
+	delays := make(map[string]time.Duration, len(healthy))
+	for _, source := range healthy {
+		delays[source.Name()] = FeedDelay(source, pool)
 	}
 	pending := make([]int, len(items))
 	for index := range pending {
@@ -203,6 +211,7 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 			}
 			report.Bars[delivered.source] += len(delivered.bars)
 			report.Delivered[delivered.source]++
+			report.FeedDelay = max(report.FeedDelay, delays[delivered.source])
 		}
 		kept := healthy[:0]
 		for _, source := range healthy {
@@ -235,6 +244,41 @@ func (r *Runner) Run(ctx context.Context, pool Pool, items []Item) (RunReport, e
 		}
 	}
 	return report, nil
+}
+
+// Exhausted returns the Unserved keys the report shows every source was really
+// asked about, answered, and could not serve. It is conservative, because the
+// report does not say why one item stayed unserved:
+//
+//   - every removed source must have answered that its read was incomplete; an
+//     error, a budget or circuit refusal or a timeout anywhere in the pass
+//     leaves nothing;
+//   - a removed source hands back the items after the failed one unasked, so
+//     only a one-item pass, or the first unserved item of a one-source pass,
+//     is known to have been asked.
+func (r RunReport) Exhausted() []string {
+	if len(r.Unserved) == 0 || len(r.Removed) == 0 || r.UnservedTimeout {
+		return nil
+	}
+	for _, why := range r.Removed {
+		if why != FailIncomplete {
+			return nil
+		}
+	}
+	var asked []string
+	switch {
+	case r.Items == 1:
+		asked = r.Unserved
+	case len(r.Removed) == 1:
+		asked = r.Unserved[:1]
+	}
+	var out []string
+	for _, key := range asked {
+		if !slices.Contains(r.UnservedBudget, key) {
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 func earlierRetry(a, b time.Duration) time.Duration {

@@ -140,6 +140,16 @@ type Fetched struct {
 	// AsOf is the instant the fetch started; a bar is final for this fetch
 	// when its FinalAt is not after AsOf (the Python collectors' "now").
 	AsOf time.Time
+	// Unserved are sub-ranges, outside Covered, for which every source was
+	// really asked and answered, and none could serve them. A budget refusal,
+	// a timeout, a cancellation and an unknown cause are never Unserved. Each
+	// range is the whole window that was asked: a narrower read may still be
+	// served. Only the source-pool fetchers fill it.
+	Unserved []Range
+	// Withheld are sub-ranges, possibly inside Covered, that the upstream holds
+	// back on purpose (a delayed feed): a slot there with no bar was not
+	// answered, and nothing is remembered about it.
+	Withheld []Range
 }
 
 // RateLimitError is implemented by an upstream error that may be the

@@ -223,6 +223,21 @@ func Reach(s Source, pool Pool) time.Duration {
 	return 0
 }
 
+// DelayedSource optionally names how far a source's feed lags for a pool. Such
+// a source leaves out bars newer than that on purpose, so a read without them
+// says nothing about those minutes.
+type DelayedSource interface {
+	FeedDelay(Pool) time.Duration
+}
+
+// FeedDelay reports the source's declared feed delay, or zero when it has none.
+func FeedDelay(s Source, p Pool) time.Duration {
+	if delayed, ok := s.(DelayedSource); ok {
+		return delayed.FeedDelay(p)
+	}
+	return 0
+}
+
 // Serves reports whether s declares pool p.
 func Serves(s Source, p Pool) bool {
 	for _, pool := range s.Pools() {

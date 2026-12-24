@@ -3,6 +3,7 @@ package ussrc
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -129,6 +130,11 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 	if err != nil {
 		return fetched, err
 	}
+	if report.FeedDelay > 0 {
+		// A bar is closed 70 s after its start, so a delayed source left out
+		// everything that started later than this.
+		fetched.Withheld = []chartapi.Range{{From: fetched.AsOf.Add(-report.FeedDelay - 70*time.Second), Until: r.Until}}
+	}
 	if len(report.Unserved) == 0 {
 		fetched.Covered = []chartapi.Range{r}
 		return fetched, nil
@@ -137,9 +143,12 @@ func (m *Minutes) Fetch(ctx context.Context, s chartapi.Series, r chartapi.Range
 	for _, key := range report.Unserved {
 		unserved[key] = true
 	}
+	exhausted := report.Exhausted()
 	for _, item := range items {
 		if !unserved[item.Key()] {
 			fetched.Covered = append(fetched.Covered, chartapi.Range{From: item.From, Until: item.To})
+		} else if slices.Contains(exhausted, item.Key()) {
+			fetched.Unserved = append(fetched.Unserved, chartapi.Range{From: item.From, Until: item.To})
 		}
 	}
 	return fetched, &FillError{Pool: pool, Items: len(items), Unserved: report.Unserved, UnservedBudget: report.UnservedBudget, Removed: report.Removed,

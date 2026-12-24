@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,6 +72,9 @@ type MinuteRead struct {
 	// Unserved are the item keys (sourcepool.Item.Key) no source could serve
 	// in this pass.
 	Unserved []string
+	// Exhausted are the Unserved keys every source was asked about and
+	// answered without being able to serve them.
+	Exhausted []string
 	// RateLimit describes an incomplete pass refused by the shared budget.
 	RateLimit error
 }
@@ -176,7 +180,7 @@ func (f *MinuteFetcher) Fetch(ctx context.Context, s chartapi.Series, r chartapi
 	if err != nil {
 		return chartapi.Fetched{AsOf: asOf}, err
 	}
-	out := chartapi.Fetched{AsOf: asOf, Covered: covered(r, slots, items, read.Unserved)}
+	out := chartapi.Fetched{AsOf: asOf, Covered: covered(r, slots, items, read.Unserved), Unserved: exhausted(items, read.Exhausted)}
 	for _, bar := range read.Bars {
 		if bar.Symbol != s.Symbol || bar.Venue != f.Venue {
 			return chartapi.Fetched{AsOf: asOf}, fmt.Errorf("%w: the pool answered %s/%s for %s/%s", ErrWrongSeries, bar.Venue, bar.Symbol, f.Venue, s.Symbol)
@@ -249,6 +253,17 @@ func covered(r chartapi.Range, slots []time.Time, items []sourcepool.Item, unser
 			until = slots[next]
 		}
 		out = append(out, chartapi.Range{From: from, Until: until})
+	}
+	return out
+}
+
+// exhausted returns the windows of the items no source could serve.
+func exhausted(items []sourcepool.Item, keys []string) []chartapi.Range {
+	var out []chartapi.Range
+	for _, item := range items {
+		if slices.Contains(keys, item.Key()) {
+			out = append(out, chartapi.Range{From: item.From, Until: item.To})
+		}
 	}
 	return out
 }
