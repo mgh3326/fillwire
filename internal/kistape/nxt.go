@@ -70,7 +70,7 @@ func (l *Lane) nxtMode() (active, lending bool) {
 func (l *Lane) subscribeNXT(ctx context.Context, session Session, target Target, lending bool) error {
 	symbol := target.Symbol
 	if l.nxtTrades[symbol] == tradeLent {
-		return l.subscribeAtPriority(ctx, session, target, TRNXTBook, symbol, 0, false)
+		return l.subscribeBorrowedNXT(ctx, session, target, true)
 	}
 	err := l.subscribe(ctx, session, target, TRNXTBook, symbol, false)
 	if err == nil && l.nxtTrades[symbol] == tradeRestoredRetryNXT {
@@ -95,17 +95,28 @@ func (l *Lane) subscribeNXT(ctx context.Context, session Session, target Target,
 		l.nxtTrades[symbol] = tradeNeedsRestore
 		return errors.New("kistape: KRX trade removal unconfirmed")
 	}
+	return l.subscribeBorrowedNXT(ctx, session, target, false)
+}
+
+func (l *Lane) subscribeBorrowedNXT(ctx context.Context, session Session, target Target, existingLoan bool) error {
+	symbol := target.Symbol
 	// Keep the borrowed slot at the trade's priority. The opening
 	// auction can otherwise take it before the trade comes back.
-	if err = l.subscribeAtPriority(ctx, session, target, TRNXTBook, symbol, 0, false); err == nil {
+	err := l.subscribeAtPriority(ctx, session, target, TRNXTBook, symbol, 0, false)
+	if err == nil {
 		l.nxtTrades[symbol] = tradeLent
 		return nil
+	}
+
+	rejected := errors.Is(err, ws.ErrSubscribeFailed)
+	// A temporary failure to re-admit the book leaves the loan parked.
+	if existingLoan && !rejected {
+		return err
 	}
 
 	// The failed NXT admission may still be charged if rollback was
 	// unconfirmed. Attempt the trade now and retry if no slot is available.
 	l.nxtTrades[symbol] = tradeNeedsRestore
-	rejected := errors.Is(err, ws.ErrSubscribeFailed)
 	if rejected {
 		l.nxtRejected[symbol] = true
 	}

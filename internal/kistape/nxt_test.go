@@ -899,14 +899,18 @@ func TestNXTSlotLendingSurvivesOpeningAuction(t *testing.T) {
 type rejectedNXTSession struct {
 	lendingSession
 	subscribeAttempts, cleanupAttempts int
+	acceptFirst                        bool
 }
 
 func (s *rejectedNXTSession) Subscribe(ctx context.Context, tr, key string) error {
 	if tr == TRNXTBook {
 		s.mu.Lock()
 		s.subscribeAttempts++
+		reject := !s.acceptFirst || s.subscribeAttempts > 1
 		s.mu.Unlock()
-		return &ws.SubscribeError{TR: tr, RTCD: "1"}
+		if reject {
+			return &ws.SubscribeError{TR: tr, RTCD: "1"}
+		}
 	}
 	return s.lendingSession.Subscribe(ctx, tr, key)
 }
@@ -1011,5 +1015,37 @@ func TestNXTSlotLendingRecoversLostClosingAck(t *testing.T) {
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		session.check(t, slots, 1, 1, 0)
+	})
+}
+
+func TestNXTSlotLendingRestoresTradeOnRejectedReadmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slots := sharedBudget(t, 5, "fills")
+		targets := lendingTargets(1)
+		lane, _, _ := newLane(t, targets, slots, func() time.Time { return nxtAt(8, 20) })
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return targets, nil }
+		lane.cfg.RefreshInterval = time.Minute
+		defer lane.Close()
+		session := &rejectedNXTSession{acceptFirst: true, lendingSession: lendingSession{
+			t: t, held: make(map[string]bool), fixed: 3, limit: 5,
+		}}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 1, 0, 1)
+
+		if victim, err := slots.Reserve("temporary", 0); err != nil || victim != slotID(TRNXTBook, "000001") {
+			t.Fatalf("displace NXT book: victim=%s err=%v", victim, err)
+		}
+		synctest.Wait()
+		slots.Release("temporary")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 1, 1, 0)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 1, 1, 0)
+		if subscribe, cleanup := session.attempts(); subscribe != 2 || cleanup != 0 {
+			t.Errorf("readmission rejection: %d subscribe attempts, %d cleanup attempts", subscribe, cleanup)
+		}
 	})
 }
