@@ -889,15 +889,25 @@ func (l *Lane) refreshTargets(ctx context.Context, session Session, current []Ta
 	return targets
 }
 
-// lowestNXT selects only a registration owned by this tape, with a stable
-// tie break when several NXT books share the same priority.
+// lowestNXT selects the lowest-priority held NXT registration owned by
+// this tape, breaking ties by the largest symbol key.
 func (l *Lane) lowestNXT() *registration {
+	priorities := make(map[string]int)
+	for _, held := range l.cfg.Slots.Held() {
+		priorities[held.ID] = held.Priority
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var victim *registration
+	var victimPriority int
 	for key, reg := range l.regs {
-		if key.tr == TRNXTBook && (victim == nil || reg.key > victim.key) {
-			victim = reg
+		if key.tr != TRNXTBook {
+			continue
+		}
+		priority, held := priorities[slotID(reg.tr, reg.key)]
+		if held && (victim == nil || priority < victimPriority || (priority == victimPriority && reg.key > victim.key)) {
+			victim, victimPriority = reg, priority
 		}
 	}
 	return victim

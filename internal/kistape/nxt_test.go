@@ -1049,3 +1049,32 @@ func TestNXTSlotLendingRestoresTradeOnRejectedReadmission(t *testing.T) {
 		}
 	})
 }
+
+func TestNXTSlotLendingRefreshReclaimsSpareSlotFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		targets := lendingTargets(3)
+		slots := sharedBudget(t, 8, "fills")
+		lane, _, _ := newLane(t, targets[:2], slots, func() time.Time { return nxtAt(8, 20) })
+		lane.cfg.FetchTargets = func(context.Context) ([]Target, error) { return targets, nil }
+		lane.cfg.RefreshInterval = time.Minute
+		defer lane.Close()
+		session := &lendingSession{t: t, held: make(map[string]bool), fixed: 3, limit: 8}
+		lane.Attach(t.Context(), session)
+		synctest.Wait()
+		session.check(t, slots, 2, 1, 2)
+		before := len(session.operations())
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		session.check(t, slots, 3, 0, 2)
+		want := []string{
+			"-" + TRNXTBook + ":000001",
+			"+" + TRKRBook + ":000003",
+			"-" + TRKRTrade + ":000001",
+			"+" + TRNXTBook + ":000001",
+		}
+		if got := session.operations()[before:]; !slices.Equal(got, want) {
+			t.Errorf("refresh operations = %v, want %v", got, want)
+		}
+	})
+}
