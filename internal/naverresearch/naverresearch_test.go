@@ -104,25 +104,25 @@ func TestMapReportTruncatesAndKeepsExactDecimal(t *testing.T) {
 	}
 }
 
-func TestHTTPClientUsesOffsetIndexAndAcceptsFlatDetail(t *testing.T) {
+func TestHTTPClientUsesPageIndexAndAcceptsFlatDetail(t *testing.T) {
 	var urls []string
 	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		urls = append(urls, r.URL.String())
 		if strings.Contains(r.URL.Path, "/company/42") {
 			return response(r, `{"nid":"42","goalPrice":"10.5"}`), nil
 		}
-		return response(r, `{"hasNext":false,"index":20,"size":20,"totalCount":21,"items":[{"nid":"42","title":"x","writeDate":"2026-11-27"}]}`), nil
+		return response(r, `{"hasNext":false,"index":1,"size":20,"totalCount":21,"items":[{"nid":"42","title":"x","writeDate":"2026-11-27"}]}`), nil
 	})}
 	c := &HTTPClient{HTTP: httpClient, Gate: naverbudget.New(time.Nanosecond)}
-	page, err := c.List(context.Background(), "company", 20, 20)
-	if err != nil || page.Index != 20 || len(page.Items) != 1 {
+	page, err := c.List(context.Background(), "company", 20, 1)
+	if err != nil || page.Index != 1 || len(page.Items) != 1 {
 		t.Fatalf("page=%+v err=%v", page, err)
 	}
 	detail, err := c.Detail(context.Background(), "company", "42")
 	if err != nil || detail.NID != "42" {
 		t.Fatalf("detail=%+v err=%v", detail, err)
 	}
-	if !strings.Contains(urls[0], "index=20") || strings.Contains(urls[0], "page=") {
+	if !strings.Contains(urls[0], "index=1") || strings.Contains(urls[0], "page=") {
 		t.Fatalf("urls=%v", urls)
 	}
 }
@@ -359,7 +359,7 @@ func TestBacklogDrainsAcrossPollSlotsWithoutCursor(t *testing.T) {
 	for start := 0; start < len(all); start += 100 {
 		end := min(start+100, len(all))
 		slice := append([]Item(nil), all[start:end]...)
-		pages[start] = Page{Index: start, Count: len(slice), Items: slice, HasNext: end < len(all)}
+		pages[start/100] = Page{Index: start / 100, Count: len(slice), Items: slice, HasNext: end < len(all)}
 	}
 	client := &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}
 	store := &fakeStore{known: map[string]map[string]struct{}{"market": {"0": {}}}}
@@ -393,7 +393,7 @@ func TestEmptyStoreWritesNewestFivePages(t *testing.T) {
 			items = append(items, Item{NID: id})
 			details[id] = Detail{NID: id}
 		}
-		pages[start] = Page{Index: start, Count: len(items), Items: items, HasNext: end < 125}
+		pages[start/20] = Page{Index: start / 20, Count: len(items), Items: items, HasNext: end < 125}
 	}
 	store := &fakeStore{known: map[string]map[string]struct{}{}}
 	_, _, err := (&SourceCollector{Client: &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}, Store: store}).Poll(context.Background(), nil)
@@ -460,7 +460,7 @@ func MapFixture(t *testing.T, nid string) Report {
 	return row
 }
 
-func TestShortPageAdvancesByReturnedItemCount(t *testing.T) {
+func TestShortPageAdvancesByOnePage(t *testing.T) {
 	client := &fakeClient{pages: map[string]map[int]Page{"market": {0: {Index: 0, Items: []Item{{NID: "a"}}, HasNext: true}, 1: {Index: 1, Items: []Item{{NID: "b"}}}}}, details: map[string]Detail{"a": {NID: "a"}, "b": {NID: "b"}}}
 	store := &fakeStore{known: map[string]map[string]struct{}{}}
 	_, err := (&SourceCollector{Client: client, Store: store, PageSize: 2}).collectCategory(context.Background(), "market", 2)
@@ -675,7 +675,7 @@ func TestBacklogBeyondScanCeilingResumesAcrossPolls(t *testing.T) {
 	for start := 0; start < len(items); start += PageSize {
 		end := min(start+PageSize, len(items))
 		pageItems := append([]Item(nil), items[start:end]...)
-		pages[start] = Page{Index: start, Count: len(pageItems), Items: pageItems, HasNext: end < len(items)}
+		pages[start/PageSize] = Page{Index: start / PageSize, Count: len(pageItems), Items: pageItems, HasNext: end < len(items)}
 	}
 	client := &fakeClient{pages: map[string]map[int]Page{"market": pages}, details: details}
 	store := &fakeStore{known: map[string]map[string]struct{}{"market": {"0": {}}}}
@@ -687,27 +687,41 @@ func TestBacklogBeyondScanCeilingResumesAcrossPolls(t *testing.T) {
 	}
 	var scanned struct {
 		Categories map[string]struct {
-			Offset int    `json:"offset"`
-			Mode   string `json:"mode"`
+			PageIndex int    `json:"page_index"`
+			PageSpan  int    `json:"page_span"`
+			Mode      string `json:"mode"`
 		} `json:"categories"`
 	}
-	if json.Unmarshal(first, &scanned) != nil || scanned.Categories["market"].Offset != PageSize*MaxListPages || scanned.Categories["market"].Mode != "seek" {
+	if json.Unmarshal(first, &scanned) != nil || scanned.Categories["market"].PageIndex != MaxListPages || scanned.Categories["market"].PageSpan != MaxListPages-1 || scanned.Categories["market"].Mode != "seek" {
 		t.Fatalf("scan cursor=%s parsed=%+v", first, scanned)
 	}
 	cursor = first
-	stored := 0
+	stored := map[string]int{}
+	sawDrain := false
 	for polls := 0; polls < 80; polls++ {
 		next, _, pollErr := source.Poll(context.Background(), cursor)
-		stored += len(store.reports[len(store.reports)-1])
+		for _, row := range store.reports[len(store.reports)-1] {
+			stored[row.SourceReportID]++
+		}
 		cursor = next
-		if len(next) == 0 || string(next) == `{}` {
-			if pollErr != nil || stored != 2600 {
-				t.Fatalf("stored=%d cursor=%s err=%v", stored, next, pollErr)
+		var state sourceCursor
+		if err := json.Unmarshal(next, &state); err != nil {
+			t.Fatal(err)
+		}
+		sawDrain = sawDrain || state.Categories["market"].Mode == "drain"
+		if string(next) == `{}` {
+			if pollErr != nil || !sawDrain || len(stored) != 2600 {
+				t.Fatalf("unique NIDs=%d saw drain=%v cursor=%s err=%v", len(stored), sawDrain, next, pollErr)
+			}
+			for id := 1; id <= 2600; id++ {
+				if count := stored[strconv.Itoa(id)]; count != 1 {
+					t.Fatalf("stored NID %d %d times, want 1", id, count)
+				}
 			}
 			return
 		}
 	}
-	t.Fatalf("cursor did not drain: stored=%d cursor=%s", stored, cursor)
+	t.Fatalf("cursor did not drain: unique NIDs=%d cursor=%s", len(stored), cursor)
 }
 
 func TestSourceCollectsConsecutiveListPages(t *testing.T) {
@@ -745,5 +759,50 @@ func TestSourceCollectsConsecutiveListPages(t *testing.T) {
 	}
 	if want := []string{"4", "5", "6", "7"}; !reflect.DeepEqual(stored, want) {
 		t.Fatalf("stored NIDs=%v, want %v", stored, want)
+	}
+}
+
+func TestLegacyRowCursorRestartsAtPageZero(t *testing.T) {
+	for _, mode := range []string{"seek", "drain"} {
+		t.Run(mode, func(t *testing.T) {
+			client := &fakeClient{
+				pages: map[string]map[int]Page{"market": {0: {
+					Index: 0, Items: []Item{{NID: "2"}, {NID: "1"}},
+				}}},
+				details: map[string]Detail{"2": {NID: "2"}},
+			}
+			store := &fakeStore{known: map[string]map[string]struct{}{"market": {"1": {}}}}
+			source := &SourceCollector{Client: client, Store: store}
+			cursor := json.RawMessage(`{"categories":{"market":{"offset":180,"mode":"` + mode + `","span":180}}}`)
+			next, _, err := source.Poll(context.Background(), cursor)
+			if err != nil || len(client.calls) == 0 || client.calls[0] != "list:market:"+string(rune(0)) {
+				t.Fatalf("calls=%q err=%v", client.calls, err)
+			}
+			if string(next) != `{}` || len(store.reports[0]) != 1 || store.reports[0][0].SourceReportID != "2" {
+				t.Fatalf("cursor=%s reports=%v", next, store.reports)
+			}
+		})
+	}
+}
+
+func TestGoalPriceReasonInSymbolCandidates(t *testing.T) {
+	for _, tc := range []struct {
+		price  string
+		reason string
+	}{
+		{price: "78000.500", reason: `null`},
+		{reason: `"not_provided"`},
+	} {
+		row, err := MapReport("company", Item{NID: "42", ItemCode: "005930"}, Detail{NID: "42", GoalPrice: tc.price})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var candidates []map[string]json.RawMessage
+		if err := json.Unmarshal(row.SymbolCandidates, &candidates); err != nil {
+			t.Fatal(err)
+		}
+		if len(candidates) != 1 || string(candidates[0]["goal_price_reason"]) != tc.reason {
+			t.Fatalf("goal price %q: candidates=%s, want reason %s", tc.price, row.SymbolCandidates, tc.reason)
+		}
 	}
 }

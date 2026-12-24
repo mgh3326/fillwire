@@ -63,24 +63,44 @@ type PreviewResult struct {
 }
 
 type categoryCursor struct {
-	Offset int    `json:"offset"`
-	Mode   string `json:"mode"`
-	Span   int    `json:"span,omitempty"`
+	PageIndex int    `json:"page_index"`
+	Mode      string `json:"mode"`
+	PageSpan  int    `json:"page_span,omitempty"`
 }
 
 type sourceCursor struct {
 	Categories map[string]categoryCursor `json:"categories,omitempty"`
 }
 
+func (cursor *sourceCursor) UnmarshalJSON(data []byte) error {
+	var stored struct {
+		Categories map[string]struct {
+			categoryCursor
+			LegacyOffset json.RawMessage `json:"offset"`
+		} `json:"categories"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	cursor.Categories = make(map[string]categoryCursor, len(stored.Categories))
+	for category, state := range stored.Categories {
+		// A row offset cannot be resumed as a page index.
+		if state.LegacyOffset == nil {
+			cursor.Categories[category] = state.categoryCursor
+		}
+	}
+	return nil
+}
+
 func validSourceCursor(cursor sourceCursor) bool {
 	for category, state := range cursor.Categories {
-		if !validCategory(category) || state.Offset < 0 || state.Span < 0 {
+		if !validCategory(category) || state.PageIndex < 0 || state.PageSpan < 0 {
 			return false
 		}
 		if state.Mode != "seek" && state.Mode != "drain" {
 			return false
 		}
-		if state.Mode == "drain" && state.Span == 0 {
+		if state.Mode == "drain" && state.PageSpan == 0 {
 			return false
 		}
 	}
@@ -252,7 +272,7 @@ func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, categor
 	knownAtStart := len(known) > 0
 	seen := map[string]struct{}{}
 	unseen := make([]Item, 0)
-	index := state.Offset
+	index := state.PageIndex
 	pageLimit := MaxPages
 	mode := state.Mode
 	if knownAtStart {
@@ -344,12 +364,12 @@ func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, categor
 				if mode == "drain" {
 					return out, state, errors.New("page_cap")
 				}
-				return out, categoryCursor{Offset: index + pageCount, Mode: "seek", Span: size * (MaxListPages - 1)}, errors.New("page_cap")
+				return out, categoryCursor{PageIndex: index + 1, Mode: "seek", PageSpan: MaxListPages - 1}, errors.New("page_cap")
 			}
 			out.Truncated = true
 			break
 		}
-		index += pageCount
+		index++
 	}
 	if knownAtStart && !reachedBoundary && !reachedEnd {
 		return out, state, errors.New("page_cap")
@@ -363,18 +383,18 @@ func (s *SourceCollector) collectCategoryWithCursor(ctx context.Context, categor
 	nextState := categoryCursor{}
 	if knownAtStart {
 		if len(selected) > 0 && len(unseen) > 100 {
-			nextState = categoryCursor{Offset: state.Offset, Mode: "drain", Span: state.Span}
+			nextState = categoryCursor{PageIndex: state.PageIndex, Mode: "drain", PageSpan: state.PageSpan}
 			if mode == "seek" {
-				nextState.Span = size * (MaxListPages - 1)
+				nextState.PageSpan = MaxListPages - 1
 			}
-		} else if mode == "drain" && state.Offset > 0 {
-			span := state.Span
+		} else if mode == "drain" && state.PageIndex > 0 {
+			span := state.PageSpan
 			if span <= 0 {
-				span = size * (MaxListPages - 1)
+				span = MaxListPages - 1
 			}
-			nextState = categoryCursor{Offset: max(0, state.Offset-span), Mode: "drain", Span: span}
+			nextState = categoryCursor{PageIndex: max(0, state.PageIndex-span), Mode: "drain", PageSpan: span}
 		} else if mode == "seek" && len(unseen) > 100 {
-			nextState = categoryCursor{Offset: state.Offset, Mode: "drain", Span: size * (MaxListPages - 1)}
+			nextState = categoryCursor{PageIndex: state.PageIndex, Mode: "drain", PageSpan: MaxListPages - 1}
 		}
 	}
 	for i := len(selected) - 1; i >= 0; i-- {
