@@ -33,6 +33,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/sourcepool/guard"
 )
@@ -268,9 +269,7 @@ func (s *Source) send(ctx context.Context, item sourcepool.Item, end time.Time, 
 	switch {
 	case response.StatusCode == http.StatusTooManyRequests:
 		result.RateLimited, result.Err = true, ErrRateLimited
-		if seconds, err := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After"))); err == nil && seconds > 0 {
-			result.RetryAfter = time.Duration(seconds) * time.Second
-		}
+		result.RetryAfter = retryafter.Wait(response.Header.Get("Retry-After"), time.Now())
 		return nil, "", result
 	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
 		result.Err, result.Local = ErrCredentials, true

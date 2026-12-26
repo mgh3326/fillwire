@@ -8,6 +8,7 @@ import (
 	"time"
 
 	executioncontracts "github.com/mgh3326/fillwire/execution_contracts"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/kismockread"
 )
 
@@ -28,17 +29,17 @@ func RunResolve(ctx context.Context, args []string, lookup func(string) string, 
 	grace := flags.Duration("grace", DefaultResolutionGrace, "")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *grace < 0 {
 		writeResolveFailure(stderr, "invalid_input")
-		return 2
+		return exitcode.Usage
 	}
 	config, err := ServerConfigFromEnv(lookup)
 	if err != nil {
 		writeResolveFailure(stderr, "startup_failed")
-		return 1
+		return exitcode.Failure
 	}
 	store, err := OpenStore(config.SQLitePath)
 	if err != nil {
 		writeResolveFailure(stderr, "startup_failed")
-		return 1
+		return exitcode.Failure
 	}
 	defer store.Close()
 	result, err := (Resolver{
@@ -49,11 +50,11 @@ func RunResolve(ctx context.Context, args []string, lookup func(string) string, 
 	}).Resolve(ctx)
 	if err != nil {
 		writeResolveFailure(stderr, "storage_failure")
-		return 1
+		return exitcode.Failure
 	}
 	_ = json.NewEncoder(stdout).Encode(resolveOutput{Resolved: result.Resolved, Unresolved: result.Unresolved, ReadFailures: result.ReadFailures})
 	if result.ReadFailures != 0 {
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

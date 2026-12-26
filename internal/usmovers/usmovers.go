@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
@@ -198,14 +199,7 @@ func putError(dst map[string]outcome, source, session string, sides []string, re
 	}
 }
 func pace(ctx context.Context) error {
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, time.Second)
 }
 func getJSON(ctx context.Context, c *http.Client, endpoint string, q map[string]string, key, secret string, token bool) (map[string]any, error) {
 	u, _ := url.Parse(endpoint)

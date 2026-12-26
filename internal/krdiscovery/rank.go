@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 // The one KIS transaction this package reads: 국내주식 등락률 순위
@@ -215,9 +216,7 @@ func (c *RankClient) fetchOnce(ctx context.Context, host string, s Surface, next
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		result := RankResult{StatusCode: response.StatusCode, Err: marketminute.ErrResponseRefused}
-		if seconds, err := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After"))); err == nil && seconds > 0 {
-			result.RetryAfter = time.Duration(seconds) * time.Second
-		}
+		result.RetryAfter = retryafter.Wait(response.Header.Get("Retry-After"), time.Now())
 		if response.StatusCode == http.StatusTooManyRequests {
 			result.RateLimited, result.Err = true, marketminute.ErrRateLimited
 		}

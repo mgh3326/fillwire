@@ -11,6 +11,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/bracketexec"
 	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -109,8 +110,8 @@ func journalPlans(ctx context.Context, dsn string, list planList, read quoteRead
 }
 
 func openJournal(ctx context.Context, dsn string) (*pgx.Conn, error) {
-	config, err := pgx.ParseConfig(dsn)
-	if err != nil || dsn == "" {
+	config, err := dbconn.ParseConn(dsn, dbconn.AllowPlaintext)
+	if err != nil {
 		return nil, errors.New("실행 저널 DSN이 없거나 올바르지 않습니다")
 	}
 	config.RuntimeParams["application_name"] = "fillwire-bracketrun"

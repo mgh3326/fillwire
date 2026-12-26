@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/kst"
 )
 
@@ -139,10 +140,10 @@ func (s Summary) ExitCode() int {
 		return 0
 	case "partial":
 		if s.FailedCount > 0 {
-			return 3
+			return exitcode.Attention
 		}
 	}
-	return 1
+	return exitcode.Failure
 }
 
 // Runner runs one market's sync.

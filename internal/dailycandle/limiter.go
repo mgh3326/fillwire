@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 // Limiter spaces requests at most rate per second. A nil Limiter does not
@@ -41,12 +43,5 @@ func (l *Limiter) Wait(ctx context.Context) error {
 	if delay <= 0 {
 		return ctx.Err()
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, delay)
 }

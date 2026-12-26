@@ -7,11 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
+	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/kismockread"
 )
 
@@ -368,14 +369,7 @@ func (service *EnsureService) minIssueLease() time.Duration {
 }
 
 func waitContext(ctx context.Context, duration time.Duration) bool {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
+	return ctxwait.Sleep(ctx, duration) == nil
 }
 
 func newLockValue() (string, error) {
@@ -437,7 +431,7 @@ func loadTossCachedToken(ctx context.Context, store RedisStore, key string, now 
 	if !present {
 		return "", false, nil
 	}
-	fields, valid := strictJSONFields(raw)
+	fields, valid := jsonx.UniqueFields(raw)
 	if !valid || len(fields) != 2 {
 		return "", false, nil
 	}
@@ -459,39 +453,4 @@ func loadTossCachedToken(ctx context.Context, store RedisStore, key string, now 
 		return "", false, nil
 	}
 	return accessToken, true, nil
-}
-
-// strictJSONFields rejects duplicate keys and trailing JSON so the cache
-// protocol stays deterministic even if an untrusted Redis value is malformed.
-func strictJSONFields(raw string) (map[string]json.RawMessage, bool) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	opening, err := decoder.Token()
-	if err != nil || opening != json.Delim('{') {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		key, isString := keyToken.(string)
-		if err != nil || !isString {
-			return nil, false
-		}
-		if _, duplicate := fields[key]; duplicate {
-			return nil, false
-		}
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil {
-			return nil, false
-		}
-		fields[key] = value
-	}
-	closing, err := decoder.Token()
-	if err != nil || closing != json.Delim('}') {
-		return nil, false
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, false
-	}
-	return fields, true
 }

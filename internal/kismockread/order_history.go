@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // DomesticOrder is the minimum non-sensitive evidence exposed to the local
@@ -178,7 +180,7 @@ func domesticOrder(record map[string]json.RawMessage) (DomesticOrder, *SafeError
 	default:
 		return DomesticOrder{}, safeError(CodeResponseInvalid)
 	}
-	orderedAt, err := time.ParseInLocation("20060102150405", date+clock, time.FixedZone("KST", 9*60*60))
+	orderedAt, err := time.ParseInLocation("20060102150405", date+clock, kst.Zone)
 	if err != nil {
 		return DomesticOrder{}, safeError(CodeResponseInvalid)
 	}
@@ -341,7 +343,7 @@ func overseasOrder(record map[string]json.RawMessage) (OverseasOrder, *SafeError
 	default:
 		return OverseasOrder{}, safeError(CodeResponseInvalid)
 	}
-	orderedAt, err := time.ParseInLocation("20060102150405", date+clock, time.FixedZone("KST", 9*60*60))
+	orderedAt, err := time.ParseInLocation("20060102150405", date+clock, kst.Zone)
 	if err != nil {
 		return OverseasOrder{}, safeError(CodeResponseInvalid)
 	}

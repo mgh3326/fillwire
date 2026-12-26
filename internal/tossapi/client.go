@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 const (
@@ -202,14 +204,8 @@ func (client *Client) getWithLimit(ctx context.Context, path string, query url.V
 			if wait > 60*time.Second {
 				return nil, err
 			}
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, ctx.Err()
-				}
+			if err := ctxwait.Sleep(ctx, wait); err != nil {
+				return nil, err
 			}
 			continue
 		}

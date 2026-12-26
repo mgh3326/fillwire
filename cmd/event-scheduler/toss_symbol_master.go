@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 	"github.com/mgh3326/fillwire/internal/tossflows"
 )
@@ -33,12 +33,8 @@ func (b tossGroupBudget) Wait(ctx context.Context) error {
 		if !errors.As(err, &refusal) || refusal.RetryAfter <= 0 {
 			return err
 		}
-		timer := time.NewTimer(refusal.RetryAfter)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+		if err := ctxwait.Sleep(ctx, refusal.RetryAfter); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()

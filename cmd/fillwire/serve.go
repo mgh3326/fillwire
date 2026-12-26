@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/alert"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/gatewayd"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/reader"
@@ -30,34 +31,34 @@ func runServeCLI(args []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	if flags.NArg() != 0 {
 		flags.Usage()
-		return 2
+		return exitcode.Usage
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	contents, err := os.ReadFile(*path)
 	if err != nil {
 		logger.Error("serve 설정 파일을 읽지 못했습니다")
-		return 1
+		return exitcode.Failure
 	}
 	slots, healthAddr, drain, err := serveModules(contents, logger)
 	if err != nil {
 		logger.Error("serve 설정 오류", "reason", err)
-		return 1
+		return exitcode.Failure
 	}
 	listener, err := net.Listen("tcp", healthAddr)
 	if err != nil {
 		logger.Error("serve 상태 포트를 열지 못했습니다", "reason", err)
-		return 1
+		return exitcode.Failure
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger.Info("serve 상태 엔드포인트 시작", "listen", listener.Addr())
 	if err := serve(ctx, listener, newSupervisor(slots, logger), drain); err != nil {
 		logger.Error("serve 상태 서버 오류", "reason", err)
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

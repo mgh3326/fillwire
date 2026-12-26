@@ -6,9 +6,9 @@ import (
 	"log/slog"
 	"sort"
 	"time"
-)
 
-var kst = time.FixedZone("KST", 9*60*60)
+	"github.com/mgh3326/fillwire/internal/kst"
+)
 
 // writeAllowance is the store-write time one cycle may use before it starts no
 // further write, so a blocked store cannot hold the list read behind the queue.
@@ -138,8 +138,8 @@ func (p *poller) finish(no string) {
 // write each once. Provider and store failures are counted and retried next
 // cycle; only context cancellation is returned.
 func (p *poller) cycle(ctx context.Context) (sum cycleSummary, err error) {
-	now := p.now().In(kst)
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, kst)
+	now := p.now().In(kst.Zone)
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, kst.Zone)
 	if !day.Equal(p.day) {
 		p.day, p.done, p.pending, p.calls = day, map[string]bool{}, map[string]*pendingReceipt{}, 0
 		p.cycleNo, p.corpTriedAt = 0, map[string]int{}
@@ -378,7 +378,7 @@ func (p *poller) pendingNewestFirst() []*pendingReceipt {
 }
 
 func receiptInstant(day time.Time, hhmm string) time.Time {
-	t, err := time.ParseInLocation("15:04", hhmm, kst)
+	t, err := time.ParseInLocation("15:04", hhmm, kst.Zone)
 	if err != nil {
 		return day
 	}
@@ -391,7 +391,7 @@ func (p *poller) run(ctx context.Context, interval time.Duration, from, to time.
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		now := p.now().In(kst)
+		now := p.now().In(kst.Zone)
 		offset := time.Duration(now.Hour())*time.Hour + time.Duration(now.Minute())*time.Minute + time.Duration(now.Second())*time.Second
 		if offset >= from && offset < to {
 			sum, err := p.cycle(ctx)

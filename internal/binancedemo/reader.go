@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/recording"
 )
 
@@ -177,7 +178,7 @@ func New(cfg Config) (*Reader, error) {
 		cfg.Now = time.Now
 	}
 	if cfg.Sleep == nil {
-		cfg.Sleep = sleepContext
+		cfg.Sleep = ctxwait.Sleep
 	}
 	if cfg.Dial == nil {
 		cfg.Dial = dial
@@ -529,15 +530,4 @@ func Sign(params map[string]any, secret string) string {
 	h := hmac.New(sha256.New, []byte(secret))
 	_, _ = h.Write([]byte(payload.String()))
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func sleepContext(ctx context.Context, delay time.Duration) error {
-	t := time.NewTimer(delay)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

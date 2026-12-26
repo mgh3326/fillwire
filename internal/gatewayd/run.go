@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/exitcode"
 )
 
 // RunOptions contains only daemon-local scheduling and the explicitly enabled
@@ -70,24 +72,24 @@ func run(ctx context.Context, args []string, lookup func(string) string, stderr 
 	options, err := ParseRunOptions(args)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	config, err := ConfigFromEnvForProviders(lookup, options.Providers)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	store, err := NewRedisClient(config.RedisURL)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	ensurers := make(ProviderEnsurers, len(options.Providers))
 	for _, provider := range options.Providers {
 		providerConfig, found := config.providerConfig(provider)
 		if !found {
 			writeStartupError(stderr)
-			return 1
+			return exitcode.Failure
 		}
 		var ensurer Ensurer
 		var ensureErr error
@@ -98,14 +100,14 @@ func run(ctx context.Context, args []string, lookup func(string) string, stderr 
 		}
 		if ensureErr != nil {
 			writeStartupError(stderr)
-			return 1
+			return exitcode.Failure
 		}
 		ensurers[provider] = ensurer
 	}
 	listener, err := net.Listen("tcp", config.ListenAddress)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	logger := log.New(stderr, "", 0)
 	metrics := NewMetrics()
@@ -137,7 +139,7 @@ func run(ctx context.Context, args []string, lookup func(string) string, stderr 
 	case serveErr := <-serveResult:
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			writeStartupError(stderr)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case <-ctx.Done():

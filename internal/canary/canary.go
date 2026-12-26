@@ -20,9 +20,12 @@ import (
 	"strings"
 	"time"
 
-	executioncontracts "github.com/mgh3326/fillwire/execution_contracts"
-	"github.com/mgh3326/fillwire/internal/kismockedge"
 	_ "time/tzdata" // The production image is distroless and has no zoneinfo files.
+
+	executioncontracts "github.com/mgh3326/fillwire/execution_contracts"
+	"github.com/mgh3326/fillwire/internal/exitcode"
+	"github.com/mgh3326/fillwire/internal/kismockedge"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 const (
@@ -262,12 +265,8 @@ func ConfigFromEnv(lookup func(string) string) Config {
 // exchange holidays remain an operator concern and are safely represented by an
 // unaccepted placement rather than a second request.
 func SelectScope(now time.Time) string {
-	kr, err := time.LoadLocation("Asia/Seoul")
-	if err == nil {
-		local := now.In(kr)
-		if weekday(local) && inWindow(local, 9*60+5, 15*60+15) {
-			return ScopeKR
-		}
+	if local := now.In(kst.Zone); weekday(local) && inWindow(local, 9*60+5, 15*60+15) {
+		return ScopeKR
 	}
 	et, err := time.LoadLocation("America/New_York")
 	if err == nil {
@@ -317,12 +316,12 @@ func Run(ctx context.Context, options Options) int {
 	_ = json.NewEncoder(stdout).Encode(result)
 	if err := WriteTextfile(config.TextfileDir, result, now().UTC()); err != nil {
 		_, _ = fmt.Fprintln(stderr, "edge-canary: textfile_write_failed")
-		return 1
+		return exitcode.Failure
 	}
 	if result.Outcome == OutcomeOK || result.Outcome == OutcomeNoSession {
 		return 0
 	}
-	return 1
+	return exitcode.Failure
 }
 
 func execute(ctx context.Context, config Config, now func() time.Time, client *http.Client, budgets timeouts) Result {

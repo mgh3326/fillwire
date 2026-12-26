@@ -7,13 +7,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // A restart (a new budget on the same file) continues the day's count, and a
 // second process on the same file shares it.
 func TestFileBudgetSurvivesRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "budget.json")
-	at := time.Date(2026, 12, 1, 9, 0, 0, 0, kst)
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, kst.Zone)
 	clock := func() time.Time { return at }
 	budget := func(key string) *fileBudget {
 		b := newFileBudget(path, key, 3)
@@ -37,7 +39,7 @@ func TestFileBudgetSurvivesRestart(t *testing.T) {
 	if n, err := budget("other-key").reserve(); err != nil || n != 1 {
 		t.Fatalf("other key: %d %v", n, err)
 	}
-	at = time.Date(2026, 12, 2, 0, 0, 0, 0, kst)
+	at = time.Date(2026, 12, 2, 0, 0, 0, 0, kst.Zone)
 	if n, err := restarted.reserve(); err != nil || n != 1 {
 		t.Fatalf("next day: %d %v", n, err)
 	}
@@ -103,14 +105,14 @@ func TestFileBudgetLeavesAForeignFileIntact(t *testing.T) {
 // counts against the stored day and never resets it.
 func TestFileBudgetNeverMovesBackADay(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "budget.json")
-	at := time.Date(2026, 12, 2, 0, 0, 1, 0, kst)
+	at := time.Date(2026, 12, 2, 0, 0, 1, 0, kst.Zone)
 	newer := newFileBudget(path, testKey, 2)
 	newer.clock = func() time.Time { return at }
 	if n, err := newer.reserve(); err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
 	}
 	late := newFileBudget(path, testKey, 2)
-	late.clock = func() time.Time { return time.Date(2026, 12, 1, 23, 59, 59, 0, kst) }
+	late.clock = func() time.Time { return time.Date(2026, 12, 1, 23, 59, 59, 0, kst.Zone) }
 	if n, err := late.reserve(); err != nil || n != 2 {
 		t.Fatalf("late reservation: %d %v", n, err)
 	}
@@ -178,7 +180,7 @@ func TestFileBudgetRefusesTrailingData(t *testing.T) {
 // key's count of the clock's day.
 func TestFileBudgetKeepsAnotherKeysCount(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "budget.json")
-	at := time.Date(2026, 12, 2, 0, 0, 1, 0, kst)
+	at := time.Date(2026, 12, 2, 0, 0, 1, 0, kst.Zone)
 	budget := func(key string) *fileBudget {
 		b := newFileBudget(path, key, 2)
 		b.clock = func() time.Time { return at }
@@ -187,7 +189,7 @@ func TestFileBudgetKeepsAnotherKeysCount(t *testing.T) {
 	if n, err := budget("key-a").reserve(); err != nil || n != 1 {
 		t.Fatalf("key A on Dec 2: %d %v", n, err)
 	}
-	at = time.Date(2026, 12, 1, 23, 59, 59, 0, kst)
+	at = time.Date(2026, 12, 1, 23, 59, 59, 0, kst.Zone)
 	for want := 1; want <= 2; want++ {
 		if n, err := budget("key-b").reserve(); err != nil || n != want {
 			t.Fatalf("key B reserve %d: %d %v", want, n, err)
@@ -213,7 +215,7 @@ func TestFileBudgetDropsOnlyOldEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := newFileBudget(path, testKey, 3)
-	b.clock = func() time.Time { return time.Date(2026, 12, 10, 0, 0, 1, 0, kst) }
+	b.clock = func() time.Time { return time.Date(2026, 12, 10, 0, 0, 1, 0, kst.Zone) }
 	if n, err := b.reserve(); err != nil || n != 2 {
 		t.Fatalf("%d %v", n, err)
 	}

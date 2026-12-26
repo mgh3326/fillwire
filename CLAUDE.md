@@ -82,7 +82,24 @@ Fills, quotes, books, futures and tape share a single KIS session and its regist
 
 - `noorder_test.go` files and similar import checks fail when a read-only package or binary links order code, and in some cases any network package. If one fails after you add an import, move the dependency instead of widening the allowlist.
 - `internal/ciworkflow` tests the text of `.github/` workflows and actions, so workflow edits can fail `go test`.
-- All binaries use the exit codes in `internal/exitcode` (0, 1 retryable, 2 usage, 42, 78 config or policy refusal) and the URL rules in `internal/netpolicy`.
+- `internal/conventions` fails when code outside the owning package repeats a shared policy (see the next section).
+- All binaries use the exit codes in `internal/exitcode` (0, 1 retryable, 2 usage, 3 differences or failed items, 4 inconclusive, 42, 78 config or policy refusal) and the URL rules in `internal/netpolicy`.
+
+## Shared policies
+
+Call these instead of writing a local version:
+
+| Need | Use |
+|---|---|
+| Parse a Postgres DSN, require TLS, `SET ROLE` | `internal/dbconn` (`RequireTLS` for new code) |
+| Read `Retry-After` | `internal/retryafter`; caps and floors stay with the caller |
+| Compare numbers held as text | `internal/decimaltext` |
+| Cancellable sleep | `internal/ctxwait` |
+| Korean time | `internal/kst` |
+| Strict JSON decoding, duplicate-key refusal | `internal/jsonx` |
+| Exit codes | `internal/exitcode` |
+
+`plaintextStores` in the `internal/conventions` test lists the stores that do not require TLS to a remote database yet. Only shorten it. Binaries with a closed dependency list keep private copies and are listed in `noShared` there.
 
 ## Repository conventions
 

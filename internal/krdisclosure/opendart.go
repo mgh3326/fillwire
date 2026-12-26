@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 // Closed failure codes of auto_trader market_events (hk 6408 / hk 6406 v2).
@@ -131,7 +133,7 @@ func newListClient(key string, spend func() error) *listClient {
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		sleep: sleepCtx,
+		sleep: ctxwait.Sleep,
 		spend: spend,
 		now:   time.Now,
 	}

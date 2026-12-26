@@ -39,6 +39,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mgh3326/fillwire/internal/dailycandle"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
@@ -52,9 +53,9 @@ const (
        fillwire daily-candles compare -market kr|us|crypto|binance-usdm -shadow FILE [options]
 `
 	// ExitConfiguration matches fillwire's configuration refusal.
-	ExitConfiguration = 78
-	exitFailed        = 1
-	exitAttention     = 3
+	ExitConfiguration = exitcode.Config
+	exitFailed        = exitcode.Failure
+	exitAttention     = exitcode.Attention
 	// DefaultDSNEnv names the at_marketdata_writer DSN.
 	DefaultDSNEnv = "FILLWIRE_MARKETDATA_DSN"
 )
@@ -63,7 +64,7 @@ const (
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -77,7 +78,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprint(stderr, usage)
-	return 2
+	return exitcode.Usage
 }
 
 type storeOpener func(ctx context.Context, dsnEnv string) (dailycandle.Store, error)
@@ -151,7 +152,7 @@ func parseSync(args []string, stderr io.Writer) (*syncOptions, error) {
 func runSync(ctx context.Context, args []string, stdout, stderr io.Writer, open storeOpener) int {
 	opts, err := parseSync(args, stderr)
 	if err != nil {
-		return 2
+		return exitcode.Usage
 	}
 	mode := dailycandle.Mode(opts.mode)
 	if mode == dailycandle.ModeOff {
@@ -550,12 +551,12 @@ func runCompare(ctx context.Context, args []string, stdout, stderr io.Writer, op
 	expectEmpty := flags.String("expect-empty", "", "comma-separated symbols expected to have no closed bar (exempt from coverage)")
 	dsnEnv := flags.String("dsn-env", DefaultDSNEnv, "environment variable holding a DSN that can read the daily tables")
 	if err := flags.Parse(args); err != nil {
-		return 2
+		return exitcode.Usage
 	}
 	market, err := dailycandle.ParseMarket(*marketFlag)
 	if err != nil || *shadow == "" {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	sessions := dailycandle.Sessions{Market: market}
 	if *calendarPath != "" {

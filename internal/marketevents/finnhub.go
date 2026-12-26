@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 const dateLayout = "2006-01-02"
@@ -67,12 +69,8 @@ func (f Finnhub) Fetch(ctx context.Context, from, to string) ([]Earnings, error)
 		if !retry || attempt == 2 {
 			return nil, errors.New(code)
 		}
-		timer := time.NewTimer(time.Duration(1<<attempt) * 500 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+		if err := ctxwait.Sleep(ctx, time.Duration(1<<attempt)*500*time.Millisecond); err != nil {
+			return nil, err
 		}
 	}
 }

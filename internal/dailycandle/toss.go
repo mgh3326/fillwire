@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
@@ -248,12 +249,5 @@ func sleepCtx(ctx context.Context, sleep func(context.Context, time.Duration) er
 	if sleep != nil {
 		return sleep(ctx, delay)
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, delay)
 }

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -168,14 +169,7 @@ func (e Environment) sleeper() func(context.Context, time.Duration) error {
 		return e.Sleep
 	}
 	return func(ctx context.Context, wait time.Duration) error {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		}
+		return ctxwait.Sleep(ctx, wait)
 	}
 }
 

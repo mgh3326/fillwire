@@ -619,15 +619,6 @@ func TestTossRetryAfterReachesTheBudget(t *testing.T) {
 	if err := budget.Acquire(TossBudgetKey); !errors.As(err, &refusal) || refusal.RetryAfter < 55*time.Second {
 		t.Fatalf("endpoint after a Retry-After: 60 answer: %v", err)
 	}
-	for raw, want := range map[string]time.Duration{"": 0, "7": 7 * time.Second, "-3": 0, "soon": 0} {
-		if got := parseRetryAfter(raw, time.Now()); got != want {
-			t.Errorf("parseRetryAfter(%q) = %s, want %s", raw, got, want)
-		}
-	}
-	date := time.Date(2026, 11, 30, 0, 1, 0, 0, time.UTC)
-	if got := parseRetryAfter(date.Format(http.TimeFormat), date.Add(-30*time.Second)); got != 30*time.Second {
-		t.Errorf("HTTP-date Retry-After = %s", got)
-	}
 }
 
 // toServer is the test transport: requests addressed to the pinned Toss

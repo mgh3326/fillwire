@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -84,7 +85,7 @@ func TestOneSidedSessionIsReported(t *testing.T) {
 }
 
 func TestDecimalEqualityIsNumeric(t *testing.T) {
-	if !decimalEqual("100", "100.00") || decimalEqual("100", "100.01") {
+	if !decimaltext.Equal("100", "100.00") || decimaltext.Equal("100", "100.01") {
 		t.Fatal("decimal compare")
 	}
 }

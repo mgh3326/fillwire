@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 // Revision is the latest revision header the writer compares before appending.
@@ -70,46 +68,20 @@ var (
 )
 
 func parseDSN(dsn string) (*pgxpool.Config, error) {
-	if strings.TrimSpace(dsn) == "" {
-		return nil, fmt.Errorf("%w: empty", ErrDSN)
-	}
-	config, err := pgxpool.ParseConfig(dsn)
+	config, err := dbconn.ParsePool(dsn, dbconn.RequireTLS)
 	if err != nil {
-		return nil, fmt.Errorf("%w: not a valid DSN", ErrDSN)
-	}
-	conn := config.ConnConfig
-	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
-	attempts = append(attempts, conn.Fallbacks...)
-	for _, attempt := range attempts {
-		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
-			continue
-		}
-		if attempt.TLSConfig == nil {
-			return nil, fmt.Errorf("%w: a remote host needs sslmode=require, verify-ca or verify-full", ErrDSN)
-		}
+		return nil, fmt.Errorf("%w: %w", ErrDSN, err)
 	}
 	config.MaxConns = 2
 	return config, nil
 }
 
-type roleSession interface {
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-func assumeRole(ctx context.Context, session roleSession, role string) error {
+func assumeRole(ctx context.Context, session dbconn.Session, role string) error {
 	if role == "" {
 		return nil
 	}
-	if _, err := session.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-		return fmt.Errorf("%w: SET ROLE refused", ErrWrongRole)
-	}
-	var current string
-	if err := session.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
-		return fmt.Errorf("%w: role check failed", ErrWrongRole)
-	}
-	if current != role {
-		return fmt.Errorf("%w: wrong role", ErrWrongRole)
+	if err := dbconn.AssumeRole(ctx, session, role); err != nil {
+		return fmt.Errorf("%w: %v", ErrWrongRole, err)
 	}
 	return nil
 }

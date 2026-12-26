@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/kst"
 	"golang.org/x/text/encoding/korean"
 )
 
@@ -85,8 +86,8 @@ func usFiles() map[string]string {
 }
 
 func TestATFixtureParity(t *testing.T) {
-	observed := time.Date(2026, 12, 21, 6, 15, 1, 0, kst)
-	from := time.Date(2026, 12, 21, 0, 0, 0, 0, kst)
+	observed := time.Date(2026, 12, 21, 6, 15, 1, 0, kst.Zone)
+	from := time.Date(2026, 12, 21, 0, 0, 0, 0, kst.Zone)
 	to := from.AddDate(0, 0, 1)
 	common := true
 	t.Run("KR", func(t *testing.T) {
@@ -306,7 +307,7 @@ func TestApprovalRecordedBeforeUniverseApplyAndRecoveredOnRestart(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot := time.Date(2026, 12, 22, 7, 10, 0, 0, kst)
+	slot := time.Date(2026, 12, 22, 7, 10, 0, 0, kst.Zone)
 	ctx := eventscheduler.WithScheduledSlot(t.Context(), slot)
 	store := &approvalTestStore{rows: map[string]Row{
 		"missing": {Exchange: "OLD_BOARD", Active: true},

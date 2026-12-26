@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/dbconn"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/recording"
 )
 
@@ -64,11 +66,11 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	if flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "kr-disclosures: unexpected positional arguments")
-		return 2
+		return exitcode.Usage
 	}
 	switch *mode {
 	case "off":
@@ -77,26 +79,26 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	case "dry", "shadow", "write":
 	default:
 		fmt.Fprintln(stderr, "kr-disclosures: invalid mode")
-		return 2
+		return exitcode.Usage
 	}
 	from, to, ok := parseWindow(*window)
 	if !ok || (*mode == "shadow") != (*out != "") || *interval < 30*time.Second || *backlog < 0 ||
 		*corpCalls < 1 || *corpCalls > 50 || *misses < 1 || *misses > 60 || *daily < 1 || *daily > 10000 {
 		fmt.Fprintln(stderr, "kr-disclosures: shadow requires -out (and only shadow takes it); interval at least 30s; active HH:MM-HH:MM; backlog not negative; corp-lookups 1-50; max-misses 1-60; daily-calls 1-10000")
-		return 2
+		return exitcode.Usage
 	}
 	if *budgetFile == "" {
 		fmt.Fprintln(stderr, "kr-disclosures: -budget-file is required")
-		return 2
+		return exitcode.Usage
 	}
 	if *out != "" && aliases(*out, *budgetFile, *budgetFile+".lock") {
 		fmt.Fprintln(stderr, "kr-disclosures: -out must not be the budget file or its lock")
-		return 2
+		return exitcode.Usage
 	}
 	key := getenv(keyEnv)
 	if key == "" {
 		fmt.Fprintln(stderr, "kr-disclosures: "+keyEnv+" is required")
-		return 2
+		return exitcode.Usage
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -111,26 +113,26 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		lock, err := recording.AcquireStreamLock(filepath.Dir(*out), fmt.Sprintf("kr-disclosures-%x", lockKey[:8]))
 		if err != nil {
 			fmt.Fprintln(stderr, "kr-disclosures shadow:", err)
-			return 1
+			return exitcode.Failure
 		}
 		defer lock.Close()
 		f, err := recording.OpenJSONL(*out)
 		if err != nil {
 			fmt.Fprintln(stderr, "kr-disclosures shadow:", err)
-			return 1
+			return exitcode.Failure
 		}
 		defer f.Close()
 		target = shadowSink{file: f}
 	case "write":
-		db, err := openDB(getenv(dsnEnv))
+		db, err := dbconn.OpenSQL(getenv(dsnEnv), dbconn.AllowPlaintext)
 		if err != nil {
 			fmt.Fprintln(stderr, "kr-disclosures writer:", err)
-			return 2
+			return exitcode.Usage
 		}
 		defer db.Close()
-		if err := checkWriterRole(ctx, db); err != nil {
+		if err := dbconn.CheckInheritsRole(ctx, db, writerRole); err != nil {
 			fmt.Fprintln(stderr, "kr-disclosures writer:", err)
-			return 1
+			return exitcode.Failure
 		}
 		target = pgSink{db: db}
 	}
@@ -148,7 +150,7 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	p.filings = newListClient(key, p.spend)
 	if err := p.run(ctx, *interval, from, to); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(stderr, "kr-disclosures:", err)
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

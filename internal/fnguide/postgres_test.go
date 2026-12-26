@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 )
 
 func testFact(value, reason string) StatementFact {
@@ -79,7 +80,7 @@ func TestStatementWritePlanUsesConfirmationDateNotLatestRevision(t *testing.T) {
 func TestStatementStateEqualityUsesExactDecimalSemantics(t *testing.T) {
 	one := "1.0"
 	onePointZeroZero := "1.00"
-	if !decimalEqual(&one, &onePointZeroZero) {
+	if !decimaltext.EqualPtr(&one, &onePointZeroZero) {
 		t.Fatal("decimal scale must not create a revision")
 	}
 	missing := "missing"

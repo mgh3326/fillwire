@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -16,7 +17,7 @@ type History struct{ db queryer }
 // OpenHistory uses a separate read-only pool, even when the supplied role has
 // write grants.
 func OpenHistory(ctx context.Context, dsn string) (*History, *pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+	cfg, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return nil, nil, errors.New("chartstore: the history DSN does not parse")
 	}

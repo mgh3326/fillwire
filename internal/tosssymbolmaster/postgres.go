@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/mgh3326/fillwire/internal/krmovers"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 var (
@@ -53,16 +53,13 @@ func OpenPG(ctx context.Context, dsn, role string, write bool) (*PGStore, error)
 	if strings.TrimSpace(dsn) == "" || strings.TrimSpace(role) == "" {
 		return nil, ErrWriterConfig
 	}
-	cfg, err := krmovers.ParseDSN(dsn)
+	cfg, err := dbconn.ParsePool(dsn, dbconn.RequireTLS)
 	if err != nil {
 		return nil, fmt.Errorf("%w: DSN invalid", ErrWriterConfig)
 	}
+	cfg.MaxConns = 2
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if _, err := conn.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-			return ErrWriterRole
-		}
-		var current string
-		if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil || current != role {
+		if dbconn.AssumeRole(ctx, conn, role) != nil {
 			return ErrWriterRole
 		}
 		return nil

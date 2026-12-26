@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/binancedemo"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 // BaseURL is the only place this package sends anything.
@@ -293,14 +294,7 @@ func (c *Client) errorBody(r reply) (int64, string) {
 }
 
 func (c *Client) retryAfter(header string) (time.Duration, bool) {
-	header = strings.TrimSpace(header)
-	if seconds, err := strconv.ParseInt(header, 10, 32); err == nil && seconds >= 0 {
-		return time.Duration(seconds) * time.Second, true
-	}
-	if at, err := http.ParseTime(header); err == nil {
-		return max(at.Sub(c.now()), 0), true
-	}
-	return 0, false
+	return retryafter.Parse(header, c.now())
 }
 
 // scrub removes the credentials from text that came from outside.

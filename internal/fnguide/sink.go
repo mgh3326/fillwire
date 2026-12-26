@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 const (
@@ -47,7 +49,7 @@ type RetryingSink struct {
 }
 
 func NewRetryingSink(writer PageWriter) *RetryingSink {
-	return &RetryingSink{Writer: writer, Retries: WriteRetries, FailureLimit: ConsecutiveWriteFailureLimit, Backoff: DefaultWriteBackoff, Sleep: sleepContext}
+	return &RetryingSink{Writer: writer, Retries: WriteRetries, FailureLimit: ConsecutiveWriteFailureLimit, Backoff: DefaultWriteBackoff, Sleep: ctxwait.Sleep}
 }
 
 func (s *RetryingSink) Sink(ctx context.Context, parsed ParsedPage) error {
@@ -62,7 +64,7 @@ func (s *RetryingSink) Sink(ctx context.Context, parsed ParsedPage) error {
 		s.Backoff = DefaultWriteBackoff
 	}
 	if s.Sleep == nil {
-		s.Sleep = sleepContext
+		s.Sleep = ctxwait.Sleep
 	}
 	for attempt := 1; ; attempt++ {
 		outcome, err := s.Writer.WritePage(ctx, parsed)

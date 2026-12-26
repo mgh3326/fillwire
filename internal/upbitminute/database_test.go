@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 type tableShape struct {
@@ -76,7 +78,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		t.Skip("requires the isolated PostgreSQL CI service")
 	}
 	ctx := t.Context()
-	admin, err := openDB(adminDSN)
+	admin, err := dbconn.OpenSQL(adminDSN, dbconn.AllowPlaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,18 +129,18 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 			   AND covered_until = date_trunc('minute', covered_until, 'UTC')))`,
 	} {
 		if _, err := admin.ExecContext(ctx, stmt); err != nil {
-			t.Fatal(dbError("create CI test objects", err))
+			t.Fatal(dbconn.OpError("create CI test objects", err))
 		}
 	}
-	writer, err := openDB(writerDSN)
+	writer, err := dbconn.OpenSQL(writerDSN, dbconn.AllowPlaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	if err := checkWriterRole(ctx, writer); err != nil {
+	if err := dbconn.CheckInheritsRole(ctx, writer, writerRole); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkWriterRole(ctx, admin); err == nil {
+	if err := dbconn.CheckInheritsRole(ctx, admin, writerRole); err == nil {
 		t.Fatal("superuser accepted as the writer role")
 	}
 	sink := postgresSink(writer, slog.New(slog.DiscardHandler))
@@ -170,7 +172,7 @@ func TestPostgresInsertAgainstAutoTraderSnapshot(t *testing.T) {
 		t.Fatalf("coverage written without a grant: %d", n)
 	}
 	if _, err := admin.ExecContext(ctx, "GRANT SELECT, INSERT ON public.upbit_minute_collection_coverage TO at_marketdata_writer"); err != nil {
-		t.Fatal(dbError("grant CI coverage", err))
+		t.Fatal(dbconn.OpError("grant CI coverage", err))
 	}
 	// A quiet flush has no bars; repeating it adds nothing.
 	for range 2 {

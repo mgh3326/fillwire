@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -24,7 +25,7 @@ import (
 )
 
 const (
-	ExitConfiguration = 78
+	ExitConfiguration = exitcode.Config
 	defaultDSNEnv     = "FILLWIRE_MARKETDATA_DSN"
 )
 
@@ -118,7 +119,7 @@ func compareFlags(args []string, stderr io.Writer) (shadow, dsnEnv, role string,
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: fillwire kr-movers collect|compare [options]")
-		return 2
+		return exitcode.Usage
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -129,7 +130,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runCompareCLI(ctx, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, "usage: fillwire kr-movers collect|compare [options]")
-		return 2
+		return exitcode.Usage
 	}
 }
 
@@ -184,7 +185,7 @@ func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			if errors.Is(err, krmovers.ErrWrongRole) || errors.Is(err, krmovers.ErrDSN) {
 				return ExitConfiguration
 			}
-			return 1
+			return exitcode.Failure
 		}
 		defer pool.Close()
 	}
@@ -229,19 +230,19 @@ func runCollectWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			fmt.Fprintln(stderr, "kr-movers: shadow close failed")
 			shadowCloseFailed = true
 			if code == 0 {
-				code = 1
+				code = exitcode.Failure
 			}
 		}
 	}
 	if err := writePublicReport(stdout, report, shadowCloseFailed); err != nil {
 		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
-		return 1
+		return exitcode.Failure
 	}
 	if code != 0 {
 		return code
 	}
 	if report.Failed() {
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }
@@ -321,7 +322,7 @@ func applyMode(ctx context.Context, rawMode string, report *krmovers.RunReport, 
 	case krmovers.ModeShadow:
 		if err := shadow.AppendRun(*report); err != nil {
 			fmt.Fprintln(stderr, "kr-movers: shadow write failed")
-			return 1
+			return exitcode.Failure
 		}
 	case krmovers.ModeWrite:
 		writeReport(ctx, report, krmovers.NewStore(pool))
@@ -418,25 +419,25 @@ func runCompareCLI(ctx context.Context, args []string, stdout, stderr io.Writer)
 		if errors.Is(err, krmovers.ErrWrongRole) || errors.Is(err, krmovers.ErrDSN) {
 			return ExitConfiguration
 		}
-		return 1
+		return exitcode.Failure
 	}
 	defer pool.Close()
 	atRows, err := loadCompareRows(ctx, pool, records, window)
 	if err != nil {
 		fmt.Fprintln(stderr, "kr-movers: database compare read failed")
-		return 1
+		return exitcode.Failure
 	}
 	report, ok := compareReport(records, atRows, window, shadowPath)
 	encoded, err := json.Marshal(report)
 	if err != nil {
-		return 1
+		return exitcode.Failure
 	}
 	if _, err := fmt.Fprintln(stdout, string(encoded)); err != nil {
 		fmt.Fprintln(stderr, "kr-movers: stdout write failed")
-		return 1
+		return exitcode.Failure
 	}
 	if !ok {
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

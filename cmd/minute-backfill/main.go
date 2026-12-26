@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutebackfill"
@@ -350,6 +351,6 @@ func main() {
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, time.Now); err != nil {
 		fmt.Fprintln(os.Stderr, "minute-backfill:", err)
-		os.Exit(1)
+		os.Exit(exitcode.Failure)
 	}
 }

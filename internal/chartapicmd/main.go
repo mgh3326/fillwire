@@ -31,6 +31,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/chartapi/binancesrc"
 	"github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"
 	"github.com/mgh3326/fillwire/internal/chartstore"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
@@ -38,9 +39,9 @@ import (
 const (
 	usage = "usage: chart-api serve -enabled [options] | chart-api compare -shadow FILE [options]\n"
 	// ExitConfiguration matches fillwire's configuration refusal.
-	ExitConfiguration = 78
+	ExitConfiguration = exitcode.Config
 	// ExitDifferences is compare's answer when shadow and reference differ.
-	ExitDifferences = 3
+	ExitDifferences = exitcode.Attention
 
 	defaultTokenEnv = "FILLWIRE_CHART_API_TOKEN"
 	defaultDSNEnv   = "FILLWIRE_MARKETDATA_DSN"
@@ -55,7 +56,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 func run(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	switch args[0] {
 	case "serve":
@@ -67,7 +68,7 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return 0
 	}
 	fmt.Fprint(stderr, usage)
-	return 2
+	return exitcode.Usage
 }
 
 type serveOptions struct {
@@ -150,7 +151,7 @@ func serve(args []string, stdout, stderr io.Writer, getenv func(string) string) 
 			return 0
 		}
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	if !o.enabled {
 		fmt.Fprintln(stdout, "chart-api: disabled (default off); nothing served")
@@ -166,14 +167,14 @@ func serve(args []string, stdout, stderr io.Writer, getenv func(string) string) 
 		if errors.As(err, &cfgErr) {
 			return ExitConfiguration
 		}
-		return 1
+		return exitcode.Failure
 	}
 	defer cleanup()
 
 	listener, err := net.Listen("tcp", o.listen)
 	if err != nil {
 		fmt.Fprintf(stderr, "chart-api: listen: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	logger.Info("chart API serving", "listen", listener.Addr().String(), "write_mode", o.writeMode, "db", !o.noDB)
 	errs := make(chan error, 1)
@@ -189,7 +190,7 @@ func serve(args []string, stdout, stderr io.Writer, getenv func(string) string) 
 			return 0
 		}
 		fmt.Fprintf(stderr, "chart-api: serve: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 }
 
@@ -374,22 +375,22 @@ func compare(args []string, stdout, stderr io.Writer, getenv func(string) string
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	if *shadowPath == "" || fs.NArg() > 0 {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	f, err := os.Open(*shadowPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "chart-api compare: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	rows, err := chartstore.ReadShadow(f)
 	_ = f.Close()
 	if err != nil {
 		fmt.Fprintf(stderr, "chart-api compare: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	dsn := getenv(*dsnEnv)
 	if dsn == "" {
@@ -400,18 +401,18 @@ func compare(args []string, stdout, stderr io.Writer, getenv func(string) string
 	pg, pool, err := chartstore.Open(ctx, dsn, slog.New(slog.NewTextHandler(stderr, nil)))
 	if err != nil {
 		fmt.Fprintf(stderr, "chart-api compare: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	defer pool.Close()
 	reports, err := compareAll(ctx, pg, rows)
 	if err != nil {
 		fmt.Fprintf(stderr, "chart-api compare: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(reports); err != nil {
-		return 1
+		return exitcode.Failure
 	}
 	for _, r := range reports {
 		if !r.OK() {

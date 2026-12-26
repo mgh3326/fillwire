@@ -3,13 +3,12 @@ package minutebackfill
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 type piQueryer interface {
@@ -19,24 +18,16 @@ type piQueryer interface {
 type PiPostgres struct{ db piQueryer }
 
 func parsePiDSN(dsn string) (*pgxpool.Config, error) {
-	if strings.TrimSpace(dsn) == "" {
+	config, err := dbconn.ParsePool(dsn, dbconn.RequireVerifiedTLS)
+	switch {
+	case errors.Is(err, dbconn.ErrEmpty):
 		return nil, errors.New("PI_READ_DSN is required")
-	}
-	config, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
+	case errors.Is(err, dbconn.ErrUnverified):
+		return nil, errors.New("PI_READ_DSN must use sslmode=verify-full for every remote connection attempt")
+	case err != nil:
 		return nil, errors.New("invalid PI_READ_DSN")
 	}
 	conn := config.ConnConfig
-	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
-	attempts = append(attempts, conn.Fallbacks...)
-	for _, attempt := range attempts {
-		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
-			continue
-		}
-		if attempt.TLSConfig == nil || attempt.TLSConfig.InsecureSkipVerify {
-			return nil, errors.New("PI_READ_DSN must use sslmode=verify-full for every remote connection attempt")
-		}
-	}
 	if conn.RuntimeParams == nil {
 		conn.RuntimeParams = make(map[string]string)
 	}

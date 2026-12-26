@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // memBudget is a process-local KST-day allowance (tests).
@@ -24,7 +26,7 @@ type memBudget struct {
 }
 
 func (b *memBudget) reserve() (int, error) {
-	if day := b.now().In(kst).Format("2006-01-02"); day != b.day {
+	if day := b.now().In(kst.Zone).Format("2006-01-02"); day != b.day {
 		b.day, b.calls = day, 0
 	}
 	if b.calls >= b.limit {
@@ -115,7 +117,7 @@ func (b *fileBudget) reserve() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%w: budget file refused", errBudget)
 	}
-	now := b.clock().In(kst)
+	now := b.clock().In(kst.Zone)
 	day := now.Format("2006-01-02")
 	oldest := now.AddDate(0, 0, -budgetKeepDays).Format("2006-01-02")
 	entry := state.Keys[b.fingerprint]

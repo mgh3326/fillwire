@@ -43,6 +43,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 const (
@@ -359,7 +360,7 @@ func (f *fetcher) page(ctx context.Context, market string, before time.Time) ([]
 	}
 	observe(ratebudget.Outcome{
 		StatusCode: resp.StatusCode,
-		RetryAfter: retryAfter(resp.Header.Get("Retry-After")),
+		RetryAfter: retryafter.Wait(resp.Header.Get("Retry-After"), time.Now()),
 		// 418 is Upbit's temporary IP block after repeated 429s.
 		RateLimited: resp.StatusCode == http.StatusTeapot,
 	})
@@ -371,14 +372,6 @@ func (f *fetcher) page(ctx context.Context, market string, before time.Time) ([]
 		return nil, time.Time{}, err
 	}
 	return bars, received, nil
-}
-
-func retryAfter(raw string) time.Duration {
-	seconds, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || seconds <= 0 {
-		return 0
-	}
-	return time.Duration(seconds) * time.Second
 }
 
 func (f *fetcher) decode(market string, body []byte) ([]chartapi.Bar, error) {

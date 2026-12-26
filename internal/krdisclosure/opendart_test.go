@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 const testKey = "fake-opendart-key-for-tests"
@@ -154,7 +156,7 @@ func TestCallsArePaced(t *testing.T) {
 	})
 	var slept []time.Duration
 	c.sleep = func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
-	clock := time.Date(2026, 12, 1, 9, 0, 0, 0, kst)
+	clock := time.Date(2026, 12, 1, 9, 0, 0, 0, kst.Zone)
 	c.now = func() time.Time { return clock }
 	for i := 0; i < 2; i++ {
 		if _, err := c.dayHead(context.Background(), day20261201); err != nil {

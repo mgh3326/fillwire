@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 const responseBodyLimit = 128 * 1024
@@ -90,19 +90,9 @@ func responseError(response *http.Response, envelope ErrorEnvelope) error {
 }
 
 func parseRetryAfter(value string) time.Duration {
-	value = strings.TrimSpace(value)
-	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
-		if seconds > 60 {
-			return 61 * time.Second
-		}
-		return time.Duration(seconds) * time.Second
-	}
-	if at, err := http.ParseTime(value); err == nil {
-		if wait := time.Until(at); wait > 0 {
-			return wait
-		}
-	}
-	return 0
+	// The client gives up on any wait over a minute, so its length past that
+	// is not kept.
+	return min(retryafter.Wait(value, time.Now()), 61*time.Second)
 }
 
 func nonJSONEnvelope(response *http.Response, body []byte) ErrorEnvelope {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 )
 
 type rowKey struct {
@@ -108,13 +109,6 @@ func decimalText(value *string) string {
 	return *value
 }
 
-func decimalSame(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	return decimalEqual(*a, *b)
-}
-
 func intSame(a, b *int64) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -189,22 +183,22 @@ func differingFields(a, b Row) []string {
 	if !stringPtrSame(a.Name, b.Name) {
 		fields = append(fields, "name")
 	}
-	if !decimalSame(a.Price, b.Price) {
+	if !decimaltext.EqualPtr(a.Price, b.Price) {
 		fields = append(fields, "price")
 	}
-	if !decimalSame(a.ChangeAmount, b.ChangeAmount) {
+	if !decimaltext.EqualPtr(a.ChangeAmount, b.ChangeAmount) {
 		fields = append(fields, "change_amount")
 	}
-	if !decimalSame(a.ChangeRate, b.ChangeRate) {
+	if !decimaltext.EqualPtr(a.ChangeRate, b.ChangeRate) {
 		fields = append(fields, "change_rate")
 	}
 	if !intSame(a.Volume, b.Volume) {
 		fields = append(fields, "volume")
 	}
-	if !decimalSame(a.TradeValue, b.TradeValue) {
+	if !decimaltext.EqualPtr(a.TradeValue, b.TradeValue) {
 		fields = append(fields, "trade_value")
 	}
-	if !decimalSame(a.MarketCap, b.MarketCap) {
+	if !decimaltext.EqualPtr(a.MarketCap, b.MarketCap) {
 		fields = append(fields, "market_cap")
 	}
 	if !stringPtrSame(a.AssetType, b.AssetType) {

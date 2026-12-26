@@ -10,6 +10,7 @@ import (
 
 	executioncontracts "github.com/mgh3326/fillwire/execution_contracts"
 	"github.com/mgh3326/fillwire/internal/kismockread"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 const (
@@ -455,7 +456,7 @@ func resolveReadCode(err error) string {
 }
 
 func kisTradingDay(value time.Time) string {
-	return value.In(time.FixedZone("KST", 9*60*60)).Format("20060102")
+	return value.In(kst.Zone).Format("20060102")
 }
 
 func matchingOrders(pending PendingResolution, orders []kismockread.DomesticOrder, window time.Duration) []kismockread.DomesticOrder {

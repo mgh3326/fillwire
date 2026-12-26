@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 // Values from auto_trader's own expression:
@@ -150,7 +152,7 @@ func TestPostgresInsertAgainstAutoTraderMarketEvents(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	server, err := openDB(adminDSN)
+	server, err := dbconn.OpenSQL(adminDSN, dbconn.AllowPlaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +162,7 @@ func TestPostgresInsertAgainstAutoTraderMarketEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+database+" WITH (FORCE)")
-	admin, err := openDB(scratchDSN(t, adminDSN, database))
+	admin, err := dbconn.OpenSQL(scratchDSN(t, adminDSN, database), dbconn.AllowPlaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,13 +177,13 @@ func TestPostgresInsertAgainstAutoTraderMarketEvents(t *testing.T) {
 			t.Fatalf("%v\n%s", err, stmt)
 		}
 	}
-	writer, err := openDB(scratchDSN(t, writerDSN, database))
+	writer, err := dbconn.OpenSQL(scratchDSN(t, writerDSN, database), dbconn.AllowPlaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
 	mustCurrentDB(t, writer, database)
-	if err := checkWriterRole(ctx, writer); err != nil {
+	if err := dbconn.CheckInheritsRole(ctx, writer, writerRole); err != nil {
 		t.Fatal(err)
 	}
 	s := pgSink{db: writer}

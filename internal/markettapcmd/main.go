@@ -35,6 +35,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/kisread"
 	"github.com/mgh3326/fillwire/internal/krcandles"
@@ -50,7 +51,7 @@ import (
 const (
 	usage = "usage: market-tap -enabled (-targets FILE | -targets-url URL | -kr-targets-url URL) -calendar FILE (-out FILE | -redis URL | -db-writer MODE | -kr-writer MODE) [options]\n       market-tap compare -shadow FILE [-db-dsn-env NAME] [-python FILE] [-from RFC3339 -to RFC3339]\n"
 	// ExitConfiguration matches fillwire's configuration refusal.
-	ExitConfiguration = 78
+	ExitConfiguration = exitcode.Config
 )
 
 type options struct {
@@ -173,7 +174,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	opts, err := parseFlags(args)
 	if err != nil {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	if !opts.enabled {
 		fmt.Fprintln(stdout, "market-tap: disabled (default off); nothing polled")
@@ -186,12 +187,12 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 	writerMode, err := usminute.ParseMode(opts.dbWriter)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap: %v\n", err)
-		return 2
+		return exitcode.Usage
 	}
 	krMode, err := krcandles.ParseMode(opts.krWriter)
 	if err != nil {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	krOn := krMode != krcandles.ModeOff
 	sources := 0
@@ -203,11 +204,11 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 	if sources != 1 || opts.calendar == "" ||
 		(opts.out == "" && opts.redisURL == "" && writerMode == usminute.ModeOff && !krOn) {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	if opts.krTargetsURL != "" && !krOn {
 		fmt.Fprintln(stderr, "market-tap: -kr-targets-url feeds the KR writer only; set -kr-writer")
-		return 2
+		return exitcode.Usage
 	}
 	if krOn {
 		// One market's writer per process: public.kr_candles_1m and
@@ -235,7 +236,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 	}
 	if opts.interval <= 0 || opts.workers <= 0 {
 		fmt.Fprintln(stderr, "market-tap: interval and workers must be positive")
-		return 2
+		return exitcode.Usage
 	}
 
 	for _, raw := range []string{opts.redisURL, opts.tokenRedis} {
@@ -409,7 +410,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 			if err != nil {
 				fmt.Fprintf(stderr, "market-tap: KR targets unavailable: %v\n", err)
 				if opts.once {
-					return 1
+					return exitcode.Failure
 				}
 				select {
 				case <-ctx.Done():
@@ -430,18 +431,18 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 		report, err := poller.Run(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(stderr, "market-tap: poll failed: %v\n", err)
-			return 1
+			return exitcode.Failure
 		}
 		if err := flush(); err != nil {
 			fmt.Fprintf(stderr, "market-tap: sink flush failed: %v\n", err)
-			return 1
+			return exitcode.Failure
 		}
 		encoded, _ := json.Marshal(report)
 		logger.Info("market-tap poll", "report", string(encoded))
 		if kr != nil {
 			if err := kr.flush(); err != nil {
 				fmt.Fprintf(stderr, "market-tap: KR shadow write failed: %v\n", err)
-				return 1
+				return exitcode.Failure
 			}
 			summary := kr.logReport(logger, krTargets, krMissing)
 			// A one-shot run that did not write every read and bar must not
@@ -452,7 +453,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 					fmt.Fprintf(stderr, "market-tap: %s\n", reason)
 				}
 				if len(reasons) > 0 {
-					return 1
+					return exitcode.Failure
 				}
 			}
 		}
@@ -460,7 +461,7 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 			written, err := writer.sink.StartBatch(time.Now())
 			if err != nil {
 				fmt.Fprintf(stderr, "market-tap: %v\n", err)
-				return 1
+				return exitcode.Failure
 			}
 			written.MissingPrivileges = usMissing
 			encoded, _ := json.Marshal(written)
@@ -480,15 +481,15 @@ func runPoll(opts *options, stderr io.Writer, clock func() time.Time) int {
 				fmt.Fprintf(stderr, "market-tap: %s\n", backfillReason)
 			}
 			if code != 0 || backfillReason != "" {
-				return 1
+				return exitcode.Failure
 			}
 			if reason := onceRefusal(refused, usminute.Table); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
-				return 1
+				return exitcode.Failure
 			}
 			if reason := onceFailure(refreshFailed, pending); reason != "" {
 				fmt.Fprintf(stderr, "market-tap: %s\n", reason)
-				return 1
+				return exitcode.Failure
 			}
 		}
 		// Keep regular KR polls running past the session ends so the

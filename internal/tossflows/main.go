@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/quote"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
@@ -53,13 +55,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 78
+		return exitcode.Config
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, o, os.Getenv, stdout, stderr); err != nil {
 		fmt.Fprintln(stderr, "toss-flows:", err)
-		return 78
+		return exitcode.Config
 	}
 	return 0
 }
@@ -190,12 +192,8 @@ func (b groupBudget) Wait(ctx context.Context) error {
 		if !errors.As(err, &refusal) || refusal.RetryAfter <= 0 {
 			return err
 		}
-		timer := time.NewTimer(refusal.RetryAfter)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+		if err := ctxwait.Sleep(ctx, refusal.RetryAfter); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()

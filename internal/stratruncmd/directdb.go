@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/dbconn"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // The direct Postgres source reads the same AT tables the read APIs serve:
@@ -101,7 +103,7 @@ type pgDirectDB struct {
 }
 
 func directPoolConfig(dsn string) (*pgxpool.Config, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+	cfg, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return nil, errors.New("stratrun: direct database DSN does not parse")
 	}
@@ -844,8 +846,8 @@ func derivedScope(market string, cutoffAt time.Time) (string, string, error) {
 	case "kr":
 		return "krx_regular", "KRX", nil
 	case "kr_nxt":
-		kst := cutoffAt.In(krxZone)
-		if kst.Hour()*60+kst.Minute() < 8*60+50 {
+		local := cutoffAt.In(kst.Zone)
+		if local.Hour()*60+local.Minute() < 8*60+50 {
 			return "nxt_pre", "NXT", nil
 		}
 		return "nxt_after", "NXT", nil

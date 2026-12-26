@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -30,7 +31,8 @@ func OpenPostgres(ctx context.Context, dsn string) (*Postgres, func(), error) {
 	if dsn == "" {
 		return nil, nil, errors.New("RESEARCH_PG_DSN is required")
 	}
-	config, err := pgxpool.ParseConfig(dsn)
+	// The host is pinned to loopback below, which is stricter than TLS.
+	config, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return nil, nil, errors.New("invalid RESEARCH_PG_DSN")
 	}

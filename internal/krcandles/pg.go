@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutepg"
 )
@@ -335,37 +335,33 @@ var ErrRole = errors.New("krcandles: wrong database role")
 // Pool is a pgx pool behind the DB interface.
 type Pool struct{ pool *pgxpool.Pool }
 
-// roleConn is the part of *pgx.Conn assumeRole uses.
-type roleConn interface {
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
 // assumeRole switches one physical connection to role and proves it. The hk
 // 7488 contract provisions a dedicated login that inherits the NOLOGIN group
 // at_marketdata_writer; current_user is that login until SET ROLE. After SET
 // ROLE the session holds only the group's privileges, so a login that also
 // carries other grants cannot use them here. A login that is not a member
 // fails SET ROLE: ErrRole.
-func assumeRole(ctx context.Context, conn roleConn, role string) error {
-	if _, err := conn.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+func assumeRole(ctx context.Context, conn dbconn.Session, role string) error {
+	err := dbconn.AssumeRole(ctx, conn, role)
+	var failed *dbconn.RoleError
+	if !errors.As(err, &failed) {
+		return err
+	}
+	switch failed.Step {
+	case dbconn.SetRole:
 		return fmt.Errorf("%w: SET ROLE %q refused", ErrRole, role)
-	}
-	var current string
-	if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
+	case dbconn.ReadRole:
 		return errors.New("krcandles: database connection failed")
+	default:
+		return fmt.Errorf("%w: session runs as role %q, want %q", ErrRole, failed.Current, role)
 	}
-	if current != role {
-		return fmt.Errorf("%w: session runs as role %q, want %q", ErrRole, current, role)
-	}
-	return nil
 }
 
 // OpenPool connects with dsn and runs every physical connection as role (see
 // assumeRole), so a broad application role can never be used by mistake. The
 // DSN is never echoed: a parse or connect error is reported by class only.
 func OpenPool(ctx context.Context, dsn, role string) (*Pool, error) {
-	config, err := pgxpool.ParseConfig(dsn)
+	config, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return nil, errors.New("krcandles: database DSN is invalid")
 	}

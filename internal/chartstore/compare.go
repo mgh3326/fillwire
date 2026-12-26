@@ -2,11 +2,11 @@ package chartstore
 
 import (
 	"fmt"
-	"math/big"
 	"sort"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 )
 
 // ReferenceSources are the Python writers' source values per route, the rows
@@ -256,23 +256,11 @@ func differingFields(a, b chartapi.Bar) []string {
 	}
 	var out []string
 	for _, p := range pairs {
-		if !sameNumber(p.x, p.y) {
+		if !decimaltext.Equal(p.x, p.y) {
 			out = append(out, p.name)
 		}
 	}
 	return out
-}
-
-func sameNumber(x, y string) bool {
-	if x == "" || y == "" {
-		return x == y
-	}
-	a, okA := new(big.Rat).SetString(x)
-	b, okB := new(big.Rat).SetString(y)
-	if !okA || !okB {
-		return x == y
-	}
-	return a.Cmp(b) == 0
 }
 
 func summarize(values []float64) Latency {

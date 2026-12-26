@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/exitcode"
 )
 
 const strategyName = "trend-breakout"
@@ -70,15 +72,15 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "stratrun: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	if fs.NArg() != 0 || opts.maxAge <= 0 {
 		fmt.Fprintln(stderr, "stratrun: unexpected arguments or nonpositive maximum age")
-		return 2
+		return exitcode.Usage
 	}
 	if opts.market != levelPlansMarket && (opts.market != upbitMarket || opts.strategy != "level") &&
 		(opts.market != usMarket || opts.strategy != "level_plan") &&
@@ -153,7 +155,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 		}
 		if !opts.hasPlanSource() || opts.registry != "" || opts.fixture != "" {
 			fmt.Fprintln(stderr, "stratrun: level requires exactly one level plan source")
-			return 2
+			return exitcode.Usage
 		}
 		if err := bindRegistry(); err != nil {
 			return fail(err)
@@ -179,7 +181,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output, stderr io.
 	}
 	if positive(opts.qty) == nil || (opts.registry == "") == (opts.fixture == "") || opts.plansURL != "" || opts.plansFixture != "" {
 		fmt.Fprintln(stderr, "stratrun: supply exactly one registry source and a positive quantity")
-		return 2
+		return exitcode.Usage
 	}
 	var gateway *mockGateway
 	switch opts.mode {

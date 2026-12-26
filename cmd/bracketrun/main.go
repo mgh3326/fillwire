@@ -17,6 +17,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/bracketjournal"
 	"github.com/mgh3326/fillwire/internal/bracketplan"
 	"github.com/mgh3326/fillwire/internal/ctxwait"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -46,7 +47,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "명령줄 옵션이 올바르지 않습니다. -h로 도움말을 확인하세요.")
-		return 2
+		return exitcode.Usage
 	}
 	recovering := false
 	flags.Visit(func(f *flag.Flag) {
@@ -58,7 +59,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		id, err := uuid.Parse(resolveClaim)
 		if *dryRun || *send || *plans != "" || *loop || err != nil || id == uuid.Nil || !validResolutionNumber(orderNo) {
 			fmt.Fprintln(stderr, "-reconcile CLAIM과 숫자 -order-number NUMBER를 함께 지정해야 합니다.")
-			return 2
+			return exitcode.Usage
 		}
 		if *config == "" {
 			*config = "fillwire.toml"
@@ -69,32 +70,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	}
 	if *dryRun == *send {
 		fmt.Fprintln(stderr, "-dry-run, -send, -reconcile 중 하나가 필요합니다.")
-		return 2
+		return exitcode.Usage
 	}
 
 	if *loop && *plans != "" {
 		fmt.Fprintln(stderr, "-loop와 -plans는 함께 지정할 수 없습니다.")
-		return 2
+		return exitcode.Usage
 	}
 	if *send && (*plans != "" || *loop) {
 		fmt.Fprintln(stderr, "-send는 -plans 또는 -loop와 함께 지정할 수 없습니다.")
-		return 2
+		return exitcode.Usage
 	}
 	list, cfg, err := planSource(*plans, *config)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitcode.Failure
 	}
 	if *send {
 		if err := runSend(ctx, cfg, list, nil, now, stdout); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	}
@@ -105,7 +106,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		read, calendar, err = cfg.quoteSource(os.Getenv)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 	}
 	var dsn string
@@ -113,7 +114,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 		dsn = os.Getenv(cfg.JournalDSNEnv)
 		if dsn == "" {
 			fmt.Fprintln(stderr, "실행 저널 DSN이 없습니다")
-			return 1
+			return exitcode.Failure
 		}
 	}
 	for {
@@ -135,7 +136,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, now func(
 				return 0
 			}
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		printDecisions(stdout, decisions, ends, previews)
 		if !*loop || ctxwait.Sleep(ctx, time.Second) != nil {

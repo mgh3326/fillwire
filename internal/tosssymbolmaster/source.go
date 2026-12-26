@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 const (
@@ -108,7 +110,7 @@ func (s *Source) Poll(ctx context.Context, previous json.RawMessage) (cursor jso
 	if s.Now != nil {
 		now = s.Now()
 	}
-	local := now.In(time.FixedZone("KST", 9*60*60))
+	local := now.In(kst.Zone)
 	today := local.Format(time.DateOnly)
 	var cp checkpoint
 	_ = json.Unmarshal(previous, &cp)
@@ -172,7 +174,7 @@ func (s *Source) IntervalAfterPoll() time.Duration {
 	if s.Now != nil {
 		now = s.Now()
 	}
-	local := now.In(time.FixedZone("KST", 9*60*60))
+	local := now.In(kst.Zone)
 	if s.retryDate == local.Format(time.DateOnly) && local.Hour() == 7 && local.Minute() < 59 {
 		return time.Minute
 	}

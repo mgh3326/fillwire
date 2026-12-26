@@ -20,6 +20,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/mgh3326/fillwire/internal/bookfeed"
 	"github.com/mgh3326/fillwire/internal/exec/e1"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // These tests drive the KR live entry (-mode live) against a fake AT issue route,
@@ -37,7 +38,7 @@ func krLiveID(day string) string {
 // krLiveClose is the KRX close, 15:30 KST, of a KST day: where AT expires an intent.
 func krLiveClose(t testing.TB, day string) time.Time {
 	t.Helper()
-	d, err := time.ParseInLocation(time.DateOnly, day, krxZone)
+	d, err := time.ParseInLocation(time.DateOnly, day, kst.Zone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +82,7 @@ func (f *krLiveAT) serve(w http.ResponseWriter, req *http.Request) {
 		f.issueHeaders = append(f.issueHeaders, req.Header.Clone())
 		hook := f.onIssue
 		f.onIssue = nil
-		status, answer, day := f.issueHTTP, f.issueAnswer, f.now.In(krxZone).Format(time.DateOnly)
+		status, answer, day := f.issueHTTP, f.issueAnswer, f.now.In(kst.Zone).Format(time.DateOnly)
 		existing := f.seen[day]
 		f.seen[day] = true
 		f.mu.Unlock()
@@ -517,8 +518,8 @@ func TestKRLiveIssueRefusalIsRecordedAndEndsTheDay(t *testing.T) {
 }
 
 func TestKRLiveQuoteMustBeFreshOnKRXInSession(t *testing.T) {
-	kst := func(hour, minute, second int) time.Time {
-		return time.Date(2026, 12, 3, hour, minute, second, 0, krxZone)
+	clock := func(hour, minute, second int) time.Time {
+		return time.Date(2026, 12, 3, hour, minute, second, 0, kst.Zone)
 	}
 	for name, c := range map[string]struct {
 		clock time.Time // zero keeps the harness start
@@ -555,9 +556,9 @@ func TestKRLiveQuoteMustBeFreshOnKRXInSession(t *testing.T) {
 			b.Market = "us"
 			return b
 		}, depth: 1},
-		"before the open":  {clock: kst(8, 59, 59), book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 1},
-		"at the close":     {clock: kst(15, 30, 0), book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 1},
-		"Saturday":         {clock: time.Date(2026, 12, 5, 10, 0, 0, 0, krxZone), book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 1},
+		"before the open":  {clock: clock(8, 59, 59), book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 1},
+		"at the close":     {clock: clock(15, 30, 0), book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 1},
+		"Saturday":         {clock: time.Date(2026, 12, 5, 10, 0, 0, 0, kst.Zone), book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 1},
 		"ask above plan":   {book: func(h *krLiveHarness) Book { return h.book("70100") }, depth: 1},
 		"ask without size": {book: func(h *krLiveHarness) Book { return h.book("70000") }, depth: 0},
 		"plan expired": {book: func(h *krLiveHarness) Book {
@@ -699,7 +700,7 @@ func TestKRLiveSendsNoCancelAtOrAfterTheClose(t *testing.T) {
 	// quotes at every step: no request of any kind follows the one submit.
 	for _, at := range []time.Time{
 		krLiveClose(t, krLiveDay1), krLiveClose(t, krLiveDay1).Add(time.Hour),
-		time.Date(2026, 12, 5, 10, 0, 0, 0, krxZone), time.Date(2026, 12, 10, 16, 0, 0, 0, krxZone),
+		time.Date(2026, 12, 5, 10, 0, 0, 0, kst.Zone), time.Date(2026, 12, 10, 16, 0, 0, 0, kst.Zone),
 	} {
 		h.setClock(at)
 		if err := h.try(h.book("70000"), 1); err != nil {
