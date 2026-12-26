@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 func listRows(t *testing.T, name string) map[string]map[string]any {
@@ -19,7 +21,7 @@ func listRows(t *testing.T, name string) map[string]map[string]any {
 	return out
 }
 
-var received = time.Date(2026, 12, 1, 8, 43, 5, 0, kst)
+var received = time.Date(2026, 12, 1, 8, 43, 5, 0, kst.Zone)
 
 // The hk 7714 evidence filing, joined with its recorded dsac001 time.
 func TestNormalizeTimedEvidenceFiling(t *testing.T) {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 const (
@@ -111,23 +113,12 @@ func (c *Client) init() {
 			c.Now = time.Now
 		}
 		if c.Sleep == nil {
-			c.Sleep = sleepContext
+			c.Sleep = ctxwait.Sleep
 		}
 		if c.sem == nil {
 			c.sem = make(chan struct{}, c.Concurrency)
 		}
 	})
-}
-
-func sleepContext(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 func (c *Client) pace(ctx context.Context) error {

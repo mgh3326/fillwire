@@ -19,6 +19,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/krcandles"
+	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
@@ -319,7 +320,7 @@ func ParsePublishTime(raw string) (*time.Time, *string, *string) {
 		if strings.Contains(f.layout, "Z07") {
 			parsed, err = time.Parse(f.layout, text)
 		} else {
-			parsed, err = time.ParseInLocation(f.layout, text, time.FixedZone("Asia/Seoul", 9*60*60))
+			parsed, err = time.ParseInLocation(f.layout, text, kst.Zone)
 		}
 		if err == nil {
 			precision = f.precision

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 func readFixture(t *testing.T, name string) []byte {
@@ -22,7 +24,7 @@ func readFixture(t *testing.T, name string) []byte {
 	return b
 }
 
-var day20261201 = time.Date(2026, 12, 1, 0, 0, 0, 0, kst)
+var day20261201 = time.Date(2026, 12, 1, 0, 0, 0, 0, kst.Zone)
 
 func TestParseRecordedReceiptPage(t *testing.T) {
 	page, err := parseReceiptPage(readFixture(t, "dsac001_20261201_p1.html"))

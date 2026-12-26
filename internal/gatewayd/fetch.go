@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/mgh3326/fillwire/internal/tokenfetch"
 )
 
@@ -240,7 +241,7 @@ func parseCachedToken(provider TokenProvider, raw string) (string, time.Time, bo
 		}
 		return raw, time.Time{}, true
 	}
-	fields, valid := strictJSONFields(raw)
+	fields, valid := jsonx.UniqueFields(raw)
 	if !valid {
 		return "", time.Time{}, false
 	}
@@ -485,7 +486,7 @@ func decodeFetchBody(writer http.ResponseWriter, request *http.Request) (string,
 	if deadlineErr == nil {
 		_ = controller.SetReadDeadline(time.Time{})
 	}
-	fields, valid := strictJSONFields(string(raw))
+	fields, valid := jsonx.UniqueFields(string(raw))
 	if !valid {
 		return "", false
 	}

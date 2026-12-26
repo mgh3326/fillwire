@@ -50,6 +50,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/sourcepool/guard"
 )
@@ -343,9 +344,7 @@ func decode(response *http.Response) (map[string]any, sourcepool.Result) {
 	if response.StatusCode == http.StatusTooManyRequests {
 		result.RateLimited = true
 		result.Err = ErrRateLimited
-		if seconds, err := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After"))); err == nil && seconds > 0 {
-			result.RetryAfter = time.Duration(seconds) * time.Second
-		}
+		result.RetryAfter = retryafter.Wait(response.Header.Get("Retry-After"), time.Now())
 		return nil, result
 	}
 	if response.StatusCode != http.StatusOK {

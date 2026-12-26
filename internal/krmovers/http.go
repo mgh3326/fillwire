@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 )
 
@@ -107,14 +108,10 @@ func (c *NaverHTTPClient) wait(ctx context.Context) error {
 	if wait <= 0 {
 		return nil
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
+	if ctxwait.Sleep(ctx, wait) != nil {
 		return ErrTimeout
-	case <-timer.C:
-		return nil
 	}
+	return nil
 }
 
 const (
@@ -146,14 +143,7 @@ func (c *KISRankingClient) sleep(ctx context.Context, delay time.Duration) error
 	if c.Sleep != nil {
 		return c.Sleep(ctx, delay)
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, delay)
 }
 
 func NewKISRankingClient(client *kis.Client) *KISRankingClient {

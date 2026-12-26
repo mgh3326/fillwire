@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/krcandles"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -21,10 +22,10 @@ import (
 
 // Compare exit codes, as kr-minute-compare.
 const (
-	ExitReported     = 0
-	ExitReadFailed   = 1
-	ExitUsage        = 2
-	ExitInconclusive = 4
+	ExitReported     = exitcode.OK
+	ExitReadFailed   = exitcode.Failure
+	ExitUsage        = exitcode.Usage
+	ExitInconclusive = exitcode.Inconclusive
 )
 
 const compareUsage = "usage: fillwire kr-auction-compare -from YYYY-MM-DD [-to YYYY-MM-DD] [-calendar FILE] [-shadow FILE] [-db -dsn-env NAME [-role ROLE]]\n"

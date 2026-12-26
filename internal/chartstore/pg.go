@@ -42,6 +42,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mgh3326/fillwire/internal/chartapi"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 )
 
@@ -106,7 +107,7 @@ type PG struct {
 // Open connects with the DSN. The pool is small: the API is a read-through
 // side path, not a bulk loader.
 func Open(ctx context.Context, dsn string, logger *slog.Logger) (*PG, *pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+	cfg, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return nil, nil, errors.New("chartstore: the DSN does not parse")
 	}

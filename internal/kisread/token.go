@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/jsonx"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -77,7 +77,7 @@ func (c *CachedToken) Token(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", ErrTokenUnavailable
 	}
-	fields, valid := strictTokenFields(raw)
+	fields, valid := jsonx.UniqueFields(raw)
 	if !valid {
 		return "", ErrTokenUnavailable
 	}
@@ -110,40 +110,4 @@ func (c *CachedToken) Token(ctx context.Context) (string, error) {
 		return "", ErrTokenUnavailable
 	}
 	return accessToken, nil
-}
-
-// strictTokenFields rejects duplicate keys, non-object JSON, and trailing
-// data. A plain map unmarshal would silently retain only the final duplicate
-// value. Mirrors broker-edge kismockread strictTokenFields.
-func strictTokenFields(raw string) (map[string]json.RawMessage, bool) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	opening, err := decoder.Token()
-	if err != nil || opening != json.Delim('{') {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		key, isString := keyToken.(string)
-		if err != nil || !isString {
-			return nil, false
-		}
-		if _, duplicate := fields[key]; duplicate {
-			return nil, false
-		}
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil {
-			return nil, false
-		}
-		fields[key] = value
-	}
-	closing, err := decoder.Token()
-	if err != nil || closing != json.Delim('}') {
-		return nil, false
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, false
-	}
-	return fields, true
 }

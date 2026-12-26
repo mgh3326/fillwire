@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 // WriteResult classifies every bar of one insert.
@@ -87,7 +88,7 @@ type PGStore struct {
 
 // OpenPG connects with dsn. The DSN is never logged; errors carry no DSN.
 func OpenPG(ctx context.Context, dsn string) (*PGStore, error) {
-	config, err := pgxpool.ParseConfig(dsn)
+	config, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return nil, errors.New("dailycandle: database DSN is invalid")
 	}

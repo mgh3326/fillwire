@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/krmarketdaily"
 	"github.com/mgh3326/fillwire/internal/krmovers"
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -179,11 +180,11 @@ func runKRMarketDaily(ctx context.Context, args []string, stdout, stderr io.Writ
 	}
 	if encodeErr := json.NewEncoder(stdout).Encode(capture); encodeErr != nil {
 		fmt.Fprintln(stderr, encodeErr)
-		return 1
+		return exitcode.Failure
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitcode.Failure
 	}
 	return exitOK
 }

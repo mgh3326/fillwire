@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/nhplugws"
@@ -78,7 +79,7 @@ func selfIssued(name string, now func() time.Time, getenv func(string) string) (
 	if err != nil {
 		return nil, fmt.Errorf("%s token issuer cannot be built", name)
 	}
-	return &pacedToken{source: source, now: now, wait: waitFor}, nil
+	return &pacedToken{source: source, now: now, wait: ctxwait.Sleep}, nil
 }
 
 // issued is one broker's in-memory token.
@@ -225,14 +226,3 @@ func (p *pacedToken) Invalidate(token string) {
 
 // Reject implements the Kiwoom and KB chart token sources.
 func (p *pacedToken) Reject(_ context.Context, token string) { p.Invalidate(token) }
-
-func waitFor(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}

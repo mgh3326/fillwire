@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/naverbudget"
 )
 
@@ -561,10 +562,10 @@ func TestPrivilegePreflightRejectsMissingGrant(t *testing.T) {
 }
 
 func TestWriterRoleErrorsStaySeparateFromConnectionErrors(t *testing.T) {
-	if !errors.Is(classifyRoleSetupError(&pgconn.PgError{Code: "42501"}), ErrWrongRole) {
+	if !errors.Is(classifyRoleSetupError(&dbconn.RoleError{Step: dbconn.SetRole, Err: &pgconn.PgError{Code: "42501"}}), ErrWrongRole) {
 		t.Fatal("role permission failure not classified")
 	}
-	if !errors.Is(classifyRoleSetupError(errors.New("connection reset")), ErrConnection) {
+	if !errors.Is(classifyRoleSetupError(&dbconn.RoleError{Step: dbconn.SetRole, Err: errors.New("connection reset")}), ErrConnection) {
 		t.Fatal("transport failure not classified separately")
 	}
 }

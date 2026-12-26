@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/kst"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -68,7 +69,7 @@ CREATE TABLE public.kr_symbol_universe (
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot := time.Date(2026, 12, 22, 7, 10, 0, 0, kst)
+	slot := time.Date(2026, 12, 22, 7, 10, 0, 0, kst.Zone)
 	ctx = eventscheduler.WithScheduledSlot(ctx, slot)
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})

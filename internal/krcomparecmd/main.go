@@ -34,6 +34,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/mgh3326/fillwire/internal/dbconn"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/krcompare"
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -41,10 +43,10 @@ import (
 
 // Exit codes.
 const (
-	ExitReported     = 0
-	ExitReadFailed   = 1
-	ExitUsage        = 2
-	ExitInconclusive = 4
+	ExitReported     = exitcode.OK
+	ExitReadFailed   = exitcode.Failure
+	ExitUsage        = exitcode.Usage
+	ExitInconclusive = exitcode.Inconclusive
 )
 
 // Default batch prefixes: the Python collector as reference, every fillwire
@@ -164,8 +166,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	var conn *pgx.Conn
 	if opts.fillwireDB || opts.pythonDB {
-		var err error
-		conn, err = pgx.Connect(ctx, os.Getenv(opts.dsnEnv))
+		config, err := dbconn.ParseConn(os.Getenv(opts.dsnEnv), dbconn.AllowPlaintext)
+		if err == nil {
+			conn, err = pgx.ConnectConfig(ctx, config)
+		}
 		if err != nil {
 			fmt.Fprintln(stderr, "kr-minute-compare: database connection failed")
 			return ExitReadFailed

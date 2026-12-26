@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/mgh3326/fillwire/internal/alpaca"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 )
 
 const (
@@ -49,37 +50,37 @@ func runAlpacaCLI(args []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	if flags.NArg() != 0 {
 		flags.Usage()
-		return 2
+		return exitcode.Usage
 	}
 	contents, err := os.ReadFile(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "alpaca 설정 파일을 읽지 못했습니다")
-		return 2
+		return exitcode.Usage
 	}
 	settings, err := resolveAlpacaSettings(contents)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return exitcode.Usage
 	}
 	if !settings.Enabled {
 		fmt.Fprintln(os.Stderr, "[alpaca] enabled = true 설정이 필요합니다")
-		return 2
+		return exitcode.Usage
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	module, err := newAlpaca(settings, logger)
 	if err != nil {
 		logger.Error("Alpaca 설정 오류", "reason", err.Error())
-		return 2
+		return exitcode.Usage
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := module.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("Alpaca 기록 모듈이 중지되었습니다", "reason", err.Error())
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

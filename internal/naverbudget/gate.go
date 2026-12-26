@@ -5,6 +5,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 // Gate serializes requests and spaces their start times by interval.
@@ -53,12 +55,8 @@ func (g *Gate) wait(ctx context.Context, interval time.Duration) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if wait := max(time.Until(g.next), time.Until(g.last.Add(interval))); wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
+		if err := ctxwait.Sleep(ctx, wait); err != nil {
+			return err
 		}
 	}
 	g.last = time.Now()

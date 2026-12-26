@@ -51,17 +51,6 @@ func NewHTTPClient() *HTTPClient {
 	return &HTTPClient{HTTP: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, Gate: naverbudget.Default()}
 }
 
-func sleepContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 func (c *HTTPClient) get(ctx context.Context, path string, q url.Values) ([]byte, error) {
 	if c.HTTP == nil {
 		return nil, errors.New("client_unconfigured")

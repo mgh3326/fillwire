@@ -21,9 +21,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/mgh3326/fillwire/internal/ctxwait"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
 	"github.com/mgh3326/fillwire/internal/kst"
-	"github.com/mgh3326/fillwire/internal/netpolicy"
 )
 
 const (
@@ -101,14 +102,7 @@ func waitForRequestInterval(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
 		return nil
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, delay)
 }
 
 func (p *requestPacer) acquire(ctx context.Context) error {
@@ -564,30 +558,13 @@ type PGStore struct{ pool *pgxpool.Pool }
 func NewPGStore(pool *pgxpool.Pool) *PGStore { return &PGStore{pool: pool} }
 
 func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
-	if strings.TrimSpace(dsn) == "" {
-		return nil, coded("writer_dsn")
-	}
-	config, err := pgxpool.ParseConfig(dsn)
+	config, err := dbconn.ParsePool(dsn, dbconn.RequireTLS)
 	if err != nil {
 		return nil, coded("writer_dsn")
 	}
-	conn := config.ConnConfig
-	attempts := append([]*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}, conn.Fallbacks...)
-	for _, attempt := range attempts {
-		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
-			continue
-		}
-		if attempt.TLSConfig == nil {
-			return nil, coded("writer_dsn")
-		}
-	}
 	config.MaxConns = 2
 	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if _, err := conn.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-			return coded("wrong_role")
-		}
-		var current string
-		if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil || current != role {
+		if dbconn.AssumeRole(ctx, conn, role) != nil {
 			return coded("wrong_role")
 		}
 		return nil

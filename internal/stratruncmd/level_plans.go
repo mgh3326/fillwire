@@ -19,6 +19,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/exec"
 	"github.com/mgh3326/fillwire/internal/jsonx"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 // levelPlansPath is the auto_trader read API v2 (contracts/level-plans/v2).
@@ -436,15 +437,13 @@ func inSession(session string, t time.Time) bool {
 	if session != krxSession {
 		return false
 	}
-	kst := t.In(krxZone)
-	if kst.Weekday() == time.Saturday || kst.Weekday() == time.Sunday {
+	local := t.In(kst.Zone)
+	if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday {
 		return false
 	}
-	minutes := kst.Hour()*60 + kst.Minute()
+	minutes := local.Hour()*60 + local.Minute()
 	return minutes >= 9*60 && minutes < 15*60+30
 }
-
-var krxZone = time.FixedZone("KST", 9*3600)
 
 // quoteUsable is the only gate between a book and a trigger: the quote must be
 // from the plan's venue, inside the plan's session, and younger than the

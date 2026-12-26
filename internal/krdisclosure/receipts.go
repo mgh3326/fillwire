@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 )
 
 // The public 기간별 공시 list (dsac001/search.ax) is the only key-less DART page
@@ -114,7 +116,7 @@ func newReceiptReader() *receiptReader {
 			Timeout:       receiptTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		sleep: sleepCtx,
+		sleep: ctxwait.Sleep,
 	}
 }
 
@@ -258,15 +260,4 @@ func receiptTimes(rows []Receipt) (order []Receipt) {
 		order[i] = r
 	}
 	return order
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

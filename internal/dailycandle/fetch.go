@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 // Closed error vocabulary. A failure summary carries only these classes,
@@ -127,7 +128,7 @@ func getJSONRetry(ctx context.Context, client *http.Client, target string, heade
 	defer response.Body.Close()
 	var retryAfter time.Duration
 	if response.StatusCode == http.StatusTooManyRequests {
-		retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		retryAfter = retryafter.Wait(response.Header.Get("Retry-After"), time.Now())
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
@@ -140,27 +141,6 @@ func getJSONRetry(ctx context.Context, client *http.Client, target string, heade
 		return body, response.StatusCode, 0, ErrRefused
 	}
 	return body, response.StatusCode, 0, nil
-}
-
-// parseRetryAfter reads a Retry-After header: delta-seconds or an HTTP-date
-// relative to now. Absent, negative or unreadable is zero.
-func parseRetryAfter(raw string, now time.Time) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if seconds, err := strconv.Atoi(raw); err == nil {
-		if seconds > 0 {
-			return time.Duration(seconds) * time.Second
-		}
-		return 0
-	}
-	if when, err := http.ParseTime(raw); err == nil {
-		if wait := when.Sub(now); wait > 0 {
-			return wait
-		}
-	}
-	return 0
 }
 
 // jsonText reads a JSON scalar as text: a string as is, a number in its

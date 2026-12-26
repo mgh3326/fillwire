@@ -188,9 +188,3 @@ func multiplyDecimal(raw string, multiplier int64) (string, bool) {
 	value.Mul(value, big.NewRat(multiplier, 1))
 	return ratDecimal(value), true
 }
-
-func decimalEqual(a, b string) bool {
-	left, okA := new(big.Rat).SetString(a)
-	right, okB := new(big.Rat).SetString(b)
-	return okA && okB && left.Cmp(right) == 0
-}

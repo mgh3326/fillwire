@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/minutepg"
@@ -26,7 +27,7 @@ import (
 func checkWriterFlags(opts *options, mode usminute.Mode, stderr io.Writer) int {
 	refuse := func(message string) int {
 		fmt.Fprintf(stderr, "market-tap: %s\n", message)
-		return 2
+		return exitcode.Usage
 	}
 	if mode == usminute.ModeWrite && strings.TrimSpace(opts.dbRole) == "" {
 		fmt.Fprintln(stderr, "market-tap: -db-writer write needs a non-empty -db-role")
@@ -243,11 +244,11 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 	toRaw := flags.String("to", "", "window end, RFC3339, exclusive (default: after the last fillwire minute)")
 	examples := flags.Int("examples", 20, "example keys listed per finding")
 	if err := flags.Parse(args); err != nil {
-		return 2
+		return exitcode.Usage
 	}
 	if *shadow == "" || (*pythonFile == "") == (*dsnEnv == "") {
 		fmt.Fprint(stderr, "usage: market-tap compare -shadow FILE (-db-dsn-env NAME | -python FILE) [-from RFC3339 -to RFC3339]\n")
-		return 2
+		return exitcode.Usage
 	}
 	var from, to time.Time
 	for _, item := range []struct {
@@ -260,25 +261,25 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		parsed, err := time.Parse(time.RFC3339, item.raw)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %q is not RFC3339\n", item.raw)
-			return 2
+			return exitcode.Usage
 		}
 		*item.target = parsed
 	}
 	fillwire, shadowTail, err := readRowsFile(*shadow)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
-		return 1
+		return exitcode.Failure
 	}
 	if len(fillwire) == 0 {
 		fmt.Fprintln(stderr, "market-tap compare: the shadow file has no rows")
-		return 1
+		return exitcode.Failure
 	}
 	// Resolved once and used for both the query and the comparison; an empty
 	// or reversed window would compare nothing and report ok.
 	from, to, err = usminute.Window(fillwire, from, to)
 	if err != nil {
 		fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
-		return 2
+		return exitcode.Usage
 	}
 	var python []Row
 	var pythonTail int
@@ -286,7 +287,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		python, pythonTail, err = readRowsFile(*pythonFile)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
-			return 1
+			return exitcode.Failure
 		}
 	} else {
 		dsn := os.Getenv(*dsnEnv)
@@ -305,7 +306,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		stored, pythonRows, other, err := usminute.LoadStoredRows(ctx, pool, rowSymbols(fillwire), from, to)
 		if err != nil {
 			fmt.Fprintf(stderr, "market-tap compare: %v\n", err)
-			return 1
+			return exitcode.Failure
 		}
 		if other > 0 {
 			fmt.Fprintf(stderr, "market-tap compare: %d stored rows from other writers are not compared\n", other)
@@ -318,10 +319,10 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
-		return 1
+		return exitcode.Failure
 	}
 	if !report.OK {
-		return 3
+		return exitcode.Attention
 	}
 	return 0
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 // Closed failure classes reported for a target. They never carry an upstream
@@ -195,7 +196,7 @@ func (c *Client) fetchOnce(ctx context.Context, target Target, query url.Values,
 		return FetchResult{Err: classedTransportError(ctx, err)}, token
 	}
 	defer response.Body.Close()
-	retryAfter := parseRetryAfter(response.Header.Get("Retry-After"))
+	retryAfter := retryafter.Wait(response.Header.Get("Retry-After"), time.Now())
 	if response.StatusCode != http.StatusOK {
 		result := FetchResult{StatusCode: response.StatusCode, RetryAfter: retryAfter}
 		switch {
@@ -287,21 +288,6 @@ func classedTransportError(ctx context.Context, _ error) error {
 		return ctxErr
 	}
 	return ErrResponseRefused
-}
-
-func parseRetryAfter(raw string) time.Duration {
-	if raw == "" {
-		return 0
-	}
-	if seconds, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && seconds >= 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if when, err := http.ParseTime(raw); err == nil {
-		if wait := time.Until(when); wait > 0 {
-			return wait
-		}
-	}
-	return 0
 }
 
 // minuteRequest builds the GET query and transaction for one target. The

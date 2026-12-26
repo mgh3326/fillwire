@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 const (
@@ -121,13 +123,13 @@ func RunBackfill(ctx context.Context, command string, args []string, dsn string,
 	if dsn == "" {
 		return errors.New("UPBIT_MINUTE_WRITER_DSN is required")
 	}
-	db, err := openDB(dsn)
+	db, err := dbconn.OpenSQL(dsn, dbconn.AllowPlaintext)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	if o.fill {
-		if err := checkWriterRole(ctx, db); err != nil {
+		if err := dbconn.CheckInheritsRole(ctx, db, writerRole); err != nil {
 			return err
 		}
 	}
@@ -222,7 +224,7 @@ func (b backfiller) findGaps(ctx context.Context, market string, window minuteWi
 	defer stop()
 	tx, err := b.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return 0, nil, dbError("start gap read", err)
+		return 0, nil, dbconn.OpError("start gap read", err)
 	}
 	defer tx.Rollback()
 	var id int64
@@ -231,24 +233,24 @@ func (b backfiller) findGaps(ctx context.Context, market string, window minuteWi
 		return 0, nil, errNoInstrument
 	}
 	if err != nil {
-		return 0, nil, dbError("resolve Upbit instrument", err)
+		return 0, nil, dbconn.OpError("resolve Upbit instrument", err)
 	}
 	var present []minuteWindow
 	read := func(op, query string, key any, scan func(*sql.Rows) (minuteWindow, error)) error {
 		rows, err := tx.QueryContext(ctx, query, key, window.from, window.until)
 		if err != nil {
-			return dbError(op, err)
+			return dbconn.OpError(op, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			span, err := scan(rows)
 			if err != nil {
-				return dbError(op, err)
+				return dbconn.OpError(op, err)
 			}
 			present = append(present, span)
 		}
 		if err := rows.Err(); err != nil {
-			return dbError(op, err)
+			return dbconn.OpError(op, err)
 		}
 		return nil
 	}
@@ -398,17 +400,17 @@ func (b backfiller) write(ctx context.Context, market string, id int64, bars []B
 	defer stop()
 	tx, err := b.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, dbError("start backfill write", err)
+		return 0, 0, dbconn.OpError("start backfill write", err)
 	}
 	defer tx.Rollback()
 	exec := func(op, query string, args []any) (int64, error) {
 		result, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
-			return 0, dbError(op, err)
+			return 0, dbconn.OpError(op, err)
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return 0, dbError(op, err)
+			return 0, dbconn.OpError(op, err)
 		}
 		return n, nil
 	}
@@ -426,7 +428,7 @@ func (b backfiller) write(ctx context.Context, market string, id int64, bars []B
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, 0, dbError("commit backfill", err)
+		return 0, 0, dbconn.OpError("commit backfill", err)
 	}
 	return inserted, recorded, nil
 }

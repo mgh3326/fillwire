@@ -14,6 +14,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/alert"
 	"github.com/mgh3326/fillwire/internal/decode"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/holdingsrefresh"
@@ -38,7 +39,7 @@ func runCLI(args []string) int {
 				return 0
 			}
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	}
@@ -48,7 +49,7 @@ func runCLI(args []string) int {
 				return 0
 			}
 			fmt.Fprintln(os.Stderr, err)
-			return 2
+			return exitcode.Usage
 		}
 		return 0
 	}
@@ -58,7 +59,7 @@ func runCLI(args []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	alerter := alert.FromEnv(logger, alert.DefaultRateLimit)

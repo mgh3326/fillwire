@@ -18,6 +18,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/exec"
 	upbitexec "github.com/mgh3326/fillwire/internal/exec/upbit"
+	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/quote"
@@ -271,7 +272,7 @@ func (p v3LevelPlan) childLimit(in levelIssuedIntent, leg string, price int64, f
 		return price, !in.Expires.After(p.Expires) && in.Expires.In(quote.Eastern).Format(time.DateOnly) == day &&
 			in.Quantity <= p.Quantity && in.Limit == p.intentLimit(leg, price) && !priceDiffers
 	}
-	return price, !in.Expires.After(p.Expires) && in.Expires.In(krxZone).Format(time.DateOnly) == day &&
+	return price, !in.Expires.After(p.Expires) && in.Expires.In(kst.Zone).Format(time.DateOnly) == day &&
 		in.Quantity <= p.Quantity && in.Limit == p.intentLimit(leg, price) && !priceDiffers &&
 		(reduce || exec.FloorTick(price) == price)
 }
@@ -525,7 +526,7 @@ func (r *levelPlanRunner) startDay(day string) {
 }
 
 func planDay(p v3LevelPlan, now time.Time) string {
-	zone := krxZone
+	zone := kst.Zone
 	if p.Market == usMarket {
 		zone = quote.Eastern
 	}

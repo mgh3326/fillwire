@@ -6,12 +6,12 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/chartapi/upbitsrc"
 	"github.com/mgh3326/fillwire/internal/marketminute"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
 	"github.com/mgh3326/fillwire/internal/upbitminute"
 )
@@ -216,23 +216,15 @@ func Upbit(env Environment, client *http.Client, rate float64) Source {
 // upbitRetryAfter reads either form of Retry-After, as a wait of at most a
 // day. Zero means the header states no usable expiry.
 func upbitRetryAfter(header http.Header, now time.Time) time.Duration {
-	raw := strings.TrimSpace(header.Get("Retry-After"))
-	var wait time.Duration
-	if seconds, err := strconv.Atoi(raw); err == nil {
-		if seconds > 0 && seconds <= 86400 {
-			wait = time.Duration(seconds) * time.Second
-		}
-	} else if until, err := http.ParseTime(raw); err == nil {
-		// Measure a date against the server's clock when it gives one.
-		if served, err := http.ParseTime(header.Get("Date")); err == nil {
-			now = served
-		}
-		wait = until.Sub(now)
+	// Measure a date against the server's clock when it gives one.
+	if served, err := http.ParseTime(header.Get("Date")); err == nil {
+		now = served
 	}
+	wait := retryafter.Wait(header.Get("Retry-After"), now)
 	if wait > 24*time.Hour {
 		return 0
 	}
-	return max(wait, 0)
+	return wait
 }
 
 func readUpbitResponse(response *http.Response, now time.Time) upbitResponse {

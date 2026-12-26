@@ -20,12 +20,12 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/big"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 	"github.com/mgh3326/fillwire/internal/jsonl"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
@@ -505,7 +505,7 @@ func differ(a, b Row) ([]string, bool, bool) {
 		x, y string
 	}{{"open", a.Open, b.Open}, {"high", a.High, b.High}, {"low", a.Low, b.Low}, {"close", a.Close, b.Close}, {"volume", a.Volume, b.Volume}}
 	for _, p := range pairs {
-		if !decimalEqual(p.x, p.y) {
+		if !decimaltext.Equal(p.x, p.y) {
 			fields = append(fields, p.name)
 			ohlcv = true
 		}
@@ -516,20 +516,11 @@ func differ(a, b Row) ([]string, bool, bool) {
 	}
 	switch {
 	case a.Value == nil && b.Value == nil:
-	case a.Value == nil || b.Value == nil || !decimalEqual(*a.Value, *b.Value):
+	case a.Value == nil || b.Value == nil || !decimaltext.Equal(*a.Value, *b.Value):
 		fields = append(fields, "value")
 		valueDiffers = true
 	}
 	return fields, ohlcv, valueDiffers
-}
-
-func decimalEqual(x, y string) bool {
-	a, okA := new(big.Rat).SetString(strings.TrimSpace(x))
-	b, okB := new(big.Rat).SetString(strings.TrimSpace(y))
-	if !okA || !okB {
-		return x == y
-	}
-	return a.Cmp(b) == 0
 }
 
 func brief(r Row) string {

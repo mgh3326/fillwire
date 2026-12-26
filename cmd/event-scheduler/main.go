@@ -19,6 +19,7 @@ import (
 
 	"github.com/mgh3326/fillwire/internal/cryptonotices"
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/fnguide"
 	"github.com/mgh3326/fillwire/internal/investorflow"
 	"github.com/mgh3326/fillwire/internal/krmovers"
@@ -61,11 +62,11 @@ const usage = `usage: event-scheduler [-config FILE]
 `
 
 const (
-	exitOK            = 0
-	exitFailed        = 1
-	exitUsage         = 2
-	exitDifference    = 3
-	exitConfiguration = 78
+	exitOK            = exitcode.OK
+	exitFailed        = exitcode.Failure
+	exitUsage         = exitcode.Usage
+	exitDifference    = exitcode.Attention
+	exitConfiguration = exitcode.Config
 )
 
 func main() {

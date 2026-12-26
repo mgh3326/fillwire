@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/tossws"
 )
 
@@ -340,29 +341,29 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	from, fromErr := time.Parse(time.RFC3339, *fromStr)
 	to, toErr := time.Parse(time.RFC3339, *toStr)
 	if fromErr != nil || toErr != nil || !from.Before(to) || !tossws.ValidAccountSeq(*account) || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "--from, --to에는 시간대가 포함된 RFC3339 범위를, --account-seq에는 숫자 계좌 번호를 지정하세요")
-		return 2
+		return exitcode.Usage
 	}
 
 	ws, rest := make(map[string]*history), make(map[string]*history)
 	reading, err := readWS(*directory, *account, from, to, ws)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitcode.Failure
 	}
 	if reading.files == 0 {
 		fmt.Fprintf(stderr, "계좌 %s의 지정 범위에 WS 관측 기록이 없습니다\n", *account)
-		return 1
+		return exitcode.Failure
 	}
 	notice, err := readREST(*restFile, from, to, rest)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitcode.Failure
 	}
 	r := report{From: from.UTC(), To: to.UTC(), AccountSeq: *account, WSFiles: reading.files, WSNotice: strings.Join(reading.notices, "\n"), RESTStatus: "available", RESTNotice: notice}
 	if notice != "" {
@@ -373,7 +374,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	output.SetIndent("", "  ")
 	if err := output.Encode(r); err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

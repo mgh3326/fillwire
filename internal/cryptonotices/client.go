@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 const (
@@ -113,14 +115,7 @@ func (b *BudgetPacer) sleep(ctx context.Context, d time.Duration) error {
 	if b.Sleep != nil {
 		return b.Sleep(ctx, d)
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, d)
 }
 
 // Observe reports the HTTP outcome to the shared limiter.
@@ -210,7 +205,7 @@ func (c *Client) requestJSON(ctx context.Context, rawURL, expectedHost string, p
 	}
 	defer response.Body.Close()
 	if c.Pacer != nil {
-		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"))
+		retryAfter := retryafter.Wait(response.Header.Get("Retry-After"), time.Now())
 		c.Pacer.Observe(key, ratebudget.Outcome{StatusCode: response.StatusCode, RetryAfter: retryAfter})
 	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
@@ -244,22 +239,6 @@ func (c *Client) requestJSON(ctx context.Context, rawURL, expectedHost string, p
 		return nil, contractError("invalid_json", "provider response contains invalid JSON")
 	}
 	return payload, nil
-}
-
-func parseRetryAfter(raw string) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		if wait := time.Until(t); wait > 0 {
-			return wait
-		}
-	}
-	return 0
 }
 
 func jsonMap(value any) (map[string]any, bool) {

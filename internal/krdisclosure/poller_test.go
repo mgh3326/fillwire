@@ -12,6 +12,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 type fakeReceipts struct {
@@ -104,7 +106,7 @@ func newTestPoller(t *testing.T, receipts receiptSource, filings filingSource, o
 		receipts: receipts, filings: filings, out: out,
 		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:            func() time.Time { return *now },
-		startCutoff:    time.Date(2026, 12, 1, 8, 30, 0, 0, kst),
+		startCutoff:    time.Date(2026, 12, 1, 8, 30, 0, 0, kst.Zone),
 		corpCallsCycle: 10, maxMisses: 3, budget: &memBudget{limit: 100, now: func() time.Time { return *now }},
 	}
 }
@@ -120,7 +122,7 @@ func written(s *fakeSink) map[string]Event {
 // The recorded 09:47 page with a 08:30 start window: the evidence filing is
 // written with its 08:42 receipt time and the first-receipt clock.
 func TestCycleWritesNewFilingsOnceWithReceiptTimes(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 48, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 48, 0, 0, kst.Zone)
 	filings := &fakeFilings{
 		head:  fixtureList(t, "list_day_20261201_p1.json"),
 		corps: map[string][]map[string]any{"00126478": fixtureList(t, "list_corp_00126478_20261201.json")},
@@ -184,7 +186,7 @@ func TestCycleWritesNewFilingsOnceWithReceiptTimes(t *testing.T) {
 }
 
 func TestCycleSkipsReceiptsTheStoreHolds(t *testing.T) {
-	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst.Zone)
 	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
 	out := &fakeSink{stored: map[string]bool{"20261201800134": true}}
 	p := newTestPoller(t, &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}}}, filings, out, &now)
@@ -197,7 +199,7 @@ func TestCycleSkipsReceiptsTheStoreHolds(t *testing.T) {
 // A failed write keeps the row as first normalized: the retry needs no new
 // keyed call and first_received_at stays the first official response time.
 func TestCycleRetriesAFailedWrite(t *testing.T) {
-	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst.Zone)
 	first := now
 	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
 	out := &fakeSink{failN: 1}
@@ -219,7 +221,7 @@ func TestCycleRetriesAFailedWrite(t *testing.T) {
 // A row an official response returned is never counted as missing from the
 // official list, however long the store refuses it.
 func TestFailedWriteIsNeverAMiss(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 7, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 7, 0, 0, kst.Zone)
 	filings := &fakeFilings{corps: map[string][]map[string]any{"00126478": fixtureList(t, "list_corp_00126478_20261201.json")}}
 	out := &fakeSink{failN: 3}
 	p := newTestPoller(t, &fakeReceipts{rows: []Receipt{{"20261201800196", "09:06", "00126478"}}}, filings, out, &now)
@@ -241,7 +243,7 @@ func TestFailedWriteIsNeverAMiss(t *testing.T) {
 
 // A filer whose lookup keeps failing yields the per-cycle slot to the others.
 func TestFailingFilerDoesNotStarveOlderReceipts(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 10, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 10, 0, 0, kst.Zone)
 	filings := &fakeFilings{
 		corps:    map[string][]map[string]any{"00126478": fixtureList(t, "list_corp_00126478_20261201.json")},
 		corpErrs: map[string]error{"99999999": failure(codeHTTP4xx, "OpenDART status \"100\"")},
@@ -268,7 +270,7 @@ func TestFailingFilerDoesNotStarveOlderReceipts(t *testing.T) {
 // A row fetched in the last cycle of a day whose write fails is written on the
 // next day with its original first_received_at.
 func TestQueuedRowSurvivesTheDayChange(t *testing.T) {
-	now := time.Date(2026, 12, 1, 19, 59, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 19, 59, 0, 0, kst.Zone)
 	first := now
 	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "19:58", "00182696"}}}
 	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
@@ -277,7 +279,7 @@ func TestQueuedRowSurvivesTheDayChange(t *testing.T) {
 	if _, err := p.cycle(context.Background()); err != nil || len(out.written) != 0 {
 		t.Fatalf("written %d, err %v", len(out.written), err)
 	}
-	now = time.Date(2026, 12, 2, 7, 0, 0, 0, kst)
+	now = time.Date(2026, 12, 2, 7, 0, 0, 0, kst.Zone)
 	receipts.rows = nil
 	sum, err := p.cycle(context.Background())
 	if err != nil || len(out.written) != 1 || !out.written[0].FirstReceivedAt.Equal(first) || sum.Day != "2026-12-02" || sum.Unwritten != 0 {
@@ -287,7 +289,7 @@ func TestQueuedRowSurvivesTheDayChange(t *testing.T) {
 
 // Queued rows reach a recovered store even while the receipt scrape fails.
 func TestQueuedRowIsWrittenWhenTheScrapeFails(t *testing.T) {
-	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst.Zone)
 	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}}}
 	filings := &fakeFilings{head: fixtureList(t, "list_day_20261201_p1.json")}
 	out := &fakeSink{failN: 1}
@@ -304,7 +306,7 @@ func TestQueuedRowIsWrittenWhenTheScrapeFails(t *testing.T) {
 }
 
 func TestCycleProviderFailureIsCountedNotFatal(t *testing.T) {
-	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst.Zone)
 	p := newTestPoller(t, &fakeReceipts{err: failure(codeHTTP5xx, "receipt page HTTP 503")}, &fakeFilings{}, &fakeSink{}, &now)
 	sum, err := p.cycle(context.Background())
 	if err != nil || sum.Failures[codeHTTP5xx] != 1 {
@@ -313,7 +315,7 @@ func TestCycleProviderFailureIsCountedNotFatal(t *testing.T) {
 }
 
 func TestQuotaStopsFilerLookupsForTheCycle(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 48, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 48, 0, 0, kst.Zone)
 	filings := &fakeFilings{corpErr: failure(codeQuota, "OpenDART status 020")}
 	p := newTestPoller(t, &fakeReceipts{rows: recordedReceipts(t)}, filings, &fakeSink{}, &now)
 	sum, err := p.cycle(context.Background())
@@ -336,7 +338,7 @@ func TestDailyBudgetAndDayRollover(t *testing.T) {
 		w.Write(readFixture(t, "list_day_20261201_p1.json"))
 	}))
 	defer srv.Close()
-	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 8, 43, 0, 0, kst.Zone)
 	receipts := &fakeReceipts{rows: []Receipt{{"20261201800134", "08:42", "00182696"}, {"20261201000999", "08:42", "09999999"}}}
 	out := &fakeSink{}
 	p := newTestPoller(t, receipts, nil, out, &now)
@@ -353,7 +355,7 @@ func TestDailyBudgetAndDayRollover(t *testing.T) {
 	if hits != 2 || sum.Failures["budget"] != 1 {
 		t.Fatalf("hits %d, summary %+v", hits, sum)
 	}
-	now = time.Date(2026, 12, 2, 7, 0, 0, 0, kst)
+	now = time.Date(2026, 12, 2, 7, 0, 0, 0, kst.Zone)
 	receipts.rows = []Receipt{{"20261202000001", "07:00", "00182696"}}
 	sum, _ = p.cycle(context.Background())
 	// A new day: budget and state reset; the head page and one filer call.
@@ -363,7 +365,7 @@ func TestDailyBudgetAndDayRollover(t *testing.T) {
 }
 
 func TestRunHonoursTheActiveWindow(t *testing.T) {
-	now := time.Date(2026, 12, 1, 6, 59, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 6, 59, 0, 0, kst.Zone)
 	receipts := &fakeReceipts{}
 	p := newTestPoller(t, receipts, &fakeFilings{}, &fakeSink{}, &now)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -374,7 +376,7 @@ func TestRunHonoursTheActiveWindow(t *testing.T) {
 	if receipts.calls != 0 {
 		t.Fatalf("read %d times outside the window", receipts.calls)
 	}
-	now = time.Date(2026, 12, 1, 7, 0, 0, 0, kst)
+	now = time.Date(2026, 12, 1, 7, 0, 0, 0, kst.Zone)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel2()
 	_ = p.run(ctx2, time.Millisecond, 7*time.Hour, 20*time.Hour)
@@ -434,7 +436,7 @@ func dayHeadReceipts(t *testing.T, n int) ([]map[string]any, []Receipt) {
 // With a store that only times out, a cycle stops starting writes after 10
 // seconds of them and reads on; retries rotate through the whole queue.
 func TestSlowFailingStoreDoesNotHoldTheListRead(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst.Zone)
 	rows, listed := dayHeadReceipts(t, 13)
 	receipts := &fakeReceipts{rows: listed}
 	out := &timedSink{now: &now, took: 5 * time.Second, fail: true}
@@ -469,7 +471,7 @@ func TestSlowFailingStoreDoesNotHoldTheListRead(t *testing.T) {
 // A healthy store takes the whole queue before the list read, each row with
 // the first_received_at of its first official response.
 func TestHealthyStoreTakesTheQueueBeforeTheListRead(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst.Zone)
 	first := now
 	rows, listed := dayHeadReceipts(t, 13)
 	receipts := &fakeReceipts{rows: listed}
@@ -496,7 +498,7 @@ func TestHealthyStoreTakesTheQueueBeforeTheListRead(t *testing.T) {
 // The allowance counts time spent writing only, and retries and new rows of one
 // cycle share it.
 func TestWriteAllowanceIsSharedAndCountsOnlyWrites(t *testing.T) {
-	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst)
+	now := time.Date(2026, 12, 1, 9, 1, 0, 0, kst.Zone)
 	rows, listed := dayHeadReceipts(t, 3)
 	receipts := &fakeReceipts{rows: listed[:1]}
 	filings := &fakeFilings{head: rows[:1]}

@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/ctxwait"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 const (
@@ -37,12 +40,8 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 	if wait := time.Until(p.next); wait > time.Second {
 		return time.Time{}, errRESTCooldown
 	} else if wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return time.Time{}, ctx.Err()
-		case <-timer.C:
+		if err := ctxwait.Sleep(ctx, wait); err != nil {
+			return time.Time{}, err
 		}
 	}
 	p.next = time.Now().Add(200 * time.Millisecond)
@@ -67,11 +66,9 @@ func (p *publicClient) get(ctx context.Context, path string, query url.Values, o
 		if resp.StatusCode == http.StatusTeapot {
 			delay = time.Minute
 		}
-		header := resp.Header.Get("Retry-After")
-		if seconds, err := strconv.Atoi(header); err == nil && seconds > 0 && seconds <= 86400 {
-			delay = max(delay, time.Duration(seconds)*time.Second)
-		} else if until, err := http.ParseTime(header); err == nil {
-			delay = max(delay, time.Until(until))
+		// A wait of more than a day is not a usable expiry.
+		if wait := retryafter.Wait(resp.Header.Get("Retry-After"), time.Now()); wait <= 24*time.Hour {
+			delay = max(delay, wait)
 		}
 		p.next = time.Now().Add(delay)
 	default:

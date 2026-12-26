@@ -33,6 +33,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/exec"
 	"github.com/mgh3326/fillwire/internal/exec/sim"
 	"github.com/mgh3326/fillwire/internal/exec/upbit"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 )
 
 // stringList is a flag that may repeat.
@@ -55,24 +56,24 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&cfg.StepEvery, "step", cfg.StepEvery, "time at one price before stepping a tick")
 	fs.DurationVar(&cfg.StaleAfter, "stale", cfg.StaleAfter, "oldest book a send may be priced from")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return exitcode.Usage
 	}
 	if *venue == "upbit" {
 		return runUpbit(fs, *intentsPath, books, *in != "", cfg, stdout, stderr)
 	}
 	if *venue != "kis" || len(books) > 0 {
 		fmt.Fprintln(stderr, "execsim: -venue must be kis or upbit, and -books is for -venue upbit only")
-		return 2
+		return exitcode.Usage
 	}
 	if *in == "" || *intentsPath == "" || fs.NArg() > 0 || cfg.StepEvery <= 0 || cfg.StaleAfter <= 0 {
 		fmt.Fprintln(stderr, "usage: execsim -in EVIDENCE -intents INTENTS [-step 5s] [-stale 2s]")
-		return 2
+		return exitcode.Usage
 	}
 	// The fake gateway is the only destination; sending to it is the point.
 	cfg.SendEnabled = true
 	if err := simulate(*in, *intentsPath, cfg, stdout); err != nil {
 		fmt.Fprintln(stderr, "execsim:", err)
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }
@@ -136,11 +137,11 @@ func runUpbit(fs *flag.FlagSet, intentsPath string, books []string, haveIn bool,
 	fs.Visit(func(f *flag.Flag) { stepSet = stepSet || f.Name == "step" })
 	if intentsPath == "" || len(books) == 0 || haveIn || stepSet || fs.NArg() > 0 || cfg.StaleAfter <= 0 {
 		fmt.Fprintln(stderr, upbitUsage)
-		return 2
+		return exitcode.Usage
 	}
 	if err := simulateUpbit(intentsPath, books, upbit.Config{StaleAfter: cfg.StaleAfter}, stdout); err != nil {
 		fmt.Fprintln(stderr, "execsim:", err)
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

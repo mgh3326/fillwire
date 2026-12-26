@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 const (
@@ -46,7 +48,6 @@ type Notice struct {
 }
 
 var (
-	kstZone     = time.FixedZone("KST", 9*60*60)
 	tickerRE    = regexp.MustCompile(`\(([A-Z0-9][A-Z0-9]{0,14})\)`)
 	bithumbIDRE = regexp.MustCompile(`/(\d+)(?:[/?#]|$)`)
 )
@@ -159,17 +160,17 @@ func parseBithumbTime(value any, field string) (time.Time, string, error) {
 	if err != nil {
 		return time.Time{}, "", contractError("bad_response", "invalid "+field)
 	}
-	kst := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), parsed.Hour(), parsed.Minute(), parsed.Second(), parsed.Nanosecond(), kstZone)
-	return kst.UTC(), raw, nil
+	local := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), parsed.Hour(), parsed.Minute(), parsed.Second(), parsed.Nanosecond(), kst.Zone)
+	return local.UTC(), raw, nil
 }
 
-func kstDate(t time.Time) string { return t.In(kstZone).Format("2006-01-02") }
+func kstDate(t time.Time) string { return t.In(kst.Zone).Format("2006-01-02") }
 
 // kstWall turns an instant into its KST wall-clock time labelled UTC. pgx
 // ignores the location of a timestamp without time zone and keeps the wall
 // clock fields.
 func kstWall(t time.Time) time.Time {
-	k := t.In(kstZone)
+	k := t.In(kst.Zone)
 	return time.Date(k.Year(), k.Month(), k.Day(), k.Hour(), k.Minute(), k.Second(), k.Nanosecond(), time.UTC)
 }
 

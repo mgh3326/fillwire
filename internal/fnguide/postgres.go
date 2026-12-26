@@ -14,7 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/dbconn"
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 )
 
 var ErrDSN = errors.New("writer_dsn")
@@ -80,25 +81,12 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 	if strings.TrimSpace(dsn) == "" || strings.TrimSpace(role) == "" {
 		return nil, ErrDSN
 	}
-	cfg, err := pgxpool.ParseConfig(dsn)
+	cfg, err := dbconn.ParsePool(dsn, dbconn.RequireTLS)
 	if err != nil {
 		return nil, ErrDSN
 	}
-	if err := validateTLSConfig(cfg.ConnConfig); err != nil {
-		return nil, err
-	}
 	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
-		if _, err := c.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
-			return classifyRoleSetupError(err)
-		}
-		var current string
-		if err := c.QueryRow(ctx, "SELECT current_user").Scan(&current); err != nil {
-			return ErrConnection
-		}
-		if current != role {
-			return ErrWrongRole
-		}
-		return nil
+		return classifyRoleSetupError(dbconn.AssumeRole(ctx, c, role))
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -119,25 +107,13 @@ func OpenPG(ctx context.Context, dsn, role string) (*PGStore, error) {
 	return store, nil
 }
 
-func validateTLSConfig(conn *pgx.ConnConfig) error {
-	attempts := append([]*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}, conn.Fallbacks...)
-	for _, attempt := range attempts {
-		if attempt == nil {
-			continue
-		}
-		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
-			continue
-		}
-		if attempt.TLSConfig == nil {
-			return ErrDSN
-		}
-	}
-	return nil
-}
-
 func classifyRoleSetupError(err error) error {
+	var role *dbconn.RoleError
+	if !errors.As(err, &role) {
+		return err
+	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if role.Step == dbconn.OtherRole || role.Step == dbconn.SetRole && errors.As(role.Err, &pgErr) {
 		return ErrWrongRole
 	}
 	return ErrConnection
@@ -496,22 +472,7 @@ func statementStateEqual(previousValue, previousReason, value, reason *string) b
 	if previousReason != nil && *previousReason != *reason {
 		return false
 	}
-	return decimalEqual(previousValue, value)
-}
-
-func decimalEqual(a, b *string) bool {
-	if (a == nil) != (b == nil) {
-		return false
-	}
-	if a == nil {
-		return true
-	}
-	left, leftOK := new(big.Rat).SetString(*a)
-	right, rightOK := new(big.Rat).SetString(*b)
-	if !leftOK || !rightOK {
-		return *a == *b
-	}
-	return left.Cmp(right) == 0
+	return decimaltext.EqualPtr(previousValue, value)
 }
 
 func numericArg(value *string) any {

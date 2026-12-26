@@ -41,6 +41,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/chartapi"
 	"github.com/mgh3326/fillwire/internal/netpolicy"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
+	"github.com/mgh3326/fillwire/internal/retryafter"
 )
 
 const (
@@ -325,7 +326,7 @@ func (f *fetcher) page(ctx context.Context, symbol string, window chartapi.Range
 		return nil, fmt.Errorf("binance %s: %w", klinesPath, err)
 	}
 	limited := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusTeapot
-	wait := retryAfter(resp.Header.Get("Retry-After"))
+	wait := retryafter.Wait(resp.Header.Get("Retry-After"), time.Now())
 	if limited && wait <= 0 {
 		wait = floorRetryAfter
 	}
@@ -338,14 +339,6 @@ func (f *fetcher) page(ctx context.Context, symbol string, window chartapi.Range
 		return nil, err
 	}
 	return bars, nil
-}
-
-func retryAfter(raw string) time.Duration {
-	seconds, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || seconds <= 0 {
-		return 0
-	}
-	return time.Duration(seconds) * time.Second
 }
 
 // errorCode reads the {"code":-1121,"msg":"..."} body of a refused request.

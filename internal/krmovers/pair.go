@@ -3,6 +3,8 @@ package krmovers
 import (
 	"sort"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 )
 
 // Verdicts of one run. "consistent" needs at least one paired surface and
@@ -260,13 +262,13 @@ func comparePairedSurface(record ShadowRecord, pairedAt time.Time, atRows []Row)
 		if diff > result.RankMaxDiff {
 			result.RankMaxDiff = diff
 		}
-		if decimalSame(row.ChangeRate, other.ChangeRate) {
+		if decimaltext.EqualPtr(row.ChangeRate, other.ChangeRate) {
 			result.ChangeRateEqual++
 		}
-		if decimalSame(row.TradeValue, other.TradeValue) {
+		if decimaltext.EqualPtr(row.TradeValue, other.TradeValue) {
 			result.TradeValueEqual++
 		}
-		if decimalSame(row.MarketCap, other.MarketCap) {
+		if decimaltext.EqualPtr(row.MarketCap, other.MarketCap) {
 			result.MarketCapEqual++
 		}
 	}

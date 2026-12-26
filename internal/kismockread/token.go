@@ -5,11 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/jsonx"
 )
 
 const tokenExpiryBuffer = 60 * time.Second
@@ -50,7 +51,7 @@ func LoadCachedToken(ctx context.Context, getter RedisGetter, key string, now ti
 		return "", safeError(CodeTokenMissing)
 	}
 
-	fields, valid := strictTokenFields(raw)
+	fields, valid := jsonx.UniqueFields(raw)
 	if !valid {
 		return "", safeError(CodeTokenInvalid)
 	}
@@ -84,39 +85,4 @@ func LoadCachedToken(ctx context.Context, getter RedisGetter, key string, now ti
 		return "", safeError(CodeTokenExpired)
 	}
 	return accessToken, nil
-}
-
-// strictTokenFields rejects duplicate keys as well as non-object JSON. A plain
-// map unmarshal would silently retain only the final duplicate value.
-func strictTokenFields(raw string) (map[string]json.RawMessage, bool) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	opening, err := decoder.Token()
-	if err != nil || opening != json.Delim('{') {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		key, isString := keyToken.(string)
-		if err != nil || !isString {
-			return nil, false
-		}
-		if _, duplicate := fields[key]; duplicate {
-			return nil, false
-		}
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil {
-			return nil, false
-		}
-		fields[key] = value
-	}
-	closing, err := decoder.Token()
-	if err != nil || closing != json.Delim('}') {
-		return nil, false
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, false
-	}
-	return fields, true
 }

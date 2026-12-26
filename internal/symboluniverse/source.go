@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/eventscheduler"
+	"github.com/mgh3326/fillwire/internal/kst"
 )
 
 type PrepareSnapshot func(context.Context) (map[string]Row, string, error)
@@ -25,8 +26,6 @@ type Source struct {
 	SaveApproval   func(ctx context.Context, key string, cursor json.RawMessage, authorizedAt time.Time) error
 }
 
-var kst = time.FixedZone("KST", 9*60*60)
-
 // NextPoll returns the next daily Auto Trader slot, including weekends.
 func (s Source) NextPoll(after time.Time) time.Time {
 	hour, minute := 6, 15
@@ -36,8 +35,8 @@ func (s Source) NextPoll(after time.Time) time.Time {
 	case US:
 		hour, minute = 21, 30
 	}
-	local := after.In(kst)
-	next := time.Date(local.Year(), local.Month(), local.Day(), hour, minute, 0, 0, kst)
+	local := after.In(kst.Zone)
+	next := time.Date(local.Year(), local.Month(), local.Day(), hour, minute, 0, 0, kst.Zone)
 	if !next.After(after) {
 		next = next.AddDate(0, 0, 1)
 	}

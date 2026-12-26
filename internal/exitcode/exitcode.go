@@ -12,6 +12,11 @@ const (
 	// Usage is a bad command line: unknown flags, missing or conflicting
 	// arguments. Nothing was read or sent.
 	Usage = 2
+	// Attention is a completed run that needs a look: a comparison found
+	// differences, or some items failed. A plain retry does not clear it.
+	Attention = 3
+	// Inconclusive is a completed comparison without enough data to judge.
+	Inconclusive = 4
 	// SessionOccupied is reserved for KIS OPSP8996 (another holder owns the
 	// websocket session). It is never retried in-process.
 	SessionOccupied = 42

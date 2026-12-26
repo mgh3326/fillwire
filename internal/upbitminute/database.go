@@ -10,26 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 const writerRole = "at_marketdata_writer"
-
-func openDB(dsn string) (*sql.DB, error) {
-	if dsn == "" {
-		return nil, errors.New("PostgreSQL DSN is required")
-	}
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		return nil, errors.New("invalid PostgreSQL DSN")
-	}
-	cfg.ConnectTimeout = 5 * time.Second
-	db := stdlib.OpenDB(*cfg)
-	db.SetMaxOpenConns(1)
-	return db, nil
-}
 
 const latestHoldingsSQL = `
 SELECT holdings
@@ -44,7 +29,7 @@ func snapshotHoldings(db *sql.DB, account string) holdingsSource {
 		defer stop()
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
-			return nil, dbError("start holdings read", err)
+			return nil, dbconn.OpError("start holdings read", err)
 		}
 		defer tx.Rollback()
 		var data []byte
@@ -53,7 +38,7 @@ func snapshotHoldings(db *sql.DB, account string) holdingsSource {
 			return nil, errors.New("no Auto Trader snapshot for the configured Upbit account")
 		}
 		if err != nil {
-			return nil, dbError("read holdings snapshot", err)
+			return nil, dbconn.OpError("read holdings snapshot", err)
 		}
 		var rows []struct {
 			Symbol   string `json:"symbol"`
@@ -132,22 +117,6 @@ ON CONFLICT (market, covered_from, covered_until) DO NOTHING`)
 	return query.String(), args
 }
 
-func checkWriterRole(ctx context.Context, db *sql.DB) error {
-	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	var inherits bool
-	err := db.QueryRowContext(ctx,
-		"SELECT pg_has_role(current_user, oid, 'USAGE') AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_roles WHERE rolname = $1",
-		writerRole).Scan(&inherits)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !inherits {
-		return fmt.Errorf("PostgreSQL login must inherit %s", writerRole)
-	}
-	if err != nil {
-		return dbError("check market-data writer role", err)
-	}
-	return nil
-}
-
 // postgresSink commits a market's candles and their coverage spans in one
 // transaction.
 func postgresSink(db *sql.DB, logger *slog.Logger) marketSink {
@@ -168,13 +137,13 @@ func postgresSink(db *sql.DB, logger *slog.Logger) marketSink {
 				return len(bars), nil
 			}
 			if err != nil {
-				return 0, dbError("resolve Upbit instrument", err)
+				return 0, dbconn.OpError("resolve Upbit instrument", err)
 			}
 			ids[market] = id
 		}
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
-			return 0, dbError("start Upbit candle write", err)
+			return 0, dbconn.OpError("start Upbit candle write", err)
 		}
 		defer tx.Rollback()
 		if len(bars) > 0 {
@@ -184,7 +153,7 @@ func postgresSink(db *sql.DB, logger *slog.Logger) marketSink {
 				if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 					delete(ids, market)
 				}
-				return 0, dbError("insert closed Upbit candles", err)
+				return 0, dbconn.OpError("insert closed Upbit candles", err)
 			}
 		}
 		if len(covered) > 0 {
@@ -193,7 +162,7 @@ func postgresSink(db *sql.DB, logger *slog.Logger) marketSink {
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return 0, dbError("commit Upbit candles", err)
+			return 0, dbconn.OpError("commit Upbit candles", err)
 		}
 		return len(bars), nil
 	}
@@ -204,7 +173,7 @@ func postgresSink(db *sql.DB, logger *slog.Logger) marketSink {
 func insertCoverage(ctx context.Context, tx *sql.Tx, logger *slog.Logger, market string, covered []minuteWindow) error {
 	// A failed statement aborts a PostgreSQL transaction up to the savepoint.
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT coverage"); err != nil {
-		return dbError("prepare Upbit coverage write", err)
+		return dbconn.OpError("prepare Upbit coverage write", err)
 	}
 	query, args := insertSpans(market, covered)
 	_, err := tx.ExecContext(ctx, query, args...)
@@ -213,22 +182,11 @@ func insertCoverage(ctx context.Context, tx *sql.Tx, logger *slog.Logger, market
 	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
-		return dbError("insert Upbit minute coverage", err)
+		return dbconn.OpError("insert Upbit minute coverage", err)
 	}
 	if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT coverage"); err != nil {
-		return dbError("discard refused Upbit coverage", err)
+		return dbconn.OpError("discard refused Upbit coverage", err)
 	}
 	logger.Warn("Upbit minute coverage not recorded: permission denied", "market", market, "from", covered[0].from, "spans", len(covered))
 	return nil
-}
-
-func dbError(op string, err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return fmt.Errorf("%s: SQLSTATE %s", op, pgErr.Code)
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", op, err)
-	}
-	return errors.New(op + " failed")
 }

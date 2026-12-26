@@ -6,15 +6,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 	"golang.org/x/crypto/blake2b"
 
+	"github.com/mgh3326/fillwire/internal/dbconn"
 	"github.com/mgh3326/fillwire/internal/recording"
 )
 
@@ -66,54 +63,24 @@ func insertArgs(ev Event) ([]any, error) {
 
 type pgSink struct{ db *sql.DB }
 
-func openDB(dsn string) (*sql.DB, error) {
-	if dsn == "" {
-		return nil, errors.New("PostgreSQL DSN is required")
-	}
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		return nil, errors.New("invalid PostgreSQL DSN")
-	}
-	cfg.ConnectTimeout = 5 * time.Second
-	db := stdlib.OpenDB(*cfg)
-	db.SetMaxOpenConns(1)
-	return db, nil
-}
-
-func checkWriterRole(ctx context.Context, db *sql.DB) error {
-	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	var inherits bool
-	err := db.QueryRowContext(ctx,
-		"SELECT pg_has_role(current_user, oid, 'USAGE') AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_roles WHERE rolname = $1",
-		writerRole).Scan(&inherits)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !inherits {
-		return fmt.Errorf("PostgreSQL login must inherit %s", writerRole)
-	}
-	if err != nil {
-		return dbError("check market-data writer role", err)
-	}
-	return nil
-}
-
 func (s pgSink) existing(ctx context.Context, receipts []string) (map[string]bool, error) {
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	rows, err := s.db.QueryContext(ctx, existingSQL, receipts)
 	if err != nil {
-		return nil, dbError("read stored DART receipts", err)
+		return nil, dbconn.OpError("read stored DART receipts", err)
 	}
 	defer rows.Close()
 	out := map[string]bool{}
 	for rows.Next() {
 		var no string
 		if err := rows.Scan(&no); err != nil {
-			return nil, dbError("read stored DART receipts", err)
+			return nil, dbconn.OpError("read stored DART receipts", err)
 		}
 		out[no] = true
 	}
 	if err := rows.Err(); err != nil {
-		return nil, dbError("read stored DART receipts", err)
+		return nil, dbconn.OpError("read stored DART receipts", err)
 	}
 	return out, nil
 }
@@ -129,42 +96,31 @@ func (s pgSink) write(ctx context.Context, ev Event) (bool, error) {
 	defer stop()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, dbError("begin DART insert", err)
+		return false, dbconn.OpError("begin DART insert", err)
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, lockSQL, identityLock(ev.SourceEventID)); err != nil {
-		return false, dbError("lock DART receipt", err)
+		return false, dbconn.OpError("lock DART receipt", err)
 	}
 	var present bool
 	if err := tx.QueryRowContext(ctx, presentSQL, ev.SourceEventID).Scan(&present); err != nil {
-		return false, dbError("check DART receipt", err)
+		return false, dbconn.OpError("check DART receipt", err)
 	}
 	if present {
 		return false, nil
 	}
 	res, err := tx.ExecContext(ctx, InsertSQL, args...)
 	if err != nil {
-		return false, dbError("insert DART filing", err)
+		return false, dbconn.OpError("insert DART filing", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return false, dbError("insert DART filing", err)
+		return false, dbconn.OpError("insert DART filing", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return false, dbError("commit DART insert", err)
+		return false, dbconn.OpError("commit DART insert", err)
 	}
 	return n == 1, nil
-}
-
-func dbError(op string, err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return fmt.Errorf("%s: SQLSTATE %s", op, pgErr.Code)
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", op, err)
-	}
-	return errors.New(op + " failed")
 }
 
 // logSink is the dry mode: one log line per filing, no store.

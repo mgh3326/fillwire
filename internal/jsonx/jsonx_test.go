@@ -26,3 +26,15 @@ func TestDecodeStrict(t *testing.T) {
 		t.Fatal("empty input accepted")
 	}
 }
+
+func TestUniqueFields(t *testing.T) {
+	fields, ok := UniqueFields(` {"a":1,"b":{"a":2}} `)
+	if !ok || len(fields) != 2 || string(fields["a"]) != "1" || string(fields["b"]) != `{"a":2}` {
+		t.Fatalf("got %s, %t", fields, ok)
+	}
+	for _, raw := range []string{"", "null", "[]", `{"a":1,"a":2}`, `{"a":1}{}`, `{"a":1} x`, `{"a":1`} {
+		if fields, ok := UniqueFields(raw); ok || fields != nil {
+			t.Errorf("%q accepted", raw)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/ratebudget"
 )
 
@@ -217,14 +218,7 @@ func (c *KISClient) sleep(ctx context.Context, delay time.Duration) error {
 	if c.Sleep != nil {
 		return c.Sleep(ctx, delay)
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return ctxwait.Sleep(ctx, delay)
 }
 
 func (c *KISClient) getOnce(ctx context.Context, path, tr string, query url.Values) (_ []map[string]any, _ string, resultErr error) {

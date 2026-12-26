@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mgh3326/fillwire/internal/binancebars"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 var writerTables = []string{
@@ -56,7 +57,11 @@ type pgWriter struct {
 }
 
 func openWriter(ctx context.Context, dsn string) (*pgWriter, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	config, err := dbconn.ParsePool(dsn, dbconn.AllowPlaintext)
+	if err != nil {
+		return nil, errors.New("invalid writer DSN")
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, errors.New("invalid writer DSN")
 	}

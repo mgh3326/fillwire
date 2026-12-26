@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/decimaltext"
 	"github.com/mgh3326/fillwire/internal/jsonl"
 )
 
@@ -324,16 +325,16 @@ func differingFields(a, b Row) []string {
 	add("session_date", a.SessionDate == b.SessionDate)
 	add("session_segment", a.SessionSegment == b.SessionSegment)
 	add("source", a.Source == b.Source)
-	add("open", decimalEqual(a.Open, b.Open))
-	add("high", decimalEqual(a.High, b.High))
-	add("low", decimalEqual(a.Low, b.Low))
-	add("close", decimalEqual(a.Close, b.Close))
-	add("volume", decimalEqual(a.Volume, b.Volume))
+	add("open", decimaltext.Equal(a.Open, b.Open))
+	add("high", decimaltext.Equal(a.High, b.High))
+	add("low", decimaltext.Equal(a.Low, b.Low))
+	add("close", decimaltext.Equal(a.Close, b.Close))
+	add("volume", decimaltext.Equal(a.Volume, b.Volume))
 	switch {
 	case a.Value == nil || b.Value == nil:
 		add("value", a.Value == nil && b.Value == nil)
 	default:
-		add("value", decimalEqual(*a.Value, *b.Value))
+		add("value", decimaltext.Equal(*a.Value, *b.Value))
 	}
 	return fields
 }
@@ -349,15 +350,6 @@ func summary(row Row) string {
 
 func decimal(raw string) (*big.Rat, bool) {
 	return new(big.Rat).SetString(strings.TrimSpace(raw))
-}
-
-func decimalEqual(a, b string) bool {
-	left, okA := decimal(a)
-	right, okB := decimal(b)
-	if !okA || !okB {
-		return a == b
-	}
-	return left.Cmp(right) == 0
 }
 
 func latency(row Row) float64 {
@@ -412,11 +404,11 @@ func crossSource(ours, theirs map[Key]Row) CrossSource {
 		}
 		matchedToss[bare] = true
 		result.SameMinute++
-		if decimalEqual(mine.Close, other.Close) {
+		if decimaltext.Equal(mine.Close, other.Close) {
 			result.CloseEqual++
 		}
-		if decimalEqual(mine.Open, other.Open) && decimalEqual(mine.High, other.High) &&
-			decimalEqual(mine.Low, other.Low) && decimalEqual(mine.Close, other.Close) {
+		if decimaltext.Equal(mine.Open, other.Open) && decimaltext.Equal(mine.High, other.High) &&
+			decimaltext.Equal(mine.Low, other.Low) && decimaltext.Equal(mine.Close, other.Close) {
 			result.OHLCEqual++
 		}
 		left, okA := decimal(mine.Close)

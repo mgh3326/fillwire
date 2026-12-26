@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/mgh3326/fillwire/internal/netpolicy"
+	"github.com/mgh3326/fillwire/internal/dbconn"
 )
 
 // PGStore keeps checkpoints in fillwire_scheduler.checkpoints. It uses
@@ -27,15 +26,9 @@ var (
 
 // OpenCheckpointStore connects the checkpoint pool. Remote hosts need TLS.
 func OpenCheckpointStore(ctx context.Context, dsn string) (*PGStore, error) {
-	if strings.TrimSpace(dsn) == "" {
-		return nil, fmt.Errorf("%w: empty", ErrCheckpointDSN)
-	}
-	config, err := pgxpool.ParseConfig(dsn)
+	config, err := dbconn.ParsePool(dsn, dbconn.RequireTLS)
 	if err != nil {
-		return nil, fmt.Errorf("%w: not a valid DSN", ErrCheckpointDSN)
-	}
-	if err := validateCheckpointTLS(config.ConnConfig); err != nil {
-		return nil, fmt.Errorf("%w: a remote host needs sslmode=require, verify-ca or verify-full", ErrCheckpointDSN)
+		return nil, fmt.Errorf("%w: %w", ErrCheckpointDSN, err)
 	}
 	config.MaxConns = 2
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -52,17 +45,7 @@ func OpenCheckpointStore(ctx context.Context, dsn string) (*PGStore, error) {
 // validateCheckpointTLS refuses a remote host or fallback without TLS before
 // any connection attempt. The migration command shares this exact policy.
 func validateCheckpointTLS(conn *pgx.ConnConfig) error {
-	attempts := []*pgconn.FallbackConfig{{Host: conn.Host, Port: conn.Port, TLSConfig: conn.TLSConfig}}
-	attempts = append(attempts, conn.Fallbacks...)
-	for _, attempt := range attempts {
-		if strings.HasPrefix(attempt.Host, "/") || netpolicy.IsLoopbackHost(attempt.Host) {
-			continue
-		}
-		if attempt.TLSConfig == nil {
-			return errors.New("remote checkpoint host has no TLS config")
-		}
-	}
-	return nil
+	return dbconn.CheckTransport(conn, dbconn.RequireTLS)
 }
 
 // Close closes the pool.

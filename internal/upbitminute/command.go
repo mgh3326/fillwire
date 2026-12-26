@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/dbconn"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/recording"
 )
 
@@ -36,11 +38,11 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		return 2
+		return exitcode.Usage
 	}
 	if flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "upbit-minute: unexpected positional arguments")
-		return 2
+		return exitcode.Usage
 	}
 	switch *mode {
 	case "off":
@@ -49,11 +51,11 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	case "dry", "shadow", "write":
 	default:
 		fmt.Fprintln(stderr, "upbit-minute: invalid mode")
-		return 2
+		return exitcode.Usage
 	}
 	if (*mode == "shadow") != (*out != "") || *refresh < time.Minute || *lookback < 0 || *lookback > 1440 {
 		fmt.Fprintln(stderr, "upbit-minute: shadow requires -out, target refresh is at least 1m, startup lookback is 0–1440")
-		return 2
+		return exitcode.Usage
 	}
 	rawTop := *top
 	if rawTop == "" {
@@ -64,7 +66,7 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		value, err := strconv.Atoi(rawTop)
 		if err != nil || value < 0 {
 			fmt.Fprintln(stderr, "upbit-minute: top-n must be a non-negative integer")
-			return 2
+			return exitcode.Usage
 		}
 		topN = min(value, 100)
 	}
@@ -72,12 +74,12 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	fingerprint := strings.TrimPrefix(account, "upbit:upbit:")
 	if _, err := hex.DecodeString(fingerprint); err != nil || len(fingerprint) != 64 || fingerprint == account {
 		fmt.Fprintln(stderr, "upbit-minute: UPBIT_MINUTE_HOLDINGS_ACCOUNT must identify an Auto Trader Upbit account snapshot")
-		return 2
+		return exitcode.Usage
 	}
-	holdings, err := openDB(getenv("UPBIT_MINUTE_HOLDINGS_DSN"))
+	holdings, err := dbconn.OpenSQL(getenv("UPBIT_MINUTE_HOLDINGS_DSN"), dbconn.AllowPlaintext)
 	if err != nil {
 		fmt.Fprintln(stderr, "upbit-minute holdings:", err)
-		return 2
+		return exitcode.Usage
 	}
 	defer holdings.Close()
 
@@ -96,26 +98,26 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 		lock, err := recording.AcquireStreamLock(filepath.Dir(*out), fmt.Sprintf("upbit-minute-%x", key[:8]))
 		if err != nil {
 			fmt.Fprintln(stderr, "upbit-minute shadow:", err)
-			return 1
+			return exitcode.Failure
 		}
 		defer lock.Close()
 		f, err := recording.OpenJSONL(*out)
 		if err != nil {
 			fmt.Fprintln(stderr, "upbit-minute shadow:", err)
-			return 1
+			return exitcode.Failure
 		}
 		defer f.Close()
 		write = eachBar(func(_ context.Context, bar Bar) error { return f.Append(bar) })
 	case "write":
-		db, err := openDB(getenv("UPBIT_MINUTE_WRITER_DSN"))
+		db, err := dbconn.OpenSQL(getenv("UPBIT_MINUTE_WRITER_DSN"), dbconn.AllowPlaintext)
 		if err != nil {
 			fmt.Fprintln(stderr, "upbit-minute writer:", err)
-			return 2
+			return exitcode.Usage
 		}
 		defer db.Close()
-		if err := checkWriterRole(ctx, db); err != nil {
+		if err := dbconn.CheckInheritsRole(ctx, db, writerRole); err != nil {
 			fmt.Fprintln(stderr, "upbit-minute writer:", err)
-			return 1
+			return exitcode.Failure
 		}
 		write = postgresSink(db, logger)
 	}
@@ -126,7 +128,7 @@ func RunCLI(args []string, getenv func(string) string, stdout, stderr io.Writer)
 	}
 	if err := c.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(stderr, "upbit-minute:", err)
-		return 1
+		return exitcode.Failure
 	}
 	return 0
 }

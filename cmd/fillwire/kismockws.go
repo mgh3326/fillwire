@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/gokis/kis"
 	"github.com/mgh3326/fillwire/internal/gokis/kis/ws"
 	"github.com/mgh3326/fillwire/internal/kismockws"
@@ -53,7 +54,7 @@ func kisMockWSCommandExitCode(err error) int {
 		return 0
 	}
 	if errors.Is(err, errKISMockWSUsage) {
-		return 2
+		return exitcode.Usage
 	}
 	return reader.ProcessExitCode(err)
 }

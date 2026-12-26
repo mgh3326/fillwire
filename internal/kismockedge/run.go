@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/fillwire/internal/exitcode"
 )
 
 const (
@@ -75,18 +77,18 @@ func Run(ctx context.Context, lookup func(string) string, stderr io.Writer) int 
 	config, err := ServerConfigFromEnv(lookup)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	store, err := OpenStore(config.SQLitePath)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	defer store.Close()
 	listener, err := net.Listen("tcp", config.ListenAddress)
 	if err != nil {
 		writeStartupError(stderr)
-		return 1
+		return exitcode.Failure
 	}
 	server := &http.Server{
 		Handler:           NewHandler(NewEnvironmentService(store, lookup, nil)),
@@ -99,7 +101,7 @@ func Run(ctx context.Context, lookup func(string) string, stderr io.Writer) int 
 	case err := <-serveResult:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			writeStartupError(stderr)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case <-ctx.Done():

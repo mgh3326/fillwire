@@ -17,6 +17,7 @@ import (
 	"github.com/mgh3326/fillwire/internal/execmockcmd"
 	"github.com/mgh3326/fillwire/internal/execsimcmd"
 	"github.com/mgh3326/fillwire/internal/execupbitcmd"
+	"github.com/mgh3326/fillwire/internal/exitcode"
 	"github.com/mgh3326/fillwire/internal/gatewayd"
 	"github.com/mgh3326/fillwire/internal/kismockedge"
 	"github.com/mgh3326/fillwire/internal/kismockread"
@@ -81,13 +82,13 @@ func dispatch(args []string) int {
 	case "binance-demo":
 		if err := runBinanceDemoCommand(options); err != nil && !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case "nhplug-ws":
 		if err := runNHPlugWSCommand(options); err != nil && !errors.Is(err, flag.ErrHelp) && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case "kis-mock-ws":
@@ -99,19 +100,19 @@ func dispatch(args []string) int {
 	case "upbit-fills":
 		if err := runUpbitFillsCommand(options); err != nil && !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case "kiwoom-kr":
 		if err := runKiwoomCommand(kiwoomws.AccountKR, options); err != nil && !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case "kiwoom-us":
 		if err := runKiwoomCommand(kiwoomws.AccountUS, options); err != nil && !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitcode.Failure
 		}
 		return 0
 	case "serve":
@@ -157,7 +158,7 @@ func dispatch(args []string) int {
 			return runCLI(args)
 		}
 		fmt.Fprint(os.Stderr, usage)
-		return 2
+		return exitcode.Usage
 	}
 	if wantsHelp(options) {
 		return 0

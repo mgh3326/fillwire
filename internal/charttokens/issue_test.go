@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/ctxwait"
 	"github.com/mgh3326/fillwire/internal/kst"
 	"github.com/mgh3326/fillwire/internal/marketminute"
 	"github.com/mgh3326/fillwire/internal/sourcepool"
@@ -421,7 +422,7 @@ func TestReissueIsPaced(t *testing.T) {
 	}
 
 	paced.Invalidate("b")
-	paced.wait = waitFor
+	paced.wait = ctxwait.Sleep
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	calls := source.calls
