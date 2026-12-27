@@ -166,6 +166,9 @@ func TestTossOrderDoneShutdownStopsRetryAndCancelsRunningRequest(t *testing.T) {
 	if !strings.Contains(logs.String(), "running") {
 		t.Fatalf("shutdown warning lacks active id: %s", logs.String())
 	}
+	if got := strings.Count(logs.String(), "종료 시한 안에 끝나지 않은 Toss 주문 부기 요청을 취소합니다"); got != 1 {
+		t.Fatalf("unfinished-id warnings = %d, want one: %s", got, logs.String())
+	}
 	if len(client.calls()) != 1 {
 		t.Fatal("cancelled request retried after shutdown")
 	}
