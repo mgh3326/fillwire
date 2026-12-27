@@ -27,6 +27,10 @@ Toss는 숫자로 시작하는 6자리 영숫자 KRX 코드를 `kr`로 분류하
 
 신호는 `reason = "order_event"`와 `event_ref = "<주문 ID>:<이벤트>"`를 담습니다. 프로세스는 계좌 모드와 시장으로 구성된 키마다 2초에 한 번만 주문 신호를 보냅니다. 첫 신호를 보낸 뒤 2초 안에 추가 이벤트를 받으면, 창이 끝날 때 최신 이벤트를 담아 한 번 더 보냅니다. 전송 제한 시간은 1.5초입니다. 실패는 기록하며, HTTP 404 메시지는 프로세스당 시간당 한 번으로 제한합니다.
 
+## 완료된 Toss 주문 부기
+
+`[toss_ws]`에 `book_finished_orders = true`를 설정하면 기록에 성공한 `FILL` 및 `CANCELED` 이벤트마다 `POST /trading/api/execution-ledger/toss/orders/done`을 호출합니다. 요청에는 수신한 주문 ID와 이벤트만 담습니다. 이 옵션은 기본적으로 꺼져 있으며 `refresh_holdings`와 독립적으로 작동합니다. `[ingest].url` 및 `[ingest].token_env`가 필요하고, `fillwire serve`에서 설정이 유효하지 않으면 `/healthz`의 `order_refresh` 실패로 표시하면서 주문 기록은 계속합니다.
+
 ## 주기 검증
 
 `fillwire run`과 `fillwire serve`에서 다음 표를 설정할 수 있습니다. 거래일 파일은 fillwire 분봉과 같은 `kr_closed`, `us_closed` 형식입니다. 휴장일 목록을 최신으로 유지해야 합니다.

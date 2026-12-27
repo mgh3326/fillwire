@@ -406,10 +406,19 @@ func runWithDependencies(ctx context.Context, cfg runtimeConfig, logger *slog.Lo
 	defer upbitRecorder.halt()
 	refresh := holdingsrefresh.New(ingestClient, logger)
 	// Deferred first, so it runs after the lanes that use the sender stop.
-	defer drainHoldings(refresh)
+	var orderDone *tossOrderDoneSender
+	if cfg.tossWS.BookFinishedOrders {
+		client, err := sink.NewClient(sink.HTTPConfig{URL: cfg.Ingest.URL, Token: cfg.ingestToken,
+			TokenHeader: cfg.Ingest.TokenHeader, Timeout: 5 * time.Second})
+		if err != nil {
+			return err
+		}
+		orderDone = newTossOrderDoneSender(client, logger)
+	}
+	defer drainOrderSignals(refresh, orderDone)
 	stopHoldings := cfg.holdings.start(ctx, refresh)
 	defer stopHoldings()
-	stopTossWS := startTossWS(ctx, cfg.tossWS, logger, refresh)
+	stopTossWS := startTossWS(ctx, cfg.tossWS, logger, refresh, orderDone)
 	defer stopTossWS()
 	defer quotes.halt()
 

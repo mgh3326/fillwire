@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -150,6 +151,8 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 	// One quote health outlives every toss_ws attempt the supervisor starts.
 	tossQuote := tossws.NewQuoteHealth()
 	refresh, drainRefresh := serveHoldingsRefresh(contents, logger)
+	orderDone := serveTossOrderDone(contents, logger)
+	var builtOrderDone atomic.Pointer[tossOrderDoneSender]
 	registry := map[string]func(context.Context, func()) error{
 		holdingsRefreshModule: func(ctx context.Context, ready func()) error {
 			periodic, err := resolveHoldingsPeriodic(contents)
@@ -265,6 +268,10 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			}
 			deps := tossWSDeps{quote: tossQuote,
 				refresh: orderRefreshIfEnabled(settings.RefreshHoldings, refresh, logger.With("lane", "toss_ws"))}
+			deps.orderDone = tossOrderDoneIfEnabled(settings.BookFinishedOrders, orderDone, logger.With("lane", "toss_ws"))
+			if deps.orderDone != nil {
+				builtOrderDone.Store(deps.orderDone)
+			}
 			return runTossWS(ctx, settings, logger, observe, deps)
 		}},
 	}
@@ -303,7 +310,8 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 		table, _ := doc[section].(map[string]any)
 		on, _ := table["enabled"].(bool)
 		signals, _ := table["refresh_holdings"].(bool)
-		if on && signals {
+		bookDone, _ := table["book_finished_orders"].(bool)
+		if on && (signals || (section == "toss_ws" && bookDone)) {
 			slots = append(slots, &moduleSlot{name: orderRefreshModule, Module: &serviceModule{
 				name: orderRefreshModule,
 				start: func(ctx context.Context, ready func()) error {
@@ -330,7 +338,7 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			}
 		}
 		if !needsKIS {
-			return slots, settings.HealthAddress, drainRefresh, nil
+			return slots, settings.HealthAddress, func() { drainRefresh(builtOrderDone.Load()) }, nil
 		}
 		slots = append(slots, &moduleSlot{name: "kis_session", Module: &serviceModule{
 			name: "kis_session",
@@ -350,7 +358,7 @@ func serveModules(contents []byte, logger *slog.Logger) ([]*moduleSlot, string, 
 			}, alerter),
 		}})
 	}
-	return slots, settings.HealthAddress, drainRefresh, nil
+	return slots, settings.HealthAddress, func() { drainRefresh(builtOrderDone.Load()) }, nil
 }
 
 func serveAlertInterval(contents []byte) (time.Duration, error) {
