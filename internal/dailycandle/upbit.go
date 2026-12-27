@@ -3,12 +3,14 @@ package dailycandle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/fillwire/internal/kst"
@@ -31,7 +33,12 @@ type UpbitClient struct {
 	Limiter *Limiter
 	// Sleep waits out a 429 backoff; nil sleeps on a timer.
 	Sleep func(context.Context, time.Duration) error
+
+	rateLimitMu    sync.Mutex
+	rateLimitUntil time.Time
 }
+
+const upbitMaxRetryAfterSleep = 30 * time.Second
 
 // upbitThrottleBackoff bounds the 429 retries of one Daily read when Upbit
 // sends no Retry-After: jittered windows, as the KIS throttle retries. The
@@ -132,17 +139,30 @@ func (c *UpbitClient) Daily(ctx context.Context, target Target, n int) ([]Bar, e
 }
 
 // get performs the candle GET. Every attempt takes a limiter slot, and a 429
-// is retried up to len(upbitThrottleBackoff) times: Upbit's Retry-After when
-// it sends one, else a jittered backoff window. Any other answer, and a 429
-// past the bound, is returned as is.
+// is retried up to len(upbitThrottleBackoff) times: short Upbit Retry-After
+// values are honoured, else a jittered backoff window is used. Longer
+// Retry-After values pause all reads on this client until the indicated time.
 func (c *UpbitClient) get(ctx context.Context, target string, header http.Header) ([]byte, error) {
 	throttled := 0
 	for {
+		if wait := c.rateLimitWait(); wait > 0 {
+			return nil, rateLimitedFor(wait)
+		}
 		if err := c.Limiter.Wait(ctx); err != nil {
 			return nil, err
 		}
-		body, _, retryAfter, err := getJSONRetry(ctx, c.HTTP, target, header)
-		if !errors.Is(err, ErrRateLimited) || throttled >= len(upbitThrottleBackoff) {
+		if wait := c.rateLimitWait(); wait > 0 {
+			return nil, rateLimitedFor(wait)
+		}
+		body, status, retryAfter, err := getJSONRetry(ctx, c.HTTP, target, header)
+		if status == http.StatusTooManyRequests && retryAfter > upbitMaxRetryAfterSleep {
+			wait := c.pauseFor(retryAfter)
+			return nil, rateLimitedFor(wait)
+		}
+		if !errors.Is(err, ErrRateLimited) {
+			return body, err
+		}
+		if throttled >= len(upbitThrottleBackoff) {
 			return body, err
 		}
 		delay := retryAfter
@@ -155,4 +175,34 @@ func (c *UpbitClient) get(ctx context.Context, target string, header http.Header
 			return nil, err
 		}
 	}
+}
+
+func (c *UpbitClient) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *UpbitClient) rateLimitWait() time.Duration {
+	now := c.now()
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	return c.rateLimitUntil.Sub(now)
+}
+
+func (c *UpbitClient) pauseFor(wait time.Duration) time.Duration {
+	until := c.now().Add(wait)
+	c.rateLimitMu.Lock()
+	if until.After(c.rateLimitUntil) {
+		c.rateLimitUntil = until
+	}
+	remaining := c.rateLimitUntil.Sub(c.now())
+	c.rateLimitMu.Unlock()
+	return remaining
+}
+
+func rateLimitedFor(wait time.Duration) error {
+	seconds := int64((wait + time.Second - 1) / time.Second)
+	return fmt.Errorf("%w: retry after %d seconds", ErrRateLimited, seconds)
 }
