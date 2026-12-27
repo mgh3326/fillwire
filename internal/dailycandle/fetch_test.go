@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -530,6 +531,158 @@ func TestUpbitDailyWaitsRetryAfter(t *testing.T) {
 	}
 	if len(waits) != 1 || waits[0] != 3*time.Second || len(log.requests) != 2 {
 		t.Fatalf("waits %v requests %d, want one 3s Retry-After wait and a second request", waits, len(log.requests))
+	}
+}
+
+func TestUpbitRetryAfterSleepLimitAndSharedCooldown(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Retry-After", "31")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(fixture(t, "upbit_days_krw_btc.json"))
+	}))
+	t.Cleanup(server.Close)
+	var waits []time.Duration
+	client := &UpbitClient{Host: server.URL, Now: clock, Sleep: func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		advance(d)
+		return nil
+	}}
+	_, err := client.Daily(context.Background(), upbitTarget, 10)
+	if !errors.Is(err, ErrRateLimited) || !strings.Contains(err.Error(), "31 seconds") {
+		t.Fatalf("first read err = %v, want rate limited for 31 seconds", err)
+	}
+	if len(waits) != 0 || requests.Load() != 1 {
+		t.Fatalf("waits %v requests %d, want no wait and one request", waits, requests.Load())
+	}
+	limiter := NewLimiter(8)
+	client.Limiter = limiter
+	_, err = client.Daily(context.Background(), Target{Market: MarketCrypto, Symbol: "KRW-ETH", Partition: PartitionUpbitKRW}, 10)
+	if !errors.Is(err, ErrRateLimited) || requests.Load() != 1 {
+		t.Fatalf("second symbol err = %v requests %d, want immediate rate limit without request", err, requests.Load())
+	}
+	if !limiter.next.IsZero() {
+		t.Fatalf("blocked read consumed limiter slot: next = %s", limiter.next)
+	}
+	advance(32 * time.Second)
+	if _, err := client.Daily(context.Background(), upbitTarget, 10); err != nil {
+		t.Fatalf("read after cooldown: %v", err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("requests %d after cooldown, want 2", requests.Load())
+	}
+}
+
+func TestUpbitRetryAfterAtSleepLimitIsRetried(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(fixture(t, "upbit_days_krw_btc.json"))
+	}))
+	t.Cleanup(server.Close)
+	var waits []time.Duration
+	client := upbitFixtureClient(server, &waits)
+	if _, err := client.Daily(context.Background(), upbitTarget, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(waits) != 1 || waits[0] != 30*time.Second || requests.Load() != 2 {
+		t.Fatalf("waits %v requests %d, want one 30s wait and two requests", waits, requests.Load())
+	}
+}
+
+func TestUpbitRetryAfterDatePausesClient(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", time.Now().Add(3*time.Hour).UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	var waits []time.Duration
+	client := upbitFixtureClient(server, &waits)
+	_, err := client.Daily(context.Background(), upbitTarget, 10)
+	if !errors.Is(err, ErrRateLimited) || !strings.Contains(err.Error(), "seconds") {
+		t.Fatalf("err = %v, want rate limited with a whole-second wait", err)
+	}
+	if len(waits) != 0 || requests.Load() != 1 {
+		t.Fatalf("waits %v requests %d, want no wait and one request", waits, requests.Load())
+	}
+}
+
+func TestUpbitCooldownOnlyMovesForwardAndIsConcurrent(t *testing.T) {
+	started := make(chan int, 2)
+	releaseLong := make(chan struct{})
+	releaseShort := make(chan struct{})
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := int(requests.Add(1))
+		started <- call
+		if call == 1 {
+			<-releaseLong
+			w.Header().Set("Retry-After", "120")
+		} else {
+			<-releaseShort
+			w.Header().Set("Retry-After", "31")
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	client := &UpbitClient{Host: server.URL, Now: func() time.Time {
+		return time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)
+	}}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := client.get(context.Background(), server.URL, http.Header{})
+			results <- err
+		}()
+	}
+	<-started
+	<-started
+	close(releaseLong)
+	if err := <-results; !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("long Retry-After err = %v", err)
+	}
+	close(releaseShort)
+	if err := <-results; !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("shorter Retry-After err = %v", err)
+	}
+	if got := client.rateLimitWait(); got != 120*time.Second {
+		t.Fatalf("cooldown = %s, want 2m after the later shorter answer", got)
+	}
+
+	limiter := NewLimiter(8)
+	client.Limiter = limiter
+	const readers = 8
+	for range readers {
+		go func() {
+			_, err := client.get(context.Background(), server.URL, http.Header{})
+			results <- err
+		}()
+	}
+	for range readers {
+		if err := <-results; !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("concurrent blocked read err = %v", err)
+		}
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("request count = %d, want only the two in-flight requests", got)
+	}
+	if !limiter.next.IsZero() {
+		t.Fatalf("blocked reads consumed limiter slot: next = %s", limiter.next)
 	}
 }
 
