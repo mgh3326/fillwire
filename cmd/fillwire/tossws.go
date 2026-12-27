@@ -20,11 +20,12 @@ const tossOrderStream = "toss-order"
 const tossQuoteStream = "toss-quote"
 
 type tossWSFileConfig struct {
-	RefreshHoldings bool   `toml:"refresh_holdings"`
-	Enabled         bool   `toml:"enabled"`
-	AccountSeq      string `toml:"account_seq"`
-	Directory       string `toml:"directory"`
-	SymbolsFile     string `toml:"symbols_file"`
+	RefreshHoldings    bool   `toml:"refresh_holdings"`
+	BookFinishedOrders bool   `toml:"book_finished_orders"`
+	Enabled            bool   `toml:"enabled"`
+	AccountSeq         string `toml:"account_seq"`
+	Directory          string `toml:"directory"`
+	SymbolsFile        string `toml:"symbols_file"`
 }
 
 type tossWSSettings struct {
@@ -74,13 +75,15 @@ func resolveTossWSSettings(contents []byte, g gatewaydSettings) (tossWSSettings,
 // nil means production.
 type tossWSDeps struct {
 	refresh     *holdingsrefresh.Sender
+	orderDone   *tossOrderDoneSender
 	quote       *tossws.QuoteHealth
 	dial        tossws.Dialer
 	tokens      tossws.TokenSource
 	appendQuote func(tossws.Record) error
+	appendOrder func(tossws.Record) error
 }
 
-func startTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger, refresh *holdingsrefresh.Sender) func() {
+func startTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger, refresh *holdingsrefresh.Sender, orderDone *tossOrderDoneSender) func() {
 	if !settings.Enabled {
 		return func() {}
 	}
@@ -88,7 +91,7 @@ func startTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logg
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := runTossWS(ctx, settings, logger, nil, tossWSDeps{refresh: refresh}); err != nil && !errors.Is(err, context.Canceled) {
+		if err := runTossWS(ctx, settings, logger, nil, tossWSDeps{refresh: refresh, orderDone: orderDone}); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error("Toss WS reader stopped", "reason", err)
 		}
 	}()
@@ -131,18 +134,18 @@ func runTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger
 			return quoteSink.Append(tossQuoteStream, settings.AccountSeq, r.ReceivedAt, r)
 		}
 	}
+	appendOrder := deps.appendOrder
+	if appendOrder == nil {
+		appendOrder = func(r tossws.Record) error {
+			return orderSink.Append(tossOrderStream, settings.AccountSeq, r.ReceivedAt, r)
+		}
+	}
 	reader, err := tossws.New(tossws.Config{
 		AccountSeq: settings.AccountSeq,
 		Symbols:    settings.symbols,
 		Tokens:     tokens,
 		Append: func(r tossws.Record) error {
-			if err := orderSink.Append(tossOrderStream, settings.AccountSeq, r.ReceivedAt, r); err != nil {
-				return err
-			}
-			if settings.RefreshHoldings && deps.refresh != nil {
-				refreshTossOrder(ctx, deps.refresh, r)
-			}
-			return nil
+			return appendTossOrder(ctx, settings, deps, r, func() error { return appendOrder(r) })
 		},
 		AppendQuote: appendQuote,
 		Dial:        deps.dial,
@@ -162,6 +165,19 @@ func runTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger
 		return errors.Join(errModuleStopped, err)
 	}
 	return err
+}
+
+func appendTossOrder(ctx context.Context, settings tossWSSettings, deps tossWSDeps, record tossws.Record, appendRecord func() error) error {
+	if err := appendRecord(); err != nil {
+		return err
+	}
+	if settings.RefreshHoldings && deps.refresh != nil {
+		refreshTossOrder(ctx, deps.refresh, record)
+	}
+	if settings.BookFinishedOrders && deps.orderDone != nil {
+		deps.orderDone.Order(record)
+	}
+	return nil
 }
 
 // tossWSModuleStop reports whether a reader.Run result is a deliberate stop

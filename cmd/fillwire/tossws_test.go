@@ -42,6 +42,14 @@ func TestTossWSConfigExplicitOptIn(t *testing.T) {
 	if err != nil || !settings.Enabled || settings.AccountSeq != "3" || settings.Directory != "test-output" || settings.credential != fakeCredential || len(settings.symbols) != 2 {
 		t.Fatal("opt-in did not resolve the expected account, directory and gatewayd settings")
 	}
+	bookConfig := on + "\nbook_finished_orders = true"
+	bookSettings, err := resolveTossWSSettings([]byte(bookConfig), gateway)
+	if err != nil || !bookSettings.BookFinishedOrders || bookSettings.RefreshHoldings {
+		t.Fatalf("independent booking option resolved as %+v, err = %v", bookSettings.tossWSFileConfig, err)
+	}
+	if _, err := resolveTossWSSettings([]byte(on+"\nunknown_key = true"), gateway); err == nil {
+		t.Fatal("unknown toss_ws key was accepted")
+	}
 	for _, config := range []string{strings.Replace(on, "'3'", "'3/4'", 1), on + "\nendpoint = 'wss://elsewhere.invalid'", on + "\nsymbols_file = '/missing/symbols'"} {
 		if _, err := resolveTossWSSettings([]byte(config), gateway); err == nil {
 			t.Fatal("invalid configuration accepted")
@@ -276,6 +284,7 @@ func TestTossWSDegradedHealthSurvivesSupervisorRestart(t *testing.T) {
 	}}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	defer cancel()
 	slot := &moduleSlot{name: "toss_ws", Module: module}
 	sup := newSupervisor([]*moduleSlot{slot}, logger)

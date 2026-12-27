@@ -621,6 +621,36 @@ func TestIngestAuthHeaderContract(t *testing.T) {
 	}
 }
 
+func TestBookTossOrderContract(t *testing.T) {
+	const token = "private-fixture-token"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != "/trading/api/execution-ledger/toss/orders/done" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-Execution-Ledger-Ingest-Token") != token || r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("headers = %v", r.Header)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `{"order_id":"TOSS-1","event":"FILL"}` {
+			t.Errorf("body = %q, err = %v", body, err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := sink.NewClient(sink.HTTPConfig{URL: server.URL + "/ingest", Token: token, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.BookTossOrder(context.Background(), sink.TossOrderDone{OrderID: "TOSS-1", Event: "FILL"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1", got)
+	}
+}
+
 // TestIngestAuthHeaderRejected proves the contract mimic above actually
 // enforces auth: a wrong token value is refused with 401 exactly as the
 // auto_trader middleware does, and the client error exposes only the code.
