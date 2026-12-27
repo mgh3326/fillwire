@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/mgh3326/fillwire/internal/holdingsrefresh"
 	"github.com/mgh3326/fillwire/internal/sink"
 	"github.com/mgh3326/fillwire/internal/tossws"
 )
@@ -245,5 +247,58 @@ func TestAppendTossOrderOnlyBooksAfterSuccessfulAppendAndDoesNotWait(t *testing.
 	drainDone(t, sender)
 	if got := client.calls(); len(got) != 2 || got[0] != "blocked:FILL" || got[1] != "later:FILL" {
 		t.Fatalf("calls = %v", got)
+	}
+}
+
+func TestAppendTossOrderSignalsAreIndependentAndBothCanRun(t *testing.T) {
+	paths := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := sink.NewClient(sink.HTTPConfig{URL: server.URL + "/ingest", Token: "fixture-token", Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := holdingsrefresh.New(client, slog.New(slog.DiscardHandler))
+	done := newTossOrderDoneSender(client, slog.New(slog.DiscardHandler))
+	record := doneRecord("combined", "FILL")
+	appendOK := func() error { return nil }
+	if err := appendTossOrder(context.Background(), tossWSSettings{tossWSFileConfig: tossWSFileConfig{RefreshHoldings: true}}, tossWSDeps{refresh: refresh, orderDone: done}, record, appendOK); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case path := <-paths:
+		if path != "/trading/api/holdings/refresh" {
+			t.Fatalf("default option unexpectedly requested %s", path)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("refresh_holdings default did not preserve its existing signal")
+	}
+	drainOrderSignals(refresh, done)
+	select {
+	case path := <-paths:
+		t.Fatalf("default booking option sent unexpected route request %s", path)
+	default:
+	}
+	refresh = holdingsrefresh.New(client, slog.New(slog.DiscardHandler))
+	done = newTossOrderDoneSender(client, slog.New(slog.DiscardHandler))
+	if err := appendTossOrder(context.Background(), tossWSSettings{tossWSFileConfig: tossWSFileConfig{RefreshHoldings: true, BookFinishedOrders: true}},
+		tossWSDeps{refresh: refresh, orderDone: done}, record, appendOK); err != nil {
+		t.Fatal(err)
+	}
+	drainOrderSignals(refresh, done)
+	seen := map[string]int{}
+	for range 2 {
+		select {
+		case path := <-paths:
+			seen[path]++
+		case <-time.After(time.Second):
+			t.Fatal("both enabled signals did not finish")
+		}
+	}
+	if seen["/trading/api/holdings/refresh"] != 1 || seen["/trading/api/execution-ledger/toss/orders/done"] != 1 {
+		t.Fatalf("both-option request paths = %v", seen)
 	}
 }
