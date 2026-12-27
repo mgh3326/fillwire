@@ -582,6 +582,8 @@ func TestUpbitRetryAfterSleepLimitAndSharedCooldown(t *testing.T) {
 }
 
 func TestUpbitRetryAfterAtSleepLimitIsRetried(t *testing.T) {
+	var clockMu sync.Mutex
+	now := time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if requests.Add(1) == 1 {
@@ -594,12 +596,43 @@ func TestUpbitRetryAfterAtSleepLimitIsRetried(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	var waits []time.Duration
-	client := upbitFixtureClient(server, &waits)
+	client := &UpbitClient{Host: server.URL, Now: func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}, Sleep: func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+		return nil
+	}}
 	if _, err := client.Daily(context.Background(), upbitTarget, 10); err != nil {
 		t.Fatal(err)
 	}
 	if len(waits) != 1 || waits[0] != 30*time.Second || requests.Load() != 2 {
 		t.Fatalf("waits %v requests %d, want one 30s wait and two requests", waits, requests.Load())
+	}
+}
+
+func TestUpbitRetryAfterZeroUsesBackoff(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(fixture(t, "upbit_days_krw_btc.json"))
+	}))
+	t.Cleanup(server.Close)
+	var waits []time.Duration
+	if _, err := upbitFixtureClient(server, &waits).Daily(context.Background(), upbitTarget, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(waits) != 1 || waits[0] < upbitThrottleBackoff[0][0] || waits[0] > upbitThrottleBackoff[0][1] || requests.Load() != 2 {
+		t.Fatalf("waits %v requests %d, want first backoff window and two requests", waits, requests.Load())
 	}
 }
 
