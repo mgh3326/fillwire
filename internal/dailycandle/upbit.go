@@ -151,13 +151,16 @@ func (c *UpbitClient) get(ctx context.Context, target string, header http.Header
 		if err := c.Limiter.Wait(ctx); err != nil {
 			return nil, err
 		}
-		body, _, retryAfter, err := getJSONRetry(ctx, c.HTTP, target, header)
-		if !errors.Is(err, ErrRateLimited) {
-			return body, err
+		if wait := c.rateLimitWait(); wait > 0 {
+			return nil, rateLimitedFor(wait)
 		}
-		if retryAfter > upbitMaxRetryAfterSleep {
+		body, status, retryAfter, err := getJSONRetry(ctx, c.HTTP, target, header)
+		if status == http.StatusTooManyRequests && retryAfter > upbitMaxRetryAfterSleep {
 			wait := c.pauseFor(retryAfter)
 			return nil, rateLimitedFor(wait)
+		}
+		if !errors.Is(err, ErrRateLimited) {
+			return body, err
 		}
 		if throttled >= len(upbitThrottleBackoff) {
 			return body, err

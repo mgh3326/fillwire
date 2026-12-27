@@ -719,6 +719,84 @@ func TestUpbitCooldownOnlyMovesForwardAndIsConcurrent(t *testing.T) {
 	}
 }
 
+func TestUpbitQueuedReaderRechecksCooldownAfterLimiter(t *testing.T) {
+	firstEntered := make(chan struct{})
+	release429 := make(chan struct{})
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			close(firstEntered)
+			<-release429
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	limiter := NewLimiter(10)
+	client := &UpbitClient{Host: server.URL, Limiter: limiter}
+	results := make(chan error, 2)
+	go func() {
+		_, err := client.get(context.Background(), server.URL, http.Header{})
+		results <- err
+	}()
+	<-firstEntered
+	limiter.mu.Lock()
+	firstNext := limiter.next
+	limiter.mu.Unlock()
+	go func() {
+		_, err := client.get(context.Background(), server.URL, http.Header{})
+		results <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		limiter.mu.Lock()
+		queued := limiter.next.After(firstNext)
+		limiter.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second reader did not reserve a limiter slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release429)
+	if err := <-results; !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("first reader err = %v, want rate limited", err)
+	}
+	if err := <-results; !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("queued reader err = %v, want rate limited after limiter wait", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("request count = %d, want queued reader stopped before GET", got)
+	}
+}
+
+type failingReadCloser struct{}
+
+func (failingReadCloser) Read([]byte) (int, error) { return 0, errors.New("fixture body read failed") }
+func (failingReadCloser) Close() error             { return nil }
+
+func TestUpbitLongRetryAfterPausesOnBodyReadError(t *testing.T) {
+	var requests atomic.Int32
+	client := &UpbitClient{Host: "http://upbit.fixture", HTTP: &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		header := make(http.Header)
+		header.Set("Retry-After", "120")
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: failingReadCloser{}}, nil
+	})}}
+	_, err := client.get(context.Background(), "http://upbit.fixture/candles", http.Header{})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("429 body read error = %v, want long rate limit", err)
+	}
+	_, err = client.get(context.Background(), "http://upbit.fixture/candles", http.Header{})
+	if !errors.Is(err, ErrRateLimited) || requests.Load() != 1 {
+		t.Fatalf("second read err = %v requests %d, want cooldown without another request", err, requests.Load())
+	}
+}
+
 // A symbol still rate-limited after the bound stays a reported rate_limited
 // failure; the run keeps it in failed_symbols (exit 3), never drops it.
 func TestUpbitDailyRateLimitGivesUp(t *testing.T) {
