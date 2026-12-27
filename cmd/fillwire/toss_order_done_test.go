@@ -142,7 +142,7 @@ func TestTossOrderDoneDeduplicatesActiveAndCapsAt100(t *testing.T) {
 }
 
 func TestTossOrderDoneShutdownStopsRetryAndCancelsRunningRequest(t *testing.T) {
-	client := &fakeOrderDoneClient{entered: make(chan string, 1), block: make(chan struct{})}
+	client := &fakeOrderDoneClient{entered: make(chan string, 2), block: make(chan struct{})}
 	var waitCalled bool
 	logs := &strings.Builder{}
 	sender := newTossOrderDoneSenderWithWait(client, slog.New(slog.NewTextHandler(logs, nil)), func(time.Duration, <-chan struct{}) bool {
@@ -201,5 +201,49 @@ func TestTossOrderDone404WarningIsRateLimitedAcrossOrders(t *testing.T) {
 	drainDone(t, sender)
 	if got := strings.Count(logs.String(), "status=404"); got != 1 {
 		t.Fatalf("404 warnings = %d, want one: %s", got, logs.String())
+	}
+}
+
+func TestAppendTossOrderOnlyBooksAfterSuccessfulAppendAndDoesNotWait(t *testing.T) {
+	client := &fakeOrderDoneClient{entered: make(chan string, 1), block: make(chan struct{})}
+	sender := newTossOrderDoneSender(client, slog.New(slog.DiscardHandler))
+	settings := tossWSSettings{tossWSFileConfig: tossWSFileConfig{BookFinishedOrders: true}}
+	deps := tossWSDeps{orderDone: sender}
+	if err := appendTossOrder(context.Background(), settings, deps, doneRecord("failed", "FILL"), func() error {
+		return errors.New("append fixture")
+	}); err == nil {
+		t.Fatal("append failure was ignored")
+	}
+	firstAppended := false
+	if err := appendTossOrder(context.Background(), settings, deps, doneRecord("blocked", "FILL"), func() error {
+		firstAppended = true
+		return nil
+	}); err != nil || !firstAppended {
+		t.Fatalf("first append result = %v, appended=%v", err, firstAppended)
+	}
+	select {
+	case <-client.entered:
+	case <-time.After(time.Second):
+		t.Fatal("booking request did not start")
+	}
+	secondAppended := false
+	if err := appendTossOrder(context.Background(), settings, deps, doneRecord("later", "FILL"), func() error {
+		secondAppended = true
+		return nil
+	}); err != nil || !secondAppended {
+		t.Fatalf("reader waited for earlier request: err=%v appended=%v", err, secondAppended)
+	}
+	select {
+	case <-client.entered:
+	case <-time.After(time.Second):
+		t.Fatal("later appended order did not start an independent request")
+	}
+	if got := client.calls(); len(got) != 2 {
+		t.Fatalf("requests = %v, want the two successfully appended orders", got)
+	}
+	close(client.block)
+	drainDone(t, sender)
+	if got := client.calls(); len(got) != 2 || got[0] != "blocked:FILL" || got[1] != "later:FILL" {
+		t.Fatalf("calls = %v", got)
 	}
 }

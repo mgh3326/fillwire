@@ -145,16 +145,7 @@ func runTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger
 		Symbols:    settings.symbols,
 		Tokens:     tokens,
 		Append: func(r tossws.Record) error {
-			if err := appendOrder(r); err != nil {
-				return err
-			}
-			if settings.RefreshHoldings && deps.refresh != nil {
-				refreshTossOrder(ctx, deps.refresh, r)
-			}
-			if settings.BookFinishedOrders && deps.orderDone != nil {
-				deps.orderDone.Order(r)
-			}
-			return nil
+			return appendTossOrder(ctx, settings, deps, r, func() error { return appendOrder(r) })
 		},
 		AppendQuote: appendQuote,
 		Dial:        deps.dial,
@@ -174,6 +165,19 @@ func runTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger
 		return errors.Join(errModuleStopped, err)
 	}
 	return err
+}
+
+func appendTossOrder(ctx context.Context, settings tossWSSettings, deps tossWSDeps, record tossws.Record, appendRecord func() error) error {
+	if err := appendRecord(); err != nil {
+		return err
+	}
+	if settings.RefreshHoldings && deps.refresh != nil {
+		refreshTossOrder(ctx, deps.refresh, record)
+	}
+	if settings.BookFinishedOrders && deps.orderDone != nil {
+		deps.orderDone.Order(record)
+	}
+	return nil
 }
 
 // tossWSModuleStop reports whether a reader.Run result is a deliberate stop

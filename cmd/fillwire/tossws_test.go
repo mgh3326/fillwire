@@ -285,6 +285,7 @@ func TestTossWSDegradedHealthSurvivesSupervisorRestart(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	defer cancel()
 	slot := &moduleSlot{name: "toss_ws", Module: module}
 	sup := newSupervisor([]*moduleSlot{slot}, logger)
 	sup.retryMin, sup.retryMax = time.Millisecond, 10*time.Millisecond
@@ -339,128 +340,5 @@ func TestTossWSDegradedHealthSurvivesSupervisorRestart(t *testing.T) {
 	case <-supDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("supervisor did not stop after cancellation")
-	}
-}
-
-func TestTossOrderBookingRunsAfterAppendWithoutBlockingReader(t *testing.T) {
-	fixture, err := os.ReadFile("../../internal/tossws/testdata/doc-order.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &fakeOrderDoneClient{entered: make(chan string, 2), block: make(chan struct{})}
-	sender := newTossOrderDoneSender(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	frames := make(chan []byte, 8)
-	ready := make(chan struct{})
-	appended := make(chan tossws.Record, 2)
-	ctx, cancel := context.WithCancel(context.Background())
-	readerDone := make(chan error, 1)
-	settings := tossWSSettings{tossWSFileConfig: tossWSFileConfig{Enabled: true, BookFinishedOrders: true, AccountSeq: "3", Directory: t.TempDir()}}
-	go func() {
-		readerDone <- runTossWS(ctx, settings, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, tossWSDeps{
-			orderDone: sender, tokens: tossTestTokens{},
-			appendOrder: func(record tossws.Record) error { appended <- record; return nil },
-			dial: func(context.Context, string, http.Header) (tossws.Socket, int, error) {
-				return tossTestSocket{
-					write: func(raw []byte) error {
-						if !bytes.Equal(raw, []byte("PING")) {
-							frames <- fmt.Appendf(nil, `{"type":"subscriptions","id":%q,"subscribed":["personal:order:3"],"rejected":[]}`, tossTestDeclarationID(t, raw))
-							close(ready)
-						}
-						return nil
-					},
-					read: func(readCtx context.Context) ([]byte, error) {
-						select {
-						case frame := <-frames:
-							return frame, nil
-						case <-readCtx.Done():
-							return nil, readCtx.Err()
-						}
-					},
-				}, 0, nil
-			},
-		})
-	}()
-	select {
-	case <-ready:
-	case <-time.After(time.Second):
-		t.Fatal("order subscription was not acknowledged")
-	}
-	frames <- fixture
-	select {
-	case <-client.entered:
-	case <-time.After(time.Second):
-		t.Fatal("first finished order did not start its request")
-	}
-	select {
-	case <-appended:
-	case <-time.After(time.Second):
-		t.Fatal("first order was not appended")
-	}
-	frames <- fixture
-	select {
-	case <-appended:
-	case <-time.After(time.Second):
-		t.Fatal("reader did not append while earlier request was blocked")
-	}
-	if got := len(client.calls()); got != 1 {
-		t.Fatalf("repeated active order requests = %d, want 1", got)
-	}
-	close(client.block)
-	cancel()
-	<-readerDone
-	drainDone(t, sender)
-}
-
-func TestTossOrderBookingAppendFailureSendsNothing(t *testing.T) {
-	fixture, err := os.ReadFile("../../internal/tossws/testdata/doc-order.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &fakeOrderDoneClient{}
-	sender := newTossOrderDoneSender(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	frames := make(chan []byte, 4)
-	ready := make(chan struct{})
-	appended := make(chan struct{}, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	readerDone := make(chan error, 1)
-	settings := tossWSSettings{tossWSFileConfig: tossWSFileConfig{Enabled: true, BookFinishedOrders: true, AccountSeq: "3", Directory: t.TempDir()}}
-	go func() {
-		readerDone <- runTossWS(ctx, settings, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, tossWSDeps{
-			orderDone: sender, tokens: tossTestTokens{}, appendOrder: func(tossws.Record) error { appended <- struct{}{}; return errors.New("disk fixture") },
-			dial: func(context.Context, string, http.Header) (tossws.Socket, int, error) {
-				return tossTestSocket{write: func(raw []byte) error {
-					if !bytes.Equal(raw, []byte("PING")) {
-						frames <- fmt.Appendf(nil, `{"type":"subscriptions","id":%q,"subscribed":["personal:order:3"],"rejected":[]}`, tossTestDeclarationID(t, raw))
-						close(ready)
-					}
-					return nil
-				}, read: func(readCtx context.Context) ([]byte, error) {
-					select {
-					case frame := <-frames:
-						return frame, nil
-					case <-readCtx.Done():
-						return nil, readCtx.Err()
-					}
-				}}, 0, nil
-			},
-		})
-	}()
-	select {
-	case <-ready:
-	case <-time.After(time.Second):
-		t.Fatal("order subscription was not acknowledged")
-	}
-	frames <- fixture
-	select {
-	case <-appended:
-	case <-time.After(time.Second):
-		cancel()
-		t.Fatal("failed order append was not attempted")
-	}
-	cancel()
-	<-readerDone
-	drainDone(t, sender)
-	if got := len(client.calls()); got != 0 {
-		t.Fatalf("append failure sent %d order-done requests", got)
 	}
 }
