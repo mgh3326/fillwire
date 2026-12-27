@@ -80,6 +80,7 @@ type tossWSDeps struct {
 	dial        tossws.Dialer
 	tokens      tossws.TokenSource
 	appendQuote func(tossws.Record) error
+	appendOrder func(tossws.Record) error
 }
 
 func startTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger, refresh *holdingsrefresh.Sender, orderDone *tossOrderDoneSender) func() {
@@ -133,12 +134,18 @@ func runTossWS(ctx context.Context, settings tossWSSettings, logger *slog.Logger
 			return quoteSink.Append(tossQuoteStream, settings.AccountSeq, r.ReceivedAt, r)
 		}
 	}
+	appendOrder := deps.appendOrder
+	if appendOrder == nil {
+		appendOrder = func(r tossws.Record) error {
+			return orderSink.Append(tossOrderStream, settings.AccountSeq, r.ReceivedAt, r)
+		}
+	}
 	reader, err := tossws.New(tossws.Config{
 		AccountSeq: settings.AccountSeq,
 		Symbols:    settings.symbols,
 		Tokens:     tokens,
 		Append: func(r tossws.Record) error {
-			if err := orderSink.Append(tossOrderStream, settings.AccountSeq, r.ReceivedAt, r); err != nil {
+			if err := appendOrder(r); err != nil {
 				return err
 			}
 			if settings.RefreshHoldings && deps.refresh != nil {

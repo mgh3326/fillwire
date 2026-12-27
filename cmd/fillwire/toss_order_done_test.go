@@ -88,6 +88,7 @@ func TestTossOrderDoneRetryAnswers(t *testing.T) {
 	}{
 		{name: "success", results: []error{nil}, want: 1},
 		{name: "network then success", results: []error{errors.New("private transport detail"), nil}, want: 2, waits: []time.Duration{2 * time.Second}},
+		{name: "timeout then success", results: []error{context.DeadlineExceeded, nil}, want: 2, waits: []time.Duration{2 * time.Second}},
 		{name: "5xx exhausts", results: []error{&sink.HTTPStatusError{StatusCode: 503}, errors.New("network"), &sink.HTTPStatusError{StatusCode: 502}}, want: 3, waits: []time.Duration{2 * time.Second, 10 * time.Second}, warning: "order-1"},
 		{name: "404 stops", results: []error{&sink.HTTPStatusError{StatusCode: 404}}, want: 1, warning: "status=404"},
 		{name: "other status stops", results: []error{&sink.HTTPStatusError{StatusCode: 401}}, want: 1, warning: "status=401"},
@@ -185,5 +186,20 @@ func TestTossOrderDoneRetryWaitEndsOnShutdown(t *testing.T) {
 	}
 	if got := len(client.calls()); got != 1 {
 		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestTossOrderDone404WarningIsRateLimitedAcrossOrders(t *testing.T) {
+	client := &fakeOrderDoneClient{results: []error{
+		&sink.HTTPStatusError{StatusCode: http.StatusNotFound},
+		&sink.HTTPStatusError{StatusCode: http.StatusNotFound},
+	}}
+	logs := &strings.Builder{}
+	sender := newTossOrderDoneSenderWithWait(client, slog.New(slog.NewTextHandler(logs, nil)), func(time.Duration, <-chan struct{}) bool { return true })
+	sender.Order(doneRecord("missing-1", "FILL"))
+	sender.Order(doneRecord("missing-2", "CANCELED"))
+	drainDone(t, sender)
+	if got := strings.Count(logs.String(), "status=404"); got != 1 {
+		t.Fatalf("404 warnings = %d, want one: %s", got, logs.String())
 	}
 }
