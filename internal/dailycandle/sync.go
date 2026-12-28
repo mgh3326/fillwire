@@ -376,6 +376,9 @@ func (r *Runner) syncCrypto(ctx context.Context, target Target, instruments map[
 // instruments_seeded even when the symbol then fails. A job-wide database
 // failure stops the run; any other error is this symbol's.
 func (r *Runner) seedUpbit(ctx context.Context, target Target, instruments map[string]int64) error {
+	if !strings.HasPrefix(target.Symbol, "KRW-") || !upbitBaseRaw.MatchString(strings.TrimPrefix(target.Symbol, "KRW-")) {
+		return ErrNotSeeded
+	}
 	base := strings.TrimPrefix(target.Symbol, "KRW-")
 	id, created, err := r.cfg.Store.UpbitInstrument(ctx, target.Symbol, base)
 	if created {

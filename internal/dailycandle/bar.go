@@ -86,6 +86,9 @@ func (t Target) Validate() error {
 			return fmt.Errorf("dailycandle: US target must be an upper-case symbol on NASD, NYSE or AMEX")
 		}
 	case MarketCrypto:
+		if t.Symbol != strings.TrimSpace(t.Symbol) || t.Symbol != strings.ToUpper(t.Symbol) {
+			return fmt.Errorf("dailycandle: crypto 대상은 대문자 업비트 마켓 코드(KRW-/USDT-<base>)여야 합니다")
+		}
 		partition, err := UpbitPartition(t.Symbol)
 		if err != nil {
 			return err

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,11 +66,13 @@ func (f *fakeToss) Daily(_ context.Context, target Target, _ int, source string)
 }
 
 type fakeDaily struct {
-	rows map[string][]Bar
-	err  map[string]error
+	rows   map[string][]Bar
+	err    map[string]error
+	called []string
 }
 
 func (f *fakeDaily) Daily(_ context.Context, target Target, _ int) ([]Bar, error) {
+	f.called = append(f.called, target.Symbol)
 	return f.rows[target.Symbol], f.err[target.Symbol]
 }
 
@@ -482,6 +485,72 @@ func TestCryptoPartitionMustBeCanonical(t *testing.T) {
 		if _, err := UpbitPartition(symbol); err == nil {
 			t.Errorf("UpbitPartition(%q) accepted", symbol)
 		}
+	}
+}
+
+func TestCryptoTargetRequiresCanonicalUpbitMarketCode(t *testing.T) {
+	for _, tc := range []struct {
+		symbol string
+		valid  bool
+	}{
+		{symbol: "krw-dia"},
+		{symbol: "Krw-DIA"},
+		{symbol: "KRW-dia"},
+		{symbol: "KRW-DIA", valid: true},
+		{symbol: "KRW-BTC", valid: true},
+		{symbol: "USDT-BTC", valid: true},
+	} {
+		t.Run(tc.symbol, func(t *testing.T) {
+			partition, err := UpbitPartition(tc.symbol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = (Target{Market: MarketCrypto, Symbol: tc.symbol, Partition: partition}).Validate()
+			if tc.valid && err != nil {
+				t.Fatalf("Validate() error = %v, want nil", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("Validate() accepted a non-canonical Upbit market code")
+			}
+			if !tc.valid && !strings.Contains(err.Error(), "대문자 업비트 마켓 코드") {
+				t.Fatalf("Validate() error = %q, want message naming the upper-case Upbit market code rule in Korean", err)
+			}
+		})
+	}
+}
+
+func TestCryptoWriteRefusesLowerCaseTargetBeforeFetchOrWrite(t *testing.T) {
+	target := crypto("krw-dia")
+	upbit := &fakeDaily{rows: map[string][]Bar{target.Symbol: bars(target, SourceUpbit, "2026-12-24")}}
+	store := &fakeStore{}
+	runner, err := NewRunner(Config{Market: MarketCrypto, Mode: ModeWrite, Store: store, Upbit: upbit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := runner.Run(context.Background(), []Target{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(upbit.called) != 0 || len(store.upbitSeeded) != 0 || len(store.inserted) != 0 {
+		t.Fatalf("lower-case target reached fetch or write: fetches %v seeds %v inserts %v", upbit.called, store.upbitSeeded, store.inserted)
+	}
+	if summary.FailedCount != 1 || summary.FailedSymbols[0].Symbol != target.Symbol {
+		t.Fatalf("lower-case target not reported as failed: %+v", summary.FailedSymbols)
+	}
+}
+
+func TestSeedUpbitRefusesLowerCaseSymbolWithoutStoreCall(t *testing.T) {
+	store := &fakeStore{}
+	runner, err := NewRunner(Config{Market: MarketCrypto, Mode: ModeWrite, Store: store, Upbit: &fakeDaily{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = runner.seedUpbit(context.Background(), crypto("krw-dia"), map[string]int64{})
+	if !errors.Is(err, ErrNotSeeded) {
+		t.Fatalf("seedUpbit() error = %v, want ErrNotSeeded", err)
+	}
+	if len(store.upbitSeeded) != 0 || len(store.upbitErr) != 0 {
+		t.Fatalf("seedUpbit called the store: seeds %v errors %v", store.upbitSeeded, store.upbitErr)
 	}
 }
 
