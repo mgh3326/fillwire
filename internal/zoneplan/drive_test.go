@@ -113,7 +113,7 @@ func newSim(t *testing.T, m mode) *sim {
 		s.touched = base
 	}
 	admitted, err := Admit(Candidate{Zone: s.zone, Record: s.record()}, quoteAt("106", "106.01", s.now),
-		Portfolio{}, solFilters(), s.now)
+		Portfolio{Available: rat("10000")}, solFilters(), s.now)
 	if err != nil || admitted.Refusal != "" {
 		t.Fatalf("Admit: %v %q", err, admitted.Refusal)
 	}
