@@ -68,6 +68,52 @@ func TestRestartAfterTheAdmittedNoteAndBeforeAnyOrder(t *testing.T) {
 	b.onceEach(3)
 }
 
+func TestReserveRetryAfterLostBuy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		lostAttempt   int
+		priorFailures int
+		free          string
+		wantTotal     string
+	}{
+		{"first buy", 1, 0, "2050", ""},                     // 2050 - 1999.98 leaves less than 100.
+		{"third buy", 3, 0, "1100", "112.35112"},            // (1100 - 101*9.756) * 0.98
+		{"last try of first buy", 3, 2, "2050", "550.9658"}, // only entry2 and entry3 can be sent later.
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBench(t)
+			b.publish(t0, symbol("SOLUSDT", zone()))
+			b.ex.fail = func(method, _ string) error {
+				if method != "Place" {
+					return nil
+				}
+				if b.ex.count("Place") == tc.lostAttempt {
+					return errors.New("connection reset")
+				}
+				if b.ex.count("Place") <= tc.priorFailures {
+					return binancespotdemo.ErrNotSent
+				}
+				return nil
+			}
+			b.start()
+			b.passes(tc.priorFailures + 1)
+			b.ex.fail = nil
+			b.restart()
+			b.ex.free = tc.free
+			b.publish(t0, symbol("BTCUSDT", zone()))
+			b.pass()
+			if tc.wantTotal == "" {
+				b.wantNote(btcZone, noteAdmitted, false)
+				if !strings.Contains(b.out.String(), "insufficient_balance") {
+					t.Fatal(b.out.String())
+				}
+			} else {
+				wantFields(t, b.result(btcZone), fields{"used_total": tc.wantTotal})
+			}
+		})
+	}
+}
+
 func TestRestartAfterAnUncertainClaim(t *testing.T) {
 	t.Run("the order never reached the exchange", func(t *testing.T) {
 		b := newBench(t)

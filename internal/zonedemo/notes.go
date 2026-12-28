@@ -248,6 +248,14 @@ func (r *Runner) reservePending(available *big.Rat) error {
 		if err != nil {
 			return err
 		}
+		// Budget for the case where resolution finds a lost request
+		// absent. It consumes one try and can leave another buy to send.
+		// Only this local projection changes. Next still resolves it first.
+		for i, order := range planned {
+			if order.State == zoneplan.OrderUnknown && order.Leg != zoneplan.Exit {
+				planned[i].State, planned[i].Tries = zoneplan.OrderNeverAccepted, 1
+			}
+		}
 		entered := zoneplan.Entered{Orders: planned}
 		for _, buy := range e.facts.Buys {
 			if entered.MayBuy(buy.Leg) {
