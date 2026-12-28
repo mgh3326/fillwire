@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // bars builds closed daily bars for target on the given dates.
@@ -80,6 +82,12 @@ type fakeStore struct {
 	// seeded records USDMInstrument calls as symbol -> base asset.
 	seeded  map[string]string
 	seedErr map[string]error
+	// upbitSeeded records UpbitInstrument calls as symbol -> base asset;
+	// upbitErr fails the seed of one symbol.
+	upbitSeeded map[string]string
+	upbitErr    map[string]error
+	// insertedIDs is the instrument id each symbol's bars were written with.
+	insertedIDs map[string]int64
 }
 
 func (f *fakeStore) USDMInstrument(_ context.Context, symbol, base string) (int64, error) {
@@ -95,11 +103,24 @@ func (f *fakeStore) USDMInstrument(_ context.Context, symbol, base string) (int6
 	return int64(1000 + len(f.seeded)), nil
 }
 
+func (f *fakeStore) UpbitInstrument(_ context.Context, symbol, base string) (int64, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.upbitErr[symbol]; err != nil {
+		return 0, false, err
+	}
+	if f.upbitSeeded == nil {
+		f.upbitSeeded = map[string]string{}
+	}
+	f.upbitSeeded[symbol] = base
+	return int64(2000 + len(f.upbitSeeded)), true, nil
+}
+
 func (f *fakeStore) Universe(context.Context, Market) ([]Target, error) { return nil, nil }
 func (f *fakeStore) CryptoInstruments(context.Context, []string) (map[string]int64, error) {
 	return f.instruments, nil
 }
-func (f *fakeStore) Insert(_ context.Context, _ Market, bars []Bar, _ map[string]int64) (WriteResult, error) {
+func (f *fakeStore) Insert(_ context.Context, _ Market, bars []Bar, instruments map[string]int64) (WriteResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.insertErr[bars[0].Symbol]; err != nil {
@@ -107,6 +128,10 @@ func (f *fakeStore) Insert(_ context.Context, _ Market, bars []Bar, _ map[string
 	}
 	if f.inserted == nil {
 		f.inserted = map[string][]Bar{}
+		f.insertedIDs = map[string]int64{}
+	}
+	if id, ok := instruments[bars[0].Symbol]; ok {
+		f.insertedIDs[bars[0].Symbol] = id
 	}
 	f.inserted[bars[0].Symbol] = append(f.inserted[bars[0].Symbol], bars...)
 	result := f.result
@@ -341,20 +366,109 @@ func crypto(symbol string) Target {
 	return Target{Market: MarketCrypto, Symbol: symbol, Partition: partition}
 }
 
-func TestCryptoWriteNeedsASeededInstrument(t *testing.T) {
-	btc, eth := crypto("KRW-BTC"), crypto("KRW-ETH")
+// A KRW target with a closed bar and no crypto_instruments row is seeded
+// before its bars (base asset = the part after KRW-), and the bars carry the
+// seeded id. An existing row is never seeded again.
+func TestCryptoWriteSeedsAMissingUpbitInstrument(t *testing.T) {
+	btc, dia := crypto("KRW-BTC"), crypto("KRW-DIA")
 	upbit := &fakeDaily{rows: map[string][]Bar{
-		"KRW-BTC": bars(btc, SourceUpbit, "2026-11-29"),
-		"KRW-ETH": bars(eth, SourceUpbit, "2026-11-29"),
+		"KRW-BTC": bars(btc, SourceUpbit, "2026-12-23"),
+		"KRW-DIA": bars(dia, SourceUpbit, "2026-12-23", "2026-12-24"),
 	}}
 	store := &fakeStore{instruments: map[string]int64{"KRW-BTC": 1}}
 	runner, _ := NewRunner(Config{Market: MarketCrypto, Mode: ModeWrite, Store: store, Upbit: upbit})
-	summary, err := runner.Run(context.Background(), []Target{btc, eth})
-	if err != nil {
-		t.Fatal(err)
+	summary, err := runner.Run(context.Background(), []Target{btc, dia})
+	if err != nil || summary.Status != "ok" || summary.ExitCode() != 0 {
+		t.Fatalf("summary %+v err %v", summary, err)
 	}
-	if summary.FailedSymbols[0] != (Failure{Symbol: "KRW-ETH", ErrorClass: "instrument_not_seeded"}) || len(store.inserted["KRW-BTC"]) != 1 {
-		t.Fatalf("summary %+v inserted %v", summary, store.inserted)
+	if len(store.upbitSeeded) != 1 || store.upbitSeeded["KRW-DIA"] != "DIA" {
+		t.Fatalf("seeds %v; only KRW-DIA, base DIA, may be seeded", store.upbitSeeded)
+	}
+	if summary.Write == nil || summary.Write.InstrumentsSeeded != 1 || summary.Write.Inserted != 3 {
+		t.Fatalf("write %+v", summary.Write)
+	}
+	if len(store.inserted["KRW-DIA"]) != 2 || len(store.inserted["KRW-BTC"]) != 1 {
+		t.Fatalf("inserted %v", store.inserted)
+	}
+	if store.insertedIDs["KRW-DIA"] != 2001 || store.insertedIDs["KRW-BTC"] != 1 {
+		t.Fatalf("bars written with ids %v", store.insertedIDs)
+	}
+}
+
+// Dry and shadow runs never reach the database: no seed, whatever the
+// target's instrument state.
+func TestCryptoNonWriteModesNeverSeed(t *testing.T) {
+	dia := crypto("KRW-DIA")
+	upbit := &fakeDaily{rows: map[string][]Bar{"KRW-DIA": bars(dia, SourceUpbit, "2026-12-24")}}
+	for _, mode := range []Mode{ModeDry, ModeShadow} {
+		store := &fakeStore{}
+		cfg := Config{Market: MarketCrypto, Mode: mode, Store: store, Upbit: upbit}
+		if mode == ModeShadow {
+			cfg.Sink = NewJSONLSink(&bytes.Buffer{}, "run-1")
+		}
+		runner, err := NewRunner(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := runner.Run(context.Background(), []Target{dia})
+		if err != nil || summary.Status != "ok" || summary.Write != nil {
+			t.Fatalf("%s: summary %+v err %v", mode, summary, err)
+		}
+		if len(store.upbitSeeded) != 0 || len(store.inserted) != 0 {
+			t.Fatalf("%s wrote: seeds %v inserted %v", mode, store.upbitSeeded, store.inserted)
+		}
+	}
+}
+
+// A target without a row and without a closed bar is not seeded.
+func TestCryptoWithoutAClosedBarIsNotSeeded(t *testing.T) {
+	dia := crypto("KRW-DIA")
+	upbit := &fakeDaily{rows: map[string][]Bar{}}
+	store := &fakeStore{}
+	runner, _ := NewRunner(Config{Market: MarketCrypto, Mode: ModeWrite, Store: store, Upbit: upbit})
+	summary, err := runner.Run(context.Background(), []Target{dia})
+	if err != nil || summary.Status != "ok" || len(store.upbitSeeded) != 0 || summary.Write.InstrumentsSeeded != 0 {
+		t.Fatalf("summary %+v seeds %v err %v", summary, store.upbitSeeded, err)
+	}
+}
+
+// A seed the database refuses fails only that symbol; the others are written.
+func TestCryptoSeedErrorFailsOnlyThatSymbol(t *testing.T) {
+	btc, eth, dia := crypto("KRW-BTC"), crypto("KRW-ETH"), crypto("KRW-DIA")
+	upbit := &fakeDaily{rows: map[string][]Bar{
+		"KRW-BTC": bars(btc, SourceUpbit, "2026-12-24"),
+		"KRW-ETH": bars(eth, SourceUpbit, "2026-12-24"),
+		"KRW-DIA": bars(dia, SourceUpbit, "2026-12-24"),
+	}}
+	store := &fakeStore{
+		instruments: map[string]int64{"KRW-BTC": 1},
+		upbitErr:    map[string]error{"KRW-ETH": &pgconn.PgError{Code: "42501"}},
+	}
+	runner, _ := NewRunner(Config{Market: MarketCrypto, Mode: ModeWrite, Store: store, Upbit: upbit})
+	summary, err := runner.Run(context.Background(), []Target{btc, eth, dia})
+	if err != nil || summary.Status != "partial" || summary.ExitCode() != 3 {
+		t.Fatalf("summary %+v err %v", summary, err)
+	}
+	if len(summary.FailedSymbols) != 1 || summary.FailedSymbols[0] != (Failure{Symbol: "KRW-ETH", ErrorClass: "fetch_error"}) {
+		t.Fatalf("failed symbols %+v", summary.FailedSymbols)
+	}
+	if len(store.inserted["KRW-ETH"]) != 0 || len(store.inserted["KRW-BTC"]) != 1 || len(store.inserted["KRW-DIA"]) != 1 {
+		t.Fatalf("inserted %v", store.inserted)
+	}
+	if summary.Write.InstrumentsSeeded != 1 {
+		t.Fatalf("instruments_seeded %d, want 1 (KRW-DIA)", summary.Write.InstrumentsSeeded)
+	}
+}
+
+// A lost connection during a seed is job-wide, like any other write.
+func TestCryptoSeedConnectionFailureStopsTheRun(t *testing.T) {
+	dia := crypto("KRW-DIA")
+	upbit := &fakeDaily{rows: map[string][]Bar{"KRW-DIA": bars(dia, SourceUpbit, "2026-12-24")}}
+	store := &fakeStore{upbitErr: map[string]error{"KRW-DIA": &pgconn.PgError{Code: "08006"}}}
+	runner, _ := NewRunner(Config{Market: MarketCrypto, Mode: ModeWrite, Store: store, Upbit: upbit})
+	summary, err := runner.Run(context.Background(), []Target{dia})
+	if err == nil || summary.Status != "failed" || len(store.inserted) != 0 {
+		t.Fatalf("summary %+v err %v inserted %v", summary, err, store.inserted)
 	}
 }
 

@@ -23,6 +23,7 @@ type fakeStore struct {
 	rows        []dailycandle.StoredBar
 	closed      bool
 	seeded      map[string]int
+	upbitSeeded map[string]int
 }
 
 func (f *fakeStore) Universe(context.Context, dailycandle.Market) ([]dailycandle.Target, error) {
@@ -58,6 +59,13 @@ func (f *fakeStore) USDMInstrument(_ context.Context, symbol, _ string) (int64, 
 	}
 	f.seeded[symbol]++
 	return 77, nil
+}
+func (f *fakeStore) UpbitInstrument(_ context.Context, symbol, _ string) (int64, bool, error) {
+	if f.upbitSeeded == nil {
+		f.upbitSeeded = map[string]int{}
+	}
+	f.upbitSeeded[symbol]++
+	return 88, true, nil
 }
 
 func opener(store dailycandle.Store) storeOpener {
