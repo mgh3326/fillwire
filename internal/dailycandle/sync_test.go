@@ -66,14 +66,37 @@ func (f *fakeToss) Daily(_ context.Context, target Target, _ int, source string)
 }
 
 type fakeDaily struct {
+	mu     sync.Mutex
 	rows   map[string][]Bar
 	err    map[string]error
 	called []string
 }
 
 func (f *fakeDaily) Daily(_ context.Context, target Target, _ int) ([]Bar, error) {
+	f.mu.Lock()
 	f.called = append(f.called, target.Symbol)
+	f.mu.Unlock()
 	return f.rows[target.Symbol], f.err[target.Symbol]
+}
+
+func TestFakeDailyConcurrentCallsAreRecorded(t *testing.T) {
+	fake := &fakeDaily{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	const calls = 32
+	for index := 0; index < calls; index++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			_, _ = fake.Daily(context.Background(), Target{Symbol: fmt.Sprintf("SYM-%d", index)}, 1)
+		}(index)
+	}
+	close(start)
+	wg.Wait()
+	if len(fake.called) != calls {
+		t.Fatalf("recorded %d calls, want %d", len(fake.called), calls)
+	}
 }
 
 type fakeStore struct {
