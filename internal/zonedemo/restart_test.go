@@ -2,7 +2,10 @@ package zonedemo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -16,6 +19,46 @@ import (
 
 // Each restart closes the journal and opens it again, so that only the journal
 // and the signal file are left.
+
+func TestRestartWithOldAndNewTotals(t *testing.T) {
+	source := admittedWithoutOrders(t)
+	content, _ := source.note(solZone, noteAdmitted)
+	var old fields
+	if err := json.Unmarshal([]byte(content), &old); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, old, fields{"planned_total": "2000", "used_total": "2000"})
+	delete(old, "planned_total")
+	delete(old, "used_total")
+	b := newBench(t).start()
+	if err := b.runner.note(solZone, noteAdmitted, old); err != nil {
+		t.Fatal(err)
+	}
+	b.runner.writeResults(false)
+	legacy := b.results()
+	for _, row := range legacy["zones"].([]any) {
+		z := row.(map[string]any)
+		delete(z, "planned_total")
+		delete(z, "used_total")
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.state, resultsFile), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.publish(t0, symbol("BTCUSDT", zone()))
+	b.ex.free = "600"
+	b.restart()
+	wantFields(t, b.result(solZone), fields{"name": solZone})
+	b.pass()
+	b.restart()
+	b.pass()
+	b.wantOrders(solZone, "entry1 4.878@105 accepted", "entry2 4.878@103 accepted", "entry3 9.756@101 accepted")
+	wantFields(t, b.result(solZone), fields{"planned_total": nil, "used_total": nil})
+	wantFields(t, b.result(btcZone), fields{"planned_total": "2000", "used_total": "588"})
+}
 
 func TestRestartAfterTheAdmittedNoteAndBeforeAnyOrder(t *testing.T) {
 	b := admittedWithoutOrders(t)

@@ -71,9 +71,7 @@ var faults = []struct {
 	{TooManyEntries, func(in *admitInput) { in.portfolio.Admitted = fiveEntries(in.now) }},
 	{BalanceUnknown, func(in *admitInput) { in.portfolio.Available = nil }},
 	{InsufficientBalance, func(in *admitInput) {
-		if in.portfolio.Available != nil {
-			in.portfolio.Available = rat("100")
-		}
+		in.portfolio.Available = rat("100")
 	}},
 	{OrderFilter, func(in *admitInput) { in.filters.MinNotional = dec("600") }},
 }
@@ -100,8 +98,8 @@ func TestAdmitRefusals(t *testing.T) {
 func TestAdmitOrderOfRefusals(t *testing.T) {
 	for first, fault := range faults {
 		in := goodInput()
-		for _, later := range faults[first:] {
-			later.apply(&in)
+		for i := len(faults) - 1; i >= first; i-- {
+			faults[i].apply(&in)
 		}
 		if got := in.admit(t).Refusal; got != fault.want {
 			t.Errorf("with faults from %s on: refusal = %q", fault.want, got)

@@ -16,7 +16,7 @@ type dryLine struct {
 }
 
 // DryRun does one pass without a journal: it reads the signal file, the filters
-// and the quotes and prints one line a zone, assuming no entered zone. It
+// quotes and free USDT and prints one line a zone, assuming no entered zone. It
 // writes no file and sends no order. A failed read of the filters is an error.
 func DryRun(ctx context.Context, options Options, client Exchange) error {
 	r := newRunner(options, client)

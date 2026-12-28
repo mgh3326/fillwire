@@ -36,6 +36,15 @@ func TestPassBalance(t *testing.T) {
 	}
 }
 
+func TestPassSubtractsRoundedOrderCosts(t *testing.T) {
+	b := newBench(t)
+	b.ex.free = "2600"
+	b.publish(t0, symbol("BTCUSDT", zone()), symbol("SOLUSDT", zone()))
+	b.start().pass()
+	// 4.878 * (105 + 103 + 2 * 101) = 1999.98.
+	wantFields(t, b.result(solZone), fields{"planned_total": "2000", "used_total": "588.0196"})
+}
+
 func TestReservedBuysAfterRestart(t *testing.T) {
 	b := admittedWithoutOrders(t)
 	b.ex.free = "1600"

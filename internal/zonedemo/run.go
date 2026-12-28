@@ -617,7 +617,7 @@ func (r *Runner) ask(ctx context.Context, c zoneplan.Candidate, pass *admissionP
 	}
 	admission, err := zoneplan.Admit(c, quote, pass.Portfolio, filters, r.now())
 	// A nil balance lets Admit run all earlier checks before the signed read.
-	if admission.Refusal != zoneplan.BalanceUnknown || pass.read || ctx.Err() != nil || r.stopped() || r.paused() {
+	if admission.Refusal != zoneplan.BalanceUnknown || pass.read || ctx.Err() != nil || r.stopped() || (r.manager != nil && r.paused()) {
 		return admission, err
 	}
 	pass.read = true
@@ -639,7 +639,7 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 		name := zoneName(c.Zone)
 		admission, err := r.ask(ctx, c, &pass, quotes)
 		if ctx.Err() != nil || r.stopped() || r.paused() {
-			return nil // a signal, a Stop or PAUSE may have arrived during the quote
+			return nil // a signal, a Stop or PAUSE may have arrived during the quote or balance read
 		}
 		if err != nil {
 			r.log.Error("admit", "zone", name, "error", err.Error())
@@ -658,9 +658,10 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 		}
 		note := admittedNote{
 			Zone:         zoneFacts(c.Zone),
-			PlannedTotal: exact(admission.PlannedTotal), UsedTotal: exact(admission.UsedTotal),
-			Target: zoneplan.Target{}.Read(c.Record, time.Time{}, false),
-			At:     r.now().UTC(),
+			PlannedTotal: exact(admission.PlannedTotal),
+			UsedTotal:    exact(admission.UsedTotal),
+			Target:       zoneplan.Target{}.Read(c.Record, time.Time{}, false),
+			At:           r.now().UTC(),
 		}
 		for _, buy := range admission.Buys {
 			note.Buys = append(note.Buys, buyFacts(buy))
