@@ -30,7 +30,7 @@ func DryRun(ctx context.Context, options Options, client Exchange) error {
 	if r.report == nil {
 		return nil
 	}
-	var portfolio zoneplan.Portfolio
+	var pass admissionPass
 	quotes := map[string]zoneplan.Quote{}
 	out := json.NewEncoder(r.out)
 	for _, c := range r.candidates() {
@@ -38,7 +38,7 @@ func DryRun(ctx context.Context, options Options, client Exchange) error {
 			return nil
 		}
 		line := dryLine{Zone: zoneName(c.Zone), Symbol: c.Zone.Symbol}
-		admission, err := r.ask(ctx, c, portfolio, quotes)
+		admission, err := r.ask(ctx, c, &pass, quotes)
 		if err != nil {
 			r.log.Error("admit", "zone", line.Zone, "error", err.Error())
 			continue
@@ -46,7 +46,7 @@ func DryRun(ctx context.Context, options Options, client Exchange) error {
 		line.Refusal = admission.Refusal
 		if admission.Refusal == "" {
 			// Later zones are asked as after this admission.
-			count(&portfolio, c.Zone.Symbol, r.now())
+			pass.count(c.Zone.Symbol, r.now(), admission.Buys)
 			for _, buy := range admission.Buys {
 				line.Buys = append(line.Buys, buyFacts(buy))
 			}

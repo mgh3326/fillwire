@@ -15,6 +15,74 @@ import (
 	"github.com/mgh3326/fillwire/internal/zoneplan"
 )
 
+func TestPassBalance(t *testing.T) {
+	b := newBench(t)
+	b.ex.free = "600"
+	b.publish(t0, symbol("SOLUSDT", zone()), symbol("BTCUSDT", zone()))
+	b.start().pass()
+	if b.ex.count("Account") != 1 {
+		t.Fatal(b.ex.calls)
+	}
+	b.wantNote(btcZone, noteAdmitted, true)
+	b.wantNote(solZone, noteAdmitted, false)
+	if !strings.Contains(b.out.String(), "insufficient_balance") {
+		t.Fatal(b.out.String())
+	}
+	b.restart()
+	b.pass()
+	b.wantNote(solZone, noteAdmitted, true) // BTC buys are now locked and excluded from free.
+	for _, name := range []string{btcZone, solZone} {
+		wantFields(t, b.result(name), fields{"planned_total": "2000", "used_total": "588"})
+	}
+}
+
+func TestReservedBuysAfterRestart(t *testing.T) {
+	b := admittedWithoutOrders(t)
+	b.ex.free = "1600"
+	b.ex.fail = func(method, symbol string) error {
+		if method == "Place" && symbol == "SOLUSDT" && b.ex.count("Place") == 2 {
+			return binancespotdemo.ErrNotSent
+		}
+		return nil
+	}
+	b.publish(t0, symbol("BTCUSDT", zone()))
+	b.pass()
+	b.wantOrders(solZone, "entry1 4.878@105 accepted", "entry2 4.878@103 not_sent")
+	// 1600 less 103*4.878 and 101*9.756 leaves 112.21.
+	wantFields(t, b.result(btcZone), fields{"used_total": "109.9658"})
+}
+
+func TestAccountFailureOnlyBlocksNewEntries(t *testing.T) {
+	b := entered(t)
+	b.fillBuy(solZone, zoneorders.Entry1)
+	b.ex.bids["SOLUSDT"] = "99"
+	b.ex.fail = func(method, symbol string) error {
+		if method == "Account" {
+			return errors.New("balance unavailable")
+		}
+		return nil
+	}
+	b.publish(t0, symbol("BTCUSDT", zone()), symbol("ETHUSDT", zone()))
+	b.passes(2)
+	b.wantNote(solZone, noteFinished, true)
+	b.wantNote(btcZone, noteAdmitted, false)
+	if b.ex.count("Account") != 3 || len(b.logged("account")) != 1 || !strings.Contains(b.out.String(), "balance_unknown") {
+		t.Fatal(b.out.String(), b.ex.calls)
+	}
+	b.ex.fail = nil
+	b.pass()
+	b.wantNote(btcZone, noteAdmitted, true)
+}
+
+func TestNoAccountBeforeEligibility(t *testing.T) {
+	b := newBench(t)
+	b.publish(t0, symbol("SOLUSDT", zone(fields{"eligible": false})))
+	b.start().pass()
+	if b.ex.count("Account") != 0 {
+		t.Fatal(b.ex.calls)
+	}
+}
+
 func TestAWaitingZoneIsAdmittedAndBuysEachLegOnce(t *testing.T) {
 	b := entered(t)
 	note, ok := b.note(solZone, noteAdmitted)
