@@ -101,8 +101,15 @@ DB 역할 `at_marketdata_writer`(auto_trader hk 7488, SELECT·INSERT 만)로 씁
 - UPDATE 권한이 없으므로 저장된 봉을 바꾸거나 `*_revisions` 를 쓰지 않습니다. 충돌한 봉은
   저장된 행과 비교해 요약 `write` 에 남깁니다: `existing_same`, `existing_differs`, 그리고
   `python_would_change`(Python 원천 우선순위였다면 바꿨을 수).
-- `crypto_instruments` 에 없는 시장은 시드하지 않고 그 종목 실패(`instrument_not_seeded`)로
-  남깁니다.
+- `crypto_instruments` 에 행이 없는 Upbit KRW 종목(`upbit_krw`)은 쓰기 모드에서 봉이 하나 이상
+  있을 때만 시드합니다: `venue` upbit, `product` spot, `venue_symbol` 마켓 코드(예: `KRW-DIA`),
+  `base_asset` `KRW-` 뒤(`DIA`), `quote_asset` KRW, `status` active.
+  `INSERT ... ON CONFLICT (venue, product, venue_symbol) DO NOTHING` 뒤 같은 키로 id 를 읽고,
+  그 뒤에 그 종목의 봉을 씁니다. 기존 행은 바꾸지 않으며 다시 시드하지 않습니다.
+  시드로 만든 행 수는 요약 `write.instruments_seeded` 에 남깁니다(Binance USD-M 시드는 이 수에 들어가지 않습니다).
+  드라이·그림자 모드는 데이터베이스에 닿지 않으므로 시드하지 않습니다.
+  KRW 가 아닌 종목이나 행이 없는 채로 남는 종목은 `instrument_not_seeded` 종목 실패입니다.
+  시드 문장이 거부되면(권한, 제약) 그 종목만 실패(`fetch_error`)이고 다른 종목은 계속합니다.
 - 한 종목의 문장 오류(제약 위반, 권한)는 그 종목 실패, 연결·풀·종료 오류는 작업 실패입니다.
 
 SQL 원문은 `internal/dailycandle/testdata/insert_{kr,us,crypto}.sql` 에 고정되어 있습니다. 열

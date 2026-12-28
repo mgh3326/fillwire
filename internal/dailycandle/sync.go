@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -238,15 +239,19 @@ func (r *Runner) run(ctx context.Context, targets []Target) (Summary, error) {
 	case MarketKR:
 		err = r.runSequential(ctx, targets, r.syncKR)
 	case MarketCrypto:
-		var instruments map[string]int64
+		// The ids of the rows that exist; syncCrypto adds the ones it seeds.
+		instruments := map[string]int64{}
 		if r.cfg.Mode == ModeWrite && len(targets) > 0 {
 			symbols := make([]string, len(targets))
 			for index, target := range targets {
 				symbols[index] = target.Symbol
 			}
-			instruments, err = r.cfg.Store.CryptoInstruments(ctx, symbols)
-			if err != nil {
-				return r.finish(len(targets)), fmt.Errorf("dailycandle: crypto instrument lookup failed: %w", err)
+			found, lookupErr := r.cfg.Store.CryptoInstruments(ctx, symbols)
+			if lookupErr != nil {
+				return r.finish(len(targets)), fmt.Errorf("dailycandle: crypto instrument lookup failed: %w", lookupErr)
+			}
+			for symbol, id := range found {
+				instruments[symbol] = id
 			}
 		}
 		err = r.runSequential(ctx, targets, func(ctx context.Context, target Target) error {
@@ -342,6 +347,9 @@ func DropNotYetFinal(bars []Bar, runDate time.Time) ([]Bar, int) {
 }
 
 // syncCrypto is _sync_crypto: the partition must be the canonical Upbit one.
+// In write mode a KRW target with a closed bar and no crypto_instruments row
+// is seeded first, so its bars reference a row this run made. instruments is
+// the run's map and is updated in place; crypto targets run one at a time.
 func (r *Runner) syncCrypto(ctx context.Context, target Target, instruments map[string]int64) error {
 	bars, err := r.cfg.Upbit.Daily(ctx, target, r.cfg.Horizon)
 	if err != nil {
@@ -352,10 +360,37 @@ func (r *Runner) syncCrypto(ctx context.Context, target Target, instruments map[
 	r.mu.Unlock()
 	if r.cfg.Mode == ModeWrite && len(bars) > 0 {
 		if _, ok := instruments[target.Symbol]; !ok {
-			return ErrNotSeeded
+			if target.Partition != PartitionUpbitKRW {
+				return ErrNotSeeded
+			}
+			if err := r.seedUpbit(ctx, target, instruments); err != nil {
+				return err
+			}
 		}
 	}
 	return r.persist(ctx, target, bars, instruments)
+}
+
+// seedUpbit inserts the missing Upbit KRW instrument of target (base asset =
+// the part after KRW-) and records its id. A created row counts toward
+// instruments_seeded even when the symbol then fails. A job-wide database
+// failure stops the run; any other error is this symbol's.
+func (r *Runner) seedUpbit(ctx context.Context, target Target, instruments map[string]int64) error {
+	base := strings.TrimPrefix(target.Symbol, "KRW-")
+	id, created, err := r.cfg.Store.UpbitInstrument(ctx, target.Symbol, base)
+	if created {
+		r.mu.Lock()
+		r.summary.Write.InstrumentsSeeded++
+		r.mu.Unlock()
+	}
+	if err != nil {
+		if IsJobWideDBFailure(err) {
+			return fmt.Errorf("%w: %w", errJobWide, err)
+		}
+		return err
+	}
+	instruments[target.Symbol] = id
+	return nil
 }
 
 // syncUSDM is the hk 7584 collector's per-symbol step: a symbol exchangeInfo

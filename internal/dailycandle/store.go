@@ -23,6 +23,9 @@ type WriteResult struct {
 	// Differs bars already existed with other values or source. The writer
 	// keeps the stored bar (no UPDATE grant).
 	Differs int `json:"existing_differs"`
+	// InstrumentsSeeded counts the crypto_instruments rows this run created
+	// (Upbit KRW targets without a row, seeded before their first bars).
+	InstrumentsSeeded int `json:"instruments_seeded"`
 	// PythonWouldChange is the subset of Differs that the Python writer's
 	// source precedence would have replaced (and logged as a revision).
 	PythonWouldChange int `json:"python_would_change"`
@@ -61,6 +64,9 @@ type Store interface {
 	CryptoInstruments(ctx context.Context, symbols []string) (map[string]int64, error)
 	// USDMInstrument seeds and resolves a Binance USD-M instrument.
 	USDMInstrument(ctx context.Context, symbol, baseAsset string) (int64, error)
+	// UpbitInstrument seeds and resolves an Upbit KRW spot instrument; created
+	// reports whether this call inserted the row.
+	UpbitInstrument(ctx context.Context, symbol, baseAsset string) (id int64, created bool, err error)
 	Insert(ctx context.Context, market Market, bars []Bar, instruments map[string]int64) (WriteResult, error)
 	Rows(ctx context.Context, market Market, symbols []string, from, to string) ([]StoredBar, error)
 	Close()
@@ -132,6 +138,18 @@ VALUES ($1, $2, $3, $4, 'USDT', 'active')
 ON CONFLICT (venue, product, venue_symbol) DO NOTHING`
 	usdmInstrumentSQL = `SELECT id FROM public.crypto_instruments
 WHERE venue = $1 AND product = $2 AND venue_symbol = $3`
+)
+
+// The Upbit seed: the row chartstore's seedInstrumentSQL writes for a KRW
+// spot market (venue upbit, product spot, quote KRW, active). $1 venue_symbol
+// (KRW-DIA), $2 base_asset (DIA). An existing row is left as it is.
+const (
+	upbitSeedSQL = `INSERT INTO public.crypto_instruments
+    (venue, product, venue_symbol, base_asset, quote_asset, status)
+VALUES ('upbit', 'spot', $1, $2, 'KRW', 'active')
+ON CONFLICT (venue, product, venue_symbol) DO NOTHING`
+	upbitInstrumentSQL = `SELECT id FROM public.crypto_instruments
+WHERE venue = 'upbit' AND product = 'spot' AND venue_symbol = $1`
 )
 
 // Universe returns the active targets of market.
@@ -222,6 +240,24 @@ func (s *PGStore) USDMInstrument(ctx context.Context, symbol, baseAsset string) 
 		return 0, ErrNotSeeded
 	}
 	return id, err
+}
+
+// UpbitInstrument seeds the Upbit KRW spot instrument if it is missing and
+// returns its id. created is true only when the INSERT added the row (a
+// conflict leaves 0 rows affected). A row that cannot be read back is
+// ErrNotSeeded.
+func (s *PGStore) UpbitInstrument(ctx context.Context, symbol, baseAsset string) (int64, bool, error) {
+	tag, err := s.pool.Exec(ctx, upbitSeedSQL, symbol, baseAsset)
+	if err != nil {
+		return 0, false, err
+	}
+	created := tag.RowsAffected() == 1
+	var id int64
+	err = s.pool.QueryRow(ctx, upbitInstrumentSQL, symbol).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, created, ErrNotSeeded
+	}
+	return id, created, err
 }
 
 // Insert writes bars with INSERT ... ON CONFLICT DO NOTHING and classifies

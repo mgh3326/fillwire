@@ -132,6 +132,30 @@ func TestInsertSQLIsPinned(t *testing.T) {
 	}
 }
 
+// The Upbit seed writes chartstore's row for a KRW spot market, inserts only
+// (no UPDATE grant, no change to an existing row), and reads the id back by
+// the same key.
+func TestUpbitSeedSQLIsInsertOnlyAndKeyed(t *testing.T) {
+	for _, want := range []string{
+		"INSERT INTO public.crypto_instruments",
+		"(venue, product, venue_symbol, base_asset, quote_asset, status)",
+		"VALUES ('upbit', 'spot', $1, $2, 'KRW', 'active')",
+		"ON CONFLICT (venue, product, venue_symbol) DO NOTHING",
+	} {
+		if !strings.Contains(upbitSeedSQL, want) {
+			t.Errorf("upbitSeedSQL lacks %q:\n%s", want, upbitSeedSQL)
+		}
+	}
+	for _, forbidden := range []string{"UPDATE", "DELETE", "DO UPDATE", "WITH "} {
+		if strings.Contains(strings.ToUpper(upbitSeedSQL), forbidden) {
+			t.Errorf("upbitSeedSQL contains %q", forbidden)
+		}
+	}
+	if !strings.Contains(upbitInstrumentSQL, "WHERE venue = 'upbit' AND product = 'spot' AND venue_symbol = $1") {
+		t.Errorf("upbitInstrumentSQL is not keyed by the seed's identity:\n%s", upbitInstrumentSQL)
+	}
+}
+
 func TestInsertArgsAreOneTextArrayPerColumn(t *testing.T) {
 	bar := Bar{Market: MarketCrypto, Symbol: "KRW-BTC", Partition: PartitionUpbitKRW, Date: "2026-11-29",
 		Open: "1.0", High: "2.0", Low: "0.5", Close: "1.5", Volume: "3.0", Value: "4.5", Source: SourceUpbit}
