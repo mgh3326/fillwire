@@ -184,6 +184,50 @@ WHERE l.locktype = 'advisory' AND l.granted
   AND a.application_name = 'fillwire-bracketrun-sender';
 ```
 
+## 컨테이너로 실행
+
+fillwire 이미지에는 `/usr/local/bin/bracketrun`이 들어 있습니다. 이미지의
+ENTRYPOINT는 `fillwire`이므로 `--entrypoint`로 명령을 바꿔 실행합니다.
+아래 경로와 이미지 이름은 예시입니다.
+
+```sh
+# 1단계: 주문 없이 판정만 확인합니다.
+docker run --rm --network host \
+  --entrypoint /usr/local/bin/bracketrun \
+  --mount type=bind,source=/srv/example/fillwire.toml,target=/etc/fillwire/fillwire.toml,readonly \
+  --mount type=bind,source=/srv/example/market-tap-calendar.json,target=/etc/fillwire/market-tap-calendar.json,readonly \
+  -e KIS_MOCK_APP_KEY -e KIS_MOCK_APP_SECRET -e KIS_MOCK_ACCOUNT_NO -e REDIS_URL -e BRACKET_JOURNAL_DSN \
+  fillwire:<tag> -dry-run -loop -config /etc/fillwire/fillwire.toml
+
+# 2단계: 1단계의 판정을 확인한 뒤에만 전송합니다.
+docker run --rm --network host \
+  --entrypoint /usr/local/bin/bracketrun \
+  --mount type=bind,source=/srv/example/fillwire.toml,target=/etc/fillwire/fillwire.toml,readonly \
+  --mount type=bind,source=/srv/example/market-tap-calendar.json,target=/etc/fillwire/market-tap-calendar.json,readonly \
+  -e KIS_MOCK_APP_KEY -e KIS_MOCK_APP_SECRET -e KIS_MOCK_ACCOUNT_NO -e REDIS_URL -e BRACKET_JOURNAL_DSN \
+  fillwire:<tag> -send -config /etc/fillwire/fillwire.toml
+```
+
+- 반드시 `-dry-run -loop`로 먼저 실행하고, 출력의 판정(`would_enter`, `wait`,
+  `refused`)을 확인한 뒤 `-send`를 실행합니다. `-send`는 계획 전송을 시작하므로
+  dry-run 없이 바로 쓰지 않습니다.
+- 설정 파일(`fillwire.toml`)과 거래일 파일(`market-tap-calendar.json`)은 읽기 전용
+  마운트로 넘깁니다. 설정 파일 안의 경로는 절대 경로로 씁니다.
+- 비밀값은 파일이나 명령줄에 직접 쓰지 않습니다. 환경 변수는 `-e 이름`처럼
+  이름만 넘기고 값은 호스트 환경에서 가져옵니다. 토큰을 파일로 두는 경우
+  `token_file`이 가리키는 파일을 읽기 전용으로 추가 마운트합니다.
+  예: `--mount type=bind,source=/srv/example/bracket-plans-token,target=/run/secrets/bracket-plans-token,readonly`
+- 이미지는 `nonroot`(uid 65532)로 실행됩니다. 마운트하는 설정, 거래일, 토큰 파일은
+  uid 65532가 읽을 수 있어야 합니다. 소유자만 읽는 0600 파일은 컨테이너에서
+  `Factortrail 토큰 파일을 읽을 수 없습니다`로 실패합니다.
+- `--network host`는 Redis와 저널 DB가 호스트 루프백에 있을 때 필요합니다. 컨테이너 안의
+  `127.0.0.1`은 컨테이너 자신을 가리키므로 기본 브리지 네트워크에서는 도달하지 못합니다.
+- 저널 하나에는 실행 중인 인스턴스를 하나만 둡니다. 같은 저널을 쓰는 컨테이너를
+  여러 개 띄우지 않습니다.
+- `-reconcile`도 같은 설정과 저널 연결로 같은 방식의 컨테이너에서 실행합니다.
+  `KIS_MOCK_ACCOUNT_NO`를 포함한 같은 `-e` 목록과 `--network host`를 씁니다. 계좌 번호가 없으면
+  `-send`와 `-reconcile`은 KIS 모의 설정 오류로 종료합니다.
+
 ## Factortrail 계약
 
 계획 조회는 `GET /api/bracket-plans?state=approved&account=kis_mock`를 사용합니다.
