@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,6 +43,7 @@ var symbols = []string{"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"}
 // Exchange is the part of binancespotdemo.Client the command uses.
 type Exchange interface {
 	zoneorders.Client
+	Account(ctx context.Context) (map[string]binancespotdemo.Balance, error)
 	UID(ctx context.Context) (int64, error)
 	Filters(ctx context.Context, symbol string) (binancespotdemo.Filters, error)
 	BookTicker(ctx context.Context, symbol string) (binancespotdemo.BookTicker, error)
@@ -68,17 +70,18 @@ type Runner struct {
 	now     func() time.Time
 	log     *slog.Logger
 
-	report        *report // the last signal file that was not refused
-	signalProblem string  // what was last logged about the signal file
-	symbols       []string
-	filters       map[string]binancespotdemo.Filters
-	filtersAt     time.Time
-	stopUntil     time.Time                   // no exchange call before it
-	refreshed     map[string]time.Time        // by client order id: its last read that succeeded
-	heldBack      map[string]bool             // zones whose newer target could not be applied
-	refusals      map[string]zoneplan.Refusal // the last one logged of each zone
-	written       []byte                      // results.json without updated_at
-	writtenAt     time.Time
+	report         *report // the last signal file that was not refused
+	balanceProblem string
+	signalProblem  string // what was last logged about the signal file
+	symbols        []string
+	filters        map[string]binancespotdemo.Filters
+	filtersAt      time.Time
+	stopUntil      time.Time                   // no exchange call before it
+	refreshed      map[string]time.Time        // by client order id: its last read that succeeded
+	heldBack       map[string]bool             // zones whose newer target could not be applied
+	refusals       map[string]zoneplan.Refusal // the last one logged of each zone
+	written        []byte                      // results.json without updated_at
+	writtenAt      time.Time
 }
 
 func newRunner(options Options, client Exchange) *Runner {
@@ -568,9 +571,40 @@ func (r *Runner) candidates() []zoneplan.Candidate {
 	return out
 }
 
+// One account snapshot serves all candidates of a pass, including a failed read.
+type admissionPass struct {
+	zoneplan.Portfolio
+	read bool
+}
+
+func (r *Runner) balance(ctx context.Context) *big.Rat {
+	account, err := r.client.Account(context.WithoutCancel(ctx))
+	usdt, ok := account["USDT"]
+	if err == nil && !ok {
+		err = errors.New("no USDT balance")
+	}
+	var available *big.Rat
+	if err == nil {
+		available = usdt.Free.Rat()
+		if r.manager != nil {
+			err = r.reservePending(available)
+		}
+	}
+	if err != nil {
+		r.stop(err)
+		if err.Error() != r.balanceProblem {
+			r.log.Error("account", "error", err.Error())
+		}
+		r.balanceProblem = err.Error()
+		return nil
+	}
+	r.balanceProblem = ""
+	return available
+}
+
 // ask answers for one candidate with the quote of its symbol. A zone of a
 // symbol that is not trading is not asked.
-func (r *Runner) ask(ctx context.Context, c zoneplan.Candidate, portfolio zoneplan.Portfolio,
+func (r *Runner) ask(ctx context.Context, c zoneplan.Candidate, pass *admissionPass,
 	quotes map[string]zoneplan.Quote) (zoneplan.Admission, error) {
 	filters := r.filters[c.Zone.Symbol]
 	var quote zoneplan.Quote
@@ -581,7 +615,14 @@ func (r *Runner) ask(ctx context.Context, c zoneplan.Candidate, portfolio zonepl
 		}
 		quote = r.quote(ctx, c.Zone.Symbol, quotes)
 	}
-	return zoneplan.Admit(c, quote, portfolio, filters, r.now())
+	admission, err := zoneplan.Admit(c, quote, pass.Portfolio, filters, r.now())
+	// A nil balance lets Admit run all earlier checks before the signed read.
+	if admission.Refusal != zoneplan.BalanceUnknown || pass.read || ctx.Err() != nil || r.stopped() || (r.manager != nil && r.paused()) {
+		return admission, err
+	}
+	pass.read = true
+	pass.Available = r.balance(ctx)
+	return zoneplan.Admit(c, quote, pass.Portfolio, filters, r.now())
 }
 
 // admit asks for every candidate of the report and takes the first steps of
@@ -590,15 +631,15 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 	if r.report == nil {
 		return nil
 	}
-	portfolio := r.portfolio()
+	pass := admissionPass{Portfolio: r.portfolio()}
 	for _, c := range r.candidates() {
 		if ctx.Err() != nil || r.stopped() || r.paused() {
 			return nil
 		}
 		name := zoneName(c.Zone)
-		admission, err := r.ask(ctx, c, portfolio, quotes)
+		admission, err := r.ask(ctx, c, &pass, quotes)
 		if ctx.Err() != nil || r.stopped() || r.paused() {
-			return nil // a signal, a Stop or PAUSE may have arrived during the quote
+			return nil // a signal, a Stop or PAUSE may have arrived during the quote or balance read
 		}
 		if err != nil {
 			r.log.Error("admit", "zone", name, "error", err.Error())
@@ -616,9 +657,11 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 			continue
 		}
 		note := admittedNote{
-			Zone:   zoneFacts(c.Zone),
-			Target: zoneplan.Target{}.Read(c.Record, time.Time{}, false),
-			At:     r.now().UTC(),
+			Zone:         zoneFacts(c.Zone),
+			PlannedTotal: exact(admission.PlannedTotal),
+			UsedTotal:    exact(admission.UsedTotal),
+			Target:       zoneplan.Target{}.Read(c.Record, time.Time{}, false),
+			At:           r.now().UTC(),
 		}
 		for _, buy := range admission.Buys {
 			note.Buys = append(note.Buys, buyFacts(buy))
@@ -630,7 +673,7 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 			}
 			continue
 		}
-		count(&portfolio, c.Zone.Symbol, note.At)
+		pass.count(c.Zone.Symbol, note.At, admission.Buys)
 		delete(r.refusals, name)
 		r.log.Info("admitted", "zone", name, "buys", note.Buys)
 		if err := r.stepZone(ctx, name, quotes); err != nil {
@@ -641,7 +684,11 @@ func (r *Runner) admit(ctx context.Context, quotes map[string]zoneplan.Quote) er
 }
 
 // count adds a zone admitted in this pass to the portfolio.
-func count(portfolio *zoneplan.Portfolio, symbol string, at time.Time) {
+func (portfolio *admissionPass) count(symbol string, at time.Time, buys [3]zoneplan.Buy) {
+	// The snapshot predates even the orders already sent in this pass.
+	for _, buy := range buys {
+		portfolio.Available.Sub(portfolio.Available, new(big.Rat).Mul(buy.Price.Rat(), buy.Quantity.Rat()))
+	}
 	portfolio.Unfinished = append(portfolio.Unfinished, symbol)
 	portfolio.Admitted = append(portfolio.Admitted, at)
 }

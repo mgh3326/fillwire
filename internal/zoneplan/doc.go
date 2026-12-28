@@ -17,8 +17,13 @@
 //
 // The planned average price is top/4 + mid/4 + bottom/2 and the stop share is
 // (average − stop) / average. A zone's total is 100 USDT over the stop share,
-// at most 2000 USDT, and half of that after two or more losses in a row. Its
-// units are total / average: a quarter is bought at top, a quarter at mid and a
+// at most 2000 USDT, and half of that after two or more losses in a row. The caller
+// subtracts from free USDT the fitted price times quantity of each pending buy
+// of unfinished zones that can still be sent, and all buys admitted since the
+// balance read. Unknown availability gives balance_unknown. Less than 100 USDT
+// usable (98% of available) gives insufficient_balance. Both allow another try.
+// The smaller of the planned total and usable USDT is fixed at admission.
+// Units are that amount / average: a quarter is bought at top, a quarter at mid and a
 // half at bottom.
 //
 // # Next step

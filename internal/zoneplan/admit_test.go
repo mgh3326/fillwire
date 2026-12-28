@@ -22,6 +22,7 @@ type admitInput struct {
 func goodInput() admitInput {
 	now := base.Add(time.Hour)
 	return admitInput{
+		portfolio: Portfolio{Available: rat("10000")},
 		candidate: Candidate{
 			Zone:   testZone("105", "103", "101", "100.45"),
 			Record: Record{AsOf: now.Add(-10 * time.Minute), State: "waiting", Eligible: true, T1: dec("110")},
@@ -68,6 +69,10 @@ var faults = []struct {
 	{SymbolBusy, func(in *admitInput) { in.portfolio.Unfinished = append(in.portfolio.Unfinished, "SOLUSDT") }},
 	{TooManyZones, func(in *admitInput) { in.portfolio.Unfinished = append(in.portfolio.Unfinished, fiveOthers()...) }},
 	{TooManyEntries, func(in *admitInput) { in.portfolio.Admitted = fiveEntries(in.now) }},
+	{BalanceUnknown, func(in *admitInput) { in.portfolio.Available = nil }},
+	{InsufficientBalance, func(in *admitInput) {
+		in.portfolio.Available = rat("100")
+	}},
 	{OrderFilter, func(in *admitInput) { in.filters.MinNotional = dec("600") }},
 }
 
@@ -93,8 +98,8 @@ func TestAdmitRefusals(t *testing.T) {
 func TestAdmitOrderOfRefusals(t *testing.T) {
 	for first, fault := range faults {
 		in := goodInput()
-		for _, later := range faults[first:] {
-			later.apply(&in)
+		for i := len(faults) - 1; i >= first; i-- {
+			faults[i].apply(&in)
 		}
 		if got := in.admit(t).Refusal; got != fault.want {
 			t.Errorf("with faults from %s on: refusal = %q", fault.want, got)
@@ -139,6 +144,39 @@ func TestAdmitOtherCauses(t *testing.T) {
 		c.apply(&in)
 		if got := in.admit(t).Refusal; got != c.want {
 			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+func TestBalanceSize(t *testing.T) {
+	for _, tc := range []struct {
+		available           *big.Rat
+		refusal             Refusal
+		used, quarter, half string
+	}{
+		{rat("10000"), "", "2000", "5", "10"},
+		{rat("600"), "", "588", "1.47", "2.94"},
+		{big.NewRat(5000, 49), "", "100", "0.25", "0.5"},
+		{rat("100"), InsufficientBalance, "", "", ""},
+		{nil, BalanceUnknown, "", "", ""},
+	} {
+		in := goodInput()
+		in.candidate.Zone = testZone("104", "100", "98", "97.5")
+		in.portfolio.Available = tc.available
+		got := in.admit(t)
+		if got.Refusal != tc.refusal || got.Refusal.Final() {
+			t.Fatalf("available %v: got %q, want %q", tc.available, got.Refusal, tc.refusal)
+		}
+		if tc.refusal != "" {
+			continue
+		}
+		sum := new(big.Rat)
+		for i, buy := range got.Buys {
+			wantDecimal(t, string(buy.Leg), buy.Quantity, [3]string{tc.quarter, tc.quarter, tc.half}[i])
+			sum.Add(sum, new(big.Rat).Mul(buy.Price.Rat(), buy.Quantity.Rat()))
+		}
+		if sum.Cmp(rat(tc.used)) != 0 {
+			t.Errorf("available %v: buys cost %s, want %s", tc.available, sum, tc.used)
 		}
 	}
 }
@@ -242,7 +280,7 @@ func TestNoBuyAbove1000(t *testing.T) {
 						continue
 					}
 					zones++
-					got, err := buys(zone, 0, fine)
+					got, err := buys(zone, total(zone, 0), fine)
 					if err != nil || got.Refusal != "" {
 						t.Fatalf("%s/%s/%s/%s: %v %q", top, mid, bottom, stop, err, got.Refusal)
 					}

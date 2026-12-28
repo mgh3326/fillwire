@@ -60,6 +60,10 @@ func dec(s string) binancespotdemo.Decimal {
 
 func (*exchange) UID(context.Context) (int64, error) { return 10001, nil }
 
+func (*exchange) Account(context.Context) (map[string]binancespotdemo.Balance, error) {
+	return map[string]binancespotdemo.Balance{"USDT": {Free: dec("10000")}}, nil
+}
+
 func (*exchange) Filters(_ context.Context, symbol string) (binancespotdemo.Filters, error) {
 	return binancespotdemo.Filters{Symbol: symbol, Status: "TRADING", TickSize: dec("0.01"), MinQuantity: dec("0.001"),
 		StepSize: dec("0.001"), MinNotional: dec("5")}, nil

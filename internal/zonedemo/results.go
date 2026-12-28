@@ -36,11 +36,13 @@ type results struct {
 
 // zoneResult is one admitted zone. A value that is not known is null.
 type zoneResult struct {
-	Name       string     `json:"name"`
-	Symbol     string     `json:"symbol"`
-	State      string     `json:"state"`
-	AdmittedAt time.Time  `json:"admitted_at"`
-	FinishedAt *time.Time `json:"finished_at"`
+	PlannedTotal *string    `json:"planned_total"`
+	UsedTotal    *string    `json:"used_total"`
+	Name         string     `json:"name"`
+	Symbol       string     `json:"symbol"`
+	State        string     `json:"state"`
+	AdmittedAt   time.Time  `json:"admitted_at"`
+	FinishedAt   *time.Time `json:"finished_at"`
 
 	FormedOpen  time.Time               `json:"formed_open"`
 	ConfirmedAt time.Time               `json:"confirmed_at"`
@@ -165,6 +167,7 @@ func (r *Runner) zoneResults() []zoneResult {
 			Name: e.name, Symbol: e.symbol, State: stateEntered, AdmittedAt: facts.At,
 			FormedOpen: facts.Zone.FormedOpen, ConfirmedAt: facts.Zone.ConfirmedAt, ExpiresAt: facts.Zone.ExpiresAt,
 			Top: facts.Zone.Top, Mid: facts.Zone.Mid, Bottom: facts.Zone.Bottom, Stop: facts.Zone.Stop, Buys: facts.Buys,
+			PlannedTotal: facts.PlannedTotal, UsedTotal: facts.UsedTotal,
 			T1: known(e.target.T1), Marks: marksResult{T1: mark(e.marks.T1), Half: mark(e.marks.Half), Exit: mark(e.marks.Exit)},
 			Orders: []orderResult{},
 		}

@@ -60,6 +60,7 @@ type fakeExchange struct {
 	trades []binancespotdemo.Trade
 	nextID int64
 	uid    int64
+	free   string // USDT
 
 	fail     func(method, symbol string) error // nil answers
 	lost     bool                              // the next order is taken, and its answer is lost
@@ -73,7 +74,7 @@ type fakeExchange struct {
 }
 
 func newFake(clock *testClock) *fakeExchange {
-	return &fakeExchange{clock: clock, uid: 901234567890123, bids: map[string]string{}, status: map[string]string{}, rejected: map[string]bool{}}
+	return &fakeExchange{clock: clock, free: "100000", uid: 901234567890123, bids: map[string]string{}, status: map[string]string{}, rejected: map[string]bool{}}
 }
 
 func (f *fakeExchange) called(method, symbol string) error {
@@ -104,6 +105,13 @@ func (f *fakeExchange) filters(symbol string) binancespotdemo.Filters {
 		MinPrice: dec("0.01"), MaxPrice: dec("100000"), TickSize: dec("0.01"),
 		MinQuantity: dec("0.001"), MaxQuantity: dec("90000"), StepSize: dec("0.001"),
 		MinNotional: dec("5"), MaxNotional: dec("9000000")}
+}
+
+func (f *fakeExchange) Account(context.Context) (map[string]binancespotdemo.Balance, error) {
+	if err := f.called("Account", ""); err != nil {
+		return nil, err
+	}
+	return map[string]binancespotdemo.Balance{"USDT": {Free: dec(f.free)}}, nil
 }
 
 func (f *fakeExchange) UID(context.Context) (int64, error) {

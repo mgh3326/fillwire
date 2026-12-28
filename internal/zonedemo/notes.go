@@ -45,10 +45,12 @@ type buyFacts struct {
 }
 
 type admittedNote struct {
-	Zone   zoneFacts       `json:"zone"`
-	Buys   []buyFacts      `json:"buys"`
-	Target zoneplan.Target `json:"target"`
-	At     time.Time       `json:"at"`
+	PlannedTotal *string         `json:"planned_total,omitempty"`
+	UsedTotal    *string         `json:"used_total,omitempty"`
+	Zone         zoneFacts       `json:"zone"`
+	Buys         []buyFacts      `json:"buys"`
+	Target       zoneplan.Target `json:"target"`
+	At           time.Time       `json:"at"`
 }
 
 type declinedNote struct {
@@ -229,6 +231,39 @@ func firstFill(orders []zoneorders.Order) time.Time {
 		}
 	}
 	return first
+}
+
+// reservePending subtracts only buys still to send. Accepted orders are
+// already reflected in the free balance. A target or exit mark ends buying.
+func (r *Runner) reservePending(available *big.Rat) error {
+	orders := r.ordersByZone()
+	for _, e := range r.entries() {
+		if !e.entered() || e.marks.T1 != nil || e.marks.Exit != nil {
+			continue
+		}
+		if e.err != nil {
+			return e.err
+		}
+		planned, err := planOrders(orders[e.name], nil)
+		if err != nil {
+			return err
+		}
+		// Budget for the case where resolution finds a lost request
+		// absent. It consumes one try and can leave another buy to send.
+		// Only this local projection changes. Next still resolves it first.
+		for i, order := range planned {
+			if order.State == zoneplan.OrderUnknown && order.Leg != zoneplan.Exit {
+				planned[i].State, planned[i].Tries = zoneplan.OrderNeverAccepted, 1
+			}
+		}
+		entered := zoneplan.Entered{Orders: planned}
+		for _, buy := range e.facts.Buys {
+			if entered.MayBuy(buy.Leg) {
+				available.Sub(available, new(big.Rat).Mul(buy.Price.Rat(), buy.Quantity.Rat()))
+			}
+		}
+	}
+	return nil
 }
 
 // portfolio is what the zones of the journal say about taking one more.

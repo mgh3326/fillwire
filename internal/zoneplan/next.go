@@ -169,7 +169,7 @@ func Next(e Entered, now time.Time) (Step, error) {
 	// Row 14.
 	if !reached && !stuck {
 		for _, leg := range []Leg{Entry1, Entry2, Entry3} {
-			if e.mayBuy(leg) {
+			if e.MayBuy(leg) {
 				return Step{Action: StepBuy, Leg: leg}, nil
 			}
 		}
@@ -369,9 +369,9 @@ func (e Entered) sale(quantity *big.Rat, usable bool) (price, fitted binancespot
 	return price, fitted, true, nil
 }
 
-// mayBuy reports that the leg was never accepted and was tried fewer than
+// MayBuy reports that the leg was never accepted and was tried fewer than
 // three times.
-func (e Entered) mayBuy(leg Leg) bool {
+func (e Entered) MayBuy(leg Leg) bool {
 	tries := 0
 	for _, o := range e.Orders {
 		if o.Leg != leg {

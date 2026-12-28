@@ -91,7 +91,33 @@ func TestADryRunPrintsOneLineAZoneAndTouchesNothing(t *testing.T) {
 		t.Errorf("a dry run wrote %v", files)
 	}
 	if n := b.ex.count("UID") + b.ex.count("Place") + b.ex.count("Cancel") + b.ex.count("Lookup") + b.ex.count("Trades"); n != 0 {
-		t.Errorf("%d account or order calls: %v", n, b.ex.calls)
+		t.Errorf("%d UID or order calls: %v", n, b.ex.calls)
+	}
+}
+
+func TestDryRunSharesFreeUSDT(t *testing.T) {
+	b := liveBench(t)
+	b.ex.free = "600"
+	b.publish(time.Now().UTC(), symbol("SOLUSDT", liveZone()), symbol("BTCUSDT", liveZone()))
+	code, out, errs := b.run(context.Background(), "-signal", b.signal, "-state", b.state)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if code != exitcode.OK || len(lines) != 2 || b.ex.count("Account") != 1 {
+		t.Fatalf("exit %d: %s %s %v", code, out, errs, b.ex.calls)
+	}
+	var first, second dryLine
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Buys) != 3 || second.Refusal != "insufficient_balance" {
+		t.Fatal(out)
+	}
+	for i, quantity := range []string{"1.434", "1.434", "2.868"} {
+		if first.Buys[i].Quantity.String() != quantity {
+			t.Fatal(out)
+		}
 	}
 }
 

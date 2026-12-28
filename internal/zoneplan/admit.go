@@ -34,17 +34,19 @@ type Refusal string
 
 // The refusals, in the order Admit checks them.
 const (
-	SymbolNotAllowed Refusal = "symbol_not_allowed"
-	SignalStale      Refusal = "signal_stale"
-	Expired          Refusal = "expired"
-	NotWaiting       Refusal = "not_waiting"
-	NotEligible      Refusal = "not_eligible"
-	QuoteStale       Refusal = "quote_stale"
-	AlreadyTouched   Refusal = "already_touched"
-	SymbolBusy       Refusal = "symbol_busy"
-	TooManyZones     Refusal = "too_many_zones"
-	TooManyEntries   Refusal = "too_many_entries"
-	OrderFilter      Refusal = "order_filter"
+	SymbolNotAllowed    Refusal = "symbol_not_allowed"
+	SignalStale         Refusal = "signal_stale"
+	Expired             Refusal = "expired"
+	NotWaiting          Refusal = "not_waiting"
+	NotEligible         Refusal = "not_eligible"
+	QuoteStale          Refusal = "quote_stale"
+	AlreadyTouched      Refusal = "already_touched"
+	SymbolBusy          Refusal = "symbol_busy"
+	TooManyZones        Refusal = "too_many_zones"
+	TooManyEntries      Refusal = "too_many_entries"
+	BalanceUnknown      Refusal = "balance_unknown"
+	InsufficientBalance Refusal = "insufficient_balance"
+	OrderFilter         Refusal = "order_filter"
 )
 
 // Final reports that the caller never asks for this zone again. Every other
@@ -53,12 +55,15 @@ func (r Refusal) Final() bool { return r == AlreadyTouched }
 
 // Admission is three buys or one refusal.
 type Admission struct {
-	Refusal Refusal // empty when the zone is admitted
-	Buys    [3]Buy  // entry1, entry2 and entry3 when admitted
+	Refusal      Refusal  // empty when the zone is admitted
+	Buys         [3]Buy   // entry1, entry2 and entry3 when admitted
+	PlannedTotal *big.Rat // after the loss streak
+	UsedTotal    *big.Rat // after the balance cap, before rounding orders
 }
 
 // Portfolio is what the caller's other zones say about taking one more.
 type Portfolio struct {
+	Available  *big.Rat    // free USDT less pending buys, nil when unknown
 	Unfinished []string    // the symbol of every unfinished zone
 	Admitted   []time.Time // when zones were admitted; at least those of the last hour
 	LossStreak int         // see LossStreak
@@ -131,7 +136,22 @@ func Admit(c Candidate, quote Quote, portfolio Portfolio, filters binancespotdem
 	if err := sameSymbol(filters, c.Zone); err != nil {
 		return Admission{}, err
 	}
-	return buys(c.Zone, portfolio.LossStreak, filters)
+	if portfolio.Available == nil {
+		return refuse(BalanceUnknown)
+	}
+	usable := new(big.Rat).Mul(portfolio.Available, big.NewRat(98, 100))
+	if usable.Cmp(big.NewRat(100, 1)) < 0 {
+		return refuse(InsufficientBalance)
+	}
+	planned := total(c.Zone, portfolio.LossStreak)
+	if planned.Cmp(usable) < 0 {
+		usable = planned
+	}
+	admission, err := buys(c.Zone, usable, filters)
+	if err == nil && admission.Refusal == "" {
+		admission.PlannedTotal, admission.UsedTotal = planned, usable
+	}
+	return admission, err
 }
 
 func sameSymbol(filters binancespotdemo.Filters, zone Zone) error {
@@ -160,8 +180,8 @@ func total(zone Zone, lossStreak int) *big.Rat {
 
 // buys splits units = total / average into a quarter at top, a quarter at mid
 // and a half at bottom.
-func buys(zone Zone, lossStreak int, filters binancespotdemo.Filters) (Admission, error) {
-	units := new(big.Rat).Quo(total(zone, lossStreak), zone.average())
+func buys(zone Zone, size *big.Rat, filters binancespotdemo.Filters) (Admission, error) {
+	units := new(big.Rat).Quo(size, zone.average())
 	plan := []struct {
 		leg   Leg
 		price binancespotdemo.Decimal
